@@ -260,11 +260,16 @@ fn split_qa(content: &str) -> (String, String) {
             );
         }
     }
-    // Extract question from first sentence (up to '.', '?', or '!').
+    // Use the first sentence, or the first 80 characters if there is no terminator.
     let question_end = trimmed
         .find(['.', '?', '!'])
         .map(|i| i + 1)
-        .unwrap_or(trimmed.len().min(80));
+        .unwrap_or_else(|| {
+            trimmed
+                .char_indices()
+                .nth(80)
+                .map_or(trimmed.len(), |(offset, _)| offset)
+        });
     let question = trimmed[..question_end].trim().to_string();
     let answer = if question_end < trimmed.len() {
         trimmed[question_end..].trim().to_string()
@@ -351,6 +356,58 @@ mod tests {
             report.claims[0].content.starts_with("Q:"),
             "claim content should start with Q:"
         );
+    }
+
+    #[test]
+    fn claims_split_multilingual_text_at_character_boundaries() {
+        let short =
+            "本日の読書会では新しい本を紹介したあとで次回の日程と会場について全員で相談します";
+        let russian =
+            "Каждый вечер команда записывает наблюдения о погоде и проверяет общий журнал дня";
+        let ascii =
+            "The team marked the garden path with coloured stones before adding the last sign";
+        let emoji =
+            "The garden team checked every tree in the row before marking the first blossom 🌸";
+        let long_question = format!("{ascii} near the gate?");
+        assert_eq!(russian.chars().count(), 80);
+        assert_eq!(ascii.len(), 80);
+        assert_eq!(emoji.chars().count(), 80);
+        for (text, question, answer) in [
+            (short, short, short),
+            (russian, russian, russian),
+            (
+                &format!("{russian} перед встречей 📖"),
+                russian,
+                "перед встречей 📖",
+            ),
+            (&format!("{emoji} by the gate"), emoji, "by the gate"),
+            (&format!("{ascii} near the gate"), ascii, "near the gate"),
+            (
+                &format!("{long_question} Yes."),
+                long_question.as_str(),
+                "Yes.",
+            ),
+            (
+                "Когда встреча? В субботу 🌱",
+                "Когда встреча?",
+                "В субботу 🌱",
+            ),
+            (
+                "Q: Where did we meet?\n  図書館 📚",
+                "Where did we meet?",
+                "図書館 📚",
+            ),
+            ("", "", ""),
+        ] {
+            let record = make_record("note", text);
+            let report = consolidation_pass(&[record], &ConsolidationOptions::default());
+            let [claim] = report.claims.as_slice() else {
+                panic!("expected a single claim");
+            };
+            assert_eq!(claim.question, question);
+            assert_eq!(claim.answer, answer);
+            assert_eq!(claim.content, format!("Q: {question}\nA: {answer}"));
+        }
     }
 
     #[test]
