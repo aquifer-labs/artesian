@@ -81,4 +81,7 @@ bench-check:
     just bench-large-source
     git diff --exit-code -- benchmarks/results/sample-run benchmarks/results/large-corpus benchmarks/results/xl-corpus benchmarks/results/session-corpus benchmarks/results/mid-corpus benchmarks/results/mega-corpus benchmarks/results/large-source-run
 
-ci: fmt pr-evidence-test plugins clippy test retrieval build
+check-qdrant-only:
+    cargo check --locked -p aquifer --no-default-features --features qdrant
+
+ci: fmt pr-evidence-test plugins check-qdrant-only clippy test retrieval build

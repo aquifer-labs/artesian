@@ -116,15 +116,16 @@ pub use types::{
     skill_procedure_from_metadata,
 };
 pub use upgrade::{
-    HeadwaterExportReport, HeadwaterVerifyReport, MigrationPlan, MigrationReport, RechunkReport,
-    SnapshotReport, VectorCollectionAdmin, default_migration_collection, export_headwater_bundle,
-    migrate_headwater_bundle, migration_manifest_path, rechunk_oversized_sqlite,
-    verify_headwater_bundle,
+    HeadwaterExportReport, HeadwaterVerifyReport, MigrationPlan, MigrationReport, SnapshotReport,
+    VectorCollectionAdmin, default_migration_collection, export_headwater_bundle,
+    migrate_headwater_bundle, migration_manifest_path, verify_headwater_bundle,
 };
 #[allow(deprecated)]
 pub use upgrade::{
     OkfExportReport, OkfVerifyReport, export_okf_bundle, migrate_okf_bundle, verify_okf_bundle,
 };
+#[cfg(feature = "sqlite-vec")]
+pub use upgrade::{RechunkReport, rechunk_oversized_sqlite};
 #[cfg(feature = "vector")]
 pub use vector::{
     Distance, Filter, FilterCondition, FilterValue, PayloadIndex, RangeFilter, VectorCollection,

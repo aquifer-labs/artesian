@@ -39,6 +39,7 @@ python3 -B -m doctest .github/scripts/pr_evidence.py
 python3 -B tests/test_plugin_launcher.py
 python3 -B plugins/tests/test_marketplaces.py
 node --test plugins/artesian/pi/pi.test.mjs
+cargo check --locked -p aquifer --no-default-features --features qdrant
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
