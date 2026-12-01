@@ -4,7 +4,7 @@
 
 The `artesian@aquifer-labs` plugin gives a local agent two MCP tools,
 `memory.find` and `memory.store`. It runs on Apple silicon macOS and x86-64
-Linux and needs Python 3.9 or later for its standard-library release launcher.
+Linux (glibc 2.39 or later) and needs Python 3.9 or later for its standard-library release launcher.
 The same native Artesian runtime serves both hosts. [Pi installation](pi.md).
 
 ## Install

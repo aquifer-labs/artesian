@@ -10,7 +10,7 @@ pi install git:github.com/aquifer-labs/artesian
 
 Open Pi or run `/reload`, then open `/mcp` and select `artesian-memory`. Its two directly callable tools are `mcp__artesian_memory__memory_find` and `mcp__artesian_memory__memory_store`. The package registers the bundled launcher on every extension load. Pi manages its connection for the session. A same-name server in your Pi `mcp.json` takes precedence. The shell command `pi mcp list` reads static configuration only, so use the in-session view to check this package.
 
-The extension uses Pi's built-in MCP support, introduced in 0.99.0. The package was tested with Pi 1.7.0. The launcher requires Python 3.9 or later and supports Apple Silicon macOS and x86-64 Linux. To select an existing backend, set `ARTESIAN_CONFIG` to an absolute path or place the configuration at `$XDG_CONFIG_HOME/artesian/artesian.toml` (default `~/.config/artesian/artesian.toml`). Without either, the launcher uses file-backed memory in `~/.artesian/plugin-memory`.
+The extension uses Pi's built-in MCP support, introduced in 0.99.0. The package was tested with Pi 1.7.0. The launcher requires Python 3.9 or later and supports Apple Silicon macOS and x86-64 Linux with glibc 2.39 or later. To select an existing backend, set `ARTESIAN_CONFIG` to an absolute path or place the configuration at `$XDG_CONFIG_HOME/artesian/artesian.toml` (default `~/.config/artesian/artesian.toml`). Without either, the launcher uses file-backed memory in `~/.artesian/plugin-memory`.
 
 ## Updates
 

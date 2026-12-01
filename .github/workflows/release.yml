@@ -23,7 +23,8 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
-          - os: ubuntu-latest
+          # Keep the Linux ABI at the Ubuntu 24.04 baseline used by the pinned ONNX runtime.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
@@ -72,6 +73,59 @@ jobs:
           strip "$name/artesian" || true
           tar -czf "${name}.tar.gz" -C "$name" artesian
           shasum -a 256 "${name}.tar.gz" | tee "${name}.tar.gz.sha256"
+      - name: Run the packaged Linux CLI and MCP server on LTS distributions
+        if: runner.os == 'Linux' && steps.published.outputs.skip != 'true'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          archive="$PWD/artesian-${version}-${TARGET}.tar.gz"
+          for image in ubuntu:24.04 debian:trixie-slim; do
+            echo "Testing $image"
+            docker pull "$image"
+            timeout 90s python3 - "$image" "$archive" "$version" <<'PY'
+          import json, subprocess, sys
+
+          image, archive, version = sys.argv[1:]
+          command = [
+              "docker", "run", "--rm", "-i", "--network=none",
+              "-v", f"{archive}:/release.tar.gz:ro", image, "sh", "-ec", """
+                  cd /tmp
+                  tar -xzf /release.tar.gz
+                  actual=$(./artesian --version)
+                  if [ "$actual" != "artesian $1" ]; then echo "Unexpected version: $actual" >&2; exit 1; fi
+                  ln -s artesian artesian-mcp
+                  exec ./artesian-mcp --plugin-memory --backend files --root /tmp/test-memory
+              """, "release-smoke", version,
+          ]
+          with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
+              def send(method, params, request_id=None):
+                  message = {"jsonrpc": "2.0", "method": method, "params": params}
+                  if request_id is not None:
+                      message["id"] = request_id
+                  server.stdin.write(json.dumps(message) + "\n")
+                  server.stdin.flush()
+                  if request_id is not None:
+                      for line in server.stdout:
+                          reply = json.loads(line)
+                          if reply.get("id") == request_id:
+                              return reply["result"]
+                      raise RuntimeError(f"MCP closed before replying to {method}")
+
+              send("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                  "clientInfo": {"name": "release-smoke", "version": "1"}}, 1)
+              send("notifications/initialized", {})
+              tools = send("tools/list", {}, 2)["tools"]
+              if {tool["name"] for tool in tools} != {"memory.find", "memory.store"}:
+                  raise RuntimeError("Unexpected plugin tool list")
+              server.stdin.close()
+              if server.wait(timeout=10) != 0:
+                  raise RuntimeError("MCP exited with an error")
+          PY
+          done
       - uses: softprops/action-gh-release@v2
         if: steps.published.outputs.skip != 'true'
         with:
