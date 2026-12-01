@@ -15,22 +15,46 @@ dependencies, crate-level integration tests, and repo-level command aliases.
 - Repository-level tooling lives in `.cargo/`, `.config/`, `rustfmt.toml`, `clippy.toml`, and
   `justfile`.
 
-## Commands
+## Testing a change
+
+Start with the smallest check that exercises the reported behavior. Record the
+test name and failure on the base revision. Run that check again after the fix.
+
+| Change | Targeted check |
+| --- | --- |
+| CLI commands and exit status | Run `cargo test -p artesian-cli --test cli <test_name>`. Use a temporary config and storage root for a command-line reproduction. |
+| MCP request or response | Run `cargo test -p artesian-mcp --test memory_tools <test_name>`. For protocol or startup changes, exercise a real stdio client through initialization and the affected request. |
+| Memory and storage | Run the owning `aquifer` test with the relevant feature enabled. For changes to a database operation, use a disposable instance or collection and inspect the persisted result. |
+| Host plugins and launchers | Run `just plugins`. The marketplace tests exercise installed Codex and Claude clients when available and report skips otherwise. |
+| Retrieval and ranking | Run `just retrieval`. Inspect the summary in `target/gauge-retrieval-regression/` for changes to recall and project isolation. |
+
+Use the same inputs and settings when comparing correctness, performance or memory
+use across revisions. CI runs `just ci` on Linux. It requires stable Rust with
+Clippy and rustfmt, Python 3 and Node.js (24 on CI). With `just` installed, run
+the same command locally. Without it, run the recipes below in order.
 
 ```shell
-just ci
+cargo fmt --all --check
+python3 -B -m doctest .github/scripts/pr_evidence.py
+python3 -B tests/test_plugin_launcher.py
+python3 -B plugins/tests/test_marketplaces.py
+node --test plugins/artesian/pi/pi.test.mjs
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+cargo test --workspace --all-features
+cargo run -p gauge --features ci-eval --bin gauge-ci-eval -- --summary-dir target/gauge-retrieval-regression
+cargo build --workspace
+cargo build --workspace --all-features
 ```
 
-Equivalent cargo aliases:
+The full suite also reports ignored tests. For example, live Qdrant tests need an
+explicit `QDRANT_URL`. Run the relevant live test on a test backend when the fix
+depends on server behavior. Include its result or the reason it was skipped in the PR.
 
-```shell
-cargo artesian-clippy
-cargo artesian-test
-cargo artesian-build
-```
-
-Use `cargo test --workspace` to verify default features and
-`cargo test --workspace --all-features` to verify optional backends such as Qdrant.
+MCP orchestration tests can read quota state from the active agent profile. If a
+turn-limit test reports `quota-checkpoint`, rerun it in a clean test profile.
+The quota tests in `flume` supply their own fixtures.
 
 ## Diagrams
 

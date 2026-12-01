@@ -5,7 +5,7 @@
 **The Context Governor for agent loops.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![CI](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://github.com/aquifer-labs/artesian/actions)
+[![CI](https://github.com/aquifer-labs/artesian/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aquifer-labs/artesian/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org)
 [![Docs](https://img.shields.io/badge/docs-aquifer--labs.github.io-1f6feb.svg)](https://aquifer-labs.github.io/artesian/)
 
@@ -158,9 +158,7 @@ Qualitative only — architectures differ enough that cross-system benchmark num
 All commits require a DCO `Signed-off-by:` line. All code in English. Apache-2.0 SPDX headers on new files. See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [docs/development.md](docs/development.md).
 
 ```shell
-cargo fmt --all --check
-cargo test --workspace
-cargo build --workspace
+just ci
 ```
 
 ## Community

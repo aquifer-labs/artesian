@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Feature request
+description: Propose a change with a verifiable outcome.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: User problem
+      description: Describe the task, who is affected, and what happens today.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Describe an example input, action, and observable result that would solve the problem.
+    validations:
+      required: true
