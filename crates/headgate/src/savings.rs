@@ -253,7 +253,7 @@ fn try_write_savings(dir: &Path, entry: &TokenSavingsEntry) -> std::io::Result<(
         let mut last_byte = [0];
         log.seek(SeekFrom::End(-1))?;
         log.read_exact(&mut last_byte)?;
-        if last_byte != [b'\n'] {
+        if last_byte[0] != b'\n' {
             // Keep a partial historical line separate from the new measurement.
             line.insert(0, b'\n');
         }
