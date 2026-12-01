@@ -168,6 +168,7 @@ async fn live_qdrant_small_to_big_expands_and_reconstructs() {
     };
     let mut config = QdrantVectorStoreConfig::new(url);
     config.api_key = env::var("QDRANT_API_KEY").ok();
+    config.rest_url = env::var("QDRANT_REST_URL").ok();
     let collection = format!("artesian_test_s2b_{}", Utc::now().timestamp_millis());
     let store = QdrantVectorStore::connect(config).expect("Qdrant store should connect");
     let backend = VectorMemoryBackend::new(store, VectorMemoryConfig::new(collection.clone()))
@@ -185,7 +186,7 @@ async fn live_qdrant_small_to_big_expands_and_reconstructs() {
             tags: vec!["big".to_string()],
             metadata: BTreeMap::new(),
             tier: MemoryTier::L1Atom,
-            node_id: Some("node:s2b".to_string()),
+            node_id: Some("node:s2b#chunk-42".to_string()),
             created_at: None,
             scope: None,
             agent_id: None,
@@ -209,7 +210,7 @@ async fn live_qdrant_small_to_big_expands_and_reconstructs() {
         .iter()
         .find(|hit| hit.record.content.contains(marker))
         .expect("the marker chunk must be retrieved");
-    assert_eq!(marker_hit.record.node_id, "node:s2b");
+    assert_eq!(marker_hit.record.node_id, "node:s2b#chunk-42");
     assert!(
         marker_hit.record.content.chars().count() > 1_600,
         "small-to-big must expand the matched chunk on Qdrant; got {} chars",
@@ -217,14 +218,24 @@ async fn live_qdrant_small_to_big_expands_and_reconstructs() {
     );
     assert_eq!(
         hits.iter()
-            .filter(|hit| hit.record.node_id == "node:s2b")
+            .filter(|hit| hit.record.node_id == marker_hit.record.node_id)
             .count(),
         1,
         "same-parent hits must dedup to one expanded hit"
     );
 
+    let mut lookup = MemoryQuery::new("").with_limit(1);
+    lookup.node_id = Some(marker_hit.record.node_id.clone());
+    let found = backend
+        .find(lookup)
+        .await
+        .expect("parent lookup should succeed");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].record.node_id, marker_hit.record.node_id);
+    assert!(found[0].record.content.chars().count() > 1_600);
+
     let full = backend
-        .get_node("node:s2b")
+        .get_node(&marker_hit.record.node_id)
         .await
         .expect("get_node should succeed")
         .expect("parent node should reconstruct from chunks");

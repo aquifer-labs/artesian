@@ -580,8 +580,11 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             .await
     }
 
-    async fn vector_hits(&self, query: MemoryQuery) -> MemoryResult<Vec<SearchHit>> {
-        self.ensure_ready().await?;
+    async fn vector_hits(
+        &self,
+        query: &MemoryQuery,
+        filter: Filter,
+    ) -> MemoryResult<Vec<SearchHit>> {
         let vector = self.embedder.embed_query(&query.text)?;
         let hits = self
             .store
@@ -590,7 +593,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 VectorSearch {
                     vector: Some(vector),
                     text: None,
-                    filter: filter_from_query(&query),
+                    filter,
                     limit: query.limit,
                     source: VectorSearchSource::Vector,
                 },
@@ -599,8 +602,11 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         vector_hits_to_memory_hits(hits, SearchSource::Vector, query.include_archived)
     }
 
-    async fn keyword_hits(&self, query: MemoryQuery) -> MemoryResult<Vec<SearchHit>> {
-        self.ensure_ready().await?;
+    async fn keyword_hits(
+        &self,
+        query: &MemoryQuery,
+        filter: Filter,
+    ) -> MemoryResult<Vec<SearchHit>> {
         let hits = self
             .store
             .search(
@@ -608,13 +614,67 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 VectorSearch {
                     vector: None,
                     text: Some(query.text.clone()),
-                    filter: filter_from_query(&query),
+                    filter,
                     limit: query.limit,
                     source: VectorSearchSource::Keyword,
                 },
             )
             .await?;
         vector_hits_to_memory_hits(hits, SearchSource::Keyword, query.include_archived)
+    }
+
+    async fn filter_hits(
+        &self,
+        filter: Filter,
+        limit: usize,
+    ) -> MemoryResult<Vec<VectorSearchHit>> {
+        self.store
+            .search(
+                &self.config.collection,
+                VectorSearch {
+                    vector: None,
+                    text: None,
+                    filter,
+                    limit,
+                    source: VectorSearchSource::Keyword,
+                },
+            )
+            .await
+    }
+
+    async fn find_node_hits(
+        &self,
+        node_id: &str,
+        query: &MemoryQuery,
+        options: RrfOptions,
+    ) -> MemoryResult<Vec<SearchHit>> {
+        self.ensure_ready().await?;
+        // A literal ID takes precedence. Only stored parent links identify a chunk family.
+        let scope = scoped_recall_filter(query);
+        for field in ["node_id", "metadata.parent_node"] {
+            let mut filter = scope.clone();
+            filter.must_eq(field, node_id);
+            let hits = self.filter_hits(filter.clone(), query.limit).await?;
+            if hits.is_empty() {
+                continue;
+            }
+            if !query.text.trim().is_empty() {
+                let ranked = reciprocal_rank_fusion(
+                    &[
+                        self.keyword_hits(query, filter.clone()).await?,
+                        self.vector_hits(query, filter).await?,
+                    ],
+                    options,
+                );
+                if !ranked.is_empty() {
+                    return Ok(ranked);
+                }
+            }
+            let hits =
+                vector_hits_to_memory_hits(hits, SearchSource::Keyword, query.include_archived)?;
+            return Ok(reciprocal_rank_fusion(&[hits], options));
+        }
+        Ok(Vec::new())
     }
 
     /// Expand hits by fetching episode-mate records up to `window` mates per hit.
@@ -685,22 +745,10 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         &self,
         parent_node: &str,
         cap: usize,
+        mut filter: Filter,
     ) -> MemoryResult<Vec<MemoryRecord>> {
-        let mut filter = Filter::default();
         filter.must_eq("metadata.parent_node", parent_node);
-        let hits = self
-            .store
-            .search(
-                &self.config.collection,
-                VectorSearch {
-                    vector: None,
-                    text: None,
-                    filter,
-                    limit: cap.max(1),
-                    source: VectorSearchSource::Keyword,
-                },
-            )
-            .await?;
+        let hits = self.filter_hits(filter, cap.max(1)).await?;
         let mut records = hits
             .into_iter()
             .map(|hit| point_to_record(hit.point))
@@ -770,19 +818,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             filter.must_eq("metadata.parent_node", node_id);
             filter
         }] {
-            let hits = self
-                .store
-                .search(
-                    &self.config.collection,
-                    VectorSearch {
-                        vector: None,
-                        text: None,
-                        filter,
-                        limit: 4_096,
-                        source: VectorSearchSource::Keyword,
-                    },
-                )
-                .await?;
+            let hits = self.filter_hits(filter, 4_096).await?;
             for hit in hits {
                 if seen.insert(hit.point.id.clone()) {
                     points.push(hit.point);
@@ -833,7 +869,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
     async fn expand_small_to_big(
         &self,
         hits: Vec<SearchHit>,
-        limit: usize,
+        query: &MemoryQuery,
         budget: usize,
     ) -> MemoryResult<Vec<SearchHit>> {
         if !hits
@@ -908,7 +944,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 .get("chunk_count")
                 .and_then(|value| value.parse::<usize>().ok())
                 .map_or(256, |count| count + 1);
-            let siblings = self.fetch_siblings(&parent_node, cap).await?;
+            let siblings = self
+                .fetch_siblings(&parent_node, cap, scoped_recall_filter(query))
+                .await?;
             if siblings.is_empty() {
                 out.push(SearchHit {
                     score: group.score,
@@ -987,7 +1025,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 },
             });
         }
-        out.truncate(limit);
+        out.truncate(query.limit);
         Ok(out)
     }
 }
@@ -1140,7 +1178,11 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         async move {
             // When a reranker is attached, fuse a larger candidate pool and rerank it down to
             // `query.limit` before small-to-big — better precision into the same budget.
-            let rerank_active = self.rerank_active_for_limit(query.limit);
+            if query.limit == 0 {
+                return Ok(Vec::new());
+            }
+            let rerank_active = self.rerank_active_for_limit(query.limit)
+                && (query.node_id.is_none() || !query.text.trim().is_empty());
             let mmr_active = self.config.mmr;
             let mmr_pool_limit = if mmr_active {
                 query.limit.max(self.config.mmr_min_candidates)
@@ -1164,16 +1206,19 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 || self.config.knowledge_update_supersession
                 || self.config.episode_context_window > 0;
 
-            let mut raw_hits = if !signals_active {
+            let mut raw_hits = if let Some(node_id) = &query.node_id {
+                self.find_node_hits(node_id, &pool_query, options).await?
+            } else if !signals_active {
                 // Fast path: existing 2-channel hybrid RRF (uses server-side if available).
                 self.hybrid_rrf(pool_query.clone(), pool_query.clone(), options)
                     .await?
             } else {
                 // Signal path: client-side multi-channel RRF + post-processing.
                 self.ensure_ready().await?;
+                let filter = filter_from_query(&pool_query);
                 let mut channels: Vec<Vec<SearchHit>> = vec![
-                    self.keyword_hits(pool_query.clone()).await?,
-                    self.vector_hits(pool_query.clone()).await?,
+                    self.keyword_hits(&pool_query, filter.clone()).await?,
+                    self.vector_hits(&pool_query, filter).await?,
                 ];
 
                 if self.config.entity_linking {
@@ -1232,10 +1277,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             // no hit is a chunk (e.g. single-chunk records), keeping small-document
             // recall byte-identical.
             let mut hits = match self.effective_parent_budget() {
-                Some(budget) => {
-                    self.expand_small_to_big(raw_hits, query.limit, budget)
-                        .await
-                }
+                Some(budget) => self.expand_small_to_big(raw_hits, &query, budget).await,
                 None => Ok(raw_hits),
             }?;
             let telemetry_corpus = hits
@@ -1440,8 +1482,12 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 );
             }
 
-            let keyword_hits = self.keyword_hits(keyword_query).await?;
-            let vector_hits = self.vector_hits(vector_query).await?;
+            let keyword_hits = self
+                .keyword_hits(&keyword_query, filter_from_query(&keyword_query))
+                .await?;
+            let vector_hits = self
+                .vector_hits(&vector_query, filter_from_query(&vector_query))
+                .await?;
             Ok(reciprocal_rank_fusion(
                 &[keyword_hits, vector_hits],
                 options,
@@ -1458,24 +1504,16 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 return point_to_record(point).map(Some);
             }
             let mut hits = self
-                .store
-                .search(
-                    &self.config.collection,
-                    VectorSearch {
-                        vector: None,
-                        text: None,
-                        filter: Filter::node_id(node_id.clone()),
-                        limit: 1,
-                        source: VectorSearchSource::Keyword,
-                    },
-                )
+                .filter_hits(Filter::node_id(node_id.clone()), 1)
                 .await?;
             if let Some(hit) = hits.pop() {
                 return point_to_record(hit.point).map(Some);
             }
             // Drill-down: a chunked document has no point at the bare parent node_id;
             // reconstruct the full record from its chunk siblings in index order.
-            let siblings = self.fetch_siblings(&node_id, 4_096).await?;
+            let siblings = self
+                .fetch_siblings(&node_id, 4_096, Filter::default())
+                .await?;
             if siblings.is_empty() {
                 return Ok(None);
             }
@@ -1949,10 +1987,28 @@ impl From<MemoryPayload> for MemoryRecord {
 }
 
 fn filter_from_query(query: &MemoryQuery) -> Filter {
-    let mut filter = query
-        .node_id
-        .as_ref()
-        .map_or_else(Filter::default, Filter::node_id);
+    let mut filter = recall_filter(query);
+    if let Some(node_id) = &query.node_id {
+        filter.must_eq("node_id", node_id);
+    }
+    filter
+}
+
+fn scoped_recall_filter(query: &MemoryQuery) -> Filter {
+    let mut filter = recall_filter(query);
+    if !query.include_archived {
+        filter.must_not.push(FilterCondition::In {
+            field: "state".to_string(),
+            values: ["archived", "retracted"]
+                .map(|state| FilterValue::String(state.to_string()))
+                .into(),
+        });
+    }
+    filter
+}
+
+fn recall_filter(query: &MemoryQuery) -> Filter {
+    let mut filter = Filter::default();
     filter.must_not.push(FilterCondition::Eq {
         field: "node_id".to_string(),
         value: FilterValue::String(COMPAT_POINT_ID.to_string()),
