@@ -78,7 +78,7 @@ impl SharedInferenceClient {
     fn request(request: &Request<'_>) -> MemoryResult<Response> {
         let dir = runtime_dir()?;
         let exchange = || {
-            let mut stream = connect_or_start(&dir, || spawn_worker(&dir))?;
+            let mut stream = connect_or_start(&dir, STARTUP, || spawn_worker(&dir))?;
             write_frame(&mut stream, request, REQUEST_IO)?;
             read_frame::<Response>(&mut stream, INFERENCE)
         };
@@ -297,13 +297,18 @@ fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-fn connect_or_start(dir: &Path, spawn: impl Fn() -> io::Result<()>) -> io::Result<UnixStream> {
+fn connect_or_start(
+    dir: &Path,
+    timeout: Duration,
+    spawn: impl Fn() -> io::Result<()>,
+) -> io::Result<UnixStream> {
     let socket_path = dir.join(SOCKET);
-    let deadline = Instant::now() + STARTUP;
+    let owner_path = dir.join("owner.lock");
+    let deadline = Instant::now() + timeout;
     let mut launch_lock = None;
+    let mut launched = false;
     loop {
-        let remaining = remaining(deadline)?;
-        match connect(&socket_path, remaining) {
+        match connect(&socket_path, remaining(deadline)?) {
             Ok(stream) => return Ok(stream),
             Err(error)
                 if matches!(
@@ -311,29 +316,24 @@ fn connect_or_start(dir: &Path, spawn: impl Fn() -> io::Result<()>) -> io::Resul
                     ErrorKind::NotFound | ErrorKind::ConnectionRefused
                 ) =>
             {
-                if launch_lock.is_none() {
-                    launch_lock = try_lock(&dir.join("start.lock"))?;
-                    if launch_lock.is_some() {
-                        // Recheck after the lock: another launcher may have just made it ready.
-                        match connect(&socket_path, remaining) {
-                            Ok(stream) => return Ok(stream),
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                                ) =>
-                            {
-                                spawn()?
-                            }
-                            Err(e) => return Err(e),
-                        }
+                if !launched {
+                    if launch_lock.is_none() {
+                        launch_lock = try_lock(&dir.join("start.lock"))?;
+                    }
+                    // A worker owns this lock from before bind until after unlink.
+                    // Keep the launch election while it retires. Release the owner
+                    // probe before spawning so the new worker can take ownership.
+                    let can_start = launch_lock.is_some() && try_lock(&owner_path)?.is_some();
+                    if can_start {
+                        spawn()?;
+                        launched = true;
                     }
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(25).min(remaining(deadline)?));
     }
 }
 
@@ -715,7 +715,7 @@ mod tests {
                 let workers = &workers;
                 scope.spawn(move || {
                     gate.wait();
-                    let mut stream = connect_or_start(dir, || {
+                    let mut stream = connect_or_start(dir, STARTUP, || {
                         launches.fetch_add(1, Ordering::SeqCst);
                         let path = dir.to_owned();
                         workers.lock().unwrap().push(thread::spawn(move || {
@@ -742,6 +742,55 @@ mod tests {
         }
         assert!(!dir.join(SOCKET).exists());
         assert!(try_lock(&dir.join("owner.lock")).unwrap().is_some());
+    }
+
+    #[test]
+    fn retiring_owner_blocks_launch_until_unlocked_and_observes_startup_deadline() {
+        let temp = TempDir::new("or");
+        let dir = temp.path();
+        let owner = try_lock(&dir.join("owner.lock")).unwrap().unwrap();
+        // Recreate the retirement interval where the socket is gone but the
+        // old process still owns the model. A stuck owner must time out.
+        let timeout = Duration::from_millis(70);
+        let start = Instant::now();
+        let err = connect_or_start(dir, timeout, || panic!("spawn while owner held")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() >= timeout);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let launches = AtomicUsize::new(0);
+        let worker = Mutex::new(None);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut stream = connect_or_start(dir, STARTUP, || {
+                        launches.fetch_add(1, Ordering::SeqCst);
+                        let path = dir.to_owned();
+                        *worker.lock().unwrap() = Some(thread::spawn(move || {
+                            serve(&path, Duration::from_millis(300), |_| {
+                                Ok(Response::TokenCounts(vec![1]))
+                            })
+                            .unwrap();
+                        }));
+                        Ok(())
+                    })
+                    .unwrap();
+                    write_frame(&mut stream, &Request::TokenCounts(vec![]), REQUEST_IO).unwrap();
+                    let reply: Response = read_frame(&mut stream, REQUEST_IO).unwrap();
+                    assert!(matches!(reply, Response::TokenCounts(counts) if counts == [1]));
+                });
+            }
+            // The elected caller now spans the exact unlink/unlock interval.
+            let wait = Instant::now() + Duration::from_secs(2);
+            while try_lock(&dir.join("start.lock")).unwrap().is_some() {
+                assert!(Instant::now() < wait, "no client took the launch election");
+                thread::yield_now();
+            }
+            assert_eq!(launches.load(Ordering::SeqCst), 0);
+            drop(owner);
+        });
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        worker.into_inner().unwrap().unwrap().join().unwrap();
     }
 
     #[test]
