@@ -25,12 +25,16 @@ tokio.workspace = true
 tokio-postgres = { workspace = true, optional = true }
 toml.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "poll", "socket", "user"], optional = true }
+socket2 = { version = "0.6", optional = true }
+
 [features]
 default = ["sqlite-vec"]
 pgvector = ["vector", "dep:pgvector", "dep:tokio-postgres"]
 qdrant = ["vector", "dep:qdrant-client", "dep:reqwest"]
 sqlite-vec = ["vector", "dep:rusqlite", "dep:sqlite-vec"]
-vector = ["dep:fastembed"]
+vector = ["dep:fastembed", "dep:nix", "dep:socket2"]
 
 [dev-dependencies]
 artesian-test-support.workspace = true

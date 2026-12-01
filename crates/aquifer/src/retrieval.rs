@@ -85,6 +85,29 @@ impl FastembedReranker {
         )
         .map_err(|error| MemoryError::BackendUnavailable(error.to_string()))
     }
+
+    pub(crate) fn rank_documents(
+        &self,
+        query: &str,
+        documents: Vec<&str>,
+        limit: usize,
+    ) -> MemoryResult<Vec<(usize, f32)>> {
+        let mut slot = crate::vector_memory::lock_recovering(&self.inner);
+        if slot.is_none() {
+            *slot = Some(Self::open_model()?);
+        }
+        let reranker = slot
+            .as_mut()
+            .expect("session is loaded by the branch above");
+        let ranked = reranker
+            .rerank(query, documents, false, Some(self.batch_size))
+            .map_err(|error| MemoryError::BackendUnavailable(error.to_string()))?;
+        Ok(ranked
+            .into_iter()
+            .take(limit)
+            .map(|result| (result.index, result.score))
+            .collect())
+    }
 }
 
 #[cfg(feature = "vector")]
@@ -102,21 +125,12 @@ impl Reranker for FastembedReranker {
             .iter()
             .map(|hit| hit.record.content.as_str())
             .collect::<Vec<_>>();
-        let mut slot = crate::vector_memory::lock_recovering(&self.inner);
-        if slot.is_none() {
-            *slot = Some(Self::open_model()?);
-        }
-        let reranker = slot
-            .as_mut()
-            .expect("session is loaded by the branch above");
-        let ranked = reranker
-            .rerank(query, documents, false, Some(self.batch_size))
-            .map_err(|error| MemoryError::BackendUnavailable(error.to_string()))?;
+        let ranked = self.rank_documents(query, documents, limit)?;
         let mut output = Vec::with_capacity(limit);
-        for result in ranked.into_iter().take(limit) {
-            if let Some(hit) = hits.get(result.index) {
+        for (index, score) in ranked {
+            if let Some(hit) = hits.get(index) {
                 let mut hit = hit.clone();
-                hit.score = result.score;
+                hit.score = score;
                 output.push(hit);
             }
         }

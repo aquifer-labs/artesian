@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "aquifer-labs",
+  "description": "First-party plugins for Artesian project memory.",
+  "owner": {
+    "name": "Aquifer Labs",
+    "url": "https://github.com/aquifer-labs"
+  },
+  "plugins": [
+    {
+      "name": "artesian",
+      "source": "./plugins/artesian",
+      "description": "Search and store project memory through the local Artesian MCP server."
+    }
+  ]
+}

@@ -91,6 +91,8 @@ nav:
   - Home: index.md
   - Get Started:
       - Quickstart: onboarding.md
+      - Codex and Claude Code plugins: plugins.md
+      - Pi extension: pi.md
       - Why Artesian: positioning.md
       - Why Rust: why-rust.md
       - Roadmap: roadmap.md

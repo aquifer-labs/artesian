@@ -122,6 +122,8 @@ pub struct MemoryServer {
     project: Option<String>,
     /// Mirror of `config.memory.track_savings`.
     track_savings: bool,
+    #[cfg(unix)]
+    shared_tokenizer: bool,
 }
 
 // ── Progress / cancellation helpers ───────────────────────────────────────────────────────────
@@ -221,6 +223,8 @@ impl MemoryServer {
             collection: String::new(),
             project: None,
             track_savings: true,
+            #[cfg(unix)]
+            shared_tokenizer: false,
         }
     }
 
@@ -342,6 +346,41 @@ impl MemoryServer {
             .collect()
     }
 
+    fn recall_token_counts(&self, texts: &[&str]) -> Vec<usize> {
+        let local = || {
+            texts
+                .iter()
+                .map(|text| count_tokens(text))
+                .collect::<Vec<_>>()
+        };
+        #[cfg(unix)]
+        if self.shared_tokenizer {
+            aquifer::SharedInferenceClient::token_counts(texts).unwrap_or_else(|_| local())
+        } else {
+            local()
+        }
+        #[cfg(not(unix))]
+        local()
+    }
+
+    fn record_recall_savings(&self, op: &str, hits: &[FindHit], index: Option<(&str, &str)>) {
+        if !self.track_savings {
+            return;
+        }
+        // find_hit preserves the full body, so its baseline and returned counts are identical.
+        let mut texts: Vec<_> = hits.iter().map(|hit| hit.content.as_str()).collect();
+        if let Some((full, truncated)) = index {
+            texts.extend([full, truncated]);
+        }
+        let counts = self.recall_token_counts(&texts);
+        let body_tokens: usize = counts[..hits.len()].iter().sum();
+        let (baseline, returned) = match &counts[hits.len()..] {
+            [full, truncated] => (body_tokens + full, body_tokens + truncated),
+            _ => (body_tokens, body_tokens),
+        };
+        record_savings(op, &self.collection, returned, baseline, true);
+    }
+
     pub fn from_config(config: &MemoryConfig) -> anyhow::Result<Self> {
         let mut server = Self::with_backend_and_anchor(
             open_memory_backend(config)?,
@@ -351,6 +390,14 @@ impl MemoryServer {
         server.collection = config.collection.clone();
         server.project = config.project.clone();
         server.track_savings = config.track_savings;
+        #[cfg(unix)]
+        {
+            server.shared_tokenizer = aquifer::shared_inference_enabled()
+                && matches!(
+                    config.backend,
+                    MemoryBackendKind::Qdrant | MemoryBackendKind::SqliteVec
+                );
+        }
         Ok(server)
     }
 
@@ -2520,16 +2567,8 @@ impl MemoryServer {
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         }
-        let baseline_tokens: usize = hits.iter().map(|h| count_tokens(&h.record.content)).sum();
         let hits: Vec<FindHit> = hits.into_iter().map(find_hit).collect();
-        let returned_tokens: usize = hits.iter().map(|h| count_tokens(&h.content)).sum();
-        record_savings(
-            "memory.find",
-            &self.collection,
-            returned_tokens,
-            baseline_tokens,
-            self.track_savings,
-        );
+        self.record_recall_savings("memory.find", &hits, None);
         Ok(Json(FindResponse {
             hits,
             scope_applied: scope_applied(&project, user_id_for_scope, &self.collection),
@@ -2598,22 +2637,15 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<ContextRequest>,
     ) -> Result<Json<ContextResponse>, ErrorData> {
-        // Read the index, computing full-vs-truncated token counts for savings accounting.
-        let (index, index_baseline_tokens, index_returned_tokens) =
-            if let Some(root) = self.headwater_root.as_ref() {
-                match std::fs::read_to_string(root.join("memory").join("index.md")) {
-                    Ok(full_index) => {
-                        let index_limit = request.index_chars.unwrap_or(4_000);
-                        let baseline = count_tokens(&full_index);
-                        let truncated: String = full_index.chars().take(index_limit).collect();
-                        let returned = count_tokens(&truncated);
-                        (Some(truncated), baseline, returned)
-                    }
-                    Err(_) => (None, 0usize, 0usize),
-                }
-            } else {
-                (None, 0usize, 0usize)
-            };
+        let full_index = self
+            .headwater_root
+            .as_ref()
+            .and_then(|root| std::fs::read_to_string(root.join("memory").join("index.md")).ok());
+        let index = full_index.as_ref().map(|full| {
+            full.chars()
+                .take(request.index_chars.unwrap_or(4_000))
+                .collect::<String>()
+        });
         let mut query = MemoryQuery::new(request.query);
         query.limit = request.limit.unwrap_or(10);
         let expand = request.expand.unwrap_or(false);
@@ -2639,16 +2671,13 @@ impl MemoryServer {
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         }
-        let hits_baseline: usize = hits.iter().map(|h| count_tokens(&h.record.content)).sum();
         let hits: Vec<FindHit> = hits.into_iter().map(find_hit).collect();
-        let hits_returned: usize = hits.iter().map(|h| count_tokens(&h.content)).sum();
-        record_savings(
+        self.record_recall_savings(
             "memory.context",
-            &self.collection,
-            index_returned_tokens + hits_returned,
-            index_baseline_tokens + hits_baseline,
-            self.track_savings,
+            &hits,
+            full_index.as_deref().zip(index.as_deref()),
         );
+
         // When a goal is given, also surface the invariants relevant to it (tag-filtered), so the
         // caller can assemble a goal-scoped packet — goal + invariants + relevant memory.
         let mut invariants = Vec::new();
@@ -5095,6 +5124,17 @@ pub async fn run_stdio_with_artesian_config_and_routing(
     Ok(())
 }
 
+/// A plugin opens only the configured memory backend, even with an orchestration config.
+fn plugin_memory_server(config: &MemoryConfig) -> anyhow::Result<MemoryServer> {
+    let mut server = MemoryServer::from_config(config)?;
+    for name in server.visible_tool_names() {
+        if !matches!(name.as_str(), "memory.find" | "memory.store") {
+            server.tool_router.remove_route(&name);
+        }
+    }
+    Ok(server)
+}
+
 /// Serve the MCP memory tools over streamable HTTP at `bind` (path `/mcp`), so memory can be shared
 /// across machines on a LAN instead of by a single stdio client. Each session gets a fresh memory
 /// server built from `config`. Bind to a trusted interface only (no auth is enforced here).
@@ -5143,7 +5183,11 @@ pub fn open_memory_backend(config: &MemoryConfig) -> anyhow::Result<Arc<dyn Memo
             let store = SqliteVecVectorStore::open(SqliteVecVectorStoreConfig::new(sqlite_path(
                 &config.root,
             )))?;
-            let backend = VectorMemoryBackend::new(store, vector_memory_config_from(config))?;
+            let backend = VectorMemoryBackend::with_embedder(
+                store,
+                vector_memory_config_from(config),
+                aquifer::runtime_embedder(),
+            )?;
             let backend = attach_configured_reranker(backend, config);
             Ok(finish_vector_backend(backend, config))
         }
@@ -5185,12 +5229,7 @@ where
     V: aquifer::VectorStore,
 {
     attach_configured_reranker_with(backend, config, || {
-        // Process-wide: one reranker session per process, not one per MemoryServer. The HTTP
-        // transport builds a MemoryServer per session, so a per-server model would put one copy
-        // of the weights in memory for every connected client.
-        Ok::<_, aquifer::MemoryError>(
-            aquifer::FastembedReranker::shared() as Arc<dyn aquifer::Reranker>
-        )
+        Ok::<_, aquifer::MemoryError>(aquifer::runtime_reranker())
     })
 }
 
@@ -5252,7 +5291,11 @@ fn open_qdrant_backend(config: &MemoryConfig) -> anyhow::Result<Arc<dyn MemoryBa
         .or_else(|| env::var("QDRANT_FALLBACK_REST_URL").ok());
     vector_config.api_key = config.resolve_qdrant_api_key();
     let store = QdrantVectorStore::connect(vector_config)?;
-    let backend = VectorMemoryBackend::new(store, vector_memory_config_from(config))?;
+    let backend = VectorMemoryBackend::with_embedder(
+        store,
+        vector_memory_config_from(config),
+        aquifer::runtime_embedder(),
+    )?;
     let backend = attach_configured_reranker(backend, config);
     Ok(finish_vector_backend(backend, config))
 }
@@ -6064,6 +6107,33 @@ mod tests {
     use artesian_core::DEFAULT_RERANK_CANDIDATES;
 
     use super::*;
+
+    #[test]
+    fn host_plugin_registers_only_its_two_memory_routes() {
+        let temp = artesian_test_support::TempDir::new("plugin-memory");
+        let mut config = memory_config(false, 0);
+        config.backend = MemoryBackendKind::Files;
+        config.root = temp.path().display().to_string();
+        let server = plugin_memory_server(&config).expect("files backend");
+        let mut names = server.visible_tool_names();
+        names.sort();
+        assert_eq!(names, ["memory.find", "memory.store"]);
+        assert!(!server.tool_router.has_route("memory.skill.replay"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_accounting_request_falls_back_to_the_exact_counter() {
+        let temp = artesian_test_support::TempDir::new("recall-token-accounting");
+        let mut server = MemoryServer::new(temp.path());
+        server.shared_tokenizer = true;
+        let mut texts = vec![""; 8192];
+        texts[0] = "複合語 <|endoftext|> café";
+        let counts = server.recall_token_counts(&texts);
+        assert_eq!(counts.len(), texts.len());
+        assert_eq!(counts[0], count_tokens(texts[0]));
+        assert!(counts[1..].iter().all(|count| *count == 0));
+    }
 
     struct TestEmbedder;
 

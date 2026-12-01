@@ -1366,6 +1366,14 @@ fn warn_deprecated_cli_aliases(args: &[OsString]) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsStr::new(aquifer::INFERENCE_WORKER_ARG)])
+    {
+        return Ok(aquifer::run_inference_worker(headgate::count_tokens)?);
+    }
+    aquifer::enable_shared_inference();
     // Multi-call binary: a single executable installed once and symlinked, so the MCP server and
     // the daemon don't each ship a second copy of the runtime (and ONNX Runtime).
     match invoked_as().as_deref() {
@@ -5327,10 +5335,10 @@ async fn migrate_qdrant(
     memory: &MemoryConfig,
     plan: MigrationPlan,
 ) -> Result<aquifer::MigrationReport> {
-    use aquifer::{FastembedTextEmbedder, QdrantVectorStore, migrate_headwater_bundle};
+    use aquifer::{QdrantVectorStore, migrate_headwater_bundle};
 
     let store = QdrantVectorStore::connect(qdrant_config(memory)?)?;
-    Ok(migrate_headwater_bundle(&store, plan, Arc::new(FastembedTextEmbedder::new()?)).await?)
+    Ok(migrate_headwater_bundle(&store, plan, aquifer::runtime_embedder()).await?)
 }
 
 #[cfg(not(feature = "qdrant"))]

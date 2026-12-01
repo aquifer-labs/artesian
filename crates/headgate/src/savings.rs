@@ -26,7 +26,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Write as _,
+    io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -231,26 +231,82 @@ pub(crate) fn record_savings_to_dir_with_metadata(
 }
 
 fn try_write_savings(dir: &Path, entry: &TokenSavingsEntry) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(entry)?;
+    line.push(b'\n');
     fs::create_dir_all(dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("token_savings.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
 
-    // Append one JSON line to the append-only log.
     let log_path = dir.join(SAVINGS_LOG);
-    let line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
-    let mut f = fs::OpenOptions::new()
+    let mut log = fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .open(&log_path)?;
-    writeln!(f, "{line}")?;
+    let before = log.metadata()?.len();
+    if before > 0 {
+        let mut last_byte = [0];
+        log.seek(SeekFrom::End(-1))?;
+        log.read_exact(&mut last_byte)?;
+        if last_byte != [b'\n'] {
+            // Keep a partial historical line separate from the new measurement.
+            line.insert(0, b'\n');
+        }
+    }
+    log.write_all(&line)?;
 
-    // Read-modify-write the compact rollup so CLI queries are O(1).
     let rollup_path = dir.join(SAVINGS_ROLLUP);
-    let mut rollup = try_read_rollup(&rollup_path).unwrap_or_default();
-    apply_entry_to_rollup(&mut rollup, entry);
-
-    let json = serde_json::to_string_pretty(&rollup).map_err(std::io::Error::other)?;
-    fs::write(&rollup_path, json.as_bytes())?;
-
+    let snapshot = match read_snapshot(&rollup_path) {
+        Ok(existing) if existing.log_bytes.is_none_or(|bytes| bytes >= before) => {
+            let mut rollup = existing.rollup;
+            apply_entry_to_rollup(&mut rollup, entry);
+            rollup
+        }
+        Ok(_) => rebuild_rollup(&log_path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => rebuild_rollup(&log_path)?,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData && before > 0 => {
+            rebuild_rollup(&log_path)?
+        }
+        Err(e) => return Err(e),
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    let encoded = serde_json::to_vec_pretty(&SavingsSnapshot {
+        rollup: snapshot,
+        log_bytes: Some(before + line.len() as u64),
+    })?;
+    temp.write_all(&encoded)?;
+    temp.persist(&rollup_path)?;
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavingsSnapshot {
+    #[serde(flatten)]
+    rollup: TokenSavingsRollup,
+    // Detect a crash between appending a measurement and publishing its rollup.
+    #[serde(default)]
+    log_bytes: Option<u64>,
+}
+
+fn read_snapshot(path: &Path) -> io::Result<SavingsSnapshot> {
+    let data = fs::read(path)?;
+    serde_json::from_slice(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn rebuild_rollup(path: &Path) -> io::Result<TokenSavingsRollup> {
+    let mut rollup = TokenSavingsRollup::default();
+    for line in BufReader::new(fs::File::open(path)?).lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            apply_entry_to_rollup(&mut rollup, &serde_json::from_str(&line)?);
+        }
+    }
+    Ok(rollup)
 }
 
 fn apply_entry_to_rollup(rollup: &mut TokenSavingsRollup, entry: &TokenSavingsEntry) {
@@ -308,18 +364,19 @@ fn accumulate_savings(
     savings.saved_total += saved_tokens as u64;
 }
 
-fn try_read_rollup(path: &Path) -> Option<TokenSavingsRollup> {
-    let content = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
-}
-
 /// Load the rollup from `dir`, re-aggregating from the JSONL log when `since` is set.
 pub(crate) fn load_rollup_from_dir(dir: &Path, since: Option<DateTime<Utc>>) -> TokenSavingsRollup {
     if since.is_none() {
-        // Fast path: return the precomputed compact rollup.
-        let rollup_path = dir.join(SAVINGS_ROLLUP);
-        if let Some(rollup) = try_read_rollup(&rollup_path) {
-            return rollup;
+        if let Ok(snapshot) = read_snapshot(&dir.join(SAVINGS_ROLLUP)) {
+            if snapshot
+                .log_bytes
+                .is_none_or(|bytes| match fs::metadata(dir.join(SAVINGS_LOG)) {
+                    Ok(log) => log.len() <= bytes,
+                    Err(e) => e.kind() == io::ErrorKind::NotFound,
+                })
+            {
+                return snapshot.rollup;
+            }
         }
     }
     // Slow path: re-aggregate from the JSONL log for filtered queries.
@@ -476,6 +533,98 @@ mod tests {
         assert_eq!(ctx_op.saved_total, 60);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simultaneous_processes_keep_every_measurement() {
+        const CHILD_DIR: &str = "ARTESIAN_TEST_SAVINGS_CHILD_DIR";
+        const WRITERS: u64 = 8;
+        const ENTRIES: u64 = 16;
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            for _ in 0..ENTRIES {
+                let entry = TokenSavingsEntry::new("memory.find", "test", 10, 20);
+                try_write_savings(Path::new(&dir), &entry).unwrap();
+            }
+            return;
+        }
+        let dir = make_temp_dir();
+        let exe = std::env::current_exe().unwrap();
+        let children: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "savings::tests::simultaneous_processes_keep_every_measurement",
+                    ])
+                    .env(CHILD_DIR, &dir)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        let lines = fs::read_to_string(dir.join(SAVINGS_LOG)).unwrap();
+        for line in lines.lines() {
+            serde_json::from_str::<TokenSavingsEntry>(line).unwrap();
+        }
+        assert_eq!(lines.lines().count() as u64, WRITERS * ENTRIES);
+        let rollup = read_snapshot(&dir.join(SAVINGS_ROLLUP)).unwrap().rollup;
+        assert_eq!(rollup.calls, WRITERS * ENTRIES);
+        assert_eq!(rollup.saved_total, 10 * WRITERS * ENTRIES);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repairs_stale_or_invalid_rollup_from_complete_history() {
+        let dir = make_temp_dir();
+        let entry = TokenSavingsEntry::new("memory.find", "test", 2, 10);
+        try_write_savings(&dir, &entry).unwrap();
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(SAVINGS_LOG))
+            .unwrap();
+        writeln!(log, "{}", serde_json::to_string(&entry).unwrap()).unwrap();
+        assert_eq!(load_rollup_from_dir(&dir, None).calls, 2);
+        try_write_savings(&dir, &entry).unwrap();
+        assert_eq!(
+            read_snapshot(&dir.join(SAVINGS_ROLLUP))
+                .unwrap()
+                .rollup
+                .calls,
+            3
+        );
+        fs::write(dir.join(SAVINGS_ROLLUP), b"{bad").unwrap();
+        try_write_savings(&dir, &entry).unwrap();
+        assert_eq!(
+            read_snapshot(&dir.join(SAVINGS_ROLLUP))
+                .unwrap()
+                .rollup
+                .calls,
+            4
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_history_is_preserved_when_rollup_cannot_be_rebuilt() {
+        let dir = make_temp_dir();
+        fs::write(dir.join(SAVINGS_LOG), b"{incomplete").unwrap();
+        fs::write(dir.join(SAVINGS_ROLLUP), b"{damaged").unwrap();
+        let entry = TokenSavingsEntry::new("memory.find", "test", 1, 2);
+        assert!(try_write_savings(&dir, &entry).is_err());
+        assert_eq!(fs::read(dir.join(SAVINGS_ROLLUP)).unwrap(), b"{damaged");
+        let log = fs::read_to_string(dir.join(SAVINGS_LOG)).unwrap();
+        let (original, appended) = log.split_once('\n').unwrap();
+        assert_eq!(original, "{incomplete");
+        assert_eq!(
+            serde_json::from_str::<TokenSavingsEntry>(appended)
+                .unwrap()
+                .op,
+            "memory.find"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

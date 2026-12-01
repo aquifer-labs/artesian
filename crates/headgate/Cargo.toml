@@ -23,11 +23,13 @@ headroom = []
 aquifer = { path = "../aquifer" }
 artesian-core = { path = "../artesian-core" }
 chrono.workspace = true
+fs2 = "0.4.3"
 futures-util.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tiktoken-rs.workspace = true
 serde_json.workspace = true
+tempfile = "3.27"
 reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 

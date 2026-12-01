@@ -765,11 +765,9 @@ const MCP_FOOTPRINT_WARN_MB: f64 = 4096.0;
 
 /// Inventory the live `artesian-mcp` processes and what they cost together.
 ///
-/// The useful number is the total, not the count: every server holds its own copy of the embedding
-/// model, so an abandoned client session keeps paying for its servers until something reclaims
-/// them. Seeing the sum is what turns "a lot of processes" into a decision.
+/// Include the shared model worker in the total alongside the client-side memory servers.
 fn check_running_processes(problems: &mut usize) {
-    let processes = match discover_running_mcp_processes() {
+    let processes = match discover_running_mcp_processes(true) {
         Ok(processes) => processes,
         Err(error) => {
             report(
@@ -805,17 +803,18 @@ fn check_running_processes(problems: &mut usize) {
         .filter(|(_, footprint)| footprint.is_none())
         .count();
 
+    let workers = processes
+        .iter()
+        .filter(|p| p.command.ends_with(" --inference-worker"))
+        .count();
+    let clients = processes.len() - workers;
     let summary = if total_mb > 0.0 {
         format!(
-            "processes: {} artesian-mcp server(s) running, {:.1} GB combined",
-            processes.len(),
+            "processes: {clients} MCP server(s), {workers} inference worker(s), {:.1} GB combined",
             total_mb / 1024.0
         )
     } else {
-        format!(
-            "processes: {} artesian-mcp server(s) running",
-            processes.len()
-        )
+        format!("processes: {clients} MCP server(s), {workers} inference worker(s)")
     };
 
     let level = if total_mb >= MCP_FOOTPRINT_WARN_MB {
@@ -824,7 +823,7 @@ fn check_running_processes(problems: &mut usize) {
         Level::Ok
     };
     let fix = (total_mb >= MCP_FOOTPRINT_WARN_MB).then_some(
-        "each server holds its own embedding model — close idle MCP clients, or run `artesian update --restart-stale` to drop servers left by clients that already exited",
+        "check for MCP clients still using an older release and reconnect them to the shared worker",
     );
     report(level, &summary, fix, problems);
 

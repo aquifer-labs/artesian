@@ -21,6 +21,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check host plugins and verified release updates
+        run: |
+          python3 -B tests/test_plugin_launcher.py
+          python3 -B plugins/tests/test_marketplaces.py
+          node --test plugins/artesian/pi/pi.test.mjs
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
