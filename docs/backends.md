@@ -148,8 +148,8 @@ failed. Both keys are optional and additive; existing configs without them keep 
 ## PgVectorBackend
 
 `PgVectorStore` (feature `pgvector`) adapts PostgreSQL + pgvector to the `VectorStore` trait, so a
-team already running Postgres can use it as the shared memory store with no extra service. It is
-exercised by a gated integration test (`#[ignore]` unless the database URL is set).
+team already running Postgres can use it as the shared memory store with no extra service. CI
+explicitly runs the live round-trip test against a disposable PostgreSQL instance with pgvector.
 
 ## Adding a vector backend (the `VectorStore` adapter pattern)
 

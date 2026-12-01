@@ -19,6 +19,18 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    services:
+      pgvector:
+        image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+        env:
+          POSTGRES_PASSWORD: pgvector-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,3 +44,7 @@ jobs:
           just-version: '1.52.0'
       - name: Run contributor checks
         run: just ci
+      - name: Verify live pgvector upserts
+        env:
+          PGVECTOR_URL: postgres://postgres:pgvector-ci@127.0.0.1:${{ job.services.pgvector.ports[5432] }}/postgres
+        run: cargo test --workspace --all-features --lib pgvector::tests::pgvector_store_roundtrip -- --ignored --exact
