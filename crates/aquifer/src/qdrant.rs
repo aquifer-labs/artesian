@@ -446,6 +446,92 @@ impl VectorStore for QdrantVectorStore {
         .boxed()
     }
 
+    fn record_access<'a>(
+        &'a self,
+        collection: &'a str,
+        hits: &'a [crate::SearchHit],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        use qdrant_client::qdrant::{
+            Condition, DatetimeRange, PointsUpdateOperation, Timestamp, UpdateBatchPointsBuilder,
+            points_update_operation::{Operation, SetPayload},
+        };
+        async move {
+            let mut updates = Vec::with_capacity(hits.len());
+            for hit in hits {
+                let record = &hit.record;
+                let when = record.last_access.map_or(at, |last| last.max(at));
+                let matches_count =
+                    Condition::matches("access_count", i64::from(record.access_count));
+                let expected = if record.access_count == 0 {
+                    Filter::should([Condition::is_empty("access_count"), matches_count]).into()
+                } else {
+                    matches_count
+                };
+                let timestamp = Timestamp {
+                    seconds: when.timestamp(),
+                    nanos: when.timestamp_subsec_nanos() as i32,
+                };
+                let time = Filter::should([
+                    Condition::is_empty("last_access"),
+                    Condition::datetime_range(
+                        "last_access",
+                        DatetimeRange {
+                            lte: Some(timestamp),
+                            ..Default::default()
+                        },
+                    ),
+                ]);
+                // Match logical IDs as well as the indexed node: imported/legacy points may use
+                // numeric storage IDs. A concurrent newer observation fails these preconditions.
+                let scope = record.project.as_ref().map_or_else(
+                    || Condition::is_empty("project"),
+                    |p| Condition::matches("project", p.clone()),
+                );
+                let selector = Filter::must([
+                    Condition::matches("node_id", record.node_id.clone()),
+                    Condition::matches("id", record.id.to_string()),
+                    scope,
+                    expected,
+                    time.into(),
+                ]);
+                let payload = HashMap::from([
+                    (
+                        "access_count".into(),
+                        i64::from(record.access_count.saturating_add(1)).into(),
+                    ),
+                    (
+                        "last_access".into(),
+                        when.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+                            .into(),
+                    ),
+                ]);
+                updates.push(PointsUpdateOperation {
+                    operation: Some(Operation::SetPayload(SetPayload {
+                        points_selector: Some(selector.into()),
+                        payload,
+                        ..Default::default()
+                    })),
+                });
+            }
+            if !updates.is_empty() {
+                let request = UpdateBatchPointsBuilder::new(collection, updates).wait(true);
+                retry_transient(
+                    &self.config.url,
+                    || self.client.update_points_batch(request.clone()),
+                    self.fallback_client().map(|client| {
+                        let request = request.clone();
+                        move || client.update_points_batch(request)
+                    }),
+                )
+                .await
+                .map_err(qdrant_error)?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn flush_upsert(&self, collection: &str) -> BoxFuture<'_, MemoryResult<()>> {
         let collection = collection.to_string();
         async move {
@@ -981,7 +1067,7 @@ impl VectorCollectionAdmin for QdrantVectorStore {
     }
 }
 
-fn qdrant_distance(distance: Distance) -> qdrant_client::qdrant::Distance {
+pub(crate) fn qdrant_distance(distance: Distance) -> qdrant_client::qdrant::Distance {
     match distance {
         Distance::Cosine => qdrant_client::qdrant::Distance::Cosine,
         Distance::Dot => qdrant_client::qdrant::Distance::Dot,
@@ -1139,7 +1225,7 @@ fn retrieved_point_to_point(point: RetrievedPoint) -> MemoryResult<VectorPoint> 
     })
 }
 
-fn json_from_payload(payload: HashMap<String, Value>) -> MemoryResult<JsonValue> {
+pub(crate) fn json_from_payload(payload: HashMap<String, Value>) -> MemoryResult<JsonValue> {
     serde_json::to_value(Payload::from(payload))
         .map_err(|error| MemoryError::Backend(error.to_string()))
 }
@@ -1178,7 +1264,7 @@ fn keyword_score(content: &str, query: &str) -> f32 {
         .count() as f32
 }
 
-fn qdrant_point_id(memory_id: &str) -> String {
+pub(crate) fn qdrant_point_id(memory_id: &str) -> String {
     let hex = if memory_id.len() >= 32
         && memory_id
             .chars()
@@ -1210,7 +1296,7 @@ fn point_id_to_string(id: &PointId) -> String {
     }
 }
 
-fn qdrant_error(error: qdrant_client::QdrantError) -> MemoryError {
+pub(crate) fn qdrant_error(error: qdrant_client::QdrantError) -> MemoryError {
     MemoryError::Backend(error.to_string())
 }
 

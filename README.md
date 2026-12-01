@@ -142,6 +142,7 @@ Qualitative only — architectures differ enough that cross-system benchmark num
 |---|---|
 | Architecture | [docs/architecture.md](docs/architecture.md) |
 | Memory internals | [docs/memory.md](docs/memory.md) |
+| Native OKF backend and Qdrant exchange | [docs/okf.md](docs/okf.md) |
 | Backends + quantization | [docs/backends.md](docs/backends.md) |
 | Self-repair after compaction | [docs/self-repair.md](docs/self-repair.md) |
 | Concurrency + multi-writer | [docs/concurrency.md](docs/concurrency.md) |

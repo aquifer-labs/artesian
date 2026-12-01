@@ -4,7 +4,7 @@ use futures_util::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{MemoryResult, SHARED_PROJECT};
+use crate::{MemoryResult, SHARED_PROJECT, SearchHit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -259,6 +259,45 @@ pub trait VectorStore: Send + Sync {
         self.upsert(collection, points)
     }
 
+    /// Persist access signals for returned hits. Backends with conditional payload updates can
+    /// override this default to avoid replacing a point or its vector during a recall.
+    fn record_access<'a>(
+        &'a self,
+        collection: &'a str,
+        hits: &'a [SearchHit],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            let mut points = Vec::with_capacity(hits.len());
+            for hit in hits {
+                if let Ok(Some(mut point)) = self.get(collection, hit.record.id.as_str()).await {
+                    if let Some(fields) = point.payload.as_object_mut() {
+                        let count = fields
+                            .get("access_count")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .unwrap_or(hit.record.access_count);
+                        let previous = fields
+                            .get("last_access")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok());
+                        fields.insert("access_count".into(), count.saturating_add(1).into());
+                        fields.insert(
+                            "last_access".into(),
+                            serde_json::to_value(previous.map_or(at, |last| last.max(at)))?,
+                        );
+                        points.push(point);
+                    }
+                }
+            }
+            if !points.is_empty() {
+                self.upsert_no_wait(collection, points).await?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     /// Issue a final synchronisation barrier after a series of `upsert_no_wait` calls. No-op
     /// for backends that do not need it (Files, SQLite-vec). Qdrant overrides this to send an
     /// empty `upsert_points(...).wait(true)` so all preceding async batches are indexed.
@@ -316,6 +355,15 @@ impl<T: VectorStore + ?Sized> VectorStore for &T {
         points: Vec<VectorPoint>,
     ) -> BoxFuture<'_, MemoryResult<()>> {
         (**self).upsert_no_wait(collection, points)
+    }
+
+    fn record_access<'a>(
+        &'a self,
+        collection: &'a str,
+        hits: &'a [SearchHit],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        (**self).record_access(collection, hits, at)
     }
 
     fn flush_upsert(&self, collection: &str) -> BoxFuture<'_, MemoryResult<()>> {

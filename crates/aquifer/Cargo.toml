@@ -8,13 +8,18 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+cap-std = "4"
 chrono.workspace = true
 fastembed = { workspace = true, optional = true }
+fs2 = "0.4.3"
 futures-util.workspace = true
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
 pgvector = { workspace = true, optional = true }
 qdrant-client = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

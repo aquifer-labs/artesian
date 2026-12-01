@@ -179,16 +179,40 @@ pub fn expand_hits_with_neighbors<'a, B: MemoryBackend + ?Sized>(
     hits: Vec<SearchHit>,
     hops: usize,
 ) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
+    expand_matching_neighbors(backend, hits, hops, |_| true)
+}
+
+/// Expand seeded search hits while retaining the recall query's project, owner and lifecycle filters.
+pub fn expand_scoped_neighbors<'a, B: MemoryBackend + ?Sized>(
+    backend: &'a B,
+    hits: Vec<SearchHit>,
+    hops: usize,
+    query: &'a crate::MemoryQuery,
+) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
+    expand_matching_neighbors(backend, hits, hops, |record| {
+        (query.include_archived || record.state == crate::MemoryState::Active)
+            && crate::files::matches_tenancy(record, query)
+    })
+}
+
+fn expand_matching_neighbors<'a, B: MemoryBackend + ?Sized>(
+    backend: &'a B,
+    hits: Vec<SearchHit>,
+    hops: usize,
+    eligible: impl Fn(&MemoryRecord) -> bool + Send + 'a,
+) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
     async move {
         let mut seen: BTreeSet<String> =
             hits.iter().map(|hit| hit.record.node_id.clone()).collect();
-        let seeds: Vec<String> = hits.iter().map(|hit| hit.record.node_id.clone()).collect();
+        let seed_count = hits.len();
         let mut expanded = hits;
         let mut appended = 0usize;
-        for seed in seeds {
-            let neighbors = backend.neighbors(&seed, hops).await?;
+        for i in 0..seed_count {
+            let neighbors = backend
+                .neighbors_for_record(&expanded[i].record, hops)
+                .await?;
             for record in neighbors {
-                if seen.insert(record.node_id.clone()) {
+                if eligible(&record) && seen.insert(record.node_id.clone()) {
                     expanded.push(SearchHit {
                         record,
                         score: 0.0,

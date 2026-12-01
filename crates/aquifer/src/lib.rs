@@ -20,6 +20,10 @@ mod identity;
 mod inference_worker;
 mod lane_lock;
 mod mmr;
+mod okf;
+#[cfg(feature = "qdrant")]
+pub mod okf_exchange;
+pub use okf::{OkfBackend, OkfContext, okf_context};
 #[cfg(feature = "pgvector")]
 mod pgvector;
 #[cfg(feature = "qdrant")]
@@ -64,7 +68,7 @@ pub use files::{
 };
 pub use graph::{
     DEFAULT_GRAPH_HOPS, GRAPH_EXPANSION_LIMIT, GRAPH_SCAN_LIMIT, MAX_GRAPH_HOPS, Relation,
-    expand_hits_with_neighbors,
+    expand_hits_with_neighbors, expand_scoped_neighbors,
 };
 pub use harness_import::{
     HarnessKind, HarnessMemoryCandidate, HarnessParseReport, parse_harness_candidates,

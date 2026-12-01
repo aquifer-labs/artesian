@@ -240,6 +240,16 @@ pub struct StoreMemory {
 impl Eq for StoreMemory {}
 
 impl StoreMemory {
+    /// Attach the optional OKF presentation fields using Artesian's existing import metadata.
+    pub fn with_concept_fields(mut self, kind: Option<String>, title: Option<String>) -> Self {
+        for (key, value) in [("okf_type", kind), ("heading", title)] {
+            if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                self.metadata.insert(key.into(), value);
+            }
+        }
+        self
+    }
+
     pub fn atom(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),

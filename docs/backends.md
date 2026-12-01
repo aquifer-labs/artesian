@@ -21,6 +21,8 @@ window** (same-parent hits collapsed into one), bounded by an adaptive budget โ€
 document reachable by `node_id` drill-down. See [memory.md ยง3.5](memory.md) for the chunking +
 small-to-big algorithm and the adaptive budget.
 
+For a Git-backed concept directory, select `backend = "okf"`. [Native OKF backend and Qdrant exchange](okf.md).
+
 ## Semantic query cache
 
 `CachingMemoryBackend<B, V>` wraps any `MemoryBackend` with a `SemanticCache`: a repeated or

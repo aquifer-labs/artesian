@@ -23,6 +23,7 @@ New here? Start with **[onboarding](onboarding.md)**, then **[positioning](posit
 | Doc | What it covers |
 |---|---|
 | [memory.md](memory.md) | Short/long-term memory, retrieval math, L0–L3 tiers |
+| [okf.md](okf.md) | Native Open Knowledge Format 0.3, knowledge atoms and Qdrant exchange |
 | [backends.md](backends.md) | Backends (Files/headwater, sqlite-vec, Qdrant) and RRF per backend |
 | [upgrades.md](upgrades.md) | Rebuild-from-headwater migration, Qdrant snapshots, compatibility guards |
 | [self-repair.md](self-repair.md) | Surviving context auto-compaction (session anchor) |

@@ -776,7 +776,7 @@ fn is_active_state(state: &MemoryState) -> bool {
     *state == MemoryState::Active
 }
 
-fn query_terms(input: &str) -> Vec<String> {
+pub(crate) fn query_terms(input: &str) -> Vec<String> {
     input
         .split_whitespace()
         .map(str::to_ascii_lowercase)
@@ -784,15 +784,15 @@ fn query_terms(input: &str) -> Vec<String> {
         .collect()
 }
 
-fn matches_node_filter(record: &MemoryRecord, node_id: Option<&str>) -> bool {
+pub(crate) fn matches_node_filter(record: &MemoryRecord, node_id: Option<&str>) -> bool {
     node_id.is_none_or(|node_id| record.node_id == node_id || record.id.as_str() == node_id)
 }
 
-fn matches_tags(record: &MemoryRecord, tags: &[String]) -> bool {
+pub(crate) fn matches_tags(record: &MemoryRecord, tags: &[String]) -> bool {
     tags.iter().all(|tag| record.tags.contains(tag))
 }
 
-fn matches_tenancy(record: &MemoryRecord, query: &MemoryQuery) -> bool {
+pub(crate) fn matches_tenancy(record: &MemoryRecord, query: &MemoryQuery) -> bool {
     query.scope.is_none_or(|scope| record.scope == Some(scope))
         && query
             .agent_id
@@ -823,7 +823,11 @@ fn matches_project_union(record_project: Option<&str>, project: &str) -> bool {
         .is_none_or(|record_project| record_project == project || record_project == SHARED_PROJECT)
 }
 
-fn score_record(record: MemoryRecord, terms: &[String], keep_zero: bool) -> Option<SearchHit> {
+pub(crate) fn score_record(
+    record: MemoryRecord,
+    terms: &[String],
+    keep_zero: bool,
+) -> Option<SearchHit> {
     if terms.is_empty() {
         return Some(SearchHit {
             record,

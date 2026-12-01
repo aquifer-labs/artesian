@@ -1,0 +1,93 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Open Knowledge Format
+
+Artesian reads and writes [Open Knowledge Format 0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md).
+Use an OKF directory as the live memory backend for a person or agent, or transfer concepts between a directory and Qdrant.
+
+## What counts as an atom
+
+An atom is one independently citable and maintainable piece of knowledge. A decision and its rationale can be one atom. A runbook can be one concept if its steps must be followed together. Split claims when their source, validity or replacement can change independently. Give each concept its own Markdown file and stable path. Keep supporting text, evidence and links with the claim.
+
+In Artesian an individual stored record has a storage `id` and a logical `node_id` used for references. Multiple stored records can share a logical node. Export retains their distinct identities. L2 scenarios and L3 project summaries are composite concepts. Embeddings, access statistics, retrieval chunks and a transcript of an agent turn do not by themselves establish that a claim is useful or verified.
+
+A useful record has a retrievable body, a project, a suitable type, and a source when one is known. Add a few descriptive tags. When a relationship affects how the knowledge should be used, record its subject, predicate and object, and the node asserting it. For example, a deprecated decision can point at its replacement. A confidence score measures a writer's estimate. Record a human review as OKF `verified` only when that review actually took place.
+
+## Write manually or from an agent
+
+Create a directory called `knowledge`. A human can add this `release-policy.md` directly:
+
+```markdown
+---
+type: Decision
+title: Verify the release artifact
+tags: [release, quality]
+---
+Verify the published archive before deployment. See [the checklist](./checklist.md).
+```
+
+Only `type` is required. Add a `checklist.md` when the checklist is available. Broken links and absent optional indexes are allowed. A bundle can also contain ordinary Markdown and other assets. Artesian accepts concept files up to 8 MiB, with up to 256 KiB of YAML frontmatter.
+
+The same directory can serve the CLI and the MCP plugin. Point `root` at the bundle itself. For hosts with different working directories, set it to the absolute path of the bundle.
+
+```toml
+mode = "memory"
+agents = []
+
+[memory]
+backend = "okf"
+root = "knowledge"
+project = "example"
+```
+
+Save the config as `artesian.toml`, then write and retrieve a concept:
+
+```sh
+artesian memory store 'Use the release checklist before deployment.' \
+  --node-id release-check --concept-type Procedure --title 'Release check' \
+  --project example --tag release --source 'https://example.org/release'
+artesian memory find checklist --project example
+```
+
+An agent uses the usual `memory.store` and `memory.find` tools with the same configuration. `memory.store` accepts `concept_type`, `title`, `tags`, `source`, `author_id`, `confidence` and `relations`. The plugin can load the file via `ARTESIAN_CONFIG`; full MCP also accepts `artesian-mcp --config /path/to/artesian.toml`. Writes produce Markdown immediately. Subsequent reads see edits made in a text editor. This backend uses local lexical search and needs no embedding service.
+
+Recall exposes the concept type, available title, lifecycle, current verification tier and freshness deadline. Update `generated.at` after a meaningful manual edit so a review of the prior text stays in the history. An unparseable freshness deadline is reported as malformed. Sharing a bundle directory grants access to the Markdown it contains. Hand-written concepts without an Artesian project are visible across projects during native recall. Use separate directories for readers with different access rights.
+
+Artesian maintains a marked navigation section in `index.md` and preserves surrounding prose. Add `.artesian-okf.lock` to the repository’s ignore rules. Artesian uses this local file to coordinate writers. Generated files have deterministic names under `concepts/`. A hand-written concept keeps its bundle-relative path. Standard Markdown links, including reference-style links, and OKF path fields connect existing concepts. Relative and bundle-rooted paths are supported. Link resolution never fetches external URLs or reads files outside the bundle. Native typed edges retain their assertions. Resolvable targets gain ordinary Markdown links. An unambiguous replacement for a retired concept can also appear as standard `superseded_by`.
+
+## Exchange with Qdrant
+
+Use separate config files for source and destination; each selects a Qdrant collection and the appropriate credentials. Use the Qdrant-enabled Artesian binary. A selected project means exactly that project's records. Ordinary recall has a broader scope. Use `--all-projects` explicitly to transfer the whole configured collection.
+
+```sh
+artesian memory export-okf ./review --config source.toml --project example --dry-run
+artesian memory export-okf ./review --config source.toml --project example
+artesian memory import-okf ./review --config scratch-target.toml --project example --dry-run
+artesian memory import-okf ./review --config scratch-target.toml --project example
+```
+
+Export defaults to active, shareable concepts. It skips L0 raw entries, records explicitly scoped to an agent, session or task, and fragments marked with `chunk_index` and a `chunk_count` greater than one, including chunks previously stored at L1. It reports skipped counts by reason. This selection is a review aid; review the resulting Markdown before sharing it. Use `--include-history` on export to include all tiers, lifecycle states, fragments and scopes within the selected project. The Qdrant compatibility point is service data.
+
+Import assigns previously unassigned, hand-authored concepts to the selected project. When the document has no usable generation date, Artesian uses the Unix epoch for its required internal creation timestamp. The original OKF generation date stays unspecified. Records already bound to another project are skipped. A new target uses the configured Artesian embedding model; existing targets are checked for compatibility. Importing new points requires Qdrant 1.17 or later for atomic insert-only writes. Vectors are rebuilt from text. The transfer preserves record identities, provenance, scope, lifecycle and typed relations. Unknown OKF frontmatter travels with the record. One-way transport of arbitrary bundle assets, navigation prose and Git history is outside the memory-record exchange; keep these files in the original repository.
+
+Commands emit JSON with writes, unchanged records, conflicts and skipped counts. A dry run performs no writes. Repeating an unchanged transfer does not create duplicates. Divergent content at the same identity produces a conflict and a nonzero exit. Existing target content is preserved. To accept a particular edited concept, pass its conflicting storage ID to `--new-revision`. Artesian creates a new record linked to the prior node. The original remains available. Replaying the same edit yields the same revision ID. Review the report before applying:
+
+```sh
+artesian memory import-okf ./review --config scratch-target.toml --project example \
+  --new-revision "$CONFLICTING_ID" --dry-run
+artesian memory import-okf ./review --config scratch-target.toml --project example \
+  --new-revision "$CONFLICTING_ID"
+```
+
+The report maps the original storage ID to the new revision ID. The new record's `revision_of` relation names the original logical node. The exact predecessor storage ID is retained so the link still identifies the selected file when several versions share that logical node. Earlier verification remains part of its history. Review the new revision to mark it verified. Creating a revision leaves the original lifecycle state intact. Record that decision separately when the new claim replaces the old claim. Use a fresh directory or a scratch collection to compare the resulting concepts. Qdrant export scrolls in pages of 128 without fetching vectors and holds the selected text and metadata in memory for conflict checks. Disk writes are atomic per file. A transfer interrupted between batches can be retried. The bundle directory and its upstream collection should be quiescent for a point-in-time export.
+
+`artesian headwater` and its historical CLI alias `artesian okf` operate on the older Headwater format. Use the `memory export-okf`, `memory import-okf` and `backend = "okf"` entry points for the published OKF specification.
+
+## Reproduce the live exchange test
+
+With a disposable Qdrant 1.17+ on non-default loopback ports and the E5 model cached, set `ARTESIAN_OKF_TEST_GRPC_URL`, `ARTESIAN_OKF_TEST_REST_URL` and `ARTESIAN_OKF_TEST_KEY` for that instance. The test creates temporary collections, checks project selection across a page boundary and exercises concurrent inserts, conflicts and revisions.
+
+```sh
+cargo test -p aquifer --features qdrant --lib \
+  okf_exchange::tests::disposable_qdrant_pages_conflicts_and_round_trip -- --ignored --exact
+```

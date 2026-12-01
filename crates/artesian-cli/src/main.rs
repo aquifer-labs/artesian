@@ -90,6 +90,7 @@ Use the `artesian-memory` MCP server and its `memory.find`, `memory.store`, `mem
 mod artesiand;
 mod import;
 mod mcp_doctor;
+mod okf;
 mod runs;
 mod runtime;
 mod update;
@@ -383,7 +384,7 @@ enum Command {
     /// Verify and export headwater files.
     #[command(
         alias = "okf",
-        after_help = "Deprecated alias: `artesian okf` was renamed to `artesian headwater`."
+        after_help = "Deprecated alias: `artesian okf` was renamed to `artesian headwater`. For Google OKF 0.3 use `artesian memory export-okf` or `artesian memory import-okf`."
     )]
     Headwater {
         #[command(subcommand)]
@@ -557,7 +558,9 @@ enum MigrateCommand {
 }
 
 #[derive(Debug, Subcommand)]
-#[command(after_help = "Deprecated alias: `artesian okf` was renamed to `artesian headwater`.")]
+#[command(
+    after_help = "Deprecated alias: `artesian okf` was renamed to `artesian headwater`. For Google OKF 0.3 use `artesian memory export-okf` or `artesian memory import-okf`."
+)]
 enum HeadwaterCommand {
     Verify { root: PathBuf },
     Export { source: PathBuf, target: PathBuf },
@@ -879,8 +882,33 @@ impl From<TaskKindArg> for TaskKind {
 
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
+    /// Export portable concepts from Qdrant to an OKF 0.3 bundle.
+    ExportOkf {
+        #[command(flatten)]
+        args: okf::ExchangeArgs,
+        /// Also transfer raw fragments, archived/retracted records and session/task/agent memory.
+        #[arg(long)]
+        include_history: bool,
+    },
+    /// Import OKF concepts into Qdrant, preserving existing records and reporting conflicts.
+    ImportOkf {
+        #[command(flatten)]
+        args: okf::ExchangeArgs,
+        /// Keep the conflicting record and add the edited form as a linked revision. Repeat per ID.
+        #[arg(long = "new-revision", value_name = "CONFLICTING_ID")]
+        new_revisions: Vec<String>,
+    },
     Store {
         content: String,
+        /// OKF concept type, such as Decision or Runbook.
+        #[arg(long)]
+        concept_type: Option<String>,
+        /// Display title for the concept.
+        #[arg(long)]
+        title: Option<String>,
+        /// Typed edge as JSON with subject, predicate and object. Repeat for multiple edges.
+        #[arg(long = "relation", value_parser = parse_relation)]
+        relations: Vec<aquifer::Relation>,
         #[arg(long = "tag")]
         tags: Vec<String>,
         #[arg(long)]
@@ -1290,6 +1318,7 @@ enum KitFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BackendArg {
     Files,
+    Okf,
     SqliteVec,
     Qdrant,
 }
@@ -1334,6 +1363,7 @@ impl From<BackendArg> for MemoryBackendKind {
     fn from(value: BackendArg) -> Self {
         match value {
             BackendArg::Files => Self::Files,
+            BackendArg::Okf => Self::Okf,
             BackendArg::SqliteVec => Self::SqliteVec,
             BackendArg::Qdrant => Self::Qdrant,
         }
@@ -2543,8 +2573,10 @@ fn ensure_ephemeral_team(runtime: &mut TeamRuntime, team_id: &str) {
 }
 
 async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
-    fs::create_dir_all(options.memory_root.join("memory"))
-        .with_context(|| format!("create memory root {}", options.memory_root.display()))?;
+    if options.backend != BackendArg::Okf {
+        fs::create_dir_all(options.memory_root.join("memory"))
+            .with_context(|| format!("create memory root {}", options.memory_root.display()))?;
+    }
     if options.backend == BackendArg::Qdrant {
         preflight_qdrant_options(&options).await?;
     }
@@ -3158,10 +3190,33 @@ fn print_qualify_response(response: &QualifyResponse) {
     }
 }
 
+fn parse_relation(json: &str) -> Result<aquifer::Relation, String> {
+    let edge: artesian_mcp::RelationRequest =
+        serde_json::from_str(json).map_err(|e| format!("invalid relation: {e}"))?;
+    if [&edge.subject, &edge.predicate, &edge.object]
+        .iter()
+        .any(|v| v.trim().is_empty())
+    {
+        return Err("relation needs nonempty subject, predicate and object".into());
+    }
+    Ok(edge.into())
+}
+
 async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
     match command {
+        MemoryCommand::ExportOkf {
+            args,
+            include_history,
+        } => okf::exchange(args, okf::Direction::Export { include_history }).await?,
+        MemoryCommand::ImportOkf {
+            args,
+            new_revisions,
+        } => okf::exchange(args, okf::Direction::Import { new_revisions }).await?,
         MemoryCommand::Store {
             content,
+            concept_type,
+            title,
+            relations,
             tags,
             node_id,
             source,
@@ -3181,24 +3236,27 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let project = effective_project(project, &memory_config);
             let backend = open_memory_backend(&memory_config)?;
             let record = backend
-                .store(StoreMemory {
-                    content,
-                    tags,
-                    metadata: Default::default(),
-                    tier: MemoryTier::L1Atom,
-                    node_id,
-                    created_at: None,
-                    scope: scope.map(Into::into),
-                    agent_id,
-                    session_id,
-                    task_id,
-                    user_id,
-                    project: Some(project),
-                    source,
-                    author_id,
-                    confidence,
-                    relations: Vec::new(),
-                })
+                .store(
+                    StoreMemory {
+                        content,
+                        tags,
+                        metadata: Default::default(),
+                        tier: MemoryTier::L1Atom,
+                        node_id,
+                        created_at: None,
+                        scope: scope.map(Into::into),
+                        agent_id,
+                        session_id,
+                        task_id,
+                        user_id,
+                        project: Some(project),
+                        source,
+                        author_id,
+                        confidence,
+                        relations,
+                    }
+                    .with_concept_fields(concept_type, title),
+                )
                 .await?;
             println!("stored memory id={} node_id={}", record.id, record.node_id);
         }
@@ -3258,6 +3316,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let project = effective_project(project, &memory_config);
             apply_project_scope(&mut memory_query, &project);
             memory_query.include_archived = include_archived;
+            let expansion_filter = expand.then(|| memory_query.clone());
             let mut hits = backend.find(memory_query).await?;
             if diversify {
                 hits = aquifer::mmr_diversify_when_large(
@@ -3267,11 +3326,12 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                     mmr_min_candidates,
                 );
             }
-            if expand {
-                hits = aquifer::expand_hits_with_neighbors(
+            if let Some(filter) = expansion_filter {
+                hits = aquifer::expand_scoped_neighbors(
                     backend.as_ref(),
                     hits,
                     aquifer::DEFAULT_GRAPH_HOPS,
+                    &filter,
                 )
                 .await?;
             }
@@ -3290,7 +3350,10 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 ))?
             );
             for hit in &hits {
-                println!("{}", format_memory_hit(hit));
+                println!(
+                    "{}",
+                    format_memory_hit(hit, memory_config.backend == MemoryBackendKind::Okf)
+                );
             }
             record_savings(
                 "memory.find",
@@ -3344,7 +3407,11 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             backend,
         } => {
             let memory_config = memory_config_for_command(&config, root, backend)?;
-            let index = read_index_slice(&memory_config.root, index_chars)?;
+            let index = if memory_config.backend == MemoryBackendKind::Okf {
+                None // The bundle index can list concepts from other projects.
+            } else {
+                read_index_slice(&memory_config.root, index_chars)?
+            };
             let backend = open_memory_backend(&memory_config)?;
             let project = effective_project(project, &memory_config);
             // `--goal` returns the bounded goal packet (goal + invariants + relevant memory);
@@ -3373,12 +3440,14 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             }
             let mut memory_query = MemoryQuery::new(query).with_limit(limit);
             apply_project_scope(&mut memory_query, &project);
+            let expansion_filter = expand.then(|| memory_query.clone());
             let mut hits = backend.find(memory_query).await?;
-            if expand {
-                hits = aquifer::expand_hits_with_neighbors(
+            if let Some(filter) = expansion_filter {
+                hits = aquifer::expand_scoped_neighbors(
                     backend.as_ref(),
                     hits,
                     aquifer::DEFAULT_GRAPH_HOPS,
+                    &filter,
                 )
                 .await?;
             }
@@ -3390,7 +3459,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 let full_path = PathBuf::from(&memory_config.root)
                     .join("memory")
                     .join("index.md");
-                if full_path.exists() {
+                if index.is_some() && full_path.exists() {
                     count_tokens(&fs::read_to_string(&full_path).unwrap_or_default())
                 } else {
                     0
@@ -3413,7 +3482,10 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             );
             println!("# memory.find");
             for hit in &hits {
-                println!("{}", format_memory_hit(hit));
+                println!(
+                    "{}",
+                    format_memory_hit(hit, memory_config.backend == MemoryBackendKind::Okf)
+                );
             }
             record_savings(
                 "memory.context",
@@ -4518,7 +4590,7 @@ fn parse_confidence(value: &str) -> std::result::Result<f32, String> {
     Ok(confidence)
 }
 
-fn format_memory_hit(hit: &SearchHit) -> String {
+fn format_memory_hit(hit: &SearchHit, native_okf: bool) -> String {
     let mut fields = vec![
         format!("{:.4}", hit.score),
         hit.record.id.to_string(),
@@ -4539,6 +4611,11 @@ fn format_memory_hit(hit: &SearchHit) -> String {
     }
     if let Some(confidence) = hit.record.confidence {
         fields.push(format!("confidence={confidence}"));
+    }
+    if let Some(okf) = aquifer::okf_context(&hit.record, native_okf) {
+        if let Ok(value) = serde_json::to_string(&okf) {
+            fields.push(format!("okf={value}"));
+        }
     }
     fields.join("\t")
 }

@@ -55,6 +55,7 @@ enum TransportArg {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BackendArg {
     Files,
+    Okf,
     SqliteVec,
     Qdrant,
 }
@@ -63,6 +64,7 @@ impl From<BackendArg> for MemoryBackendKind {
     fn from(value: BackendArg) -> Self {
         match value {
             BackendArg::Files => Self::Files,
+            BackendArg::Okf => Self::Okf,
             BackendArg::SqliteVec => Self::SqliteVec,
             BackendArg::Qdrant => Self::Qdrant,
         }
