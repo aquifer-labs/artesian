@@ -2,6 +2,8 @@
 
 //! A per-user Unix inference process. Storage, tenancy and MCP sessions stay in their callers.
 
+mod pressure;
+
 use std::{
     borrow::Cow,
     env, fs,
@@ -530,7 +532,7 @@ impl OperationWatchdog {
     }
 }
 
-/// Serve only inference operations, serializing model access and exiting after five idle minutes.
+/// Serve only inference operations, serializing model access and retiring when its current idle deadline expires.
 pub fn run_inference_worker(count_tokens: fn(&str) -> usize) -> MemoryResult<()> {
     // The launcher supplies an absolute cache, including on cold start. A direct invocation
     // must not let fastembed fall back to weights in an arbitrary current working directory.
@@ -611,7 +613,8 @@ fn serve(
     }
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    let result = serve_listener(&listener, idle, infer);
+    let monitor = pressure::Monitor::system();
+    let result = serve_listener(&listener, idle, monitor.as_ref(), infer);
     fs::remove_file(path)?;
     result
 }
@@ -619,18 +622,48 @@ fn serve(
 fn serve_listener(
     listener: &UnixListener,
     idle: Duration,
+    mut monitor: Option<&pressure::Monitor>,
     mut infer: impl FnMut(Request<'_>) -> MemoryResult<Response>,
 ) -> io::Result<()> {
+    let mut last_completed = Instant::now();
+    let mut fds = vec![PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    if let Some(monitor) = monitor {
+        fds.push(PollFd::new(monitor.fd(), PollFlags::POLLIN));
+    }
     loop {
-        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
-        match poll(
-            &mut fds,
-            PollTimeout::try_from(idle).unwrap_or(PollTimeout::MAX),
-        ) {
-            Ok(0) => return Ok(()),
-            Err(Errno::EINTR) => continue,
+        let level = monitor.map_or(pressure::Level::Normal, pressure::Monitor::level);
+        let remaining = level
+            .idle_window(idle)
+            .saturating_sub(last_completed.elapsed());
+        // poll takes whole milliseconds. Round up so an unexpired deadline
+        // never spins, and recheck when a very long configured timeout is split.
+        let millis = remaining.as_nanos().div_ceil(1_000_000);
+        let timeout = PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX);
+        match poll(&mut fds, timeout) {
+            Ok(0) if remaining.is_zero() => return Ok(()),
+            Ok(0) | Err(Errno::EINTR) => continue,
             Err(e) => return Err(e.into()),
-            Ok(_) => {}
+            Ok(_) => (),
+        }
+        let failure = PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL;
+        if let Some(current) = monitor {
+            let events = fds[1].revents().unwrap_or(PollFlags::empty());
+            if events.intersects(failure)
+                || (events.contains(PollFlags::POLLIN) && current.consume_wake().is_err())
+            {
+                // A failed subscription must not spin or retain a stale pressure limit.
+                fds.pop();
+                monitor = None;
+            }
+        }
+        // Already queued clients win even if pressure shortened an expired
+        // deadline. The callback never interrupts a running model operation.
+        let listener_events = fds[0].revents().unwrap_or(PollFlags::empty());
+        if listener_events.intersects(failure) {
+            return Err(io::Error::other("inference listener closed"));
+        }
+        if !listener_events.contains(PollFlags::POLLIN) {
+            continue;
         }
         let (mut stream, _) = listener.accept()?;
         if authenticate(&stream).is_err() {
@@ -641,6 +674,7 @@ fn serve_listener(
             Err(_) => continue,
         };
         let _ = write_frame(&mut stream, &response, REQUEST_IO);
+        last_completed = Instant::now();
     }
 }
 
@@ -708,6 +742,90 @@ mod tests {
         }
         assert!(!dir.join(SOCKET).exists());
         assert!(try_lock(&dir.join("owner.lock")).unwrap().is_some());
+    }
+
+    #[test]
+    fn unavailable_pressure_monitor_keeps_the_configured_idle_timeout() {
+        let temp = TempDir::new("pf");
+        let listener = UnixListener::bind(temp.join(SOCKET)).unwrap();
+        let idle = Duration::from_millis(45);
+        let start = Instant::now();
+        serve_listener(&listener, idle, None, |_| unreachable!()).unwrap();
+        assert!(start.elapsed() >= idle);
+    }
+
+    #[test]
+    fn delayed_critical_event_retires_an_already_idle_worker() {
+        let temp = TempDir::new("pl");
+        let listener = UnixListener::bind(temp.join(SOCKET)).unwrap();
+        let (monitor, notify) = pressure::Monitor::pair().unwrap();
+        let (done, exited) = mpsc::channel();
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                started.send(()).unwrap();
+                serve_listener(
+                    &listener,
+                    Duration::from_secs(30),
+                    Some(&monitor),
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                done.send(()).unwrap();
+            });
+            ready.recv().unwrap();
+            notify.publish(pressure::Level::Critical);
+            notify.publish(pressure::Level::Normal);
+            thread::sleep(Duration::from_millis(5200));
+            assert!(exited.try_recv().is_err());
+            notify.publish(pressure::Level::Critical);
+            exited.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+    }
+
+    #[test]
+    fn busy_worker_finishes_and_serves_queued_work_before_starting_an_idle_window() {
+        let temp = TempDir::new("pq");
+        let path = temp.join(SOCKET);
+        let listener = UnixListener::bind(&path).unwrap();
+        let (monitor, notify) = pressure::Monitor::pair().unwrap();
+        let (started, busy) = mpsc::channel();
+        let (resume, permit) = mpsc::channel();
+        let idle = Duration::from_millis(100);
+        let connect = || {
+            let mut socket = UnixStream::connect(&path).unwrap();
+            write_frame(&mut socket, &Request::Query("sample".into()), REQUEST_IO).unwrap();
+            socket
+        };
+        let mut first = connect();
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut count = 0;
+                serve_listener(&listener, idle, Some(&monitor), |_| {
+                    count += 1;
+                    if count == 1 {
+                        started.send(()).unwrap();
+                        permit.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    Ok(Response::TokenCounts(vec![count]))
+                })
+                .unwrap();
+                count
+            });
+            busy.recv_timeout(Duration::from_secs(3)).unwrap();
+            notify.publish(pressure::Level::Critical);
+            let mut queued = connect();
+            thread::sleep(idle + Duration::from_millis(25));
+            resume.send(()).unwrap();
+            for (index, client) in [&mut first, &mut queued].into_iter().enumerate() {
+                let reply: Response = read_frame(client, REQUEST_IO).unwrap();
+                assert!(matches!(reply, Response::TokenCounts(count) if count == [index + 1]));
+            }
+            notify.publish(pressure::Level::Normal);
+            let reply: Response = read_frame(&mut connect(), REQUEST_IO).unwrap();
+            assert!(matches!(reply, Response::TokenCounts(count) if count == [3]));
+            assert_eq!(worker.join().unwrap(), 3);
+        });
     }
 
     #[test]

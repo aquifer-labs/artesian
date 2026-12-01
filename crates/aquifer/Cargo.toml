@@ -29,12 +29,16 @@ toml.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "socket", "user"], optional = true }
 socket2 = { version = "0.6", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6.2", default-features = false, features = ["alloc"], optional = true }
+dispatch2 = { version = "0.3.1", default-features = false, features = ["block2", "std"], optional = true }
+
 [features]
 default = ["sqlite-vec"]
 pgvector = ["vector", "dep:pgvector", "dep:tokio-postgres"]
 qdrant = ["vector", "dep:qdrant-client", "dep:reqwest"]
 sqlite-vec = ["vector", "dep:rusqlite", "dep:sqlite-vec"]
-vector = ["dep:fastembed", "dep:nix", "dep:socket2"]
+vector = ["dep:fastembed", "dep:nix", "dep:socket2", "dep:block2", "dep:dispatch2"]
 
 [dev-dependencies]
 artesian-test-support.workspace = true

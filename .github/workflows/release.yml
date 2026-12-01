@@ -67,6 +67,9 @@ jobs:
         if: steps.published.outputs.skip != 'true'
         # One multi-call binary serves the CLI, the MCP server, and the daemon.
         run: cargo build --release --locked --target ${{ matrix.target }} -p artesian-cli --features "qdrant,llm,http"
+      - name: Test native macOS inference-worker pressure handling
+        if: runner.os == 'macOS' && steps.published.outputs.skip != 'true'
+        run: cargo test --release --locked --target ${{ matrix.target }} -p aquifer --features qdrant --lib inference_worker
       - name: Package + checksum
         if: steps.published.outputs.skip != 'true'
         shell: bash
