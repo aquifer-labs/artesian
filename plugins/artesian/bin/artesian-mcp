@@ -21,7 +21,7 @@ import time
 from urllib.request import urlopen
 
 
-VERSION = "0.5.12"
+VERSION = "0.5.13"
 MIN_VERSION = (0, 5, 12)  # First release with --plugin-memory.
 REPO = "aquifer-labs/artesian"
 API = f"https://api.github.com/repos/{REPO}/releases"
