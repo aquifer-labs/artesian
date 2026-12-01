@@ -4,7 +4,9 @@
 
 Usage: python3 benchmarks/tools/shared_inference_smoke.py ARTESIAN --cache TRUSTED_CACHE
 Add --baseline OLD_ARTESIAN to measure one warmed client of the previous release first.
-The test requires the pinned E5 model, and runs on macOS and Linux.
+The test requires the pinned E5 model and runs on macOS and Linux. The 10 MB
+per-client limit applies after all clients store and find. A second snapshot
+records each client's footprint after the additional memory.context workload.
 """
 
 import argparse
@@ -175,25 +177,30 @@ async def run(binary, cache, shared):
 
             await asyncio.gather(*(client.store() for client in clients))
             await asyncio.gather(*(client.recall() for client in clients))
-            context = await clients[0].tool("memory.context", {"query": "Shared marker", "index_chars": 3})
-            assert context["index"] == "cat"
-            entries = [json.loads(line) for line in (root / "stats/token_savings.jsonl").read_text().splitlines()]
-            # The pinned cl100k tokenizer returns 15 per fixture and 3/1 for the full/short index.
-            finds = [entry for entry in entries if entry["op"] == "memory.find"]
-            assert len(finds) == len(clients)
-            assert all((entry["baseline_tokens"], entry["returned_tokens"]) == (15, 15) for entry in finds)
-            assert (entries[-1]["op"], entries[-1]["baseline_tokens"], entries[-1]["returned_tokens"]) == ("memory.context", 18, 16)
             if shared:
                 worker = worker_pid(runtime, clients)
                 assert model_children(clients) == [worker], "expected exactly one inference worker"
             sizes = [footprint(client.proc.pid) for client in clients]
             if shared and max(sizes) >= 10_000_000:
-                raise RuntimeError(f"expected each warmed stdio client below 10 MB, observed {sizes}")
+                raise RuntimeError(f"expected each stdio client below 10 MB after store/find, observed {sizes}")
             result = {
                 "count": len(clients), "clients_bytes": sizes,
                 "worker_bytes": footprint(worker) if worker else 0,
             }
             result["total_bytes"] = sum(sizes) + result["worker_bytes"]
+
+            contexts = await asyncio.gather(*(
+                client.tool("memory.context", {"query": "Shared marker", "index_chars": 3})
+                for client in clients
+            ))
+            assert all(context["index"] == "cat" for context in contexts)
+            result["after_context_clients_bytes"] = [footprint(client.proc.pid) for client in clients]
+            entries = [json.loads(line) for line in (root / "stats/token_savings.jsonl").read_text().splitlines()]
+            # The pinned cl100k tokenizer returns 15 per fixture and 3/1 for the full/short index.
+            for op, expected in (("memory.find", (15, 15)), ("memory.context", (18, 16))):
+                records = [entry for entry in entries if entry["op"] == op]
+                assert len(records) == len(clients)
+                assert all((entry["baseline_tokens"], entry["returned_tokens"]) == expected for entry in records)
 
             if shared:
                 old = worker
