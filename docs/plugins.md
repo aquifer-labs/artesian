@@ -1,0 +1,87 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Artesian memory for Codex and Claude Code
+
+The `artesian@aquifer-labs` plugin gives a local agent two MCP tools,
+`memory.find` and `memory.store`. It runs on Apple silicon macOS and x86-64
+Linux and needs Python 3.9 or later for its standard-library release launcher.
+The same native Artesian runtime serves both hosts. [Pi installation](pi.md).
+
+## Install
+
+For Codex, run:
+
+```sh
+codex plugin marketplace add aquifer-labs/artesian
+codex plugin add artesian@aquifer-labs
+codex mcp list
+```
+
+For Claude Code, run:
+
+```sh
+claude plugin marketplace add aquifer-labs/artesian
+claude plugin install artesian@aquifer-labs
+claude mcp list
+```
+
+Start a new chat. Ask the agent to store a short test fact under an explicit
+project, then find it. Codex lists the server as `artesian-memory`. Claude Code
+names it `plugin:artesian:artesian-memory` and exposes the tools to its model
+with the suffixes `memory_store` and `memory_find`.
+
+If you already registered Artesian manually, record its config path and point
+the plugin at the same config before switching. Disable the old registration
+for this host when you switch to avoid starting two servers. Keep the existing
+memory directory and Qdrant collection.
+
+## Choose the memory backend
+
+A fresh install uses a files backend at `~/.artesian/plugin-memory`. To use
+your existing Artesian settings, pass an absolute path via `ARTESIAN_CONFIG`
+in the agent host's environment, or place the config at
+`${XDG_CONFIG_HOME:-$HOME/.config}/artesian/artesian.toml`. Use absolute paths
+for local storage and credential files. For authenticated Qdrant, configure
+`memory.qdrant_api_key_file` to point to a private, user-readable file.
+Launch GUI hosts with their intended environment or use the standard config
+location. [Backend configuration](onboarding.md).
+
+## Updates
+
+The plugin has two versioned parts. The host refreshes the marketplace
+package. The launcher fetches the native runtime from stable Aquifer Labs
+GitHub releases on first use and checks for compatible updates at startup
+at most once a day once a compatible runtime is cached. It verifies the archive SHA-256
+against the GitHub release asset digest and checks the executable's version.
+The per-user cache at `${XDG_CACHE_HOME:-$HOME/.cache}/artesian/plugin` is shared
+between local hosts. Use a user-owned cache location writable only by its owner.
+The first download needs network access. Later starts can
+continue with a cached compatible runtime when a check fails.
+
+On a slow first download, the host may time out its MCP handshake. Get the
+installed launcher path from `codex mcp get artesian-memory` or
+`claude mcp get plugin:artesian:artesian-memory`. Run that executable with
+`--prepare` in a terminal, then open a fresh chat. This also requests an
+immediate update on a slow connection. Preparation allows up to 90 seconds
+for the check and download. A routine startup with an existing runtime spends
+up to seven seconds on an update before continuing with the cached version.
+Claude Code also supports a longer startup timeout for one launch with
+`MCP_TIMEOUT=90000 claude`. [Claude Code MCP timeouts](https://code.claude.com/docs/en/mcp).
+
+To keep the runtime at the version bundled in the installed plugin manifest,
+set `ARTESIAN_PLUGIN_AUTO_UPDATE=0` in the host environment or create an empty
+file named `disable-plugin-updates` alongside the standard user config in
+`${XDG_CONFIG_HOME:-$HOME/.config}/artesian/`. The pinned release must be
+downloaded once or already be cached.
+
+For Codex, refresh the Git marketplace on demand with
+`codex plugin marketplace upgrade aquifer-labs`. Confirm the installed version
+with `codex plugin list --marketplace aquifer-labs --json`.
+[Codex plugin commands](https://learn.chatgpt.com/docs/cli/reference#codex-plugin).
+
+For Claude Code, open `/plugin`, select **Marketplaces → aquifer-labs**, and
+turn on auto-update. Third-party marketplace auto-update starts off by default.
+To update immediately, run `claude plugin marketplace update aquifer-labs`,
+then `claude plugin update artesian@aquifer-labs`. Use `/reload-plugins` or
+start a new session to pick up the updated package.
+[Claude Code update settings](https://code.claude.com/docs/en/plugins/install#keep-plugins-updated).

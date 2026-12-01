@@ -12,6 +12,9 @@ use clap::{Parser, ValueEnum};
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Serve only memory.find and memory.store over stdio for a host plugin.
+    #[arg(long)]
+    plugin_memory: bool,
     #[arg(long, env = "ARTESIAN_MEMORY_ROOT", default_value = ".artesian")]
     root: PathBuf,
     #[arg(long, value_enum, default_value_t = BackendArg::Files)]
@@ -68,6 +71,14 @@ impl From<BackendArg> for MemoryBackendKind {
 
 /// Parse `artesian-mcp` arguments and serve the configured transport.
 pub async fn run() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from(aquifer::INFERENCE_WORKER_ARG)])
+    {
+        return Ok(aquifer::run_inference_worker(headgate::count_tokens)?);
+    }
+    aquifer::enable_shared_inference();
     let args = Args::parse();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -85,6 +96,16 @@ pub async fn run() -> anyhow::Result<()> {
 
     let (config, routing) = load_runtime_config(&args)?;
     let result = match args.transport {
+        TransportArg::Stdio if args.plugin_memory => {
+            use rmcp::ServiceExt;
+            crate::plugin_memory_server(&config.memory)?
+                .serve(rmcp::transport::stdio())
+                .await?
+                .waiting()
+                .await?;
+            Ok(())
+        }
+        TransportArg::Http if args.plugin_memory => anyhow::bail!("--plugin-memory requires stdio"),
         TransportArg::Stdio => {
             crate::run_stdio_with_artesian_config_and_routing(config, routing).await
         }

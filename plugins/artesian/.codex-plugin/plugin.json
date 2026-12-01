@@ -1,0 +1,9 @@
+{
+  "name": "artesian",
+  "mcpServers": {
+    "artesian-memory": {
+      "command": "./bin/artesian-mcp",
+      "env_vars": ["ARTESIAN_CONFIG", "ARTESIAN_PLUGIN_AUTO_UPDATE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]
+    }
+  }
+}

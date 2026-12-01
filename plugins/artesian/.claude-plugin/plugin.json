@@ -1,0 +1,14 @@
+{
+  "name": "artesian",
+  "version": "0.5.12",
+  "description": "Search and store project memory through the local Artesian MCP server.",
+  "author": { "name": "Aquifer Labs" },
+  "repository": "https://github.com/aquifer-labs/artesian",
+  "license": "Apache-2.0",
+  "mcpServers": {
+    "artesian-memory": {
+      "type": "stdio",
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/artesian-mcp"
+    }
+  }
+}

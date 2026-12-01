@@ -1,0 +1,19 @@
+{
+  "name": "aquifer-labs",
+  "interface": {
+    "displayName": "Aquifer Labs"
+  },
+  "plugins": [
+    {
+      "name": "artesian",
+      "source": {
+        "source": "local",
+        "path": "./plugins/artesian"
+      },
+      "policy": {
+        "installation": "AVAILABLE"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

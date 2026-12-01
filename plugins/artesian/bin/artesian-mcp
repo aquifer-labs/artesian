@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Launch a verified, per-user Artesian release for local agent plugins."""
+
+import fcntl
+import hashlib
+from http.client import HTTPException
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.request import urlopen
+
+
+VERSION = "0.5.12"
+MIN_VERSION = (0, 5, 12)  # First release with --plugin-memory.
+REPO = "aquifer-labs/artesian"
+API = f"https://api.github.com/repos/{REPO}/releases"
+TARGETS = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Linux", "x86_64"): "x86_64-unknown-linux-gnu"}
+CHECK_INTERVAL = 86400
+STARTUP_TIMEOUT = 90
+WARM_UPDATE_TIMEOUT = 7  # Leave time for the native handshake within a 10-second host timeout.
+MAX_ARCHIVE = 128 * 1024 * 1024
+RELEASE_ERRORS = (OSError, EOFError, HTTPException, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError)
+
+
+class StartupDeadline(Exception):
+    """The host cannot wait indefinitely for a download or a concurrent installer."""
+
+
+PREPARATION_ERRORS = RELEASE_ERRORS + (StartupDeadline,)
+
+
+def deadline_expired(_signal, _frame):
+    raise StartupDeadline("runtime preparation exceeded its startup deadline")
+
+
+def version_number(value):
+    if not isinstance(value, str) or not re.fullmatch(r"0\.5\.(0|[1-9][0-9]{0,8})", value):
+        raise ValueError("incompatible release version")
+    result = tuple(map(int, value.split(".")))
+    if result < MIN_VERSION:
+        raise ValueError("release predates the plugin interface")
+    return result
+
+
+def release_info(endpoint):
+    with urlopen(f"{API}/{endpoint}", timeout=5) as response:
+        raw = response.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise ValueError("oversized release metadata")
+    release = json.loads(raw)
+    if (not isinstance(release, dict) or release.get("draft") is not False
+            or release.get("prerelease") is not False or not isinstance(release.get("tag_name"), str)
+            or not isinstance(release.get("assets"), list)):
+        raise ValueError("expected a stable GitHub release")
+    return release
+
+
+def install(root, release, version, target):
+    archive = f"artesian-{version}-{target}.tar.gz"
+    asset = next((a for a in release["assets"] if isinstance(a, dict) and a.get("name") == archive), None)
+    if not asset or not isinstance(asset.get("digest"), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", asset["digest"]):
+        raise ValueError(f"release has no verified digest for {archive}")
+    if not isinstance(asset.get("size"), int) or not 0 < asset["size"] <= MAX_ARCHIVE:
+        raise ValueError("invalid archive size")
+    url = f"https://github.com/{REPO}/releases/download/v{version}/{archive}"
+    with tempfile.TemporaryDirectory(dir=root) as stage:
+        stage = Path(stage)
+        digest = hashlib.sha256()
+        size = 0
+        packed = stage / "release.tgz"
+        with urlopen(url, timeout=15) as response, packed.open("wb") as stream:
+            for chunk in iter(lambda: response.read(128 * 1024), b""):
+                size += len(chunk)
+                if size > asset["size"]:
+                    raise ValueError("oversized release archive")
+                digest.update(chunk)
+                stream.write(chunk)
+        if size != asset["size"] or f"sha256:{digest.hexdigest()}" != asset["digest"]:
+            raise ValueError("release archive digest mismatch")
+        ready = stage / "ready"
+        ready.mkdir()
+        binary = ready / "artesian"
+        with tarfile.open(packed, "r:gz") as tar:
+            member = tar.getmember("artesian")
+            if not member.isfile() or not 0 < member.size <= MAX_ARCHIVE:
+                raise ValueError("invalid release executable")
+            with tar.extractfile(member) as src, binary.open("wb") as dest:
+                shutil.copyfileobj(src, dest)
+        binary.chmod(0o700)
+        if subprocess.check_output([binary, "--version"], timeout=10).decode().strip() != f"artesian {version}":
+            raise ValueError("binary version differs from release tag")
+        (ready / "artesian-mcp").symlink_to("artesian")
+        destination = root / version
+        if os.path.lexists(destination):
+            # A damaged entry may still contain useful diagnostics. Move it only after verification.
+            quarantine = Path(tempfile.mkdtemp(prefix=".invalid-", dir=root))
+            destination.rename(quarantine / version)
+        ready.rename(destination)
+        return destination / "artesian-mcp"
+
+
+def safe_entry(info, kind):
+    return kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
+def cached_runtime(root, auto):
+    candidates = []
+    for directory in root.iterdir():
+        if not auto and directory.name != VERSION:
+            continue
+        try:
+            number = version_number(directory.name)
+            alias = directory / "artesian-mcp"
+            binary = directory / "artesian"
+            if (safe_entry(directory.lstat(), stat.S_ISDIR)
+                    and safe_entry(binary.lstat(), stat.S_ISREG)
+                    and alias.readlink() == Path("artesian") and os.access(binary, os.X_OK)):
+                candidates.append((number, alias))
+        except (OSError, ValueError):
+            continue
+    return max(candidates)[1] if candidates else None
+
+
+def cache_file(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
+    if not safe_entry(os.fstat(fd), stat.S_ISREG):
+        os.close(fd)
+        raise ValueError(f"unsafe cache file: {path.name}")
+    return os.fdopen(fd, "r+b", buffering=0)
+
+
+def fetch_runtime(root, target, endpoint, current):
+    release = release_info(endpoint)
+    version = release["tag_name"].removeprefix("v")
+    number = version_number(version)
+    if (release["tag_name"] != "v" + version or number < version_number(VERSION)
+            or (endpoint != "latest" and version != VERSION)):
+        raise ValueError("release does not match the plugin")
+    if current and number <= version_number(current.parent.name):
+        return current
+    return install(root, release, version, target)
+
+
+def runtime(root, auto, target, prepare):
+    cache_home = root.parent.parent
+    for path in (cache_home, root.parent, root):
+        path.mkdir(mode=0o700, parents=path == cache_home, exist_ok=True)
+        # Users may relocate XDG_CACHE_HOME. Its updater-owned children must be real directories.
+        info = path.stat() if path == cache_home else path.lstat()
+        if not safe_entry(info, stat.S_ISDIR):
+            raise ValueError("the plugin cache must be a directory writable only by its owner")
+    current = cached_runtime(root, auto)
+    if current and not auto:
+        return current
+    signal.signal(signal.SIGALRM, deadline_expired)
+    warm_start = current is not None and not prepare
+    signal.setitimer(signal.ITIMER_REAL, WARM_UPDATE_TIMEOUT if warm_start else STARTUP_TIMEOUT)
+    try:
+        with cache_file(root / "update.lock") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if warm_start else 0))
+            except BlockingIOError:
+                return current
+            current = cached_runtime(root, auto)
+            with cache_file(root / "last-check") as stamp:
+                age = time.time() - os.fstat(stamp.fileno()).st_mtime
+                if current and (not auto or (not prepare and stamp.read(1) and 0 <= age < CHECK_INTERVAL)):
+                    return current
+                os.pwrite(stamp.fileno(), b"1", 0)
+                pin = f"tags/v{VERSION}"
+                try:
+                    binary = fetch_runtime(root, target, "latest" if auto else pin, current)
+                except RELEASE_ERRORS as error:
+                    if current or not auto:
+                        raise
+                    print(f"artesian: latest runtime unavailable ({error}); checking {pin}", file=sys.stderr)
+                    binary = fetch_runtime(root, target, pin, None)
+                return binary
+    except PREPARATION_ERRORS as error:
+        if current is None:
+            raise
+        print(f"artesian: update deferred ({error}); using {current.parent.name}", file=sys.stderr)
+        return current
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def main(args=()):
+    os.umask(0o077)
+    prepare = list(args) == ["--prepare"]
+    if args and not prepare:
+        raise ValueError("usage: artesian-mcp [--prepare]")
+    target = TARGETS.get((platform.system(), platform.machine()))
+    if target is None:
+        raise ValueError("no release for this operating system and architecture")
+    home = Path.home()
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache")
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    explicit = os.environ.get("ARTESIAN_CONFIG")
+    config = Path(explicit) if explicit else config_home / "artesian/artesian.toml"
+    if not cache.is_absolute() or not config_home.is_absolute() or not config.is_absolute():
+        raise ValueError("cache and config paths must be absolute")
+    settings = ["--config", str(config)] if explicit or config.exists() else ["--root", str(home / ".artesian/plugin-memory")]
+    auto = os.environ.get("ARTESIAN_PLUGIN_AUTO_UPDATE") != "0" and not (config_home / "artesian/disable-plugin-updates").exists()
+    binary = runtime(cache / "artesian/plugin", auto, target, prepare)
+    if prepare:
+        print(f"artesian plugin runtime ready: {binary.parent.name}")
+        return
+    os.execv(binary, [str(binary), "--plugin-memory", *settings])
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Exception as error:
+        sys.exit(f"artesian plugin: {error}")

@@ -185,7 +185,11 @@ fn open_memory_backend_inner(
                 &config.root,
             )))?;
             let vector_config = vector_memory_config_from(config, relation_extraction);
-            let backend = VectorMemoryBackend::new(store, vector_config)?;
+            let backend = VectorMemoryBackend::with_embedder(
+                store,
+                vector_config,
+                aquifer::runtime_embedder(),
+            )?;
             let backend = attach_configured_reranker(backend, config);
             Ok(finish_vector_backend(backend, config))
         }
@@ -232,8 +236,7 @@ where
     V: aquifer::VectorStore,
 {
     attach_configured_reranker_with(backend, config, || {
-        aquifer::FastembedReranker::new()
-            .map(|reranker| Arc::new(reranker) as Arc<dyn aquifer::Reranker>)
+        Ok::<_, std::convert::Infallible>(aquifer::runtime_reranker())
     })
 }
 
@@ -382,7 +385,8 @@ fn open_qdrant_backend_inner(
     vector_config.api_key = config.resolve_qdrant_api_key();
     let store = QdrantVectorStore::connect(vector_config)?;
     let mem_config = vector_memory_config_from(config, relation_extraction);
-    let backend = VectorMemoryBackend::new(store, mem_config)?;
+    let backend =
+        VectorMemoryBackend::with_embedder(store, mem_config, aquifer::runtime_embedder())?;
     let backend = attach_configured_reranker(backend, config);
     Ok(finish_vector_backend(backend, config))
 }

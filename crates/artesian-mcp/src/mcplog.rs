@@ -119,34 +119,21 @@ fn rotate_if_oversized(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tempdir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "artesian-mcp-log-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use artesian_test_support::TempDir;
 
     #[test]
     fn startup_writes_a_line_with_version_pid_and_config() {
-        let dir = tempdir();
+        let dir = TempDir::new("mcp-log-startup");
         let path = dir.join("mcp.log");
         let log = McpLog::open(&path).expect("open should succeed");
         log.startup("0.5.9", 4242, Some(Path::new("/tmp/artesian.toml")));
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.contains("startup version=0.5.9 pid=4242 config=/tmp/artesian.toml"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn shutdown_clean_and_transport_error_are_appended() {
-        let dir = tempdir();
+        let dir = TempDir::new("mcp-log-shutdown");
         let path = dir.join("mcp.log");
         let log = McpLog::open(&path).expect("open should succeed");
         log.shutdown_clean();
@@ -154,12 +141,11 @@ mod tests {
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.contains("shutdown reason=stdin-eof"));
         assert!(contents.contains("error transport/serve failed: boom"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn oversized_file_is_rotated_once_at_startup() {
-        let dir = tempdir();
+        let dir = TempDir::new("mcp-log-rotation");
         let path = dir.join("mcp.log");
         {
             // Pre-size a sparse file past the 5 MB cap.
@@ -177,20 +163,22 @@ mod tests {
             fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES,
             "fresh log file should not carry over the oversized content"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn default_log_path_present_only_when_artesian_home_dir_exists() {
-        let dir = tempdir();
-        assert_eq!(default_log_path_under(&dir), None, "no ~/.artesian yet");
+        let dir = TempDir::new("mcp-log-default");
+        assert_eq!(
+            default_log_path_under(dir.path()),
+            None,
+            "no ~/.artesian yet"
+        );
 
         let artesian_home = dir.join(".artesian");
         fs::create_dir_all(&artesian_home).unwrap();
         assert_eq!(
-            default_log_path_under(&dir),
+            default_log_path_under(dir.path()),
             Some(artesian_home.join("logs").join("mcp.log"))
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

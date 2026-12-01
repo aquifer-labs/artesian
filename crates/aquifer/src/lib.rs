@@ -16,6 +16,8 @@ mod files;
 pub mod graph;
 mod harness_import;
 mod identity;
+#[cfg(all(unix, feature = "vector"))]
+mod inference_worker;
 mod lane_lock;
 mod mmr;
 #[cfg(feature = "pgvector")]
@@ -68,6 +70,8 @@ pub use harness_import::{
     HarnessKind, HarnessMemoryCandidate, HarnessParseReport, parse_harness_candidates,
 };
 pub use identity::stable_memory_id;
+#[cfg(all(unix, feature = "vector"))]
+pub use inference_worker::{INFERENCE_WORKER_ARG, SharedInferenceClient, run_inference_worker};
 pub use lane_lock::{SessionLaneGuard, SessionLaneLock};
 pub use mmr::{MMR_DEFAULT_LAMBDA, MMR_MIN_CANDIDATES, mmr_diversify, mmr_diversify_when_large};
 #[cfg(feature = "pgvector")]
@@ -128,6 +132,49 @@ pub use vector_memory::{
     FastembedTextEmbedder, PINNED_FASTEMBED_DIMENSIONS, PINNED_FASTEMBED_MODEL, TextEmbedder,
     VectorMemoryBackend, VectorMemoryConfig,
 };
+/// Enable cross-process inference for a binary which handles `INFERENCE_WORKER_ARG`.
+/// Library consumers use an in-process model until their entry point opts in.
+#[cfg(feature = "vector")]
+pub fn enable_shared_inference() {
+    // These targets provide kernel-authenticated Unix peer credentials.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    SHARED_INFERENCE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(all(unix, feature = "vector"))]
+static SHARED_INFERENCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(unix, feature = "vector"))]
+pub fn shared_inference_enabled() -> bool {
+    SHARED_INFERENCE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(feature = "vector")]
+pub fn runtime_embedder() -> std::sync::Arc<dyn TextEmbedder> {
+    #[cfg(unix)]
+    if shared_inference_enabled() {
+        return std::sync::Arc::new(SharedInferenceClient);
+    }
+    FastembedTextEmbedder::shared()
+}
+
+#[cfg(feature = "vector")]
+pub fn runtime_reranker() -> std::sync::Arc<dyn Reranker> {
+    #[cfg(unix)]
+    if shared_inference_enabled() {
+        return std::sync::Arc::new(SharedInferenceClient);
+    }
+    FastembedReranker::shared()
+}
+
 pub use working::{
     InMemoryWorkingMemory, WorkingMemory, WorkingMemoryMode, WorkingMemoryView, WorkingTurn,
 };

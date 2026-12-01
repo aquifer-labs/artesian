@@ -35,6 +35,33 @@ build, a version-pinned Homebrew Cellar path (`/opt/homebrew/Cellar/artesian/<ol
 or a hand-copied binary from weeks ago. Whichever one a given client happens to be registered
 against may be missing, broken, or simply out of date.
 
+## Shared local inference
+
+On macOS and Linux, the packaged CLI and MCP server start a private, per-user
+worker on the first vector operation. Concurrent clients use one copy of the E5
+embedding model. Neural reranking loads its separate BGE model only when enabled.
+Each client retains its configured backend, collection, project and credentials.
+Existing stdio registrations use the worker automatically after reconnecting.
+
+The worker authenticates both ends of a Unix socket using OS peer credentials.
+The socket is inside a user-owned mode-0700 directory. Storage credentials and
+database commands stay in the client. A crash or idle shutdown is recoverable on
+the next inference request. The default idle timeout is five minutes.
+`ARTESIAN_EMBEDDER_IDLE_SECS` accepts a positive integer override.
+`artesian doctor --mcp` lists client processes and inference workers.
+
+The default model cache is `~/.cache/artesian/fastembed`. An installation with
+an existing trusted model cache can set an absolute `FASTEMBED_CACHE_DIR`
+before starting the clients. An explicit `HF_HOME` takes precedence. All clients
+using the same worker share the model loaded from the first starter's cache.
+Tests and intentionally isolated installations may set
+`ARTESIAN_INFERENCE_RUNTIME_DIR` to an existing private mode-0700 directory.
+
+Run `python3 benchmarks/tools/shared_inference_smoke.py --help` for the
+ten-client test using temporary SQLite collections and a local model cache.
+It exercises concurrent store/find, project isolation, worker replacement and
+shutdown. The test samples physical footprint on macOS and PSS on Linux.
+
 ## One-Command Diagnosis
 
 ```sh

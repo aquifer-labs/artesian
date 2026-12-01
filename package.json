@@ -1,0 +1,14 @@
+{
+  "name": "@aquifer-labs/artesian-pi",
+  "version": "0.5.12",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./plugins/artesian/pi/index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

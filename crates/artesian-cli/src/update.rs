@@ -246,7 +246,7 @@ fn collect_update_surface_report() -> UpdateSurfaceReport {
         })
         .collect();
     let zed_extension = detect_zed_extension();
-    let running_mcp = match discover_running_mcp_processes() {
+    let running_mcp = match discover_running_mcp_processes(false) {
         Ok(processes) => RunningMcpReport {
             processes: classify_running_mcp_processes(processes, current_mcp_binary.as_deref()),
             discovery_error: None,
@@ -534,7 +534,9 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn discover_running_mcp_processes() -> io::Result<Vec<RunningMcpProcess>> {
+pub(crate) fn discover_running_mcp_processes(
+    include_workers: bool,
+) -> io::Result<Vec<RunningMcpProcess>> {
     let read_dir = match fs::read_dir("/proc") {
         Ok(read_dir) => read_dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -553,7 +555,7 @@ pub(crate) fn discover_running_mcp_processes() -> io::Result<Vec<RunningMcpProce
         let root = entry.path();
         let comm = fs::read_to_string(root.join("comm")).unwrap_or_default();
         let argv = read_proc_cmdline(&root.join("cmdline"));
-        if !is_artesian_mcp_process(&comm, &argv) {
+        if !is_artesian_mcp_process(&comm, &argv, include_workers) {
             continue;
         }
         let command = if argv.is_empty() {
@@ -598,7 +600,9 @@ fn read_linux_pgid(path: &Path) -> io::Result<i32> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-pub(crate) fn discover_running_mcp_processes() -> io::Result<Vec<RunningMcpProcess>> {
+pub(crate) fn discover_running_mcp_processes(
+    include_workers: bool,
+) -> io::Result<Vec<RunningMcpProcess>> {
     let output = Command::new("ps")
         .args(["-axo", "pid=,pgid=,comm=,args="])
         .output()?;
@@ -606,16 +610,18 @@ pub(crate) fn discover_running_mcp_processes() -> io::Result<Vec<RunningMcpProce
         return Err(io::Error::other("ps failed"));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_ps_mcp_processes(&text))
+    Ok(parse_ps_mcp_processes(&text, include_workers))
 }
 
 #[cfg(not(unix))]
-pub(crate) fn discover_running_mcp_processes() -> io::Result<Vec<RunningMcpProcess>> {
+pub(crate) fn discover_running_mcp_processes(
+    _include_workers: bool,
+) -> io::Result<Vec<RunningMcpProcess>> {
     Ok(Vec::new())
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn parse_ps_mcp_processes(text: &str) -> Vec<RunningMcpProcess> {
+fn parse_ps_mcp_processes(text: &str, include_workers: bool) -> Vec<RunningMcpProcess> {
     let mut processes = Vec::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let mut fields = line.split_whitespace();
@@ -629,7 +635,7 @@ fn parse_ps_mcp_processes(text: &str) -> Vec<RunningMcpProcess> {
             .split_whitespace()
             .map(str::to_string)
             .collect::<Vec<_>>();
-        if !is_artesian_mcp_process(comm, &argv) {
+        if !is_artesian_mcp_process(comm, &argv, include_workers) {
             continue;
         }
         let argv0 = argv.first().map(String::as_str).unwrap_or(comm);
@@ -656,7 +662,13 @@ fn parse_ps_mcp_processes(text: &str) -> Vec<RunningMcpProcess> {
 }
 
 #[cfg(unix)]
-fn is_artesian_mcp_process(comm: &str, argv: &[String]) -> bool {
+fn is_artesian_mcp_process(comm: &str, argv: &[String], include_workers: bool) -> bool {
+    if let [executable, flag] = argv {
+        if flag == aquifer::INFERENCE_WORKER_ARG {
+            return include_workers
+                && matches!(path_basename(executable), Some("artesian" | "artesian-mcp"));
+        }
+    }
     path_basename(comm) == Some("artesian-mcp")
         || argv
             .first()
@@ -831,6 +843,22 @@ fn render_restart_outcome(outcome: &RestartOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inference_workers_are_diagnostic_only() {
+        let args = vec![
+            "/opt/bin/artesian".into(),
+            aquifer::INFERENCE_WORKER_ARG.into(),
+        ];
+        assert!(is_artesian_mcp_process("artesian", &args, true));
+        assert!(!is_artesian_mcp_process("artesian", &args, false));
+        assert!(!is_artesian_mcp_process(
+            "other",
+            &["other".into(), args[1].clone()],
+            true
+        ));
+    }
 
     #[test]
     fn report_marks_installed_surfaces_and_stale_processes() {
