@@ -12,6 +12,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   rust:
     name: Rust
@@ -24,22 +27,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Check host plugins and verified release updates
-        run: |
-          python3 -B tests/test_plugin_launcher.py
-          python3 -B plugins/tests/test_marketplaces.py
-          node --test plugins/artesian/pi/pi.test.mjs
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --workspace
-      - name: Gauge retrieval regression
-        run: cargo run -p gauge --features ci-eval --bin gauge-ci-eval -- --summary-dir target/gauge-retrieval-regression
-      - name: Test all features
-        run: cargo test --workspace --all-features
-      - name: Build all features
-        run: cargo build --workspace --all-features
-      - name: Build default features
-        run: cargo build --workspace
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: '1.52.0'
+      - name: Run contributor checks
+        run: just ci

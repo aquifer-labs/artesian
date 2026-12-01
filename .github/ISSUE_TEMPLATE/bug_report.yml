@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Bug report
+description: Report a reproducible problem with Artesian.
+labels: [bug]
+body:
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the Artesian version, OS, interface or host, and memory backend involved.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Give the smallest command sequence or MCP calls that show the problem. Use synthetic input and remove credentials and private memory.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and observed results
+      description: Include the relevant output, error, exit status or persisted state.
+    validations:
+      required: true

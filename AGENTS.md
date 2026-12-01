@@ -4,6 +4,15 @@
 
 These instructions apply to the entire repository.
 
+## Working an issue
+
+Follow [CONTRIBUTING.md](CONTRIBUTING.md) for issue triage, regression evidence and
+pull requests. Look at current `main`, linked changes and existing tests before
+starting. Reproduce the reported behavior with a small fixture through the affected
+CLI, MCP tool, plugin or backend. Preserve a regression test that fails for the
+original reason and passes with the fix. Check adjacent callers that share the cause.
+If the fix has already landed, verify it and report the commit and evidence.
+
 ## Memory tool (MCP)
 
 The memory MCP server is **`artesian-memory`**; its tools are **`memory.find`** and
@@ -38,8 +47,8 @@ All code, documentation, commit messages, plans, and handoff notes in this repos
 
 ## Rust
 
-- Use stable Rust pinned by CI.
-- Run `just ci` before marking work complete. If `just` is unavailable, run the equivalent cargo commands in `docs/development.md`.
+- Use the stable toolchain in `rust-toolchain.toml`.
+- Run `just ci` before marking work complete. [Development](docs/development.md) lists the checks and equivalent commands.
 - Prefer small modules and explicit public exports.
 - Newly added traits must document their contract.
 - Write tests for every implemented behavior.
@@ -56,9 +65,9 @@ Keep changes focused. Do not mix unrelated refactors into feature work.
 
 ## Memory & Context — via Artesian (project: artesian)
 
-Long-term memory and context for this project live in **Artesian** (one `homelab` Qdrant collection,
-partitioned by a `project` field). The markdown memory files are now **legacy/reference** — Artesian is the
-source of truth. This project routes to **`artesian`**.
+Long-term project context lives in **Artesian**, partitioned by the `project`
+field in the configured collection. The markdown memory files are legacy references.
+This project routes to **`artesian`**.
 
 - **Before non-trivial work** — recall: `artesian memory context "<task>" --project artesian`
   (or the `memory.context` / `memory.find` MCP tool with `project: "artesian"`). Recall returns this
@@ -68,6 +77,3 @@ source of truth. This project routes to **`artesian`**.
   `--project shared` for cross-cutting facts (policies, user profile, build env).
 - **Discover projects** — `artesian projects` / the `memory.projects` MCP tool. Never hard-code names.
 - Recall responses carry a `scope_applied` block so you can verify the project∪shared filter that ran.
-
-Projects in the `homelab` collection: `macray` (homelab network/VPN/macray-ctl), `artesian`, `ferritex`,
-`shared`. A different person = a separate collection.
