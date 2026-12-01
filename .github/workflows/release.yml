@@ -11,6 +11,13 @@ on:
       tag:
         description: "Existing tag to build and upload (e.g. v0.1.2)"
         required: true
+      macos_runner:
+        description: "Apple silicon runner for this build"
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
 
 permissions:
   contents: write
@@ -21,7 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: ${{ inputs.macos_runner || 'macos-15' }}
             target: aarch64-apple-darwin
           # Keep the Linux ABI at the Ubuntu 24.04 baseline used by the pinned ONNX runtime.
           - os: ubuntu-24.04
