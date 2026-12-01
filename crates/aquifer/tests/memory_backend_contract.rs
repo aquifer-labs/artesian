@@ -9,7 +9,7 @@ use aquifer::{
     DEFAULT_GRAPH_HOPS, FilesBackend, MemoryBackend, MemoryId, MemoryQuery, MemoryRecord,
     MemoryResult, MemoryScope, MemoryState, MemoryTier, Relation, RrfOptions, SearchHit,
     SqliteVecVectorStore, StoreMemory, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
-    expand_hits_with_neighbors,
+    VectorStore, expand_hits_with_neighbors,
 };
 use artesian_test_support::TempDir;
 use futures_util::{FutureExt, future::BoxFuture};
@@ -958,20 +958,20 @@ async fn large_content_is_chunked_so_recall_stays_bounded() {
         big.chars().count() > 50_000,
         "test needs a genuinely large record"
     );
-    backend
+    let first_chunk = backend
         .store(StoreMemory {
             content: big,
             tags: vec!["big".to_string()],
             metadata: Default::default(),
             tier: MemoryTier::L1Atom,
-            node_id: Some("node:big".to_string()),
+            node_id: None,
             created_at: None,
-            scope: None,
+            scope: Some(MemoryScope::Task),
             agent_id: None,
             session_id: None,
-            task_id: None,
-            user_id: None,
-            project: None,
+            task_id: Some("chunking-task".to_string()),
+            user_id: Some("chunking-user".to_string()),
+            project: Some("chunking-project".to_string()),
             source: None,
             author_id: None,
             confidence: None,
@@ -980,8 +980,15 @@ async fn large_content_is_chunked_so_recall_stays_bounded() {
         .await
         .expect("store should succeed");
 
+    let mut query = MemoryQuery::new("decisive plum-pudding-seven")
+        .with_limit(5)
+        .with_project("chunking-project");
+    query.scope = Some(MemoryScope::Task);
+    query.task_id = Some("chunking-task".to_string());
+    query.user_id = Some("chunking-user".to_string());
+    query.tags.push("big".to_string());
     let hits = backend
-        .find(MemoryQuery::new("decisive plum-pudding-seven").with_limit(5))
+        .find(query.clone())
         .await
         .expect("find should succeed");
 
@@ -1010,18 +1017,80 @@ async fn large_content_is_chunked_so_recall_stays_bounded() {
     );
     // Single source: same-parent chunk hits collapse into one expanded hit whose
     // node_id is the parent (drill-down target for the full document).
-    assert_eq!(
-        hits.iter()
-            .filter(|hit| hit.record.node_id == "node:big")
-            .count(),
-        1,
-        "same-parent hits must dedup to a single expanded hit"
-    );
-    assert!(hits.iter().all(|hit| hit.record.node_id == "node:big"));
+    let parent = &marker_hit.record.node_id;
+    assert_eq!(hits.len(), 1, "same-parent hits must dedup");
+    assert_eq!(parent, &first_chunk.metadata["parent_node"]);
+    assert_ne!(parent, &first_chunk.node_id);
+
+    let mut decoy = StoreMemory::atom(&query.text);
+    decoy.tags.clone_from(&query.tags);
+    decoy.scope = query.scope;
+    decoy.project.clone_from(&query.project);
+    decoy.user_id.clone_from(&query.user_id);
+    decoy.task_id.clone_from(&query.task_id);
+    let decoy = backend.store(decoy).await.expect("store a stronger match");
+    let strongest = backend
+        .find(query.clone().with_limit(1))
+        .await
+        .expect("unfiltered top hit");
+    assert_eq!(strongest[0].record.node_id, decoy.node_id);
+
+    let mut lookup = query.with_limit(1);
+    lookup.node_id = Some(parent.clone());
+    let ranked = backend.find(lookup.clone()).await.expect("ranked lookup");
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(&ranked[0].record.node_id, parent);
+    assert!(ranked[0].record.content.contains(marker));
+
+    lookup.text.clear();
+    let found = backend
+        .find(lookup.clone())
+        .await
+        .expect("lookup by the returned parent ID should succeed");
+    assert_eq!(found.len(), 1);
+    assert_eq!(&found[0].record.node_id, parent);
+    assert!(found[0].record.content.chars().count() > 1_600);
+    assert!(found[0].record.content.chars().count() <= ceiling);
+
+    let mut child_lookup = lookup.clone();
+    child_lookup.node_id = Some(first_chunk.node_id.clone());
+    let found = backend
+        .find(child_lookup)
+        .await
+        .expect("lookup by a stored chunk ID should succeed");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].record.id, first_chunk.id);
+    assert_eq!(&found[0].record.node_id, parent);
+
+    for (field, wrong_value) in [
+        ("project", "unrelated-project"),
+        ("scope", "session"),
+        ("user", "unrelated-user"),
+        ("task", "unrelated-task"),
+        ("tag", "unrelated-tag"),
+    ] {
+        let mut outside = lookup.clone();
+        match field {
+            "project" => outside.project = Some(wrong_value.to_string()),
+            "scope" => outside.scope = Some(MemoryScope::Session),
+            "user" => outside.user_id = Some(wrong_value.to_string()),
+            "task" => outside.task_id = Some(wrong_value.to_string()),
+            "tag" => outside.tags = vec![wrong_value.to_string()],
+            _ => unreachable!(),
+        }
+        assert!(
+            backend
+                .find(outside)
+                .await
+                .expect("scoped lookup")
+                .is_empty(),
+            "{field} must constrain parent lookup"
+        );
+    }
 
     // Drill-down: get_node on the parent reconstructs the full source document.
     let full = backend
-        .get_node("node:big")
+        .get_node(parent)
         .await
         .expect("get_node should succeed")
         .expect("parent node should reconstruct from chunks");
@@ -1034,6 +1103,46 @@ async fn large_content_is_chunked_so_recall_stays_bounded() {
         full.content.contains(marker),
         "reconstructed document must contain the buried marker"
     );
+
+    let archived = backend
+        .store(StoreMemory::atom(
+            "# Previous\narchived-sibling-sentinel\n\n# Current\nactive-anchor-sentinel",
+        ))
+        .await
+        .expect("store the lifecycle fixture");
+    let mut point = backend
+        .vector_store()
+        .get("chunking", archived.id.as_str())
+        .await
+        .expect("get the first chunk")
+        .expect("the stored chunk exists");
+    point.vector = test_embedding(&archived.content);
+    point.payload["state"] = serde_json::json!("archived");
+    backend
+        .vector_store()
+        .upsert("chunking", vec![point])
+        .await
+        .expect("archive the sibling");
+
+    let mut lookup = MemoryQuery::new("active-anchor-sentinel").with_limit(1);
+    lookup.node_id = Some(archived.metadata["parent_node"].clone());
+    let active = backend.find(lookup.clone()).await.expect("active recall");
+    assert_eq!(active.len(), 1);
+    assert!(active[0].record.content.contains("active-anchor-sentinel"));
+    assert!(
+        !active[0]
+            .record
+            .content
+            .contains("archived-sibling-sentinel")
+    );
+
+    lookup.include_archived = true;
+    let all = backend
+        .find(lookup)
+        .await
+        .expect("recall including archived");
+    assert_eq!(all.len(), 1);
+    assert!(all[0].record.content.contains("archived-sibling-sentinel"));
 }
 
 /// Small-to-big must be a no-op for single-chunk records: every stored document is
@@ -1057,7 +1166,10 @@ async fn single_chunk_records_are_unaffected_by_small_to_big() {
 
     let docs = [
         ("node:a", "alpha caching ttl is ninety seconds"),
-        ("node:b", "beta auth tokens expire in fifteen minutes"),
+        (
+            "node:b#chunk-1",
+            "beta auth tokens expire in fifteen minutes",
+        ),
         ("node:c", "gamma payment retries are idempotent by key"),
     ];
     for (node, body) in docs {
@@ -1110,6 +1222,16 @@ async fn single_chunk_records_are_unaffected_by_small_to_big() {
             "single-chunk content must be returned verbatim"
         );
     }
+
+    let mut lookup = MemoryQuery::new("").with_limit(1);
+    lookup.node_id = Some(docs[1].0.to_string());
+    let found = backend.find(lookup.clone()).await.expect("exact lookup");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].record.node_id, docs[1].0);
+    assert_eq!(found[0].record.content, docs[1].1);
+
+    lookup.node_id = Some("node:b".to_string());
+    assert!(backend.find(lookup).await.expect("unknown node").is_empty());
 }
 
 /// Small-to-big must find a parent's sibling chunks regardless of where they sit in the

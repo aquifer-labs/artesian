@@ -7,14 +7,14 @@ use std::{
 };
 
 use futures_util::{FutureExt, future::BoxFuture};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde_json::Value;
 
 use crate::{
     Distance, Filter, MemoryError, MemoryResult, PayloadIndex, VectorCollection,
     VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchHit,
     VectorSearchSource, VectorStore, VectorStoreCapabilities,
-    vector::{is_safe_field_path, must_string_eq, payload_matches_filter},
+    vector::{has_node_selector, is_safe_field_path, must_string_eq, payload_matches_filter},
 };
 
 pub type SqliteVecBackend = VectorMemoryBackend<SqliteVecVectorStore>;
@@ -448,11 +448,14 @@ fn vector_search(
 ) -> MemoryResult<Vec<VectorSearchHit>> {
     let limit = limit.max(1);
     let quant = collection_quantization(connection, collection);
-    let (query_sql, query_val) =
-        vector_match_sql_and_value(quant, &tables.vectors, &tables.records, vector);
+    let ids = ranked_node_ids(connection, tables, filter)?;
+    let (query_sql, query_val) = vector_match_sql_and_value(quant, tables, vector, ids.is_some());
+    let binds = [query_val, SqlValue::Integer(limit as i64)]
+        .into_iter()
+        .chain(ids.map(SqlValue::Text));
     let mut statement = connection.prepare(&query_sql).map_err(sqlite_error)?;
     let rows = statement
-        .query_map(params![query_val, limit as i64], |row| {
+        .query_map(rusqlite::params_from_iter(binds), |row| {
             let point = row_to_point(row)?;
             let distance = row.get::<_, Option<f64>>(2)?.unwrap_or(f64::INFINITY);
             Ok((point, distance))
@@ -483,13 +486,25 @@ fn keyword_search(
         return scan(connection, tables, filter, limit);
     }
 
-    let query = fts_query(text);
+    let ids = ranked_node_ids(connection, tables, filter)?;
+    let restrict_ids = if ids.is_some() {
+        "AND records.id IN (SELECT value FROM json_each(?3))"
+    } else {
+        ""
+    };
+    let binds = [
+        SqlValue::Text(fts_query(text)),
+        SqlValue::Integer(limit.max(1) as i64),
+    ]
+    .into_iter()
+    .chain(ids.map(SqlValue::Text));
     let mut statement = connection
         .prepare(&format!(
             "SELECT records.id, records.payload, bm25({fts}) AS rank
              FROM {fts} AS fts
              JOIN {records} AS records ON records.id = fts.id
              WHERE fts.content MATCH ?1
+             {restrict_ids}
              ORDER BY rank
              LIMIT ?2",
             fts = tables.fts,
@@ -497,7 +512,7 @@ fn keyword_search(
         ))
         .map_err(sqlite_error)?;
     let rows = statement
-        .query_map(params![query, limit.max(1) as i64], |row| {
+        .query_map(rusqlite::params_from_iter(binds), |row| {
             let point = row_to_point(row)?;
             let rank = row.get::<_, f64>(2)?;
             Ok((point, rank))
@@ -523,8 +538,31 @@ fn scan(
     filter: &Filter,
     limit: usize,
 ) -> MemoryResult<Vec<VectorSearchHit>> {
-    use rusqlite::types::Value as SqlValue;
+    scan_matches(connection, tables, filter, limit.max(1), |point| {
+        VectorSearchHit { point, score: 1.0 }
+    })
+}
 
+fn ranked_node_ids(
+    connection: &Connection,
+    tables: &Tables,
+    filter: &Filter,
+) -> MemoryResult<Option<String>> {
+    if !has_node_selector(filter) {
+        return Ok(None);
+    }
+    // Both ranking engines must limit the eligible family, not the entire collection.
+    let ids = scan_matches(connection, tables, filter, usize::MAX, |point| point.id)?;
+    Ok(Some(serde_json::to_string(&ids)?))
+}
+
+fn scan_matches<T>(
+    connection: &Connection,
+    tables: &Tables,
+    filter: &Filter,
+    limit: usize,
+    take: impl Fn(VectorPoint) -> T,
+) -> MemoryResult<Vec<T>> {
     // Push simple `must` equality conditions into SQL so the query uses an index and
     // returns *all* matching rows (e.g. every sibling chunk of a parent), instead of
     // scanning the first N rows and filtering in Rust — which both was slow and could
@@ -541,24 +579,30 @@ fn scan(
             binds.push(SqlValue::Text(text.to_string()));
         }
     }
-    let pushed = !clauses.is_empty();
-    let where_clause = if pushed {
+    let has_eq = !clauses.is_empty();
+    let where_clause = if has_eq {
         format!("WHERE {}", clauses.join(" AND "))
     } else {
         String::new()
     };
-    // When narrowed in SQL the limit is exact; otherwise keep headroom so the
-    // Rust-side filter still has rows to match.
-    let sql_limit = if pushed {
-        limit.max(1)
+    let exact = has_node_selector(filter);
+    let limit_clause = if exact {
+        ""
     } else {
-        limit.max(1) * 10
+        let scan_cap = if has_eq {
+            limit
+        } else {
+            limit.saturating_mul(10)
+        };
+        binds.push(SqlValue::Integer(
+            i64::try_from(scan_cap).unwrap_or(i64::MAX),
+        ));
+        "LIMIT ?"
     };
-    binds.push(SqlValue::Integer(sql_limit as i64));
 
     let mut statement = connection
         .prepare(&format!(
-            "SELECT id, payload FROM {records} {where_clause} LIMIT ?",
+            "SELECT id, payload FROM {records} {where_clause} {limit_clause}",
             records = tables.records,
         ))
         .map_err(sqlite_error)?;
@@ -566,11 +610,15 @@ fn scan(
         .query_map(rusqlite::params_from_iter(binds), row_to_point)
         .map_err(sqlite_error)?;
 
+    // For exact lookups excluded rows spend no slots. Browse keeps its SQL headroom.
     let mut hits = Vec::new();
     for row in rows {
         let point = row.map_err(sqlite_error)?;
         if payload_matches_filter(&point.payload, filter) {
-            hits.push(VectorSearchHit { point, score: 1.0 });
+            hits.push(take(point));
+            if exact && hits.len() == limit {
+                break;
+            }
         }
     }
     Ok(hits)
@@ -706,32 +754,35 @@ fn vector_insert_sql_and_value(
 /// The SQL fragment for vector MATCH and the bound query value.
 fn vector_match_sql_and_value(
     quant: crate::VectorQuantization,
-    vectors_table: &str,
-    records_table: &str,
+    tables: &Tables,
     vector: &[f32],
+    restrict_ids: bool,
 ) -> (String, rusqlite::types::Value) {
-    match quant {
-        crate::VectorQuantization::Float32 => (
-            format!(
-                "SELECT records.id, records.payload, vec.distance
-                 FROM {vectors_table} AS vec
-                 JOIN {records_table} AS records ON records.id = vec.id
-                 WHERE vec.embedding MATCH ?1 AND k = ?2
-                 ORDER BY vec.distance"
-            ),
-            rusqlite::types::Value::Blob(vector_to_blob(vector)),
-        ),
+    let (parameter, value) = match quant {
+        crate::VectorQuantization::Float32 => {
+            ("?1", rusqlite::types::Value::Blob(vector_to_blob(vector)))
+        }
         crate::VectorQuantization::Int8 => (
-            format!(
-                "SELECT records.id, records.payload, vec.distance
-                 FROM {vectors_table} AS vec
-                 JOIN {records_table} AS records ON records.id = vec.id
-                 WHERE vec.embedding MATCH vec_int8(?1) AND k = ?2
-                 ORDER BY vec.distance"
-            ),
+            "vec_int8(?1)",
             rusqlite::types::Value::Text(quantize_f32_to_i8_json(vector)),
         ),
-    }
+    };
+    let restrict_ids = if restrict_ids {
+        "AND vec.id IN (SELECT value FROM json_each(?3))"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT records.id, records.payload, vec.distance
+         FROM {vectors} AS vec
+         JOIN {records} AS records ON records.id = vec.id
+         WHERE vec.embedding MATCH {parameter} AND k = ?2
+         {restrict_ids}
+         ORDER BY vec.distance",
+        vectors = tables.vectors,
+        records = tables.records,
+    );
+    (sql, value)
 }
 
 fn distance_to_score(distance: f64) -> f32 {

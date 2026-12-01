@@ -168,6 +168,12 @@ one parent collapse into **one** expanded hit whose `node_id` is the parent — 
 drill-down away (reconstructed from its siblings). This is the small-to-big / parent-document
 pattern: match precisely, return coherent context.
 
+Pass the returned parent `node_id` to `memory.find` or `artesian memory find --node-id` to
+recall that document again under the same query filters. A stored node ID (including a full
+chunk ID) takes precedence. Otherwise, lookup uses the chunks' stored parent links. Leave
+the query text empty for an indexed lookup, or supply text to rank the matching chunks and
+center the window on the most relevant passage.
+
 The expansion is **bounded by an adaptive budget** (`parent_context_*`). By default
 (`parent_context_auto`) the budget is the **median size of multi-chunk parent documents** observed
 on the collection, clamped to `[chunk size, parent_context_max_chars]` (8192 ≈ ~2k tokens) and

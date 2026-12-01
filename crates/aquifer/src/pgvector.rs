@@ -21,13 +21,13 @@ use std::sync::Arc;
 use futures_util::{FutureExt, future::BoxFuture};
 use pgvector::Vector;
 use serde_json::Value;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, NoTls, types::ToSql};
 
 use crate::{
     Distance, Filter, MemoryError, MemoryResult, PayloadIndex, VectorCollection,
     VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchHit,
     VectorSearchSource, VectorStore, VectorStoreCapabilities,
-    vector::{is_safe_field_path, must_string_eq, payload_matches_filter},
+    vector::{has_node_selector, is_safe_field_path, must_string_eq, payload_matches_filter},
 };
 
 pub type PgVectorBackend = VectorMemoryBackend<PgVectorStore>;
@@ -368,29 +368,43 @@ impl PgVectorStore {
     ) -> MemoryResult<Vec<VectorSearchHit>> {
         let (records, _) = collection_names(collection);
         if text.trim().is_empty() {
-            // Filter-only scan
-            let rows = self
-                .client
-                .query(
-                    &format!(
-                        "SELECT id, payload FROM {records} {where_clause} LIMIT $1",
-                        where_clause = filter_where_clause(filter),
-                    ),
-                    &[&(limit.max(1) as i64)],
+            let exact = has_node_selector(filter);
+            let sql = if exact {
+                format!(
+                    "SELECT id, payload FROM {records}
+                     WHERE ($2::text IS NULL OR id > $2) {and_clause}
+                     ORDER BY id LIMIT $1",
+                    and_clause = filter_and_clause(filter),
                 )
-                .await
-                .map_err(|e| MemoryError::Database(e.to_string()))?;
-            return rows
-                .iter()
-                .filter_map(|row| {
-                    let point = row_to_point(row).ok()?;
-                    if payload_matches_filter(&point.payload, filter) {
-                        Some(Ok(VectorSearchHit { point, score: 1.0 }))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            } else {
+                format!(
+                    "SELECT id, payload FROM {records} {where_clause} LIMIT $1",
+                    where_clause = filter_where_clause(filter),
+                )
+            };
+            let limit = limit.max(1);
+            let batch_size = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut after: Option<String> = None;
+            let mut hits = Vec::new();
+            loop {
+                let parameters: [&(dyn ToSql + Sync); 2] = [&batch_size, &after];
+                let rows = self
+                    .client
+                    .query(&sql, &parameters[..if exact { 2 } else { 1 }])
+                    .await
+                    .map_err(|e| MemoryError::Database(e.to_string()))?;
+                hits.extend(
+                    rows.iter()
+                        .filter_map(|row| row_to_point(row).ok())
+                        .filter(|point| payload_matches_filter(&point.payload, filter))
+                        .take(limit - hits.len())
+                        .map(|point| VectorSearchHit { point, score: 1.0 }),
+                );
+                if !exact || rows.len() < limit || hits.len() == limit {
+                    return Ok(hits);
+                }
+                after = rows.last().map(|row| row.get(0));
+            }
         }
         let rows = self
             .client

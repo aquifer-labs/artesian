@@ -108,7 +108,7 @@ impl Filter {
 /// index and return **all** matching rows (e.g. every sibling chunk of a parent), rather
 /// than scanning the first N rows. `payload_matches_filter` still runs as the
 /// full-correctness backstop for any conditions not pushed down. Shared so every vector
-/// backend treats filter-only retrieval identically.
+/// backend treats filter-only retrieval identically. Tag equality tests array membership.
 pub(crate) fn must_string_eq(filter: &Filter) -> Vec<(&str, &str)> {
     filter
         .must
@@ -117,10 +117,20 @@ pub(crate) fn must_string_eq(filter: &Filter) -> Vec<(&str, &str)> {
             FilterCondition::Eq {
                 field,
                 value: FilterValue::String(value),
-            } => Some((field.as_str(), value.as_str())),
+            } if field != "tags" => Some((field.as_str(), value.as_str())),
             _ => None,
         })
         .collect()
+}
+
+pub(crate) fn has_node_selector(filter: &Filter) -> bool {
+    filter.must.iter().any(|condition| {
+        matches!(
+            condition,
+            FilterCondition::Eq { field, value: FilterValue::String(_) }
+                if matches!(field.as_str(), "node_id" | "metadata.parent_node")
+        )
+    })
 }
 
 /// Whether a payload field is a safe dotted identifier (ASCII alphanumeric, `_`, `.`),
