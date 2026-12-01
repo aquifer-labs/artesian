@@ -48,6 +48,14 @@ The socket is inside a user-owned mode-0700 directory. Storage credentials and
 database commands stay in the client. A crash or idle shutdown is recoverable on
 the next inference request. The default idle timeout is five minutes.
 `ARTESIAN_EMBEDDER_IDLE_SECS` accepts a positive integer override.
+
+On macOS, the worker listens for system memory-pressure notifications. A warning
+caps the idle interval at 30 seconds and critical pressure caps it at 5 seconds.
+A shorter configured timeout still applies. The interval starts after the last
+completed request. A request in progress can finish, and a return to normal
+pressure restores the configured interval while the worker is still running.
+Once the worker exits, the next request reloads the required model from disk.
+
 `artesian doctor --mcp` lists client processes and inference workers.
 
 The default model cache is `~/.cache/artesian/fastembed`. An installation with
