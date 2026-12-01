@@ -29,12 +29,37 @@ use tokio_util::sync::CancellationToken;
 type TestProgressCallback = Arc<dyn Fn(f64, Option<f64>, Option<String>) + Send + Sync>;
 
 #[tokio::test]
+async fn okf_context_keeps_goal_invariants_in_the_requested_user_scope() {
+    let dir = TempDir::new("okf-goal");
+    let server = MemoryServer::with_backend(Arc::new(aquifer::OkfBackend::new(dir.path())));
+    for editor in ["editor-a", "editor-b"] {
+        let row = serde_json::from_value(serde_json::json!({
+            "content": format!("review manual for {editor}"), "user_id": editor,
+            "project": "demo", "tags": ["invariant"]
+        }))
+        .unwrap();
+        server.memory_store(Parameters(row)).await.unwrap();
+    }
+    let request = serde_json::from_value(serde_json::json!({
+        "query": "review", "goal": "manual", "user_id": "editor-a", "project": "demo"
+    }))
+    .unwrap();
+    let result = server.memory_context(Parameters(request)).await.unwrap().0;
+    for hits in [result.hits, result.invariants] {
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].content.ends_with("editor-a"));
+    }
+}
+
+#[tokio::test]
 async fn memory_tools_store_and_find_with_files_backend() {
     let tempdir = TempDir::new("mcp");
     let server = MemoryServer::new(tempdir.path());
 
     let stored = server
         .memory_store(Parameters(StoreRequest {
+            concept_type: None,
+            title: None,
             content: "MCP memory tool round trip".to_string(),
             tags: Some(vec!["mcp".to_string()]),
             node_id: Some("node:mcp".to_string()),
@@ -103,6 +128,8 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
     ] {
         server
             .memory_store(Parameters(StoreRequest {
+                concept_type: None,
+                title: None,
                 content: format!("mcp partition sentinel {node}"),
                 tags: None,
                 node_id: Some(node.to_string()),
@@ -167,6 +194,8 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     server
         .memory_store(Parameters(StoreRequest {
+            concept_type: None,
+            title: None,
             content: "needle relation anchor".to_string(),
             tags: None,
             node_id: Some("node:anchor".to_string()),
@@ -190,6 +219,8 @@ async fn memory_find_expand_includes_relation_neighbor() {
         .expect("store anchor should succeed");
     server
         .memory_store(Parameters(StoreRequest {
+            concept_type: None,
+            title: None,
             content: "connected neighbor fact".to_string(),
             tags: None,
             node_id: Some("node:neighbor".to_string()),
@@ -267,6 +298,8 @@ async fn memory_commit_runs_acc_cycle_with_files_backend() {
     ] {
         server
             .memory_store(Parameters(StoreRequest {
+                concept_type: None,
+                title: None,
                 content: content.to_string(),
                 tags: None,
                 node_id: None,
@@ -314,6 +347,8 @@ async fn memory_qualify_returns_audited_admit_and_reject_decisions() {
 
     server
         .memory_store(Parameters(StoreRequest {
+            concept_type: None,
+            title: None,
             content: "the team chose Rust for the core crates".to_string(),
             tags: None,
             node_id: None,
@@ -396,6 +431,8 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
 
     server
         .memory_store(Parameters(StoreRequest {
+            concept_type: None,
+            title: None,
             content: "session scoped implementation detail".to_string(),
             tags: None,
             node_id: Some("node:session-detail".to_string()),
@@ -1745,6 +1782,8 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
 
     server
         .memory_store(Parameters(StoreRequest {
+            concept_type: None,
+            title: None,
             content: "MCP sqlite vector memory round trip".to_string(),
             tags: Some(vec!["mcp".to_string()]),
             node_id: Some("node:mcp-sqlite".to_string()),
@@ -2219,6 +2258,8 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
     // Store a session-scoped memory that the resumed agent should see.
     server
         .memory_store(Parameters(StoreRequest {
+            concept_type: None,
+            title: None,
             content: "dag_id and run_id must be propagated via XCom".to_string(),
             tags: Some(vec!["airflow".to_string(), "design".to_string()]),
             node_id: Some("node:dpt-4477-xcom".to_string()),
@@ -2239,6 +2280,8 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
     // Store a second memory so we can confirm relevance recall.
     server
         .memory_store(Parameters(StoreRequest {
+            concept_type: None,
+            title: None,
             content: "backfill runs must not re-trigger the downstream sensor".to_string(),
             tags: Some(vec!["invariant".to_string()]),
             node_id: Some("node:dpt-4477-inv".to_string()),

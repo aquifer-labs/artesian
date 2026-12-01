@@ -1244,34 +1244,12 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 .collect::<Vec<_>>();
             annotate_session_distances(&mut hits, &telemetry_corpus, query.session_id.as_deref());
 
-            // Access tracking: bump access_count / last_access on returned records and
-            // write back to the vector store. Best-effort — any error is silently
-            // discarded so a failed writeback never fails the query.
-            // We fetch each existing point to reuse its stored vector (avoiding re-embedding).
+            // Access tracking is best effort; a failed telemetry write must not fail the recall.
             if self.config.track_access && !hits.is_empty() {
-                let now = Utc::now();
-                let collection = &self.config.collection;
-                let mut points = Vec::with_capacity(hits.len());
-                for hit in &hits {
-                    let mut record = hit.record.clone();
-                    record.access_count = record.access_count.saturating_add(1);
-                    record.last_access = Some(now);
-                    // Reuse the stored vector to avoid re-embedding.
-                    if let Ok(Some(existing)) = self.store.get(collection, record.id.as_str()).await
-                    {
-                        if let Ok(payload) = serde_json::to_value(MemoryPayload::from(&record)) {
-                            points.push(VectorPoint {
-                                id: record.id.to_string(),
-                                vector: existing.vector,
-                                payload,
-                            });
-                        }
-                    }
-                }
-                if !points.is_empty() {
-                    // Discard any error; the query result is already computed.
-                    let _ = self.store.upsert_no_wait(collection, points).await;
-                }
+                let _ = self
+                    .store
+                    .record_access(&self.config.collection, &hits, Utc::now())
+                    .await;
             }
 
             Ok(hits)

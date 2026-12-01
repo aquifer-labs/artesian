@@ -1,0 +1,825 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Semantic exchange between an OKF directory and a Qdrant collection. Vectors are derived
+//! from content on import. Existing points and files are never replaced during exchange.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use qdrant_client::{
+    Payload,
+    qdrant::{
+        Condition, Filter, GetPointsBuilder, PointId, PointStruct, ScrollPointsBuilder, UpdateMode,
+        UpsertPointsBuilder, point_id::PointIdOptions, vectors_config,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    COMPAT_POINT_ID, CollectionCompat, MemoryError, MemoryId, MemoryRecord, MemoryResult,
+    MemoryScope, MemoryState, MemoryTier, QdrantVectorStore, VectorCollection, VectorMemoryConfig,
+    VectorStore,
+    okf::OkfBackend,
+    qdrant::{json_from_payload, qdrant_error, qdrant_point_id},
+};
+
+const PAGE: usize = 128;
+// Stored only when a source point has a noncanonical storage ID or extra payload fields.
+const TRANSPORT: &str = "artesian.exchange.qdrant.v1";
+
+#[derive(Debug, Default, Serialize)]
+pub struct ExchangeReport {
+    /// New concepts planned in dry-run mode. During import this counts records absent at
+    /// preflight and verified after an insert-only write. An identical concurrent writer
+    /// can satisfy the same creation plan.
+    pub written: usize,
+    pub unchanged: usize,
+    pub conflicts: Vec<String>,
+    /// Explicit additive revisions, keyed by the original scoped memory ID.
+    pub revisions: BTreeMap<String, String>,
+    pub skipped: usize,
+    pub skipped_by_reason: BTreeMap<String, usize>,
+}
+
+impl ExchangeReport {
+    fn skip(&mut self, reason: &str) {
+        self.skipped += 1;
+        *self
+            .skipped_by_reason
+            .entry(reason.to_string())
+            .or_default() += 1;
+    }
+}
+
+fn invalid(message: impl Into<String>) -> MemoryError {
+    MemoryError::InvalidFile(message.into())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Address {
+    Number(u64),
+    Uuid(String),
+}
+
+impl Address {
+    fn of(id: Option<PointId>) -> MemoryResult<Self> {
+        match id.and_then(|id| id.point_id_options) {
+            Some(PointIdOptions::Num(id)) => Ok(Self::Number(id)),
+            Some(PointIdOptions::Uuid(id)) => Ok(Self::Uuid(id.to_ascii_lowercase())),
+            None => Err(invalid("Qdrant returned a point without a storage ID")),
+        }
+    }
+    fn point_id(&self) -> PointId {
+        match self {
+            Self::Number(n) => (*n).into(),
+            Self::Uuid(s) => s.clone().into(),
+        }
+    }
+    fn canonical(id: &str) -> Self {
+        Self::Uuid(qdrant_point_id(id).to_ascii_lowercase())
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<Address>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    extra: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original: Option<String>,
+}
+
+fn check_record(record: &MemoryRecord) -> MemoryResult<()> {
+    if record.id.as_str().trim().is_empty()
+        || record.node_id.trim().is_empty()
+        || record.id.as_str() == COMPAT_POINT_ID
+        || record.node_id == COMPAT_POINT_ID
+        || record.content.trim().is_empty()
+    {
+        return Err(invalid(
+            "memory requires nonempty content and non-reserved record and node IDs",
+        ));
+    }
+    if let Some(value) = record.confidence {
+        if !(0.0..=1.0).contains(&value) {
+            return Err(MemoryError::InvalidConfidence(value));
+        }
+    }
+    Ok(())
+}
+
+fn decode(address: &Address, payload: Value) -> MemoryResult<MemoryRecord> {
+    let mut record: MemoryRecord = MemoryRecord::deserialize(&payload).map_err(|e| {
+        invalid(format!(
+            "Qdrant point {address:?} is not a readable Artesian memory: {e}"
+        ))
+    })?;
+    check_record(&record)?;
+    let known = serde_json::to_value(&record)?;
+    let Value::Object(mut extra) = payload else {
+        return Err(invalid("Qdrant memory payload must be an object"));
+    };
+    extra.retain(|key, _| known.get(key).is_none());
+    let original = record.metadata.remove(TRANSPORT);
+    let foreign = (*address != Address::canonical(record.id.as_str())).then(|| address.clone());
+    if foreign.is_some() || !extra.is_empty() || original.is_some() {
+        record.metadata.insert(
+            TRANSPORT.to_string(),
+            serde_json::to_string(&Transport {
+                address: foreign,
+                extra,
+                original,
+            })?,
+        );
+    }
+    Ok(record)
+}
+
+struct Incoming {
+    record: MemoryRecord,
+    address: Address,
+    transport: Option<Transport>,
+}
+
+impl Incoming {
+    fn new(record: MemoryRecord) -> MemoryResult<Self> {
+        check_record(&record)?;
+        let transport = record
+            .metadata
+            .get(TRANSPORT)
+            .map(|s| serde_json::from_str::<Transport>(s))
+            .transpose()?;
+        let address = transport
+            .as_ref()
+            .and_then(|t| t.address.clone())
+            .unwrap_or_else(|| Address::canonical(record.id.as_str()));
+        if address == Address::canonical(COMPAT_POINT_ID) {
+            return Err(invalid(
+                "memory addresses the reserved Qdrant compatibility point",
+            ));
+        }
+        if let Address::Uuid(id) = &address {
+            if id.len() != 36
+                || !id.bytes().enumerate().all(|(i, c)| {
+                    if [8, 13, 18, 23].contains(&i) {
+                        c == b'-'
+                    } else {
+                        c.is_ascii_hexdigit()
+                    }
+                })
+            {
+                return Err(invalid("invalid Qdrant UUID in OKF transport metadata"));
+            }
+        }
+        let item = Self {
+            record,
+            address,
+            transport,
+        };
+        if item.transport.is_some() && decode(&item.address, item.payload()?)? != item.record {
+            return Err(invalid(format!(
+                "inconsistent Qdrant transport metadata for {}",
+                item.record.id
+            )));
+        }
+        Ok(item)
+    }
+
+    fn payload(&self) -> MemoryResult<Value> {
+        let mut payload = serde_json::to_value(&self.record)?;
+        if let Some(transport) = &self.transport {
+            let metadata = payload["metadata"]
+                .as_object_mut()
+                .expect("MemoryRecord metadata is a map");
+            metadata.remove(TRANSPORT);
+            if let Some(original) = &transport.original {
+                metadata.insert(TRANSPORT.to_string(), Value::String(original.clone()));
+            }
+            let fields = payload
+                .as_object_mut()
+                .expect("MemoryRecord serializes as an object");
+            for (key, value) in &transport.extra {
+                fields.entry(key).or_insert_with(|| value.clone());
+            }
+        }
+        Ok(payload)
+    }
+}
+
+fn curated_skip(r: &MemoryRecord) -> Option<&'static str> {
+    if r.metadata.contains_key("chunk_index")
+        && r.metadata
+            .get("chunk_count")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|count| count > 1)
+    {
+        Some("chunk")
+    } else if r.state != MemoryState::Active {
+        Some("lifecycle")
+    } else if r.tier == MemoryTier::L0Raw {
+        Some("raw")
+    } else if !matches!(r.scope, None | Some(MemoryScope::Shared)) {
+        Some("scope")
+    } else {
+        None
+    }
+}
+
+fn service(address: &Address, payload: &Value) -> MemoryResult<bool> {
+    if *address != Address::canonical(COMPAT_POINT_ID) {
+        return Ok(false);
+    }
+    for (field, expected) in [
+        ("kind", "artesian.compat"),
+        ("id", COMPAT_POINT_ID),
+        ("node_id", COMPAT_POINT_ID),
+    ] {
+        if payload
+            .get(field)
+            .is_some_and(|value| value.as_str() != Some(expected))
+        {
+            return Err(invalid("unexpected payload at Qdrant compatibility point"));
+        }
+    }
+    serde_json::from_value::<CollectionCompat>(payload.clone())?;
+    Ok(true)
+}
+
+async fn scan(
+    store: &QdrantVectorStore,
+    collection: &str,
+    filter: Option<Filter>,
+    mut visit: impl FnMut(Address, Value) -> MemoryResult<()>,
+) -> MemoryResult<()> {
+    let mut cursor = None;
+    loop {
+        let mut request = ScrollPointsBuilder::new(collection)
+            .limit(PAGE as u32)
+            .with_payload(true)
+            .with_vectors(false);
+        if let Some(filter) = &filter {
+            request = request.filter(filter.clone());
+        }
+        if let Some(offset) = cursor.clone() {
+            request = request.offset(offset);
+        }
+        let page = store.client().scroll(request).await.map_err(qdrant_error)?;
+        for point in page.result {
+            visit(Address::of(point.id)?, json_from_payload(point.payload)?)?;
+        }
+        if page.next_page_offset.is_none() {
+            break;
+        }
+        if cursor == page.next_page_offset {
+            return Err(invalid("Qdrant scroll cursor did not advance"));
+        }
+        cursor = page.next_page_offset;
+    }
+    Ok(())
+}
+
+/// Export one exact project, or the whole collection if `project` is `None`. The curated default
+/// selects durable, active, project-shareable knowledge and excludes fragments of a larger record.
+pub async fn export_qdrant_okf(
+    store: &QdrantVectorStore,
+    collection: &str,
+    bundle: &OkfBackend,
+    project: Option<&str>,
+    include_history: bool,
+    dry_run: bool,
+) -> MemoryResult<ExchangeReport> {
+    validate_selection(collection, project)?;
+    let mut report = ExchangeReport::default();
+    let mut records = Vec::new();
+    let mut identities = BTreeSet::new();
+    let filter = project.map(|project| {
+        Filter::should([
+            Condition::matches("project", project.to_owned()),
+            Condition::has_id([Address::canonical(COMPAT_POINT_ID).point_id()]),
+        ])
+    });
+    scan(store, collection, filter, |address, payload| {
+        if service(&address, &payload)? {
+            report.skip("service");
+            return Ok(());
+        }
+        let r = decode(&address, payload)?;
+        if !include_history {
+            if let Some(reason) = curated_skip(&r) {
+                report.skip(reason);
+                return Ok(());
+            }
+        }
+        if !identities.insert(r.id.to_string()) {
+            report.conflicts.push(r.id.to_string());
+        }
+        records.push(r);
+        Ok(())
+    })
+    .await?;
+    if report.conflicts.is_empty() {
+        let batch = bundle.write_records(&records, dry_run)?;
+        report.written = batch.written;
+        report.unchanged = batch.unchanged;
+        report.conflicts = batch.conflicts;
+    }
+    Ok(report)
+}
+
+fn validate_selection(collection: &str, project: Option<&str>) -> MemoryResult<()> {
+    if collection.trim().is_empty() || project.is_some_and(|p| p.trim().is_empty()) {
+        return Err(invalid(
+            "collection and the selected project must have nonempty names",
+        ));
+    }
+    Ok(())
+}
+
+fn import_scope(mut record: MemoryRecord, project: Option<&str>) -> Option<MemoryRecord> {
+    let Some(project) = project else {
+        return Some(record);
+    };
+    if let Some(assigned) = &record.project {
+        return (assigned == project).then_some(record);
+    }
+    if !crate::okf::is_manual_concept(&record) {
+        return None;
+    }
+    // External identities are relative to the bundle. Scope an unassigned handwritten concept
+    // before insertion so importing the same path into two projects creates independent records.
+    let mut hash = Sha256::new();
+    hash.update(b"artesian:okf:project:v1\0");
+    hash.update((project.len() as u64).to_be_bytes());
+    hash.update(project.as_bytes());
+    hash.update(record.id.as_str().as_bytes());
+    record.id = MemoryId::new(format!("{:x}", hash.finalize()));
+    record.project = Some(project.to_string());
+    Some(record)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Absent,
+    Equal,
+    Edited,
+    Conflict,
+}
+
+fn represented_by(incoming: &MemoryRecord, mut target: MemoryRecord) -> MemoryResult<bool> {
+    // Existing destinations retain their own live telemetry. A fresh destination receives all
+    // three stored values; an otherwise identical record is always an idempotent import.
+    target.access_count = incoming.access_count;
+    target.useful_count = incoming.useful_count;
+    target.last_access = incoming.last_access;
+    crate::okf::same_okf_record(incoming, &target)
+}
+
+fn same_owner(a: &MemoryRecord, b: &MemoryRecord) -> bool {
+    a.id == b.id
+        && a.node_id == b.node_id
+        && a.project == b.project
+        && a.user_id == b.user_id
+        && a.scope == b.scope
+        && a.agent_id == b.agent_id
+        && a.session_id == b.session_id
+        && a.task_id == b.task_id
+}
+
+fn compare_point(incoming: &MemoryRecord, target: MemoryRecord) -> MemoryResult<Status> {
+    if !same_owner(incoming, &target) {
+        return Ok(Status::Conflict);
+    }
+    if represented_by(incoming, target)? {
+        Ok(Status::Equal)
+    } else {
+        Ok(Status::Edited)
+    }
+}
+
+fn make_revision(base: &Incoming) -> MemoryResult<Incoming> {
+    let mut source = base.record.clone();
+    // A revision is its own physical point and starts its own recall history. Preserve any
+    // extension payload from the original point; a foreign storage ID belongs to the old one.
+    if let Some(raw) = source.metadata.remove(TRANSPORT) {
+        let mut transport: Transport = serde_json::from_str(&raw)?;
+        transport.address = None;
+        if !transport.extra.is_empty() || transport.original.is_some() {
+            source
+                .metadata
+                .insert(TRANSPORT.to_string(), serde_json::to_string(&transport)?);
+        }
+    }
+    source.access_count = 0;
+    source.useful_count = 0;
+    source.last_access = None;
+    let fingerprint = crate::okf::revision_digest(&source)?;
+    let mut hash = Sha256::new();
+    hash.update(b"artesian:okf:revision:v1\0");
+    hash.update((source.id.as_str().len() as u64).to_be_bytes());
+    hash.update(source.id.as_str().as_bytes());
+    hash.update(fingerprint.as_bytes());
+    let hash = format!("{:x}", hash.finalize());
+    // Multiple stored versions can share a logical node. Retain the selected physical record
+    // alongside the logical revision_of edge, replacing the parent's own predecessor if present.
+    source
+        .metadata
+        .insert(crate::okf::REVISION_PARENT_ID.into(), source.id.to_string());
+    let record = crate::okf::rehome_revision(
+        &source,
+        MemoryId::new(&hash),
+        format!("revision-{hash}"),
+        &source.node_id,
+    )?;
+    Incoming::new(record)
+}
+
+/// Query both identities. An old collection may have a numeric point ID or a UUID chosen by a
+/// different producer, and a colliding destination address can hold an unrelated payload.
+async fn statuses(
+    store: &QdrantVectorStore,
+    collection: &str,
+    items: &[&Incoming],
+) -> MemoryResult<Vec<Status>> {
+    let mut found = vec![Status::Absent; items.len()];
+    let by_address: BTreeMap<_, _> = items
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.address.clone(), i))
+        .collect();
+    let by_id: BTreeMap<_, _> = items
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.record.id.as_str(), i))
+        .collect();
+    let filter = Filter::should([
+        Condition::has_id(items.iter().map(|r| r.address.point_id())),
+        Condition::matches(
+            "id",
+            items
+                .iter()
+                .map(|r| r.record.id.to_string())
+                .collect::<Vec<_>>(),
+        ),
+    ]);
+    scan(store, collection, Some(filter), |address, payload| {
+        let address_match = by_address.get(&address).copied();
+        let id_match = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| by_id.get(id))
+            .copied();
+        match (address_match, id_match) {
+            (Some(i), Some(j)) if i == j && found[i] == Status::Absent => {
+                found[i] = match decode(&address, payload) {
+                    Ok(target) => compare_point(&items[i].record, target)?,
+                    Err(_) => Status::Conflict,
+                };
+            }
+            (a, b) => {
+                for i in [a, b].into_iter().flatten() {
+                    found[i] = Status::Conflict;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(found)
+}
+
+async fn insert_only(
+    store: &QdrantVectorStore,
+    collection: &str,
+    points: Vec<PointStruct>,
+) -> MemoryResult<()> {
+    store
+        .client()
+        .upsert_points(
+            UpsertPointsBuilder::new(collection, points)
+                .update_mode(UpdateMode::InsertOnly)
+                .wait(true),
+        )
+        .await
+        .map_err(qdrant_error)?;
+    Ok(())
+}
+
+fn point(address: &Address, vector: Vec<f32>, payload: Value) -> MemoryResult<PointStruct> {
+    let payload = Payload::try_from(payload).map_err(|e| MemoryError::Backend(e.to_string()))?;
+    Ok(PointStruct::new(address.point_id(), vector, payload))
+}
+
+fn supports_insert_only(version: &str) -> bool {
+    // Older servers ignore unknown protobuf fields. Require a recognized stable release before
+    // sending an insert-only request that an older server could interpret as an ordinary upsert.
+    let release = version.split_once('+').map_or(version, |(core, _)| core);
+    let mut fields = release.split('.');
+    let mut number = || fields.next().and_then(|part| part.parse::<u32>().ok());
+    match (number(), number(), number()) {
+        (Some(major), Some(minor), Some(_)) if fields.next().is_none() => (major, minor) >= (1, 17),
+        _ => false,
+    }
+}
+
+async fn compat(
+    store: &QdrantVectorStore,
+    collection: &str,
+    expected: &CollectionCompat,
+) -> MemoryResult<bool> {
+    let key = Address::canonical(COMPAT_POINT_ID);
+    let points = store
+        .client()
+        .get_points(
+            GetPointsBuilder::new(collection, vec![key.point_id()])
+                .with_payload(true)
+                .with_vectors(false),
+        )
+        .await
+        .map_err(qdrant_error)?;
+    let Some(p) = points.result.into_iter().next() else {
+        return Ok(false);
+    };
+    let payload = json_from_payload(p.payload)?;
+    if !service(&Address::of(p.id)?, &payload)? {
+        return Err(invalid(
+            "unexpected point returned for collection compatibility",
+        ));
+    }
+    serde_json::from_value::<CollectionCompat>(payload)?.validate_compatible(expected)?;
+    Ok(true)
+}
+
+async fn validate_shape(
+    store: &QdrantVectorStore,
+    collection: &str,
+    expected: &CollectionCompat,
+) -> MemoryResult<()> {
+    let info = store
+        .client()
+        .collection_info(collection)
+        .await
+        .map_err(qdrant_error)?
+        .result;
+    let vector = info
+        .and_then(|i| i.config)
+        .and_then(|c| c.params)
+        .and_then(|p| p.vectors_config)
+        .and_then(|v| v.config);
+    match vector {
+        Some(vectors_config::Config::Params(p))
+            if p.size == expected.dimensions as u64
+                && p.distance == crate::qdrant::qdrant_distance(expected.distance) as i32
+                && p.multivector_config.is_none() =>
+        {
+            Ok(())
+        }
+        _ => Err(invalid(format!(
+            "Qdrant target {collection} must have an unnamed {}-dimensional cosine vector for {}",
+            expected.dimensions, expected.embedding_model
+        ))),
+    }
+}
+
+async fn empty_or_compatible(
+    store: &QdrantVectorStore,
+    collection: &str,
+    expected: &CollectionCompat,
+) -> MemoryResult<bool> {
+    if compat(store, collection, expected).await? {
+        return Ok(true);
+    }
+    let existing = store
+        .client()
+        .scroll(
+            ScrollPointsBuilder::new(collection)
+                .limit(1)
+                .with_payload(false)
+                .with_vectors(false),
+        )
+        .await
+        .map_err(qdrant_error)?;
+    if existing.result.is_empty() {
+        return Ok(false);
+    }
+    if compat(store, collection, expected).await? {
+        return Ok(true);
+    }
+    Err(invalid(
+        "cannot verify the embedding model of a populated Qdrant target without Artesian compatibility metadata",
+    ))
+}
+
+async fn prepare_target(
+    store: &QdrantVectorStore,
+    collection: &str,
+    expected: &CollectionCompat,
+) -> MemoryResult<()> {
+    let config = VectorMemoryConfig::new(collection);
+    if let Err(error) = store
+        .ensure_collection(VectorCollection {
+            name: collection.to_string(),
+            dimensions: config.dimensions,
+            distance: config.distance,
+            quantization: config.quantization,
+        })
+        .await
+    {
+        if !store
+            .client()
+            .collection_exists(collection)
+            .await
+            .map_err(qdrant_error)?
+        {
+            return Err(error);
+        }
+    }
+    validate_shape(store, collection, expected).await?;
+    if empty_or_compatible(store, collection, expected).await? {
+        return Ok(());
+    }
+    let mut payload = serde_json::to_value(expected)?;
+    payload["kind"] = Value::from("artesian.compat");
+    payload["id"] = Value::from(COMPAT_POINT_ID);
+    payload["node_id"] = Value::from(COMPAT_POINT_ID);
+    let marker = point(
+        &Address::canonical(COMPAT_POINT_ID),
+        vec![0.0; expected.dimensions],
+        payload,
+    )?;
+    insert_only(store, collection, vec![marker]).await?;
+    if !compat(store, collection, expected).await? {
+        return Err(invalid(
+            "Qdrant compatibility point missing after insertion",
+        ));
+    }
+    Ok(())
+}
+
+/// Import concepts from a bundle. Unassigned handwritten OKF concepts may be assigned the
+/// explicitly selected project. Native and already assigned records keep their original scope.
+/// Known conflicts stop execution before writes. An external concurrent change is reported after
+/// its batch and a retry is safe: the server only inserts missing point IDs.
+pub async fn import_qdrant_okf(
+    store: &QdrantVectorStore,
+    collection: &str,
+    bundle: &OkfBackend,
+    project: Option<&str>,
+    dry_run: bool,
+) -> MemoryResult<ExchangeReport> {
+    import_qdrant_okf_with_revisions(store, collection, bundle, project, dry_run, &[]).await
+}
+
+/// Resolve specified edited records by creating independent revisions. Each selector is the exact
+/// scoped memory ID reported by an ordinary import conflict. The existing record is preserved.
+pub async fn import_qdrant_okf_with_revisions(
+    store: &QdrantVectorStore,
+    collection: &str,
+    bundle: &OkfBackend,
+    project: Option<&str>,
+    dry_run: bool,
+    revisions: &[String],
+) -> MemoryResult<ExchangeReport> {
+    validate_selection(collection, project)?;
+    let selected: BTreeSet<_> = revisions.iter().map(String::as_str).collect();
+    let mut report = ExchangeReport::default();
+    if !bundle.root().is_dir() {
+        return Err(invalid(format!(
+            "OKF import source is not a directory: {}",
+            bundle.root().display()
+        )));
+    }
+    let mut records = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut addresses = BTreeSet::new();
+    for r in bundle.records()? {
+        let Some(record) = import_scope(r, project) else {
+            report.skip("project");
+            continue;
+        };
+        let item = Incoming::new(record)?;
+        if !ids.insert(item.record.id.to_string()) || !addresses.insert(item.address.clone()) {
+            report.conflicts.push(item.record.id.to_string());
+        }
+        records.push(item);
+    }
+    if let Some(id) = selected.iter().find(|id| !ids.contains(**id)) {
+        return Err(invalid(format!(
+            "requested revision ID {id} is not present in the selected input"
+        )));
+    }
+    if !report.conflicts.is_empty() || records.is_empty() {
+        return Ok(report);
+    }
+    let expected = CollectionCompat::current();
+    let exists = store
+        .client()
+        .collection_exists(collection)
+        .await
+        .map_err(qdrant_error)?;
+    if exists {
+        validate_shape(store, collection, &expected).await?;
+        compat(store, collection, &expected).await?;
+    }
+    let mut pending = Vec::new();
+    let mut additions = Vec::new();
+    for batch in records.chunks(PAGE) {
+        let state = if exists {
+            statuses(store, collection, &batch.iter().collect::<Vec<_>>()).await?
+        } else {
+            vec![Status::Absent; batch.len()]
+        };
+        for (item, state) in batch.iter().zip(state) {
+            if selected.contains(item.record.id.as_str()) {
+                match state {
+                    Status::Edited => {
+                        let revision = make_revision(item)?;
+                        if !ids.insert(revision.record.id.to_string())
+                            || !addresses.insert(revision.address.clone())
+                        {
+                            report.conflicts.push(revision.record.id.to_string());
+                        } else {
+                            report
+                                .revisions
+                                .insert(item.record.id.to_string(), revision.record.id.to_string());
+                            additions.push(revision);
+                        }
+                    }
+                    Status::Conflict => report.conflicts.push(item.record.id.to_string()),
+                    Status::Absent | Status::Equal => {
+                        return Err(invalid(format!(
+                            "requested revision {} has no conflicting existing content",
+                            item.record.id
+                        )));
+                    }
+                }
+            } else {
+                match state {
+                    Status::Equal => report.unchanged += 1,
+                    Status::Edited | Status::Conflict => {
+                        report.conflicts.push(item.record.id.to_string())
+                    }
+                    Status::Absent => pending.push(item),
+                }
+            }
+        }
+    }
+    for batch in additions.chunks(PAGE) {
+        let state = statuses(store, collection, &batch.iter().collect::<Vec<_>>()).await?;
+        for (item, state) in batch.iter().zip(state) {
+            match state {
+                Status::Equal => report.unchanged += 1,
+                Status::Absent => pending.push(item),
+                Status::Conflict | Status::Edited => {
+                    report.conflicts.push(item.record.id.to_string())
+                }
+            }
+        }
+    }
+    if !report.conflicts.is_empty() || pending.is_empty() {
+        return Ok(report);
+    }
+    let server = store.client().health_check().await.map_err(qdrant_error)?;
+    if !supports_insert_only(&server.version) {
+        return Err(MemoryError::Backend(format!(
+            "safe OKF import requires Qdrant 1.17+ insert_only, server is {}",
+            server.version
+        )));
+    }
+    if dry_run {
+        if exists {
+            empty_or_compatible(store, collection, &expected).await?;
+        }
+        report.written = pending.len();
+        return Ok(report);
+    }
+    prepare_target(store, collection, &expected).await?;
+    let embedder = crate::runtime_embedder();
+    // A verified, previously absent record satisfies the apply plan even if a concurrent
+    // importer inserted identical bytes first; Qdrant does not report per-point insertion counts.
+    for batch in pending.chunks(PAGE) {
+        let mut points = Vec::with_capacity(batch.len());
+        for item in batch {
+            let vector = embedder.embed_passage(&item.record.content)?;
+            points.push(point(&item.address, vector, item.payload()?)?);
+        }
+        insert_only(store, collection, points).await?;
+        for (item, status) in batch.iter().zip(statuses(store, collection, batch).await?) {
+            if status == Status::Equal {
+                report.written += 1;
+            } else {
+                report.conflicts.push(item.record.id.to_string());
+            }
+        }
+        if !report.conflicts.is_empty() {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests;

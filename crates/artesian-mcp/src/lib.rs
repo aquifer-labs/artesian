@@ -104,6 +104,7 @@ pub struct MemoryServer {
     backend: Arc<dyn MemoryBackend>,
     anchor_store: Option<AnchorAnchorStore>,
     headwater_root: Option<PathBuf>,
+    native_okf: bool,
     router_enabled: bool,
     mode: Mode,
     bindings: Arc<Mutex<Vec<AgentBinding>>>,
@@ -205,6 +206,7 @@ impl MemoryServer {
             backend,
             anchor_store,
             headwater_root: None,
+            native_okf: false,
             router_enabled: false,
             mode: Mode::Memory,
             bindings: Arc::new(Mutex::new(Vec::new())),
@@ -387,6 +389,7 @@ impl MemoryServer {
             Some(AnchorAnchorStore::new(&config.root)),
         )
         .with_headwater_root(Some(PathBuf::from(&config.root)));
+        server.native_okf = config.backend == MemoryBackendKind::Okf;
         server.collection = config.collection.clone();
         server.project = config.project.clone();
         server.track_savings = config.track_savings;
@@ -579,6 +582,9 @@ pub struct ProjectsResponse {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct FindHit {
+    /// OKF presentation, lifecycle and evidence signals when supplied by the concept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub okf: Option<aquifer::OkfContext>,
     pub id: String,
     pub node_id: String,
     pub content: String,
@@ -707,6 +713,10 @@ pub struct QualifySignalResponse {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct StoreRequest {
     pub content: String,
+    /// Optional kind of knowledge, e.g. Decision, Reference or Runbook.
+    pub concept_type: Option<String>,
+    /// Optional human-readable concept title.
+    pub title: Option<String>,
     pub tags: Option<Vec<String>>,
     pub node_id: Option<String>,
     pub relations: Option<Vec<RelationRequest>>,
@@ -1380,8 +1390,9 @@ fn project_union_labels(project: &str) -> Vec<String> {
     labels
 }
 
-fn find_hit(hit: SearchHit) -> FindHit {
+fn find_hit(hit: SearchHit, native_okf: bool) -> FindHit {
     FindHit {
+        okf: aquifer::okf_context(&hit.record, native_okf),
         id: hit.record.id.to_string(),
         node_id: hit.record.node_id,
         content: hit.record.content,
@@ -2553,21 +2564,26 @@ impl MemoryServer {
         query.user_id = request.user_id;
         let project = effective_project(request.project, self.project.as_deref());
         apply_project_scope(&mut query, &project);
+        let expansion_filter = expand.then(|| query.clone());
         let mut hits = self
             .backend
             .find(query)
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        if expand {
-            hits = aquifer::expand_hits_with_neighbors(
+        if let Some(filter) = expansion_filter {
+            hits = aquifer::expand_scoped_neighbors(
                 self.backend.as_ref(),
                 hits,
                 aquifer::DEFAULT_GRAPH_HOPS,
+                &filter,
             )
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         }
-        let hits: Vec<FindHit> = hits.into_iter().map(find_hit).collect();
+        let hits: Vec<FindHit> = hits
+            .into_iter()
+            .map(|hit| find_hit(hit, self.native_okf))
+            .collect();
         self.record_recall_savings("memory.find", &hits, None);
         Ok(Json(FindResponse {
             hits,
@@ -2640,6 +2656,7 @@ impl MemoryServer {
         let full_index = self
             .headwater_root
             .as_ref()
+            .filter(|_| !self.native_okf)
             .and_then(|root| std::fs::read_to_string(root.join("memory").join("index.md")).ok());
         let index = full_index.as_ref().map(|full| {
             full.chars()
@@ -2657,21 +2674,32 @@ impl MemoryServer {
         query.user_id = request.user_id;
         let project = effective_project(request.project, self.project.as_deref());
         apply_project_scope(&mut query, &project);
+        let invariant_query = request.goal.map(|goal| MemoryQuery {
+            text: goal,
+            tags: vec!["invariant".into()],
+            limit: 8,
+            ..query.clone()
+        });
+        let expansion_filter = expand.then(|| query.clone());
         let mut hits = self
             .backend
             .find(query)
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        if expand {
-            hits = aquifer::expand_hits_with_neighbors(
+        if let Some(filter) = expansion_filter {
+            hits = aquifer::expand_scoped_neighbors(
                 self.backend.as_ref(),
                 hits,
                 aquifer::DEFAULT_GRAPH_HOPS,
+                &filter,
             )
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         }
-        let hits: Vec<FindHit> = hits.into_iter().map(find_hit).collect();
+        let hits: Vec<FindHit> = hits
+            .into_iter()
+            .map(|hit| find_hit(hit, self.native_okf))
+            .collect();
         self.record_recall_savings(
             "memory.context",
             &hits,
@@ -2681,17 +2709,14 @@ impl MemoryServer {
         // When a goal is given, also surface the invariants relevant to it (tag-filtered), so the
         // caller can assemble a goal-scoped packet — goal + invariants + relevant memory.
         let mut invariants = Vec::new();
-        if let Some(goal) = request.goal {
-            let mut invariant_query = MemoryQuery::new(goal).with_limit(8);
-            invariant_query.tags = vec!["invariant".to_string()];
-            apply_project_scope(&mut invariant_query, &project);
+        if let Some(invariant_query) = invariant_query {
             invariants = self
                 .backend
                 .find(invariant_query)
                 .await
                 .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
                 .into_iter()
-                .map(find_hit)
+                .map(|hit| find_hit(hit, self.native_okf))
                 .collect();
         }
         Ok(Json(ContextResponse {
@@ -2713,29 +2738,32 @@ impl MemoryServer {
         let confidence = validate_confidence(request.confidence)?;
         let record = self
             .backend
-            .store(StoreMemory {
-                content: request.content,
-                tags: request.tags.unwrap_or_default(),
-                metadata: Default::default(),
-                tier: MemoryTier::L1Atom,
-                node_id: request.node_id,
-                created_at: None,
-                scope: request.scope.map(Into::into),
-                agent_id: request.agent_id,
-                session_id: request.session_id,
-                task_id: request.task_id,
-                user_id: request.user_id,
-                project: Some(effective_project(request.project, self.project.as_deref())),
-                source: request.source,
-                author_id: request.author_id,
-                confidence,
-                relations: request
-                    .relations
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-            })
+            .store(
+                StoreMemory {
+                    content: request.content,
+                    tags: request.tags.unwrap_or_default(),
+                    metadata: Default::default(),
+                    tier: MemoryTier::L1Atom,
+                    node_id: request.node_id,
+                    created_at: None,
+                    scope: request.scope.map(Into::into),
+                    agent_id: request.agent_id,
+                    session_id: request.session_id,
+                    task_id: request.task_id,
+                    user_id: request.user_id,
+                    project: Some(effective_project(request.project, self.project.as_deref())),
+                    source: request.source,
+                    author_id: request.author_id,
+                    confidence,
+                    relations: request
+                        .relations
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                }
+                .with_concept_fields(request.concept_type, request.title),
+            )
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(Json(StoreResponse {
@@ -5176,6 +5204,7 @@ pub async fn run_http_with_routing(
 
 pub fn open_memory_backend(config: &MemoryConfig) -> anyhow::Result<Arc<dyn MemoryBackend>> {
     match config.backend {
+        MemoryBackendKind::Okf => Ok(Arc::new(aquifer::OkfBackend::new(&config.root))),
         MemoryBackendKind::Files => Ok(Arc::new(
             FilesBackend::new(&config.root).with_track_access(config.track_access),
         )),

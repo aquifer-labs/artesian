@@ -95,6 +95,15 @@ pub trait MemoryBackend: Send + Sync {
         async { Ok(Vec::new()) }.boxed()
     }
 
+    /// Expand a specific search hit. Backends with versioned nodes can use its storage ID.
+    fn neighbors_for_record(
+        &self,
+        record: &MemoryRecord,
+        hops: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.neighbors(&record.node_id, hops)
+    }
+
     fn by_entity(&self, _entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         async { Ok(Vec::new()) }.boxed()
     }
@@ -160,6 +169,14 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
         hops: usize,
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         (**self).neighbors(node_id, hops)
+    }
+
+    fn neighbors_for_record(
+        &self,
+        record: &MemoryRecord,
+        hops: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        (**self).neighbors_for_record(record, hops)
     }
 
     fn by_entity(&self, entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {

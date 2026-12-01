@@ -38,6 +38,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "ambient-authority"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9d4ee0d472d1cd2e28c97dfa124b3d8d992e10eb0a035f33f5d12e3a177ba3b"
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -104,19 +110,24 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "aquifer"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "artesian-test-support",
  "block2",
+ "cap-std",
  "chrono",
  "dispatch2",
  "fastembed",
+ "fs2",
  "futures-util",
  "nix",
+ "percent-encoding",
  "pgvector",
+ "pulldown-cmark",
  "qdrant-client",
  "reqwest",
  "rusqlite",
+ "schemars",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -135,7 +146,7 @@ version = "0.0.0"
 
 [[package]]
 name = "artesian-bench"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "anyhow",
  "aquifer",
@@ -150,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-cli"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "anyhow",
  "aquifer",
@@ -176,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-core"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "chrono",
  "futures-core",
@@ -191,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-mcp"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "anyhow",
  "aquifer",
@@ -216,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-process-agent"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "artesian-core",
  "artesian-test-support",
@@ -230,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-test-support"
-version = "0.5.14"
+version = "0.5.15"
 
 [[package]]
 name = "async-stream"
@@ -390,7 +401,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "basin"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "aquifer",
  "artesian-core",
@@ -481,6 +492,36 @@ name = "bytes"
 version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
+
+[[package]]
+name = "cap-primitives"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b5f74729fd2f44701d1a8eb47e906cdb3ccd9ec0f02baad85a744b791940b18"
+dependencies = [
+ "ambient-authority",
+ "fs-set-times",
+ "io-extras",
+ "io-lifetimes 3.0.2",
+ "ipnet",
+ "maybe-owned",
+ "rustix",
+ "rustix-linux-procfs",
+ "windows-sys 0.61.2",
+ "winx",
+]
+
+[[package]]
+name = "cap-std"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1ec78e242cfa2cfe276807ac2ecc00315a6c97786977414bcd1c3963b6c91b8"
+dependencies = [
+ "cap-primitives",
+ "io-extras",
+ "io-lifetimes 3.0.2",
+ "rustix",
+]
 
 [[package]]
 name = "castaway"
@@ -1048,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "flume"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "anyhow",
  "aquifer",
@@ -1091,6 +1132,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fs-set-times"
+version = "0.20.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
+dependencies = [
+ "io-lifetimes 2.0.4",
+ "rustix",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1193,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "gauge"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "aquifer",
  "futures-util",
@@ -1321,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "headgate"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "aquifer",
  "artesian-core",
@@ -1340,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "headrace"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "aquifer",
  "artesian-core",
@@ -1698,6 +1750,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-extras"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "174362052ac8354d7e0c8be593872c476f204f83e6c4987d9ba760a3d801de26"
+dependencies = [
+ "io-lifetimes 3.0.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "io-lifetimes"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06432fb54d3be7964ecd3649233cddf80db2832f47fec34c01f65b3d9d774983"
+
+[[package]]
+name = "io-lifetimes"
+version = "3.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b28156deaa5fb6c0f06c23351eefb194a4bc8e3a0e934c3cb13ff8496aa30481"
+
+[[package]]
 name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1864,6 +1938,12 @@ dependencies = [
  "autocfg",
  "rawpointer",
 ]
+
+[[package]]
+name = "maybe-owned"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
 name = "md-5"
@@ -2352,6 +2432,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "qdrant-client"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2773,6 +2864,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-linux-procfs"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fc84bf7e9aa16c4f2c758f27412dc9841341e16aa682d9c7ac308fe3ee12056"
+dependencies = [
+ "once_cell",
+ "rustix",
+]
+
+[[package]]
 name = "rustls"
 version = "0.23.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2854,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.5.14"
+version = "0.5.15"
 dependencies = [
  "artesian-test-support",
  "futures-util",
@@ -3715,6 +3816,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
+
+[[package]]
 name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4323,6 +4430,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winx"
+version = "0.36.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f3fd376f71958b862e7afb20cfe5a22830e1963462f3a17f49d82a6c1d1f42d"
+dependencies = [
+ "bitflags",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

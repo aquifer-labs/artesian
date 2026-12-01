@@ -241,6 +241,14 @@ impl<B: MemoryBackend> MemoryBackend for TransactionalMemory<B> {
         self.inner.neighbors(node_id, hops)
     }
 
+    fn neighbors_for_record(
+        &self,
+        record: &MemoryRecord,
+        hops: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.inner.neighbors_for_record(record, hops)
+    }
+
     fn by_entity(&self, entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         self.inner.by_entity(entity)
     }

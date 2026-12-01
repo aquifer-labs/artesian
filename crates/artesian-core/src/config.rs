@@ -22,6 +22,7 @@ pub enum Mode {
 #[serde(rename_all = "kebab-case")]
 pub enum MemoryBackendKind {
     Files,
+    Okf,
     SqliteVec,
     Qdrant,
     TencentDb,

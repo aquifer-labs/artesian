@@ -128,6 +128,7 @@ pub fn open_memory_backend_with_relations(config: &MemoryConfig) -> Result<Arc<d
 
 pub async fn ensure_memory_collection(config: &MemoryConfig) -> Result<()> {
     match config.backend {
+        MemoryBackendKind::Okf => Ok(aquifer::OkfBackend::new(&config.root).initialize()?),
         MemoryBackendKind::Files => Ok(()),
         MemoryBackendKind::SqliteVec => {
             let store = SqliteVecVectorStore::open(SqliteVecVectorStoreConfig::new(sqlite_path(
@@ -177,6 +178,7 @@ fn open_memory_backend_inner(
     relation_extraction: bool,
 ) -> Result<Arc<dyn MemoryBackend>> {
     match config.backend {
+        MemoryBackendKind::Okf => Ok(Arc::new(aquifer::OkfBackend::new(&config.root))),
         MemoryBackendKind::Files => Ok(Arc::new(
             FilesBackend::new(&config.root).with_track_access(config.track_access),
         )),

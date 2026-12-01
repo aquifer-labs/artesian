@@ -106,6 +106,7 @@ nav:
   - Memory:
       - Memory model: memory.md
       - Backends: backends.md
+      - Open Knowledge Format: okf.md
       - Loop engineering: loop-engineering.md
       - Kit format: kit-format.md
       - ACC benchmark: acc-bench.md
