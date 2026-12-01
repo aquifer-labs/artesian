@@ -9,6 +9,7 @@ fmt:
     cargo fmt --all --check
 
 clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
@@ -18,6 +19,17 @@ test:
 build:
     cargo build --workspace
     cargo build --workspace --all-features
+
+plugins:
+    python3 -B tests/test_plugin_launcher.py
+    python3 -B plugins/tests/test_marketplaces.py
+    node --test plugins/artesian/pi/pi.test.mjs
+
+retrieval:
+    cargo run -p gauge --features ci-eval --bin gauge-ci-eval -- --summary-dir target/gauge-retrieval-regression
+
+pr-evidence-test:
+    python3 -B -m doctest .github/scripts/pr_evidence.py
 
 diagrams:
     for source in docs/diagrams/*.mmd; do \
@@ -69,4 +81,4 @@ bench-check:
     just bench-large-source
     git diff --exit-code -- benchmarks/results/sample-run benchmarks/results/large-corpus benchmarks/results/xl-corpus benchmarks/results/session-corpus benchmarks/results/mid-corpus benchmarks/results/mega-corpus benchmarks/results/large-source-run
 
-ci: fmt clippy test build
+ci: fmt pr-evidence-test plugins clippy test retrieval build
