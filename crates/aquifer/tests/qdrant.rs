@@ -76,6 +76,119 @@ impl TextEmbedder for KeywordFixtureEmbedder {
 }
 
 #[tokio::test]
+#[ignore = "requires an isolated Qdrant with admin and read-only fixture credentials"]
+async fn live_qdrant_doctor_checks_access_without_writes() {
+    let mut config = QdrantVectorStoreConfig::new(env::var("QDRANT_URL").unwrap());
+    config.rest_url = Some(env::var("QDRANT_REST_URL").unwrap());
+    config.api_key = Some(env::var("QDRANT_API_KEY").unwrap());
+    let admin = QdrantVectorStore::connect(config.clone()).unwrap();
+    let collection = format!("artesian_test_doctor_{}", Utc::now().timestamp_millis());
+    let missing = aquifer::preflight_qdrant_collection(config.clone(), &collection)
+        .await
+        .unwrap();
+    assert!(missing.endpoints.is_ok());
+    assert!(!missing.collection_exists.unwrap());
+    admin
+        .ensure_collection(VectorCollection {
+            name: collection.clone(),
+            dimensions: 2,
+            distance: Distance::Cosine,
+            quantization: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    let mut read_only = config.clone();
+    read_only.api_key = Some(env::var("QDRANT_READ_ONLY_API_KEY").unwrap());
+    let valid = aquifer::preflight_qdrant_collection(read_only.clone(), &collection)
+        .await
+        .unwrap();
+    assert!(valid.endpoints.is_ok());
+    assert!(valid.collection_exists.unwrap());
+    let backend = VectorMemoryBackend::with_embedder(
+        QdrantVectorStore::connect(read_only).unwrap(),
+        VectorMemoryConfig {
+            dimensions: 2,
+            ..VectorMemoryConfig::new(collection.as_str())
+        },
+        Arc::new(KeywordFixtureEmbedder),
+    )
+    .unwrap();
+    assert_eq!(
+        backend
+            .probe_existing_vectors("readiness probe")
+            .await
+            .unwrap(),
+        (false, false)
+    );
+    assert!(
+        admin
+            .get(&collection, aquifer::COMPAT_POINT_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    admin
+        .upsert(
+            &collection,
+            vec![VectorPoint {
+                id: "00000000000000000000000000000001".into(),
+                vector: vec![1.0, 0.0],
+                payload: serde_json::json!({
+                    "id": "00000000000000000000000000000001",
+                    "node_id": "fixture:legacy-entry",
+                    "content": "An existing entry without embedding metadata",
+                    "tags": [],
+                    "metadata": {},
+                    "tier": "l0-raw",
+                    "created_at": Utc::now(),
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .probe_existing_vectors("readiness probe")
+            .await
+            .unwrap(),
+        (true, false)
+    );
+    assert!(
+        admin
+            .get(&collection, aquifer::COMPAT_POINT_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let actual_collection = admin
+        .client()
+        .collection_info(&collection)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(actual_collection.payload_schema.is_empty());
+
+    config.api_key = Some("wrong-doctor-fixture-key".into());
+    let invalid = aquifer::preflight_qdrant_collection(config, &collection)
+        .await
+        .unwrap();
+    assert!(invalid.endpoints.is_ok());
+    let access_error = invalid.collection_exists.unwrap_err().to_string();
+    assert!(
+        access_error.contains("Qdrant gRPC CollectionExists"),
+        "{access_error}"
+    );
+    assert!(
+        access_error.contains("Unauthenticated (16)"),
+        "{access_error}"
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires a local Qdrant instance and QDRANT_URL"]
 async fn live_qdrant_keyword_search_ranks_late_matches() {
     let url = env::var("QDRANT_URL").expect("QDRANT_URL must point to a disposable database");

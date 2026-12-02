@@ -393,6 +393,27 @@ fn open_qdrant_backend_inner(
     Ok(finish_vector_backend(backend, config))
 }
 
+#[cfg(feature = "qdrant")]
+pub(crate) async fn probe_qdrant_memory(
+    config: &MemoryConfig,
+    qdrant: QdrantVectorStoreConfig,
+    collection_exists: bool,
+) -> aquifer::MemoryResult<(bool, bool)> {
+    let text = "artesian doctor probe";
+    let embedder = aquifer::runtime_embedder();
+    if !collection_exists {
+        embedder.embed_query(text)?;
+        return Ok((false, false));
+    }
+    let store = QdrantVectorStore::connect(qdrant)?;
+    let backend = VectorMemoryBackend::with_embedder(
+        store,
+        vector_memory_config_from(config, false),
+        embedder,
+    )?;
+    backend.probe_existing_vectors(text).await
+}
+
 #[cfg(not(feature = "qdrant"))]
 fn open_qdrant_backend_inner(
     _config: &MemoryConfig,

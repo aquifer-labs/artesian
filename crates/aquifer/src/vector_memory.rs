@@ -554,19 +554,35 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(())
     }
 
-    async fn ensure_compat_metadata(&self) -> MemoryResult<()> {
-        let expected = CollectionCompat::from_config(&self.config);
-        if let Some(point) = self
+    async fn check_compat_metadata(&self, expected: &CollectionCompat) -> MemoryResult<bool> {
+        let Some(point) = self
             .store
             .get(&self.config.collection, COMPAT_POINT_ID)
             .await?
-        {
-            let payload: CompatPayload =
-                decode_compat_payload(&self.config.collection, point.payload)?;
-            payload.compat.validate_compatible(&expected)?;
+        else {
+            return Ok(false);
+        };
+        let payload: CompatPayload = decode_compat_payload(&self.config.collection, point.payload)?;
+        payload.compat.validate_compatible(expected)?;
+        Ok(true)
+    }
+
+    /// Test dense retrieval in an existing collection.
+    /// Returns whether entries were found and whether their embedding metadata was verified.
+    pub async fn probe_existing_vectors(&self, text: &str) -> MemoryResult<(bool, bool)> {
+        let verified_metadata = self
+            .check_compat_metadata(&CollectionCompat::from_config(&self.config))
+            .await?;
+        let query = MemoryQuery::new(text).with_limit(1);
+        let hits = self.vector_hits(&query, filter_from_query(&query)).await?;
+        Ok((!hits.is_empty(), verified_metadata))
+    }
+
+    async fn ensure_compat_metadata(&self) -> MemoryResult<()> {
+        let expected = CollectionCompat::from_config(&self.config);
+        if self.check_compat_metadata(&expected).await? {
             return Ok(());
         }
-
         self.store
             .upsert(
                 &self.config.collection,
