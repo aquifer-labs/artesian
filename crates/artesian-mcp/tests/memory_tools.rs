@@ -283,6 +283,41 @@ async fn okf_context_keeps_goal_invariants_in_the_requested_user_scope() {
 }
 
 #[tokio::test]
+async fn context_tag_filters_keep_the_invariant_requirement() {
+    let dir = TempDir::new("okf-context-tags");
+    let server = MemoryServer::with_backend(Arc::new(aquifer::OkfBackend::new(dir.path())));
+    for (node, tags) in [
+        ("wanted", vec!["invariant", "current", "service:green"]),
+        ("ordinary", vec!["current", "service:green"]),
+        (
+            "other-service",
+            vec!["invariant", "current", "service:blue"],
+        ),
+        ("older", vec!["invariant", "previous", "service:green"]),
+    ] {
+        let row = serde_json::from_value(serde_json::json!({
+            "content": format!("rotate credentials according to {node}"),
+            "node_id": node,
+            "project": "tag-demo",
+            "tags": tags
+        }))
+        .unwrap();
+        server.memory_store(Parameters(row)).await.unwrap();
+    }
+    let request = serde_json::from_value(serde_json::json!({
+        "query": "credentials", "goal": "rotate credentials", "project": "tag-demo",
+        "tags_all": ["current"], "tags_any": ["service:green", "service:violet"]
+    }))
+    .unwrap();
+    let result = server.memory_context(Parameters(request)).await.unwrap().0;
+    let mut matching: Vec<_> = result.hits.iter().map(|hit| hit.node_id.as_str()).collect();
+    matching.sort_unstable();
+    assert_eq!(matching, ["ordinary", "wanted"]);
+    assert_eq!(result.invariants.len(), 1);
+    assert_eq!(result.invariants[0].node_id, "wanted");
+}
+
+#[tokio::test]
 async fn memory_tools_store_and_find_with_files_backend() {
     let tempdir = TempDir::new("mcp");
     let server = MemoryServer::new(tempdir.path());
@@ -311,6 +346,8 @@ async fn memory_tools_store_and_find_with_files_backend() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
             query: "round".to_string(),
             limit: Some(5),
             node_id: Some("node:mcp".to_string()),
@@ -381,6 +418,8 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
             query: "mcp partition sentinel".to_string(),
             limit: Some(10),
             node_id: None,
@@ -476,6 +515,8 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let default_find = server
         .memory_find(Parameters(FindRequest {
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
             query: "needle".to_string(),
             limit: Some(1),
             node_id: None,
@@ -495,6 +536,8 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let expanded_find = server
         .memory_find(Parameters(FindRequest {
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
             query: "needle".to_string(),
             limit: Some(1),
             node_id: None,
@@ -2034,6 +2077,8 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
             query: "vector".to_string(),
             limit: Some(5),
             node_id: Some("node:mcp-sqlite".to_string()),
@@ -2768,6 +2813,8 @@ async fn memory_learn_and_skills_list() {
     // Pin to AlphaSkill's node_id so the query is exact and BetaSkill is excluded.
     let found = server
         .memory_find(Parameters(FindRequest {
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
             query: "alpha pattern".to_string(),
             limit: Some(5),
             node_id: Some(alpha.node_id.clone()),

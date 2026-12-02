@@ -56,6 +56,7 @@ pub enum BundleError {
 /// pages): the full text, a token-reduced summary, or a resolvable pointer into the unit layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Resolution {
     /// Verbatim content.
     #[default]
@@ -68,6 +69,7 @@ pub enum Resolution {
 
 /// One committed entry in the working-context snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SnapshotEntry {
     pub id: String,
     /// Schema slot this entry is filed under.
@@ -140,6 +142,7 @@ impl SnapshotEntry {
 
 /// The bounded, schema-governed snapshot of the agent's committed working context.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkingContextSnapshot {
     /// Slot names, in render order (the schema that governs the committed state).
     pub schema: Vec<String>,
@@ -315,6 +318,7 @@ impl BundleManifest {
 /// OCF session handoff metadata. The address is `(user_id, session_id, task_id)`;
 /// `handed_off_from` records the producer agent and is not part of lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OcfSession {
     pub session_id: String,
     pub task_id: String,
@@ -340,6 +344,20 @@ impl OcfSession {
             Some(self.task_id.clone()),
         )
     }
+}
+
+/// The portable state emitted by checkpoint and both resume operations.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ResumePacket {
+    session: OcfSession,
+    restored_working_state: String,
+    goal: Option<String>,
+    invariants: Vec<String>,
+    last_failed_check: Option<String>,
+    sources: Vec<String>,
+    schema: Vec<String>,
+    snapshot: WorkingContextSnapshot,
 }
 
 /// A complete, portable working-context bundle: manifest + snapshot + lifecycle log.
@@ -721,6 +739,10 @@ impl WorkingContextBundle {
 
     /// The packet a consumer agent reads to continue without re-qualifying.
     pub fn resume_packet_from_session(session: &Session) -> Result<serde_json::Value, BundleError> {
+        Ok(serde_json::to_value(Self::resume_packet(session)?)?)
+    }
+
+    fn resume_packet(session: &Session) -> Result<ResumePacket, BundleError> {
         let bundle = Self::from_ocf_session(session)?;
         let schema_issues = bundle.schema_issues();
         if !schema_issues.is_empty() {
@@ -767,16 +789,16 @@ impl WorkingContextBundle {
                 sources.push(source.clone());
             }
         }
-        Ok(serde_json::json!({
-            "session": session,
-            "restored_working_state": bundle.snapshot.render_markdown(),
-            "goal": goal,
-            "invariants": invariants,
-            "last_failed_check": last_failed_check,
-            "sources": sources,
-            "schema": bundle.snapshot.schema.clone(),
-            "snapshot": bundle.snapshot,
-        }))
+        Ok(ResumePacket {
+            session,
+            restored_working_state: bundle.snapshot.render_markdown(),
+            goal,
+            invariants,
+            last_failed_check,
+            sources,
+            schema: bundle.snapshot.schema.clone(),
+            snapshot: bundle.snapshot,
+        })
     }
 
     fn ocf_manifest(&self) -> OcfManifest {

@@ -215,6 +215,17 @@ pub trait MemoryBackend: Send + Sync {
         async { Ok(Vec::new()) }.boxed()
     }
 
+    /// Count tags on active logical nodes within the query's tenancy and project union.
+    /// No text ranking or result cap is applied. Backends may report unsupported enumeration.
+    fn tag_counts(&self, _query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        async {
+            Err(crate::MemoryError::BackendUnavailable(
+                "tag counts".to_owned(),
+            ))
+        }
+        .boxed()
+    }
+
     /// Store many memories in bulk. The default implementation is a sequential loop over
     /// `store()`, which is correct for all backends. Backends that support batch upsert (e.g.
     /// `VectorMemoryBackend<QdrantVectorStore>`) override this to batch the upserts and skip the
@@ -341,6 +352,10 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         (**self).projects()
+    }
+
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        (**self).tag_counts(query)
     }
 
     fn bulk_store<'a>(

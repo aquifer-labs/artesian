@@ -20,6 +20,70 @@ fn cli(cwd: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn cli_previews_and_publishes_an_approved_okf_projection() {
+    let temp = TempDir::new("approved-okf-cli");
+    let dir = temp.path();
+    fs::create_dir(dir.join("handbook")).unwrap();
+    let stored = cli(
+        dir,
+        &[
+            "memory",
+            "store",
+            "Private preparatory notes for checking a release.",
+            "--backend",
+            "okf",
+            "--root",
+            "source",
+            "--project",
+            "release-team",
+        ],
+    );
+    let id = stored
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("id="))
+        .unwrap();
+    let digest = cli(
+        dir,
+        &[
+            "memory",
+            "publication-source",
+            id,
+            "--source",
+            "source",
+            "--project",
+            "release-team",
+        ],
+    );
+    let manifest = format!(
+        "project = 'release-team'\n[[concepts]]\nsource_id = '{id}'\nsource_digest = '{}'\n\
+         path = 'check-release.md'\ntype = 'Runbook'\ntitle = 'Check a release'\n\
+         body = 'Read the published checksums.'\nsources = [{{ resource = 'https://example.com/releases' }}]\n",
+        digest.trim(),
+    );
+    fs::write(dir.join("approvals.toml"), manifest).unwrap();
+    let args = [
+        "memory",
+        "publish-okf",
+        "handbook",
+        "--source",
+        "source",
+        "--manifest",
+        "approvals.toml",
+        "--state-dir",
+        "publish-state",
+    ];
+    let preview = cli(dir, &[args.as_slice(), &["--dry-run"]].concat());
+    assert!(preview.contains("\"action\": \"create\""));
+    assert!(!dir.join("publish-state").exists());
+    assert!(fs::read_dir(dir.join("handbook")).unwrap().next().is_none());
+    assert_eq!(cli(dir, &args), preview);
+    let page = fs::read_to_string(dir.join("handbook/check-release.md")).unwrap();
+    assert!(page.contains("Read the published checksums."));
+    assert!(!page.contains(id) && !page.contains("Private preparatory notes"));
+    assert!(cli(dir, &args).contains("\"action\": \"unchanged\""));
+}
+
+#[test]
 fn cli_stores_typed_and_linked_concepts_and_reads_handwritten_edits() {
     let tmp = TempDir::new("okf-cli");
     let dir = tmp.path();
@@ -303,6 +367,138 @@ fn plugin_mcp_writes_native_okf_and_reloads_manual_edits() {
     let found = mcp.tool("memory.find", json!({"query":"emerald","project":"demo"}));
     assert!(found.to_string().contains("Corrected emerald assertion"));
     assert!(found.to_string().contains("unverified"));
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_and_mcp_report_the_same_scoped_tag_counts() {
+    use serde_json::{Value, json};
+    let tmp = TempDir::new("okf-tag-counts");
+    let mut mcp = Mcp::new(tmp.path(), false);
+    for (node, project, owner, tags) in [
+        ("demo", "demo", "reader", vec!["blue", "green", "green"]),
+        ("shared", "shared", "reader", vec!["green"]),
+        ("outside", "outside", "reader", vec!["outside"]),
+        ("other-owner", "demo", "other", vec!["other-owner"]),
+    ] {
+        mcp.tool(
+            "memory.store",
+            json!({
+                "node_id":node,
+                "content":format!("Stored tag fixture for {node}"),
+                "project":project,
+                "user_id":owner,
+                "tags":tags,
+            }),
+        );
+    }
+    let response = mcp.tool("memory.tags", json!({"project":"demo", "user_id":"reader"}));
+    let payload = &response["structuredContent"];
+    assert_eq!(
+        payload["tags"],
+        json!([{"tag":"blue","count":1},{"tag":"green","count":2}])
+    );
+    assert_eq!(payload["scope_applied"]["project"], "demo");
+    assert_eq!(payload["scope_applied"]["user_id"], "reader");
+    let cli_count: Value = serde_json::from_str(&cli(
+        tmp.path(),
+        &[
+            "memory",
+            "tags",
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+            "--project",
+            "demo",
+            "--user-id",
+            "reader",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(&cli_count, payload);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_advertises_session_packet_fields_and_optional_useful_count() {
+    use serde_json::{Value, json};
+
+    fn definition<'a>(root: &'a Value, property: &'a Value) -> &'a Value {
+        if let Some(reference) = property["$ref"].as_str() {
+            root.pointer(reference.strip_prefix('#').unwrap()).unwrap()
+        } else {
+            property
+        }
+    }
+
+    let temp = TempDir::new("mcp-output-schema");
+    let mut mcp = Mcp::new(temp.path(), false);
+    let listing = mcp.call("tools/list", json!({}));
+    let tools = listing["tools"].as_array().unwrap();
+    let output_schema =
+        |name| &tools.iter().find(|tool| tool["name"] == name).unwrap()["outputSchema"];
+    for name in [
+        "memory.session.checkpoint",
+        "memory.session.resume",
+        "memory.session.resume_by_task",
+    ] {
+        let root = output_schema(name);
+        let packet = definition(root, &root["properties"]["packet"]);
+        assert_eq!(packet["type"], "object", "{name}: {packet}");
+        let properties = &packet["properties"];
+        assert_eq!(properties["restored_working_state"]["type"], "string");
+        assert_eq!(properties["invariants"]["type"], "array");
+        let snapshot = definition(root, &properties["snapshot"]);
+        assert_eq!(snapshot["properties"]["budget_tokens"]["type"], "integer");
+        let entry = definition(root, &snapshot["properties"]["entries"]["items"]);
+        assert_eq!(entry["properties"]["committed_at"]["format"], "date-time");
+
+        let alternatives = root["anyOf"]
+            .as_array()
+            .expect("both session response shapes");
+        let legacy = definition(root, &alternatives[0]);
+        let governed = definition(root, &alternatives[1]);
+        let governed_with_packet = if name == "memory.session.checkpoint" {
+            let outcomes = governed["oneOf"].as_array().unwrap();
+            let admitted = outcomes
+                .iter()
+                .find(|schema| schema["properties"]["status"]["const"] == "admitted")
+                .unwrap();
+            let rejected = outcomes
+                .iter()
+                .find(|schema| schema["properties"]["status"]["const"] == "rejected")
+                .unwrap();
+            assert!(rejected["properties"].get("packet").is_none());
+            assert_eq!(root["then"]["not"]["required"], json!(["packet"]));
+            admitted
+        } else {
+            governed
+        };
+        assert_eq!(definition(root, &legacy["properties"]["packet"]), packet);
+        assert_eq!(
+            definition(root, &governed_with_packet["properties"]["packet"]),
+            packet
+        );
+    }
+
+    let find = output_schema("memory.find");
+    let hit = definition(find, &find["properties"]["hits"]["items"]);
+    assert_eq!(hit["properties"]["useful_count"]["type"], "integer");
+    assert!(
+        !hit["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("useful_count"))
+    );
+    mcp.tool(
+        "memory.store",
+        json!({"node_id":"fixture-count", "content":"Fixture output schema", "project":"demo"}),
+    );
+    let result = mcp.tool("memory.find", json!({"query":"fixture", "project":"demo"}));
+    let first = &result["structuredContent"]["hits"][0];
+    assert_eq!(first["node_id"], "fixture-count");
+    assert!(first.get("useful_count").is_none());
 }
 
 #[test]

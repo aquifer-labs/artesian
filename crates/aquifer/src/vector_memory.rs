@@ -21,12 +21,13 @@ use crate::{
     compat::decode_compat_payload,
     entity::EntityIndex,
     episode::EpisodeIndex,
+    files::matches_tenancy,
     goal::GoalEvidence,
     graph::{
         GRAPH_SCAN_LIMIT, by_entity_node_ids, extract_entity_relations, neighbor_node_ids,
         normalize_relations, records_by_node_ids,
     },
-    identity::stable_memory_id,
+    identity::{stable_memory_id, stable_memory_id_for},
     revision::{
         GROUP, ProjectionChange, QualifiedNode, is_staged, projection_point_id, stage_record,
         validate_projection,
@@ -558,19 +559,35 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(())
     }
 
-    async fn ensure_compat_metadata(&self) -> MemoryResult<()> {
-        let expected = CollectionCompat::from_config(&self.config);
-        if let Some(point) = self
+    async fn check_compat_metadata(&self, expected: &CollectionCompat) -> MemoryResult<bool> {
+        let Some(point) = self
             .store
             .get(&self.config.collection, COMPAT_POINT_ID)
             .await?
-        {
-            let payload: CompatPayload =
-                decode_compat_payload(&self.config.collection, point.payload)?;
-            payload.compat.validate_compatible(&expected)?;
+        else {
+            return Ok(false);
+        };
+        let payload: CompatPayload = decode_compat_payload(&self.config.collection, point.payload)?;
+        payload.compat.validate_compatible(expected)?;
+        Ok(true)
+    }
+
+    /// Test dense retrieval in an existing collection.
+    /// Returns whether entries were found and whether their embedding metadata was verified.
+    pub async fn probe_existing_vectors(&self, text: &str) -> MemoryResult<(bool, bool)> {
+        let verified_metadata = self
+            .check_compat_metadata(&CollectionCompat::from_config(&self.config))
+            .await?;
+        let query = MemoryQuery::new(text).with_limit(1);
+        let hits = self.vector_hits(&query, filter_from_query(&query)).await?;
+        Ok((!hits.is_empty(), verified_metadata))
+    }
+
+    async fn ensure_compat_metadata(&self) -> MemoryResult<()> {
+        let expected = CollectionCompat::from_config(&self.config);
+        if self.check_compat_metadata(&expected).await? {
             return Ok(());
         }
-
         self.store
             .upsert(
                 &self.config.collection,
@@ -707,6 +724,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         &self,
         hits: Vec<SearchHit>,
         window: usize,
+        tag_query: Option<&MemoryQuery>,
     ) -> MemoryResult<Vec<SearchHit>> {
         let mut result = hits;
         let mut seen: std::collections::BTreeSet<String> =
@@ -731,6 +749,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             }
             if let Some(record) = self.get_node(&mate_id).await?
                 && record.state == MemoryState::Active
+                && tag_query.is_none_or(|query| tagged_hit_is_eligible(query, &record))
             {
                 seen.insert(mate_id);
                 result.push(SearchHit {
@@ -1536,12 +1555,34 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 ];
 
                 if self.config.entity_linking {
-                    let mut entity_hits = self
-                        .entity_index
-                        .lock()
-                        .map_err(|e| MemoryError::Database(e.to_string()))?
-                        .entity_hits(&pool_query.text, pool_limit);
-                    if self.control_journal().is_some() {
+                    let mut entity_hits = {
+                        let guard = self
+                            .entity_index
+                            .lock()
+                            .map_err(|e| MemoryError::Database(e.to_string()))?;
+                        if query.has_tag_filter() {
+                            // The entity index retains records from earlier writes. Use the filtered
+                            // store results as authority for tags, scope and lifecycle of this recall.
+                            let eligible: std::collections::HashMap<_, _> = channels
+                                .iter()
+                                .flatten()
+                                .map(|hit| (hit.record.id.as_str(), &hit.record))
+                                .collect();
+                            guard
+                                .entity_hits_matching(&pool_query.text, pool_limit, |record| {
+                                    eligible.contains_key(record.id.as_str())
+                                })
+                                .into_iter()
+                                .filter_map(|mut hit| {
+                                    hit.record = (*eligible.get(hit.record.id.as_str())?).clone();
+                                    Some(hit)
+                                })
+                                .collect()
+                        } else {
+                            guard.entity_hits(&pool_query.text, pool_limit)
+                        }
+                    };
+                    if !query.has_tag_filter() && self.control_journal().is_some() {
                         let selector = scoped_recall_filter(&pool_query);
                         let mut visible = Vec::new();
                         for mut hit in entity_hits {
@@ -1580,7 +1621,11 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
 
                 if self.config.episode_context_window > 0 {
                     hits = self
-                        .expand_episode_context(hits, self.config.episode_context_window)
+                        .expand_episode_context(
+                            hits,
+                            self.config.episode_context_window,
+                            query.has_tag_filter().then_some(&query),
+                        )
                         .await?;
                     hits.truncate(pool_limit);
                 }
@@ -1673,44 +1718,17 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
 
             let mut representative: Option<MemoryRecord> = None;
             for chunk in chunks {
+                let (id, node_id) =
+                    storage_chunk_identity(&memory, &base_id, &base_node, &chunk, single);
                 let mut metadata = memory.metadata.clone();
-                let node_id = if single {
-                    base_node.clone()
-                } else {
+                if !single {
                     metadata.insert("parent_node".to_string(), base_node.clone());
                     metadata.insert("chunk_index".to_string(), chunk.index.to_string());
                     metadata.insert("chunk_count".to_string(), chunk_count.to_string());
                     if let Some(heading) = &chunk.heading {
                         metadata.insert("heading".to_string(), heading.clone());
                     }
-                    format!("{base_node}#chunk-{}", chunk.index)
-                };
-                let chunk_memory = StoreMemory {
-                    content: chunk.content.clone(),
-                    tags: memory.tags.clone(),
-                    metadata: metadata.clone(),
-                    tier: memory.tier,
-                    node_id: Some(node_id.clone()),
-                    created_at: Some(created_at),
-                    scope: memory.scope,
-                    agent_id: memory.agent_id.clone(),
-                    session_id: memory.session_id.clone(),
-                    task_id: memory.task_id.clone(),
-                    user_id: memory.user_id.clone(),
-                    project: memory.project.clone(),
-                    source: memory.source.clone(),
-                    author_id: memory.author_id.clone(),
-                    confidence: memory.confidence,
-                    relations: Vec::new(),
-                };
-                // Single-chunk content keeps the original id (= stable id of the whole
-                // memory) so existing idempotency/dedup is unchanged; multi-chunk records
-                // each get their own content-addressed id.
-                let id = if single {
-                    base_id.clone()
-                } else {
-                    stable_memory_id(&chunk_memory)
-                };
+                }
                 if let Some(existing) = self.store.get(&self.config.collection, id.as_str()).await?
                 {
                     if representative.is_none() {
@@ -2001,6 +2019,26 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         .boxed()
     }
 
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        async move {
+            let mut query = query;
+            query.include_archived = false;
+            let mut counts = crate::tag_counts::TagCounts::default();
+            self.store
+                .visit_payloads(
+                    &self.config.collection,
+                    scoped_recall_filter(&query),
+                    &mut |point| {
+                        counts.add(point_to_record(point)?, &query);
+                        Ok(())
+                    },
+                )
+                .await?;
+            Ok(counts.finish())
+        }
+        .boxed()
+    }
+
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         async move {
             self.ensure_ready().await?;
@@ -2078,41 +2116,17 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 }
 
                 for chunk in chunks {
+                    let (id, node_id) =
+                        storage_chunk_identity(&memory, &base_id, &base_node, &chunk, single);
                     let mut metadata = memory.metadata.clone();
-                    let node_id = if single {
-                        base_node.clone()
-                    } else {
+                    if !single {
                         metadata.insert("parent_node".to_string(), base_node.clone());
                         metadata.insert("chunk_index".to_string(), chunk.index.to_string());
                         metadata.insert("chunk_count".to_string(), chunk_count.to_string());
                         if let Some(heading) = &chunk.heading {
                             metadata.insert("heading".to_string(), heading.clone());
                         }
-                        format!("{base_node}#chunk-{}", chunk.index)
-                    };
-                    let chunk_memory = StoreMemory {
-                        content: chunk.content.clone(),
-                        tags: memory.tags.clone(),
-                        metadata: metadata.clone(),
-                        tier: memory.tier,
-                        node_id: Some(node_id.clone()),
-                        created_at: Some(created_at),
-                        scope: memory.scope,
-                        agent_id: memory.agent_id.clone(),
-                        session_id: memory.session_id.clone(),
-                        task_id: memory.task_id.clone(),
-                        user_id: memory.user_id.clone(),
-                        project: memory.project.clone(),
-                        source: memory.source.clone(),
-                        author_id: memory.author_id.clone(),
-                        confidence: memory.confidence,
-                        relations: Vec::new(),
-                    };
-                    let id = if single {
-                        base_id.clone()
-                    } else {
-                        stable_memory_id(&chunk_memory)
-                    };
+                    }
                     let id_str = id.to_string();
                     let relations = if single || chunk.index == 0 {
                         base_relations.clone()
@@ -2263,7 +2277,24 @@ fn reconstruct_parent_record(parent_node: &str, siblings: Vec<MemoryRecord>) -> 
     }
 }
 
-fn storage_chunks(memory: &StoreMemory) -> Vec<Chunk> {
+pub(crate) fn storage_chunk_identity(
+    memory: &StoreMemory,
+    base_id: &MemoryId,
+    base_node: &str,
+    chunk: &Chunk,
+    single: bool,
+) -> (MemoryId, String) {
+    // Single-chunk records keep the whole memory ID. A chunk carries its own text
+    // and derived node ID in the existing content-addressed identity.
+    if single {
+        return (base_id.clone(), base_node.to_owned());
+    }
+    let node_id = format!("{base_node}#chunk-{}", chunk.index);
+    let id = stable_memory_id_for(memory, &chunk.content, Some(&node_id));
+    (id, node_id)
+}
+
+pub(crate) fn storage_chunks(memory: &StoreMemory) -> Vec<Chunk> {
     if is_whole_checkpoint(
         &memory.metadata,
         memory.scope,
@@ -2425,8 +2456,17 @@ impl From<MemoryPayload> for MemoryRecord {
     }
 }
 
+fn tagged_hit_is_eligible(query: &MemoryQuery, record: &MemoryRecord) -> bool {
+    query.matches_tags(&record.tags)
+        && matches_tenancy(record, query)
+        && (query.include_archived || record.state == MemoryState::Active)
+}
+
 fn filter_from_query(query: &MemoryQuery) -> Filter {
     let mut filter = recall_filter(query);
+    if query.has_tag_filter() {
+        exclude_inactive(query, &mut filter);
+    }
     if let Some(node_id) = &query.node_id {
         filter.must_eq("node_id", node_id);
     }
@@ -2478,6 +2518,17 @@ fn recall_filter(query: &MemoryQuery) -> Filter {
     // `must_eq` on the keyword-indexed `tags` array means "array contains the tag".
     for tag in &query.tags {
         filter.must_eq("tags", tag);
+    }
+    if !query.tags_any.is_empty() {
+        filter.must.push(FilterCondition::In {
+            field: "tags".to_owned(),
+            values: query
+                .tags_any
+                .iter()
+                .cloned()
+                .map(FilterValue::String)
+                .collect(),
+        });
     }
     filter.add_project_union(query.effective_project());
     filter

@@ -14,7 +14,9 @@ use crate::{
     Distance, Filter, MemoryError, MemoryResult, PayloadIndex, VectorCollection,
     VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchHit,
     VectorSearchSource, VectorStore, VectorStoreCapabilities,
-    vector::{has_node_selector, is_safe_field_path, must_string_eq, payload_matches_filter},
+    vector::{
+        has_node_selector, is_safe_field_path, must_string_eq, payload_matches_filter, tag_groups,
+    },
 };
 
 pub type SqliteVecBackend = VectorMemoryBackend<SqliteVecVectorStore>;
@@ -671,7 +673,7 @@ fn vector_search(
 ) -> MemoryResult<Vec<VectorSearchHit>> {
     let limit = limit.max(1);
     let quant = collection_quantization(connection, collection);
-    let ids = ranked_node_ids(connection, tables, filter)?;
+    let ids = ranked_candidate_ids(connection, tables, filter)?;
     let (query_sql, query_val) = vector_match_sql_and_value(quant, tables, vector, ids.is_some());
     let binds = [query_val, SqlValue::Integer(limit as i64)]
         .into_iter()
@@ -709,7 +711,7 @@ fn keyword_search(
         return scan(connection, tables, filter, limit);
     }
 
-    let ids = ranked_node_ids(connection, tables, filter)?;
+    let ids = ranked_candidate_ids(connection, tables, filter)?;
     let restrict_ids = if ids.is_some() {
         "AND records.id IN (SELECT value FROM json_each(?3))"
     } else {
@@ -766,15 +768,15 @@ fn scan(
     })
 }
 
-fn ranked_node_ids(
+fn ranked_candidate_ids(
     connection: &Connection,
     tables: &Tables,
     filter: &Filter,
 ) -> MemoryResult<Option<String>> {
-    if !has_node_selector(filter) {
+    if !has_node_selector(filter) && tag_groups(filter).next().is_none() {
         return Ok(None);
     }
-    // Both ranking engines must limit the eligible family, not the entire collection.
+    // Both ranking engines must apply the cap to eligible records.
     let ids = scan_matches(connection, tables, filter, usize::MAX, |point| point.id)?;
     Ok(Some(serde_json::to_string(&ids)?))
 }
@@ -817,13 +819,18 @@ fn visit_matches(
             binds.push(SqlValue::Text(text.to_string()));
         }
     }
+    for tags in tag_groups(filter) {
+        clauses.push("EXISTS (SELECT 1 FROM json_each(payload, '$.tags') AS tag                       WHERE tag.type = 'text' AND tag.value IN (SELECT value FROM json_each(?)))"
+            .to_owned());
+        binds.push(SqlValue::Text(serde_json::to_string(&tags)?));
+    }
     let has_eq = !clauses.is_empty();
     let where_clause = if has_eq {
         format!("WHERE {}", clauses.join(" AND "))
     } else {
         String::new()
     };
-    let exact = has_node_selector(filter);
+    let exact = has_node_selector(filter) || tag_groups(filter).next().is_some();
     let limit_clause = if exact {
         ""
     } else {

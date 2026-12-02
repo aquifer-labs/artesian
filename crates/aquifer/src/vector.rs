@@ -135,6 +135,26 @@ pub(crate) fn has_node_selector(filter: &Filter) -> bool {
     })
 }
 
+/// Each condition requires one of the returned strings, and all conditions must match.
+/// Non-string tag filters are left for the generic payload matcher.
+#[cfg(any(feature = "sqlite-vec", feature = "pgvector"))]
+pub(crate) fn tag_groups(filter: &Filter) -> impl Iterator<Item = Vec<&str>> {
+    filter.must.iter().filter_map(|condition| match condition {
+        FilterCondition::Eq {
+            field,
+            value: FilterValue::String(tag),
+        } if field == "tags" => Some(vec![tag.as_str()]),
+        FilterCondition::In { field, values } if field == "tags" => values
+            .iter()
+            .map(|value| match value {
+                FilterValue::String(tag) => Some(tag.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    })
+}
+
 /// Whether a payload field is a safe dotted identifier (ASCII alphanumeric, `_`, `.`),
 /// so it can be interpolated into an engine-specific path/index without injection risk.
 pub(crate) fn is_safe_field_path(field: &str) -> bool {

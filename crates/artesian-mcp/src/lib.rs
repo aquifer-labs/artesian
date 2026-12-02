@@ -561,6 +561,12 @@ impl MemoryServer {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FindRequest {
     pub query: String,
+    /// Require every listed tag exactly as it is stored.
+    #[serde(default)]
+    pub tags_all: Vec<String>,
+    /// Require at least one of these exact tags when the list is nonempty.
+    #[serde(default)]
+    pub tags_any: Vec<String>,
     pub limit: Option<usize>,
     pub node_id: Option<String>,
     pub expand: Option<bool>,
@@ -592,6 +598,18 @@ pub struct ProjectsResponse {
     pub projects: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TagsRequest {
+    pub project: Option<String>,
+    pub user_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TagsResponse {
+    pub tags: Vec<aquifer::TagCount>,
+    pub scope_applied: ScopeApplied,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct FindHit {
     /// OKF presentation, lifecycle and evidence signals when supplied by the concept.
@@ -606,7 +624,7 @@ pub struct FindHit {
     pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
-    #[serde(skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub useful_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_distance: Option<usize>,
@@ -630,6 +648,12 @@ pub struct AnswerResponse {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ContextRequest {
     pub query: String,
+    /// Require every listed tag exactly as it is stored.
+    #[serde(default)]
+    pub tags_all: Vec<String>,
+    /// Require at least one of these exact tags when the list is nonempty.
+    #[serde(default)]
+    pub tags_any: Vec<String>,
     pub limit: Option<usize>,
     pub index_chars: Option<usize>,
     pub expand: Option<bool>,
@@ -1738,11 +1762,38 @@ struct SessionCheckpointWireRequest {
     working_state: Option<WorkingSessionWrite>,
 }
 
-fn object_wire_schema(schema: &mut schemars::Schema) {
-    schema.ensure_object().insert(
-        "type".to_owned(),
-        serde_json::Value::String("object".to_owned()),
+fn session_wire_schema<L: schemars::JsonSchema, G: schemars::JsonSchema>(
+    generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    let legacy = L::json_schema(generator);
+    // Keep the existing top-level fields discoverable while the alternatives
+    // enforce the required fields for each accepted wire shape.
+    let properties = legacy
+        .as_object()
+        .and_then(|schema| schema.get("properties"))
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    schemars::json_schema!({
+        "type": "object",
+        "properties": properties,
+        "anyOf": [legacy, generator.subschema_for::<G>()],
+    })
+}
+
+fn session_checkpoint_wire_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema =
+        session_wire_schema::<SessionCheckpointResponse, WorkingCheckpointOutcome>(generator);
+    let schema_fields = schema.ensure_object();
+    schema_fields.insert(
+        "if".into(),
+        serde_json::json!({"required": ["status"], "properties": {"status": {"const": "rejected"}}}),
     );
+    schema_fields.insert(
+        "then".into(),
+        serde_json::json!({"not": {"required": ["packet"]}}),
+    );
+    schema
 }
 
 fn checkpoint_write_error(error: anyhow::Error) -> ErrorData {
@@ -1763,7 +1814,7 @@ fn checkpoint_write_error(error: anyhow::Error) -> ErrorData {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
-#[schemars(transform = object_wire_schema)]
+#[schemars(schema_with = "session_checkpoint_wire_schema")]
 enum SessionCheckpointWireResponse {
     Legacy(SessionCheckpointResponse),
     Governed(WorkingCheckpointOutcome),
@@ -1805,7 +1856,7 @@ struct SessionResumeByTaskWireRequest {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
-#[schemars(transform = object_wire_schema)]
+#[schemars(schema_with = "session_wire_schema::<SessionResumeResponse, WorkingSessionResume>")]
 enum SessionResumeWireResponse {
     Legacy(SessionResumeResponse),
     Governed(WorkingSessionResume),
@@ -1813,7 +1864,7 @@ enum SessionResumeWireResponse {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
-#[schemars(transform = object_wire_schema)]
+#[schemars(schema_with = "session_wire_schema::<SessionResumeByTaskResponse, WorkingTaskResume>")]
 enum SessionResumeByTaskWireResponse {
     Legacy(SessionResumeByTaskResponse),
     Governed(WorkingTaskResume),
@@ -1822,17 +1873,20 @@ enum SessionResumeByTaskWireResponse {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionCheckpointResponse {
     pub summary: SessionSummaryPayload,
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionResumeResponse {
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionResumeByTaskResponse {
     /// The full resume packet (same shape as memory.session.resume).
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
     /// The matched session's task_id.
     pub matched_task_id: String,
@@ -2709,7 +2763,8 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<FindRequest>,
     ) -> Result<Json<FindResponse>, ErrorData> {
-        let mut query = MemoryQuery::new(request.query);
+        let mut query =
+            MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
         query.limit = request.limit.unwrap_or(10);
         query.node_id = request.node_id;
         let expand = request.expand.unwrap_or(false);
@@ -2761,6 +2816,30 @@ impl MemoryServer {
         Ok(Json(ProjectsResponse {
             collection: self.collection.clone(),
             projects,
+        }))
+    }
+
+    #[tool(
+        name = "memory.tags",
+        annotations(read_only_hint = true),
+        description = "List exact stored tags and counts of active logical memories within the project and user scope."
+    )]
+    pub async fn memory_tags(
+        &self,
+        Parameters(request): Parameters<TagsRequest>,
+    ) -> Result<Json<TagsResponse>, ErrorData> {
+        let project = effective_project(request.project, self.project.as_deref());
+        let mut query = MemoryQuery::new("");
+        apply_project_scope(&mut query, &project);
+        query.user_id.clone_from(&request.user_id);
+        let tags = self
+            .backend
+            .tag_counts(query)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(Json(TagsResponse {
+            tags,
+            scope_applied: scope_applied(&project, request.user_id, &self.collection),
         }))
     }
 
@@ -2821,7 +2900,8 @@ impl MemoryServer {
                 .take(request.index_chars.unwrap_or(4_000))
                 .collect::<String>()
         });
-        let mut query = MemoryQuery::new(request.query);
+        let mut query =
+            MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
         query.limit = request.limit.unwrap_or(10);
         let expand = request.expand.unwrap_or(false);
         query.scope = request.scope.map(Into::into);
@@ -2832,11 +2912,12 @@ impl MemoryServer {
         query.user_id = request.user_id;
         let project = effective_project(request.project, self.project.as_deref());
         apply_project_scope(&mut query, &project);
-        let invariant_query = request.goal.map(|goal| MemoryQuery {
-            text: goal,
-            tags: vec!["invariant".into()],
-            limit: 8,
-            ..query.clone()
+        let invariant_query = request.goal.map(|goal| {
+            let mut query = query.clone();
+            query.text = goal;
+            query.limit = 8;
+            query.tags.push("invariant".into());
+            query
         });
         let expansion_filter = expand.then(|| query.clone());
         let mut hits = self
@@ -6492,6 +6573,7 @@ mod tests {
         let router = MemoryServer::mode_tool_router(Mode::Memory);
         let annotation = |name| router.get(name).unwrap().annotations.as_ref().unwrap();
         assert_eq!(annotation("memory.savings").read_only_hint, Some(true));
+        assert_eq!(annotation("memory.tags").read_only_hint, Some(true));
         assert_eq!(annotation("memory.find").read_only_hint, Some(false));
         assert_eq!(annotation("memory.context").read_only_hint, Some(false));
         assert_eq!(annotation("memory.history").read_only_hint, Some(true));

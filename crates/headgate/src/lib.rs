@@ -54,7 +54,7 @@ mod tier;
 
 pub use bundle::{
     BUNDLE_FORMAT, BUNDLE_VERSION, BundleError, BundleManifest, Decision, LifecycleEntry,
-    LifecycleReason, OcfSession, QualifyRecord, Resolution, SnapshotEntry, Status,
+    LifecycleReason, OcfSession, QualifyRecord, Resolution, ResumePacket, SnapshotEntry, Status,
     WorkingContextBundle, WorkingContextSnapshot,
 };
 pub use ccs::{CcsSchema, CommittedContextState, CommittedEntry};

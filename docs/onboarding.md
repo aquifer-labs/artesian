@@ -42,9 +42,9 @@ For Qdrant, one URL is enough on default ports: `:6333` is treated as REST and t
 `--qdrant-url` and `--qdrant-rest-url`. `init` and import commands preflight both endpoints
 (gRPC health + REST `/healthz` + auth) and fail with the exact endpoint that is wrong.
 
-`artesian init` detects installed agent CLIs and writes the MCP registration for each (Claude Code,
-Codex, Zed) pointing at `artesian-mcp` with the pinned embedding model and behavior-guiding tool
-descriptions. Then drive your agent exactly as before — it now has `memory.find` / `memory.store`.
+By default, `artesian init` registers `artesian-mcp` for Claude Code, Codex, and Zed. Use
+`artesian init --no-register-mcp` to set up Artesian while keeping client registrations as they are.
+If you use the registration, your agent now has `memory.find` and `memory.store`.
 
 Backfill existing notes (idempotent), and explore modes:
 

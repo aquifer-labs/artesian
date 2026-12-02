@@ -129,7 +129,7 @@ fn read_zed_json(path: &Path) -> BTreeMap<String, RawServerEntry> {
     let Ok(text) = fs::read_to_string(path) else {
         return BTreeMap::new();
     };
-    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+    let Ok(root) = jsonc_parser::parse_to_serde_value::<Value>(&text, &Default::default()) else {
         return BTreeMap::new();
     };
     let Some(servers) = root.get("context_servers").and_then(Value::as_object) else {
@@ -137,9 +137,13 @@ fn read_zed_json(path: &Path) -> BTreeMap<String, RawServerEntry> {
     };
     servers
         .iter()
+        .filter(|(_, entry)| entry.get("url").is_none())
         .map(|(name, entry)| {
-            let command = entry.get("command").cloned().unwrap_or(Value::Null);
-            (name.clone(), raw_entry_from_json(&command))
+            let command = entry
+                .get("command")
+                .filter(|command| command.is_object())
+                .unwrap_or(entry);
+            (name.clone(), raw_entry_from_json(command))
         })
         .collect()
 }
@@ -1157,6 +1161,32 @@ mod tests {
         fs::write(&path, "just some text\n").unwrap();
         assert_eq!(script_exec_target(&path), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zed_inventory_read_supports_current_and_legacy_stdio_entries() {
+        let directory = artesian_test_support::TempDir::new("zed-inventory");
+        let path = directory.join("settings.json");
+        fs::write(
+            &path,
+            r#"{
+                // Zed allows comments and trailing commas.
+                "context_servers": {
+                    "artesian-memory": { "command": "artesian-mcp", "args": ["--config", "artesian.toml"], "env": {"FIXTURE": "yes"} },
+                    "legacy": { "command": { "path": "legacy-mcp", "args": ["--keep"] } },
+                    "remote": { "url": "http://127.0.0.1:12345/mcp" },
+                },
+            }"#,
+        )
+        .unwrap();
+        let entries = read_zed_json(&path);
+        let current = &entries["artesian-memory"];
+        assert_eq!(current.command, "artesian-mcp");
+        assert_eq!(current.args, ["--config", "artesian.toml"]);
+        assert_eq!(current.env["FIXTURE"], "yes");
+        assert_eq!(entries["legacy"].command, "legacy-mcp");
+        assert_eq!(entries["legacy"].args, ["--keep"]);
+        assert!(!entries.contains_key("remote"));
     }
 
     #[test]

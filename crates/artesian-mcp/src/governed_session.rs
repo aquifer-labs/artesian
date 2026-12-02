@@ -64,6 +64,7 @@ pub enum WorkingCheckpointOutcome {
     Admitted {
         revision: String,
         summary: SessionSummaryPayload,
+        #[schemars(with = "headgate::ResumePacket")]
         packet: serde_json::Value,
     },
     Rejected {
@@ -657,6 +658,7 @@ pub struct WorkingSessionTaskRead {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct WorkingSessionResume {
     pub revision: String,
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
 }
 

@@ -41,7 +41,7 @@ use artesian_process_agent::{
 use clap::{Parser, Subcommand, ValueEnum};
 use flume::loop_core::{
     LOOP_SKILL_TAG, LoopCommandFuture, LoopCommands, LoopRunOptions,
-    assemble_goal_packet_with_project, loop_recall_for_project, loop_run_id, loop_run_log_dir,
+    assemble_goal_packet_for_query, loop_recall_for_query, loop_run_id, loop_run_log_dir,
     loop_stop_file, run_loop_core, stable_content_hash,
 };
 use flume::quota::{QuotaLoopConfig, QuotaStatusKind, read_local_quota};
@@ -95,6 +95,7 @@ mod artesiand;
 mod import;
 mod mcp_doctor;
 mod okf;
+mod rebuild;
 mod runs;
 mod runtime;
 mod update;
@@ -152,8 +153,12 @@ enum Command {
         qdrant_api_key_file: Option<String>,
         #[arg(long)]
         non_interactive: bool,
+        /// Register the MCP server with supported clients (default).
         #[arg(long, default_value_t = true)]
         register_mcp: bool,
+        /// Configure Artesian without writing MCP client registrations.
+        #[arg(long, conflicts_with = "register_mcp")]
+        no_register_mcp: bool,
     },
     Spawn {
         role: String,
@@ -972,8 +977,31 @@ impl From<TaskKindArg> for TaskKind {
     }
 }
 
+#[derive(Debug, clap::Args)]
+struct MemoryTagArgs {
+    /// Require every listed exact tag. Repeat for more tags.
+    #[arg(long = "tags-all", value_name = "TAG")]
+    all: Vec<String>,
+    /// Require at least one of these exact tags. Repeat for more alternatives.
+    #[arg(long = "tags-any", value_name = "TAG")]
+    any: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
+    /// Preview or reconcile an explicitly approved public OKF projection.
+    PublishOkf {
+        #[command(flatten)]
+        args: okf::PublishArgs,
+    },
+    /// Print the approval digest of one exact record in a private OKF source.
+    PublicationSource {
+        id: String,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        project: String,
+    },
     /// Export portable concepts from Qdrant to an OKF 0.3 bundle.
     ExportOkf {
         #[command(flatten)]
@@ -1062,8 +1090,23 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    /// List exact stored tags and counts within the project recall scope.
+    Tags {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        user_id: Option<String>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
     Find {
         query: String,
+        #[command(flatten)]
+        tags: MemoryTagArgs,
         #[arg(long, default_value_t = 10)]
         limit: usize,
         #[arg(long)]
@@ -1125,6 +1168,8 @@ enum MemoryCommand {
     },
     Context {
         query: String,
+        #[command(flatten)]
+        tags: MemoryTagArgs,
         #[arg(long, default_value_t = 10)]
         limit: usize,
         #[arg(long, default_value_t = 4000)]
@@ -1167,13 +1212,14 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
-    /// Rebuild the searchable projection from the headwater source of truth: re-index every headwater markdown
-    /// file under `--from` into the backend (transactional, idempotent). The durable md files are
-    /// the append-only source; the vector store is a derived projection you can rebuild any time.
+    /// Add records from headwater files to the configured backend. Existing records stay in place.
     Rebuild {
         /// headwater source directory to re-index (defaults to the configured memory root).
         #[arg(long)]
         from: Option<PathBuf>,
+        /// Compare the headwater projection with the configured live Qdrant collection without writing.
+        #[arg(long)]
+        check_coverage: bool,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1579,6 +1625,7 @@ async fn main() -> Result<()> {
             qdrant_api_key_file,
             non_interactive,
             register_mcp,
+            no_register_mcp,
         } => {
             let explicit_project = project.is_some();
             let project = project_or_shared(project);
@@ -1597,7 +1644,7 @@ async fn main() -> Result<()> {
                     qdrant_rest_url,
                     qdrant_api_key_env,
                     qdrant_api_key_file,
-                    register_mcp,
+                    register_mcp: register_mcp && !no_register_mcp,
                 },
                 non_interactive,
             )
@@ -2273,6 +2320,92 @@ fn qdrant_api_key_fix(config: &MemoryConfig) -> String {
     }
 }
 
+#[cfg(feature = "qdrant")]
+async fn doctor_qdrant(config: &MemoryConfig) -> usize {
+    let qdrant = match runtime::qdrant_config_from(config) {
+        Ok(config) => config,
+        Err(error) => {
+            println!("  qdrant:  misconfigured — {error}");
+            return 1;
+        }
+    };
+    let probe = match aquifer::preflight_qdrant_collection(qdrant.clone(), &config.collection).await
+    {
+        Ok(probe) => probe,
+        Err(error) => {
+            println!("  qdrant:  ERROR — {error}");
+            return 1;
+        }
+    };
+    let mut problems = 0;
+    match probe.endpoints {
+        Ok(report) => println!(
+            "  qdrant:  reachable (gRPC {}, REST {})",
+            report.grpc_url, report.rest_status
+        ),
+        Err(error) => {
+            problems += 1;
+            println!("  qdrant:  ERROR — {error}");
+            println!("           settings: qdrant_url (gRPC), qdrant_rest_url (REST)");
+        }
+    }
+    let collection_exists = match probe.collection_exists {
+        Ok(exists) => exists,
+        Err(error) => {
+            println!("  qdrant access:  ERROR — {error}");
+            println!(
+                "           fix: check reachability and read permissions for this gRPC collection"
+            );
+            return problems + 1;
+        }
+    };
+    if collection_exists {
+        println!("  qdrant access:  collection check permitted (gRPC)");
+    } else {
+        println!("  qdrant access:  collection check permitted (gRPC); collection is absent");
+    }
+    let memory = runtime::probe_qdrant_memory(config, qdrant, collection_exists).await;
+    if matches!(memory, Ok((true, false))) {
+        println!(
+            "  embedding:  stored metadata is absent; the collection's embedding model could not be verified"
+        );
+    }
+    problems + report_memory_probe(config, memory.map(|(has_entries, _)| has_entries))
+}
+
+fn report_memory_probe(config: &MemoryConfig, probe: aquifer::MemoryResult<bool>) -> usize {
+    match probe {
+        Ok(has_entries) => {
+            println!(
+                "  memory:  responsive ({})",
+                if has_entries {
+                    "has entries"
+                } else {
+                    "reachable"
+                }
+            );
+            0
+        }
+        Err(error) => {
+            if error.is_inference_worker_deadline() {
+                println!("  memory:  ERROR — local inference worker timed out — {error}");
+                println!(
+                    "           fix: wait for the local model to load or finish its request, then rerun the same doctor command"
+                );
+            } else if let Some(diagnostic) = qdrant_backend_diagnostic(config, &error.to_string()) {
+                println!("  memory:  ERROR — {}", diagnostic.summary);
+                println!("           fix: {}", diagnostic.fix);
+            } else {
+                println!("  memory:  ERROR — {error}");
+                println!(
+                    "           fix: `artesian memory rebuild` (or `artesian migrate` if the embedding model changed)"
+                );
+            }
+            1
+        }
+    }
+}
+
 /// Health check: binary, config, backend reachability, collection compatibility, and MCP
 /// registrations — printing the exact fix for anything that drifted (e.g. after an upgrade).
 async fn doctor(
@@ -2284,7 +2417,6 @@ async fn doctor(
     if mcp {
         return mcp_doctor::run(&env::current_dir()?).await;
     }
-    let mut problems = 0usize;
     println!("artesian doctor (v{})", env!("CARGO_PKG_VERSION"));
 
     let explicit = config_path.is_some();
@@ -2319,82 +2451,30 @@ async fn doctor(
         );
     }
 
-    // Qdrant reachability gives a clearer message than the generic open error.
-    #[cfg(feature = "qdrant")]
-    if memory_config.backend == MemoryBackendKind::Qdrant {
-        match runtime::qdrant_config_from(&memory_config) {
-            Ok(qdrant_config) => match aquifer::preflight_qdrant(qdrant_config).await {
-                Ok(report) => println!(
-                    "  qdrant:  reachable (gRPC {}, REST {})",
-                    report.grpc_url, report.rest_status
-                ),
-                Err(error) => {
-                    problems += 1;
-                    if let Some(diagnostic) =
-                        qdrant_backend_diagnostic(&memory_config, &error.to_string())
-                    {
-                        println!("  qdrant:  ERROR — {}", diagnostic.summary);
-                        println!("           fix: {}", diagnostic.fix);
-                    } else {
-                        println!("  qdrant:  UNREACHABLE — {error}");
-                        println!(
-                            "           fix: check the URL + API key env, and that the server is up"
-                        );
-                    }
-                }
-            },
-            Err(error) => {
-                problems += 1;
-                println!("  qdrant:  misconfigured — {error}");
-            }
-        }
-    }
-
-    // Opening + probing the backend exercises the collection-compatibility check.
-    match open_memory_backend(&memory_config) {
-        Ok(backend) => match backend
-            .find(MemoryQuery::new("artesian doctor probe").with_limit(1))
-            .await
-        {
-            Ok(hits) => println!(
-                "  memory:  responsive ({})",
-                if hits.is_empty() {
-                    "reachable"
-                } else {
-                    "has entries"
-                }
+    let problems = match memory_config.backend {
+        #[cfg(feature = "qdrant")]
+        MemoryBackendKind::Qdrant => doctor_qdrant(&memory_config).await,
+        _ => match open_memory_backend(&memory_config) {
+            Ok(backend) => report_memory_probe(
+                &memory_config,
+                backend
+                    .find(MemoryQuery::new("artesian doctor probe").with_limit(1))
+                    .await
+                    .map(|hits| !hits.is_empty()),
             ),
             Err(error) => {
-                problems += 1;
-                if error.is_inference_worker_deadline() {
-                    println!("  memory:  ERROR — local inference worker timed out — {error}");
-                    println!(
-                        "           fix: wait for the local model to load or finish its request, then rerun the same doctor command"
-                    );
-                } else if let Some(diagnostic) =
+                if let Some(diagnostic) =
                     qdrant_backend_diagnostic(&memory_config, &error.to_string())
                 {
-                    println!("  memory:  ERROR — {}", diagnostic.summary);
+                    println!("  backend: ERROR opening — {}", diagnostic.summary);
                     println!("           fix: {}", diagnostic.fix);
                 } else {
-                    println!("  memory:  ERROR — {error}");
-                    println!(
-                        "           fix: `artesian memory rebuild` (or `artesian migrate` if the embedding model changed)"
-                    );
+                    println!("  backend: ERROR opening — {error}");
                 }
+                1
             }
         },
-        Err(error) => {
-            problems += 1;
-            if let Some(diagnostic) = qdrant_backend_diagnostic(&memory_config, &error.to_string())
-            {
-                println!("  backend: ERROR opening — {}", diagnostic.summary);
-                println!("           fix: {}", diagnostic.fix);
-            } else {
-                println!("  backend: ERROR opening — {error}");
-            }
-        }
-    }
+    };
 
     let registrations = mcp_registration_status();
     let registered: Vec<&str> = registrations
@@ -3393,6 +3473,17 @@ fn parse_relation(json: &str) -> Result<aquifer::Relation, String> {
 
 async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
     match command {
+        MemoryCommand::PublishOkf { args } => okf::publish(args)?,
+        MemoryCommand::PublicationSource {
+            id,
+            source,
+            project,
+        } => {
+            println!(
+                "{}",
+                aquifer::okf_publication::source_digest(&source, &project, &id)?
+            );
+        }
         MemoryCommand::ExportOkf {
             args,
             include_history,
@@ -3492,8 +3583,30 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 artesian_mcp::answer_memory(backend.as_ref(), &acc, &question, limit).await?;
             println!("{}", serde_json::to_string_pretty(&response)?);
         }
+        MemoryCommand::Tags {
+            project,
+            user_id,
+            config,
+            root,
+            backend,
+        } => {
+            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let project = effective_project(project, &memory_config);
+            let mut query = MemoryQuery::new("");
+            apply_project_scope(&mut query, &project);
+            query.user_id.clone_from(&user_id);
+            let tags = open_memory_backend(&memory_config)?
+                .tag_counts(query)
+                .await?;
+            let report = serde_json::json!({
+                "tags": tags,
+                "scope_applied": scope_applied_value(&project, user_id.as_deref(), &memory_config.collection)
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         MemoryCommand::Find {
             query,
+            tags,
             limit,
             node_id,
             scope,
@@ -3522,7 +3635,9 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             } else {
                 limit
             };
-            let mut memory_query = MemoryQuery::new(query).with_limit(fetch_limit);
+            let mut memory_query = MemoryQuery::new(query)
+                .with_limit(fetch_limit)
+                .with_tags(tags.all, tags.any);
             memory_query.node_id = node_id;
             memory_query.scope = scope.map(Into::into);
             memory_query.agent_id = agent_id;
@@ -3614,6 +3729,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         }
         MemoryCommand::Context {
             query,
+            tags,
             limit,
             index_chars,
             goal,
@@ -3631,16 +3747,20 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             };
             let backend = open_memory_backend(&memory_config)?;
             let project = effective_project(project, &memory_config);
+            let mut memory_query = MemoryQuery::new(query)
+                .with_limit(limit)
+                .with_tags(tags.all, tags.any);
+            apply_project_scope(&mut memory_query, &project);
             // `--goal` returns the bounded goal packet (goal + invariants + relevant memory);
             // otherwise the flat index + hit list.
             if let Some(goal) = goal {
-                let recall = loop_recall_for_project(backend.as_ref(), &goal, &project).await;
-                let packet = assemble_goal_packet_with_project(
+                memory_query.text = goal;
+                let recall = loop_recall_for_query(backend.as_ref(), memory_query.clone()).await;
+                let packet = assemble_goal_packet_for_query(
                     Some(backend.as_ref()),
-                    &goal,
                     None,
                     &recall,
-                    &project,
+                    &memory_query,
                 )
                 .await;
                 println!("# scope_applied");
@@ -3655,8 +3775,6 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 println!("{packet}");
                 return Ok(());
             }
-            let mut memory_query = MemoryQuery::new(query).with_limit(limit);
-            apply_project_scope(&mut memory_query, &project);
             let expansion_filter = expand.then(|| memory_query.clone());
             let mut hits = backend.find(memory_query).await?;
             if let Some(filter) = expansion_filter {
@@ -3723,21 +3841,14 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         } => distill(text, file, reference_date, store, config, root, backend).await?,
         MemoryCommand::Rebuild {
             from,
+            check_coverage,
             config,
             root,
             backend,
         } => {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let source = from.unwrap_or_else(|| PathBuf::from(&memory_config.root));
-            let backend = open_memory_backend(&memory_config)?;
-            let report = aquifer::sync_headwater_directory(&source, backend.as_ref()).await?;
-            println!(
-                "rebuilt projection from {}: files_scanned={} records_indexed={} parse_failures={}",
-                source.display(),
-                report.files_scanned,
-                report.records_indexed,
-                report.parse_failures
-            );
+            rebuild::run(&memory_config, &source, check_coverage).await?;
         }
         MemoryCommand::Commit {
             query,
@@ -6179,22 +6290,104 @@ fn write_codex_mcp(config_path: &Path, command: &str) -> Result<()> {
 }
 
 fn write_zed_mcp(config_path: &Path, command: &str) -> Result<()> {
-    let path = zed_settings_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut root = read_json_object(&path)?;
-    let server = json!({
-        "command": {
-            "path": command,
-            "args": mcp_args(config_path),
-            "env": {
-                "ARTESIAN_MCP_TOOL_HINT": MCP_TOOL_HINT
-            }
+    use jsonc_parser::{cst::CstRootNode, json};
+    use std::io::Write;
+
+    let settings = zed_settings_path()?;
+    // Managed dotfiles can link to the real settings file. Keep the link intact.
+    let target = match settings.canonicalize() {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !settings.is_symlink() => {
+            settings
         }
-    });
-    ensure_object(&mut root, "context_servers")?.insert(MCP_SERVER_NAME.to_string(), server);
-    write_json(&path, &root)
+        Err(error) => return Err(error).with_context(|| format!("resolve {}", settings.display())),
+    };
+    let original = match fs::read_to_string(&target) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
+        Err(error) => return Err(error).with_context(|| format!("read {}", target.display())),
+    };
+    let document = CstRootNode::parse(&original, &Default::default())
+        .with_context(|| format!("parse {}", target.display()))?;
+    let root = if document.value().is_none() {
+        document.object_value_or_set()
+    } else {
+        document
+            .object_value()
+            .with_context(|| format!("Zed settings must be an object: {}", target.display()))?
+    };
+    let servers = root
+        .get("context_servers")
+        .unwrap_or_else(|| root.append("context_servers", json!({})))
+        .object_value()
+        .context("Zed context_servers must be an object")?;
+    let server = servers
+        .get(MCP_SERVER_NAME)
+        .unwrap_or_else(|| servers.append(MCP_SERVER_NAME, json!({})))
+        .object_value()
+        .context("Zed Artesian MCP registration must be an object")?;
+    if server.get("url").is_some() {
+        println!("mcp: Zed: leaving the existing remote {MCP_SERVER_NAME} registration in place");
+        return Ok(());
+    }
+    let environment = if let Some(environment) = server.get("env") {
+        environment
+    } else {
+        let legacy = server
+            .object_value("command")
+            .and_then(|command| command.object_value("env"));
+        let fields = legacy
+            .map(|environment| {
+                jsonc_parser::parse_to_serde_value::<std::collections::BTreeMap<String, String>>(
+                    &environment.to_string(),
+                    &Default::default(),
+                )
+            })
+            .transpose()
+            .context("parse legacy Zed MCP environment")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key, value.into()))
+            .collect::<Vec<_>>();
+        server.append("env", fields.into())
+    }
+    .object_value()
+    .context("Zed Artesian MCP env must be an object")?;
+    set_zed_property(&server, "command", command);
+    set_zed_property(&server, "args", mcp_args(config_path));
+    set_zed_property(&environment, "ARTESIAN_MCP_TOOL_HINT", MCP_TOOL_HINT);
+    let updated = document.to_string();
+    if updated != original {
+        let parent = target
+            .parent()
+            .context("Zed settings must have a parent directory")?;
+        fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        if let Ok(metadata) = fs::metadata(&target) {
+            let permissions = metadata.permissions();
+            anyhow::ensure!(
+                !permissions.readonly(),
+                "Zed settings are read-only: {}",
+                target.display()
+            );
+            temporary.as_file().set_permissions(permissions)?;
+        }
+        temporary.write_all(updated.as_bytes())?;
+        temporary.persist(target)?;
+    }
+    Ok(())
+}
+
+fn set_zed_property(
+    object: &jsonc_parser::cst::CstObject,
+    name: &str,
+    value: impl Into<jsonc_parser::cst::CstInputValue>,
+) {
+    if let Some(property) = object.get(name) {
+        property.set_value(value.into());
+    } else {
+        object.append(name, value.into());
+    }
 }
 
 fn read_json_object(path: &Path) -> Result<Value> {
@@ -6241,16 +6434,16 @@ pub(crate) fn home_dir() -> Result<PathBuf> {
 
 fn zed_settings_path() -> Result<PathBuf> {
     let home = home_dir()?;
-    let app_support = home
-        .join("Library")
-        .join("Application Support")
-        .join("Zed")
-        .join("settings.json");
-    if app_support.parent().is_some_and(|parent| parent.exists()) {
-        Ok(app_support)
-    } else {
-        Ok(home.join(".config").join("zed").join("settings.json"))
+    if cfg!(any(target_os = "linux", target_os = "freebsd"))
+        && env::var_os("ARTESIAN_HOME").is_none()
+        && let Some(config_home) = env::var_os("FLATPAK_XDG_CONFIG_HOME")
+            .or_else(|| env::var_os("XDG_CONFIG_HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    {
+        return Ok(config_home.join("zed/settings.json"));
     }
+    Ok(home.join(".config/zed/settings.json"))
 }
 
 fn detect_agents() -> Vec<AgentBinding> {

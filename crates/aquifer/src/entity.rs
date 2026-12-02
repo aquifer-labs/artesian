@@ -38,6 +38,15 @@ impl EntityIndex {
 
     /// Returns hits scored by entity overlap between `query` and stored records.
     pub fn entity_hits(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        self.entity_hits_matching(query, limit, |_| true)
+    }
+
+    pub(crate) fn entity_hits_matching(
+        &self,
+        query: &str,
+        limit: usize,
+        eligible: impl Fn(&MemoryRecord) -> bool,
+    ) -> Vec<SearchHit> {
         let mut query_entities = extract_entities(query);
         query_entities.sort();
         query_entities.dedup();
@@ -60,7 +69,7 @@ impl EntityIndex {
             .into_iter()
             .filter_map(|(node_id, count)| {
                 let (record, _) = self.by_node.get(node_id)?;
-                Some(SearchHit {
+                eligible(record).then(|| SearchHit {
                     record: record.clone(),
                     score: count as f32 / query_entity_count,
                     source: SearchSource::Keyword,

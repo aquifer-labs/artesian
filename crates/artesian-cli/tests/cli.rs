@@ -424,6 +424,134 @@ fn cli_init_project_writes_config_and_routing_snippets_idempotently() {
 }
 
 #[test]
+fn cli_init_can_skip_mcp_registrations() {
+    let tempdir = TempDir::new("cli-init-no-mcp");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-no-mcp");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    let claude_config = isolated.artesian_home.join(".claude.json");
+    let existing = b"{\"mcpServers\":{\"existing\":{\"command\":\"fixture\"}}}\n";
+    std::fs::write(&claude_config, existing).unwrap();
+
+    let conflict = isolated
+        .command(binary)
+        .args(["init", "--register-mcp", "--no-register-mcp"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("init should run");
+    assert_eq!(conflict.status.code(), Some(2), "{}", stderr(&conflict));
+    assert!(!tempdir.join("artesian.toml").exists());
+    assert_eq!(std::fs::read(&claude_config).unwrap(), existing);
+
+    let init = isolated
+        .command(binary)
+        .args(["init", "--no-register-mcp"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("init should run");
+    assert!(init.status.success(), "{}", stderr(&init));
+    assert!(tempdir.join("artesian.toml").is_file());
+    assert_eq!(std::fs::read(&claude_config).unwrap(), existing);
+    assert!(!tempdir.join(".mcp.json").exists());
+    assert!(!isolated.artesian_home.join(".codex").exists());
+    assert!(!isolated.artesian_home.join(".config/zed").exists());
+    assert!(!isolated.real_home.join("claude-invoked").exists());
+}
+
+#[test]
+fn cli_init_merges_native_zed_jsonc_settings() {
+    let tempdir = TempDir::new("cli-zed-settings");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-zed");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    let active = isolated.artesian_home.join(".config/zed/settings.json");
+    let legacy = isolated
+        .artesian_home
+        .join("Library/Application Support/Zed/settings.json");
+    std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let preserved_line = r#"    "other-server": { "command": "other-mcp", "args": ["--keep"] },"#;
+    std::fs::write(
+        &active,
+        format!("// Keep this comment.\n{{\n  \"context_servers\": {{\n{preserved_line}\n  }},\n  \"tab_size\": 2,\n}}\n"),
+    )
+    .unwrap();
+    let inactive = b"{\"old-data-directory\":true}\n";
+    std::fs::write(&legacy, inactive).unwrap();
+
+    let init = || {
+        let result = isolated
+            .command(binary)
+            .args(["init", "--register-mcp"])
+            .current_dir(tempdir.path())
+            .output()
+            .expect("init should run");
+        assert!(result.status.success(), "{}", stderr(&result));
+        std::fs::read_to_string(&active).unwrap()
+    };
+    let registered = init();
+    assert!(registered.contains("// Keep this comment."), "{registered}");
+    assert!(registered.contains(preserved_line), "{registered}");
+    assert_eq!(std::fs::read(&legacy).unwrap(), inactive);
+    let settings =
+        jsonc_parser::parse_to_serde_value::<serde_json::Value>(&registered, &Default::default())
+            .unwrap();
+    assert_eq!(settings["tab_size"], 2);
+    let server = &settings["context_servers"]["artesian-memory"];
+    let command = server["command"]
+        .as_str()
+        .expect("native Zed stdio command");
+    assert!(command.ends_with("artesian-mcp"), "{server}");
+    assert_eq!(server["args"][0], "--config");
+    assert!(
+        server["args"][1]
+            .as_str()
+            .unwrap()
+            .ends_with("artesian.toml")
+    );
+    assert_eq!(init(), registered, "repeating init must preserve text");
+}
+
+#[test]
+fn cli_init_keeps_custom_zed_server_settings() {
+    let tempdir = TempDir::new("cli-zed-server-settings");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-zed-server");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    let settings = isolated.artesian_home.join(".config/zed/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        r#"{
+            "context_servers": {
+                "artesian-memory": {
+                    "enabled": false,
+                    "command": {"path": "artesian-mcp", "env": {"KEEP_ME": "fixture"}},
+                },
+            },
+        }"#,
+    )
+    .unwrap();
+    let init = isolated
+        .command(binary)
+        .args(["init", "--register-mcp"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("init should run");
+    assert!(init.status.success(), "{}", stderr(&init));
+    let raw = std::fs::read_to_string(settings).unwrap();
+    let document =
+        jsonc_parser::parse_to_serde_value::<serde_json::Value>(&raw, &Default::default()).unwrap();
+    let server = &document["context_servers"]["artesian-memory"];
+    assert_eq!(server["enabled"], false);
+    assert_eq!(server["env"]["KEEP_ME"], "fixture");
+    assert!(
+        server["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("artesian-mcp")
+    );
+    assert_eq!(server["args"][0], "--config");
+}
+
+#[test]
 fn cli_init_defaults_project_to_shared() {
     let tempdir = TempDir::new("cli-init-shared-routing");
     let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-shared");
@@ -523,6 +651,132 @@ fn doctor_reports_an_inference_worker_startup_deadline() {
     assert!(stdout.contains("rerun the same doctor command"), "{stdout}");
     assert!(!stdout.contains("memory rebuild"), "{stdout}");
     assert!(!runtime.join("v1.sock").exists());
+}
+
+#[cfg(all(unix, feature = "qdrant"))]
+#[tokio::test]
+#[ignore = "requires the auth-enabled Qdrant CI fixture"]
+async fn live_qdrant_doctor_reports_rest_failure_separately() {
+    use std::{net::SocketAddr, os::unix::fs::DirBuilderExt, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpSocket},
+        time::timeout,
+    };
+
+    let tempdir = TempDir::new("rest");
+    let runtime = tempdir.join("i");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&runtime)
+        .unwrap();
+    let grpc = env::var("QDRANT_URL").expect("Qdrant fixture gRPC URL");
+    let key = env::var("QDRANT_API_KEY").expect("Qdrant fixture API key");
+    let rest = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = rest.local_addr().unwrap();
+    // Keep a bound socket without calling listen so the fixture port cannot be reused.
+    let (_reserved, refused) = [31401, 32401, 33401]
+        .into_iter()
+        .find_map(|port| {
+            let socket = TcpSocket::new_v4().unwrap();
+            let address = SocketAddr::from(([127, 0, 0, 1], port));
+            socket.bind(address).ok()?;
+            Some((socket, address))
+        })
+        .expect("a fixture port ending in 401 must be available");
+    let collection = format!(
+        "artesian_test_rest_{}",
+        chrono::Utc::now().timestamp_millis()
+    );
+    // Simulate a proxy that denies REST while passing authenticated gRPC to Qdrant.
+    let expected_key_header = format!("api-key: {key}");
+    let serve = tokio::spawn(async move {
+        let (mut connection, _) = timeout(Duration::from_secs(8), rest.accept())
+            .await
+            .expect("doctor did not check REST")
+            .unwrap();
+        let mut reader = BufReader::new(&mut connection);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET /forwarded-qdrant/healthz HTTP/1.1\r\n");
+        let mut saw_expected_key = false;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            saw_expected_key |= line.trim_end() == expected_key_header;
+        }
+        assert!(
+            saw_expected_key,
+            "REST did not send the configured fixture key"
+        );
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    for (rest_url, expected, auth_guidance) in [
+        (
+            format!("http://{address}/forwarded-qdrant"),
+            format!("http://{address}/forwarded-qdrant/healthz with HTTP 403"),
+            true,
+        ),
+        (
+            format!("http://{refused}"),
+            format!("http://{refused}/healthz: error sending request"),
+            false,
+        ),
+    ] {
+        std::fs::write(
+            tempdir.join("artesian.toml"),
+            format!(
+                r#"mode = "memory"
+agents = []
+[memory]
+backend = "qdrant"
+root = "memory"
+collection = "{collection}"
+qdrant_url = "{grpc}"
+qdrant_rest_url = "{rest_url}"
+qdrant_api_key_env = "ARTESIAN_DIAGNOSTIC_TEST_KEY"
+"#
+            ),
+        )
+        .unwrap();
+        let result = tokio::process::Command::new(env!("CARGO_BIN_EXE_artesian"))
+            .args(["doctor", "--config", "artesian.toml"])
+            .current_dir(tempdir.path())
+            .env("HOME", tempdir.path())
+            .env("ARTESIAN_HOME", tempdir.path())
+            .env("ARTESIAN_INFERENCE_RUNTIME_DIR", &runtime)
+            .env_remove("QDRANT_API_KEY")
+            .env("ARTESIAN_DIAGNOSTIC_TEST_KEY", &key)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("doctor should run");
+        let report = stdout(&result);
+        assert!(!result.status.success());
+        assert!(report.contains(&expected), "{report}\n{}", stderr(&result));
+        assert_eq!(
+            report.contains("Check authentication or proxy access policy for this REST endpoint"),
+            auth_guidance,
+            "{report}"
+        );
+        assert!(
+            report.contains("collection check permitted (gRPC)"),
+            "{report}"
+        );
+        assert!(report.contains("memory:  responsive"), "{report}");
+        assert!(
+            !report.contains("rejected the configured API key"),
+            "{report}"
+        );
+    }
+    serve.await.unwrap();
 }
 
 #[test]
@@ -625,6 +879,77 @@ fn cli_backfill_reports_bad_markdown_and_imports_tasks() {
         .expect("task list should run");
     assert!(list.status.success(), "{}", stderr(&list));
     assert!(stdout(&list).contains("Imported Task"));
+}
+
+#[test]
+fn cli_recall_accepts_required_and_alternative_tags() {
+    let tmp = TempDir::new("cli-tags");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    for (node, tags) in [
+        ("chosen", ["current", "service:green", "invariant"]),
+        ("other-service", ["current", "service:blue", "invariant"]),
+        ("old", ["previous", "service:green", "invariant"]),
+    ] {
+        let write = Command::new(binary)
+            .args([
+                "memory",
+                "store",
+                &format!("rotate credentials with {node}"),
+                "--node-id",
+                node,
+            ])
+            .args(tags.into_iter().flat_map(|tag| ["--tag", tag]))
+            .current_dir(tmp.path())
+            .output()
+            .expect("store fixture");
+        assert!(write.status.success(), "{}", stderr(&write));
+    }
+
+    let required = [
+        "--tags-all",
+        "current",
+        "--tags-any",
+        "service:green",
+        "--tags-any",
+        "service:violet",
+    ];
+    for command in ["find", "context"] {
+        let read = Command::new(binary)
+            .args(["memory", command, "rotate credentials", "--limit", "1"])
+            .args(required)
+            .current_dir(tmp.path())
+            .output()
+            .expect("recall fixture");
+        assert!(read.status.success(), "{}", stderr(&read));
+        let result = stdout(&read);
+        assert!(
+            result.contains("rotate credentials with chosen"),
+            "{result}"
+        );
+        assert!(
+            !result.contains("rotate credentials with other-service"),
+            "{result}"
+        );
+        assert!(!result.contains("rotate credentials with old"), "{result}");
+    }
+
+    let goal = Command::new(binary)
+        .args(["memory", "context", "", "--goal", "rotate credentials"])
+        .args(required)
+        .current_dir(tmp.path())
+        .output()
+        .expect("recall goal packet");
+    assert!(goal.status.success(), "{}", stderr(&goal));
+    let result = stdout(&goal);
+    assert!(
+        result.contains("# Invariants (must hold)\n- rotate credentials with chosen"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("rotate credentials with other-service"),
+        "{result}"
+    );
+    assert!(!result.contains("rotate credentials with old"), "{result}");
 }
 
 #[test]

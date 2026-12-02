@@ -18,6 +18,8 @@ mod files;
 mod goal;
 pub mod graph;
 mod harness_import;
+#[cfg(feature = "vector")]
+mod headwater_coverage;
 mod identity;
 #[cfg(all(unix, feature = "vector"))]
 mod inference_worker;
@@ -26,7 +28,7 @@ mod mmr;
 mod okf;
 #[cfg(feature = "qdrant")]
 pub mod okf_exchange;
-pub use okf::{OkfBackend, OkfContext, okf_context};
+pub use okf::{OkfBackend, OkfContext, okf_context, publication as okf_publication};
 #[cfg(feature = "pgvector")]
 mod pgvector;
 #[cfg(feature = "qdrant")]
@@ -39,6 +41,7 @@ mod semantic_cache;
 mod session;
 #[cfg(feature = "sqlite-vec")]
 mod sqlite_vec;
+mod tag_counts;
 pub mod temporal;
 pub mod txn;
 mod types;
@@ -76,6 +79,8 @@ pub use graph::{
 pub use harness_import::{
     HarnessKind, HarnessMemoryCandidate, HarnessParseReport, parse_harness_candidates,
 };
+#[cfg(feature = "vector")]
+pub use headwater_coverage::{HeadwaterCoverage, check_headwater_coverage};
 pub use identity::stable_memory_id;
 #[cfg(all(unix, feature = "vector"))]
 pub use inference_worker::{INFERENCE_WORKER_ARG, SharedInferenceClient, run_inference_worker};
@@ -85,9 +90,9 @@ pub use mmr::{MMR_DEFAULT_LAMBDA, MMR_MIN_CANDIDATES, mmr_diversify, mmr_diversi
 pub use pgvector::{PgVectorBackend, PgVectorStore};
 #[cfg(feature = "qdrant")]
 pub use qdrant::{
-    QdrantBackend, QdrantEndpoints, QdrantPreflightReport, QdrantVectorStore,
-    QdrantVectorStoreConfig, ReplicateReport, preflight_qdrant, replicate_collection,
-    replicate_collection_incremental,
+    QdrantBackend, QdrantCollectionPreflight, QdrantEndpoints, QdrantPreflightReport,
+    QdrantVectorStore, QdrantVectorStoreConfig, ReplicateReport, preflight_qdrant,
+    preflight_qdrant_collection, replicate_collection, replicate_collection_incremental,
 };
 pub use reconcile::{DEFAULT_RECONCILE_THRESHOLD, ReconcileConfig, ReconcileDecision, reconcile};
 #[cfg(feature = "vector")]
@@ -103,6 +108,7 @@ pub use session::{
 };
 #[cfg(feature = "sqlite-vec")]
 pub use sqlite_vec::{SqliteVecBackend, SqliteVecVectorStore, SqliteVecVectorStoreConfig};
+pub use tag_counts::TagCount;
 pub use temporal::{
     apply_knowledge_supersession, apply_recency_decay, entity_timeline, sort_hits_by_event_time,
 };
