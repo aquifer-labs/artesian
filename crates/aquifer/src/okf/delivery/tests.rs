@@ -186,10 +186,22 @@ fn causal_order_uses_predecessors_before_dates() {
     child
         .metadata
         .insert(REVISION_PARENT_ID.into(), parent.id.to_string());
-    let order = BTreeMap::from([
-        (child.id.clone(), summary(&child)),
-        (parent.id.clone(), summary(&parent)),
-    ]);
+    let active_digest = content_revision(&parent).unwrap();
+    parent.state = MemoryState::Archived;
+    assert_eq!(content_revision(&parent).unwrap(), active_digest);
+    let mut order = BTreeMap::from([(child.id.clone(), summary(&child))]);
+    let mut unrelated = fixture("unrelated", "No selected descendant.");
+    unrelated.state = MemoryState::Archived;
+    let retained = retain_archived_predecessors(
+        &mut order,
+        BTreeMap::from([
+            (parent.id.clone(), Some(summary(&parent))),
+            (unrelated.id.clone(), Some(summary(&unrelated))),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(retained, 1);
+    assert!(!order.contains_key(&unrelated.id));
     assert_eq!(
         causal(&order)
             .unwrap()
@@ -203,6 +215,14 @@ fn causal_order_uses_predecessors_before_dates() {
             .err()
             .unwrap()
             .contains("predecessor missing")
+    );
+    assert!(
+        retain_archived_predecessors(
+            &mut BTreeMap::from([(child.id.clone(), summary(&child))]),
+            BTreeMap::from([(parent.id.clone(), None)]),
+        )
+        .unwrap_err()
+        .contains("duplicate archived revision predecessor")
     );
 }
 
@@ -363,5 +383,77 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
             .content,
         revision.content
     );
+    let archive_target = tmp.join("archived-stage");
+    let archive_journal = tmp.join("archived-receipts");
+    fs::create_dir(&archive_target).unwrap();
+    let archive = |dry| {
+        deliver_qdrant_okf(
+            &store,
+            &collection,
+            "archives-fixture",
+            &archive_target,
+            &archive_journal,
+            dry,
+        )
+    };
+    let mut old = StoreMemory::atom("Synthetic checklist A.");
+    old.node_id = Some("checklist".into());
+    old.project = Some("archives-fixture".into());
+    let mut old = backend.store(old).await.unwrap();
+    assert_eq!(archive(false).await.unwrap().delivered, 1);
+
+    let mut excluded = StoreMemory::atom("Unrelated archived fixture.");
+    excluded.project = Some("archives-fixture".into());
+    let mut excluded = backend.store(excluded).await.unwrap();
+    old.state = MemoryState::Archived;
+    excluded.state = MemoryState::Archived;
+    let rows = [&old, &excluded]
+        .into_iter()
+        .map(|record| crate::VectorPoint {
+            id: record.id.to_string(),
+            vector: vec![1.0, 0.0, 0.0],
+            payload: serde_json::to_value(record).unwrap(),
+        })
+        .collect();
+    crate::VectorStore::upsert(&store, &collection, rows)
+        .await
+        .unwrap();
+    let mut new = StoreMemory::atom("Synthetic checklist B.");
+    new.node_id = Some("checklist".into());
+    new.project = Some("archives-fixture".into());
+    new.metadata
+        .insert(REVISION_PARENT_ID.into(), old.id.to_string());
+    let new = backend.store(new).await.unwrap();
+    let updated = archive(false).await.unwrap();
+    assert_eq!((updated.pending, updated.delivered), (0, 2), "{updated:?}");
+    assert_eq!(updated.skipped["lifecycle"], 1);
+    assert!(updated.conflicting.is_empty());
+    let archive_stage = OkfBackend::new(&archive_target);
+    assert_eq!(
+        archive_stage
+            .get_node(old.id.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        MemoryState::Archived
+    );
+    assert_eq!(
+        archive_stage
+            .get_node(new.id.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        MemoryState::Active
+    );
+    assert!(
+        archive_stage
+            .get_node(excluded.id.as_str())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(archive(true).await.unwrap().pending, 0);
     store.delete_collection(&collection).await.unwrap();
 }

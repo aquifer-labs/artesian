@@ -245,7 +245,7 @@ pub async fn deliver_qdrant_okf(
     state_dir: &std::path::Path,
     dry_run: bool,
 ) -> MemoryResult<DeliveryReport> {
-    use crate::okf::delivery::{DeliveryTarget, SourceRecord};
+    use crate::okf::delivery::{DeliveryTarget, SourceRecord, retain_archived_predecessors};
 
     validate_selection(collection, Some(project))?;
     let destination = destination.to_path_buf();
@@ -256,6 +256,8 @@ pub async fn deliver_qdrant_okf(
     .await
     .map_err(|error| MemoryError::Backend(error.to_string()))??;
     let mut records = BTreeMap::new();
+    let mut archived = BTreeMap::new();
+    let mut archived_count = 0;
     let mut report = DeliveryReport::default();
     scan(
         store,
@@ -278,14 +280,9 @@ pub async fn deliver_qdrant_okf(
             } else if record.metadata.contains_key("parent_node") {
                 Some("chunk")
             } else {
-                curated_skip_for_state(
-                    &record,
-                    if record.state == MemoryState::Retracted {
-                        MemoryState::Active
-                    } else {
-                        record.state
-                    },
-                )
+                // Lifecycle-only changes remain eligible for a record with an active
+                // projection. Archived rows first need a selected descendant.
+                curated_skip_for_state(&record, MemoryState::Active)
             };
             if let Some(reason) = reason {
                 *report.skipped.entry(reason).or_default() += 1;
@@ -301,7 +298,13 @@ pub async fn deliver_qdrant_okf(
                 }
             } else {
                 let summary = SourceRecord::new(address, &record)?;
-                if records.insert(record.id.clone(), summary).is_some() {
+                if record.state == MemoryState::Archived {
+                    archived_count += 1;
+                    archived
+                        .entry(record.id.clone())
+                        .and_modify(|candidate| *candidate = None)
+                        .or_insert(Some(summary));
+                } else if records.insert(record.id.clone(), summary).is_some() {
                     report
                         .conflicting
                         .push("duplicate Qdrant record identity".into());
@@ -311,6 +314,13 @@ pub async fn deliver_qdrant_okf(
         },
     )
     .await?;
+    match retain_archived_predecessors(&mut records, archived) {
+        Ok(retained) if archived_count > retained => {
+            *report.skipped.entry("lifecycle").or_default() += archived_count - retained;
+        }
+        Ok(_) => (),
+        Err(conflict) => report.conflicting.push(conflict),
+    }
     let source = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(

@@ -50,6 +50,34 @@ pub(crate) struct SourceRecord {
     state: MemoryState,
 }
 
+/// Keep only archived versions needed to resolve a current record's retained ancestry.
+pub(crate) fn retain_archived_predecessors(
+    records: &mut BTreeMap<MemoryId, SourceRecord>,
+    mut archived: BTreeMap<MemoryId, Option<SourceRecord>>,
+) -> Result<usize, String> {
+    let mut required: Vec<_> = records
+        .values()
+        .filter_map(|record| record.predecessor.as_deref().map(MemoryId::new))
+        .collect();
+    let mut retained = 0;
+    while let Some(id) = required.pop() {
+        if records.contains_key(&id) {
+            continue;
+        }
+        let Some(candidate) = archived.remove(&id) else {
+            continue;
+        };
+        let record =
+            candidate.ok_or_else(|| format!("{id}: duplicate archived revision predecessor"))?;
+        if let Some(parent) = record.predecessor.as_deref() {
+            required.push(MemoryId::new(parent));
+        }
+        records.insert(id, record);
+        retained += 1;
+    }
+    Ok(retained)
+}
+
 impl SourceRecord {
     pub(crate) fn new(address: Address, record: &MemoryRecord) -> MemoryResult<Self> {
         Ok(Self {
@@ -416,6 +444,8 @@ fn content_revision(record: &MemoryRecord) -> MemoryResult<Checksum> {
             edge.predicate != "superseded_by"
                 || (edge.object != logical_retraction && edge.object != stored_retraction)
         });
+    } else if record.state == MemoryState::Archived {
+        record.state = MemoryState::Active;
     }
     Ok(disk::revision(&serde_json::to_string(&record)?))
 }
