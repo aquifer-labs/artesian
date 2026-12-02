@@ -142,6 +142,18 @@ and that make the client-side resume issue diagnosable in isolation:
   Defaults to `~/.artesian/logs/mcp.log` when unset and `~/.artesian` already exists; rotates once
   to `.1` if the file exceeds 5 MB at startup. Logging is best-effort and never blocks startup.
 
+## Skill preview and tool approvals
+
+`memory.skill.replay` previews a plan without running stored commands by default. In full local
+stdio mode, operators can explicitly start `artesian-mcp --allow-skill-execution` with a trusted
+client and backend. An execution request still needs `execute=true`. HTTP and plugin mode do not
+accept the server flag. The standalone `artesian memory skill-replay` command retains its own
+explicit execution flag.
+
+Use per-tool client approval for operations that can execute commands. MCP annotations are hints
+for the client. `memory.savings` is read-only. Recall may update access metadata or write local
+savings records, so the server does not advertise `memory.find` or `memory.context` as read-only.
+
 ## Restoring a session checkpoint
 
 `memory.session.resume` loads the latest checkpoint for the requested user, session, and task.
