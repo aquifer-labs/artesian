@@ -1424,6 +1424,22 @@ async fn checkpoint_anchor(
     } else {
         None
     };
+    let anchor = prepare_checkpoint_anchor(existing, key, request);
+    if let Some(store) = store {
+        store
+            .set_for_session(key, anchor)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+    } else {
+        Ok(anchor)
+    }
+}
+
+fn prepare_checkpoint_anchor(
+    existing: Option<SessionAnchor>,
+    key: &SessionKey,
+    request: &SessionCheckpointRequest,
+) -> SessionAnchor {
     let current_task = request
         .current_task
         .clone()
@@ -1444,14 +1460,7 @@ async fn checkpoint_anchor(
     if let Some(last_decisions) = &request.last_decisions {
         anchor.last_decisions = last_decisions.clone();
     }
-    if let Some(store) = store {
-        store
-            .set_for_session(key, anchor)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))
-    } else {
-        Ok(anchor)
-    }
+    anchor
 }
 
 async fn session_scoped_hits(
@@ -5068,26 +5077,7 @@ pub async fn checkpoint_anchor_for_cli(
     request: &SessionCheckpointRequest,
 ) -> anyhow::Result<SessionAnchor> {
     let existing = store.get_for_session(key).await?;
-    let current_task = request
-        .current_task
-        .clone()
-        .or_else(|| existing.as_ref().map(|anchor| anchor.current_task.clone()))
-        .or_else(|| request.goal.clone())
-        .unwrap_or_else(|| format!("session {}", key.session_id));
-    let next_step = request
-        .next_step
-        .clone()
-        .or_else(|| existing.as_ref().map(|anchor| anchor.next_step.clone()))
-        .unwrap_or_else(|| "continue from the checkpoint".to_string());
-    let mut anchor = existing.unwrap_or_else(|| SessionAnchor::new(&current_task, &next_step));
-    anchor.current_task = current_task;
-    anchor.next_step = next_step;
-    if let Some(plan_pointer) = &request.plan_pointer {
-        anchor.plan_pointer = Some(plan_pointer.clone());
-    }
-    if let Some(last_decisions) = &request.last_decisions {
-        anchor.last_decisions = last_decisions.clone();
-    }
+    let anchor = prepare_checkpoint_anchor(existing, key, request);
     Ok(store.set_for_session(key, anchor).await?)
 }
 
