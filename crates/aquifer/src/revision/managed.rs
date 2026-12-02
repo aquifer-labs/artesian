@@ -1172,7 +1172,7 @@ mod tests {
         let mut pending = StoreMemory::atom("Staged text must stay unavailable.");
         pending.node_id = Some(node.node_id.clone());
         pending.project = node.project.clone();
-        let generation = MemoryId::new("unaccepted-synthetic-stage");
+        let generation = MemoryId::new(node.node_id.clone());
         backend
             .stage_revision(generation.clone(), pending)
             .await
@@ -1185,13 +1185,6 @@ mod tests {
         staged.vector = vec![1.0, 0.0, 0.0];
         staged.payload["state"] = serde_json::json!("active");
         store.upsert(&collection, vec![staged]).await.unwrap();
-        assert!(
-            backend
-                .get_node(generation.as_str())
-                .await
-                .unwrap()
-                .is_none()
-        );
         let current = backend.get_node(&node.node_id).await.unwrap().unwrap();
         assert_eq!(current.metadata[GROUP], updated.generation_id.as_str());
         assert!(!current.content.contains("Staged text"));
@@ -1219,6 +1212,13 @@ mod tests {
         shadow.vector = vec![1.0, 0.0, 0.0];
         shadow.payload["state"] = serde_json::json!("active");
         store.upsert(&collection, vec![shadow]).await.unwrap();
+        assert!(
+            backend
+                .get_node(unattached_id.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(
             super::history(&backend, &unattached_node, 10)
                 .await

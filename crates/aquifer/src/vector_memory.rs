@@ -798,7 +798,12 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         self.store
             .visit_payloads(&self.config.collection, filter, &mut |point| {
                 let candidate = point_to_record(point)?;
-                if is_staged(&candidate) || (active_only && candidate.state != MemoryState::Active)
+                if is_staged(&candidate)
+                    || (active_only && candidate.state != MemoryState::Active)
+                    || candidate
+                        .metadata
+                        .get("parent_node")
+                        .is_some_and(|parent| parent == node_id)
                 {
                     return Ok(());
                 }
@@ -831,7 +836,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         let mut records = Vec::new();
         for hit in hits {
             let record = point_to_record(hit.point)?;
-            if !record.relations.is_empty() {
+            if !is_staged(&record) && !record.relations.is_empty() {
                 records.push(record);
             }
         }
@@ -1827,7 +1832,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             self.ensure_ready().await?;
             if let Some(point) = self.store.get(&self.config.collection, &node_id).await? {
                 let record = point_to_record(point)?;
-                return Ok((!is_staged(&record)).then_some(record));
+                if !is_staged(&record) {
+                    return Ok(Some(record));
+                }
             }
             if let Some(record) = self.stored_node(&node_id, true).await? {
                 return Ok(Some(record));
