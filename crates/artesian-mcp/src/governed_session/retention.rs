@@ -194,7 +194,7 @@ pub async fn change_session_phase(
             ControlRequest {
                 expected: Some(expected),
                 request_id: request.request_id.to_owned(),
-                fingerprint,
+                fingerprint: fingerprint.clone(),
                 value_ref: reference.as_str().to_owned(),
                 recorded_at: (!archived).then_some(transition.checkpoint_at),
             },
@@ -204,9 +204,22 @@ pub async fn change_session_phase(
         ControlOutcome::Committed(generation) | ControlOutcome::Replayed(generation) => {
             Ok(outcome(&generation.id, transition))
         }
-        ControlOutcome::Conflict { .. } => bail!(
-            "lifecycle operation saw a newer revision; inspect the branch and retry with a new operation ID"
-        ),
+        ControlOutcome::Conflict { .. } => {
+            if let Some(generation) = journal
+                .accepted_request(&key, request.request_id, &fingerprint)
+                .await?
+            {
+                let PreparedCheckpoint::Transition(change) =
+                    prepared_generation(&journal, &key, &generation).await?
+                else {
+                    bail!("lifecycle operation resolves to an unrelated generation");
+                };
+                return Ok(outcome(&generation.id, change));
+            }
+            bail!(
+                "lifecycle operation saw a newer revision; inspect the branch and retry with a new operation ID"
+            )
+        }
     }
 }
 

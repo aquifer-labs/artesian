@@ -389,6 +389,12 @@ pub async fn governed_checkpoint(
             admitted(&journal, &key, generation).await
         }
         ControlOutcome::Conflict { current } => {
+            if let Some(generation) = journal
+                .accepted_request(&key, request_id, &fingerprint)
+                .await?
+            {
+                return admitted(&journal, &key, generation).await;
+            }
             // A prepared proposal cannot publish after another writer advanced the branch.
             remember_rejection(
                 &journal,
@@ -476,7 +482,7 @@ async fn assess_checkpoint(
             }
             SessionAssessment::Rejected(qualification) => PreparedCheckpoint::Rejected(Rejection {
                 current_revision,
-                qualification,
+                qualification: *qualification,
             }),
         },
     )

@@ -29,7 +29,7 @@ pub struct SessionAdmission<'a> {
 #[derive(Debug)]
 pub enum SessionAssessment {
     Admitted(Session),
-    Rejected(SessionQualifyReceipt),
+    Rejected(Box<SessionQualifyReceipt>),
 }
 
 /// An OCF qualify entry with the operation and policy metadata needed for replay and audit.
@@ -87,9 +87,9 @@ impl SessionAdmission<'_> {
     }
 
     fn reject(&self, reason: ReasonCode) -> Result<SessionAssessment, BundleError> {
-        Ok(SessionAssessment::Rejected(
+        Ok(SessionAssessment::Rejected(Box::new(
             self.receipt(reason, None, None),
-        ))
+        )))
     }
 
     /// Record a proposal that lost its expected revision before publication.

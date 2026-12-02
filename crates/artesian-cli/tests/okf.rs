@@ -591,7 +591,12 @@ track_savings = false
         serde_json::from_str::<Value>(&cli(root, &args)).unwrap()
     };
     let first_text = "Preserve café.\r\nСохранить   три пробела.";
-    let first = create("request-a", first_text, None);
+    let (first, replay) = std::thread::scope(|scope| {
+        let caller = scope.spawn(|| create("request-a", first_text, None));
+        let current = create("request-a", first_text, None);
+        (caller.join().unwrap(), current)
+    });
+    assert_eq!(first, replay);
     assert_eq!(first["status"], "admitted", "{first}");
     assert_eq!(first["packet"]["goal"], first_text);
     let first_revision = first["revision"].as_str().unwrap();
@@ -698,7 +703,12 @@ track_savings = false
         serde_json::from_str::<Value>(&cli(root, &args)).unwrap()
     };
     let winner_revision = winner["revision"].as_str().unwrap();
-    let closed = lifecycle("close", "close", winner_revision, Some("0"));
+    let (closed, replayed_close) = std::thread::scope(|scope| {
+        let caller = scope.spawn(|| lifecycle("close", "close", winner_revision, Some("0")));
+        let current = lifecycle("close", "close", winner_revision, Some("0"));
+        (caller.join().unwrap(), current)
+    });
+    assert_eq!(closed, replayed_close);
     assert_eq!(closed["phase"]["state"], "closed");
     assert_eq!(closed["checkpoint_revision"], winner_revision);
     assert_eq!(exact(None)["packet"], winner["packet"]);
