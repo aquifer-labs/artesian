@@ -887,6 +887,19 @@ impl From<TaskKindArg> for TaskKind {
 
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
+    /// Preview or reconcile an explicitly approved public OKF projection.
+    PublishOkf {
+        #[command(flatten)]
+        args: okf::PublishArgs,
+    },
+    /// Print the approval digest of one exact record in a private OKF source.
+    PublicationSource {
+        id: String,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        project: String,
+    },
     /// Export portable concepts from Qdrant to an OKF 0.3 bundle.
     ExportOkf {
         #[command(flatten)]
@@ -3246,6 +3259,17 @@ fn parse_relation(json: &str) -> Result<aquifer::Relation, String> {
 
 async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
     match command {
+        MemoryCommand::PublishOkf { args } => okf::publish(args)?,
+        MemoryCommand::PublicationSource {
+            id,
+            source,
+            project,
+        } => {
+            println!(
+                "{}",
+                aquifer::okf_publication::source_digest(&source, &project, &id)?
+            );
+        }
         MemoryCommand::ExportOkf {
             args,
             include_history,
