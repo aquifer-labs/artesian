@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
 use futures_util::{FutureExt, future::BoxFuture};
@@ -144,13 +144,14 @@ pub struct QdrantVectorStore {
     client: Qdrant,
     /// Lazily built the first time a retried call needs it, so a configured-but-never-needed
     /// fallback never opens a connection, and an unconfigured fallback costs nothing.
-    fallback_client: OnceLock<Option<Qdrant>>,
+    fallback_client: OnceLock<Result<Qdrant, Arc<QdrantError>>>,
 }
 
 impl QdrantVectorStore {
     pub fn connect(config: QdrantVectorStoreConfig) -> MemoryResult<Self> {
         let config = config.normalized()?;
-        let client = build_qdrant_client(&config.url, config.api_key.as_deref())?;
+        let client =
+            build_qdrant_client(&config.url, config.api_key.as_deref()).map_err(qdrant_error)?;
         Ok(Self {
             config,
             client,
@@ -166,44 +167,44 @@ impl QdrantVectorStore {
         &self.client
     }
 
-    /// The lazily-initialized fallback client, or `None` when no `fallback_url` is configured (or
-    /// the fallback endpoint itself fails to build — best-effort, never blocks the primary path).
-    fn fallback_client(&self) -> Option<&Qdrant> {
+    /// Only initialize the fallback when the primary has exhausted its retries.
+    fn fallback_client(&self, url: &str) -> Result<&Qdrant, Arc<QdrantError>> {
         self.fallback_client
             .get_or_init(|| {
-                let url = self.config.fallback_url.as_deref()?;
-                build_qdrant_client(url, self.config.api_key.as_deref()).ok()
+                build_qdrant_client(url, self.config.api_key.as_deref()).map_err(Arc::new)
             })
             .as_ref()
+            .map_err(Arc::clone)
+    }
+
+    async fn retry_request<'a, T, F, Fut>(&'a self, op: F) -> Result<T, RetryFailure<QdrantError>>
+    where
+        F: Fn(&'a Qdrant) -> Fut,
+        Fut: std::future::Future<Output = Result<T, QdrantError>>,
+    {
+        let fallback = self.config.fallback_url.as_deref().map(|url| {
+            (url, || async {
+                let client = self.fallback_client(url)?;
+                op(client).await.map_err(Arc::new)
+            })
+        });
+        retry_transient(&self.config.url, || op(&self.client), fallback).await
     }
 
     async fn scroll_page(
         &self,
         builder: ScrollPointsBuilder,
-    ) -> Result<ScrollResponse, QdrantError> {
-        retry_transient(
-            &self.config.url,
-            || self.client.scroll(builder.clone()),
-            self.fallback_client().map(|client| {
-                let builder = builder.clone();
-                move || client.scroll(builder)
-            }),
-        )
-        .await
+    ) -> Result<ScrollResponse, RetryFailure<QdrantError>> {
+        self.retry_request(|client| client.scroll(builder.clone()))
+            .await
     }
 
     async fn collection_query_limit(&self, collection: &str) -> MemoryResult<Option<u32>> {
         let collection = collection.to_string();
-        let response = retry_transient(
-            &self.config.url,
-            || self.client.collection_info(collection.clone()),
-            self.fallback_client().map(|client| {
-                let collection = collection.clone();
-                move || client.collection_info(collection)
-            }),
-        )
-        .await
-        .map_err(qdrant_error)?;
+        let response = self
+            .retry_request(|client| client.collection_info(collection.clone()))
+            .await
+            .map_err(qdrant_error)?;
         Ok(response
             .result
             .and_then(|info| info.config)
@@ -223,7 +224,7 @@ impl QdrantVectorStore {
             match self.scroll_page(builder.clone().limit(requested)).await {
                 Ok(page) => return Ok(page),
                 Err(error)
-                    if matches!(&error, QdrantError::ResponseError { status }
+                    if matches!(error.terminal(), QdrantError::ResponseError { status }
                         if status.message().contains("Limit exceeded")
                             && status.message().contains("for \"limit\"")) =>
                 {
@@ -406,16 +407,9 @@ impl QdrantVectorStore {
                 .map_err(qdrant_error)?;
             return Ok(());
         }
-        retry_transient(
-            &self.config.url,
-            || self.client.upsert_points(builder.clone()),
-            self.fallback_client().map(|client| {
-                let builder = builder.clone();
-                move || client.upsert_points(builder)
-            }),
-        )
-        .await
-        .map_err(qdrant_error)?;
+        self.retry_request(|client| client.upsert_points(builder.clone()))
+            .await
+            .map_err(qdrant_error)?;
         Ok(())
     }
 
@@ -514,7 +508,7 @@ pub async fn preflight_qdrant_collection(
     let collection_exists = collection_exists.map_err(|error| {
         MemoryError::Backend(format!(
             "Qdrant gRPC CollectionExists at {}: {}",
-            qdrant_preflight_origin(&config.url),
+            endpoint_origin(&config.url),
             qdrant_preflight_grpc_status(error)
         ))
     });
@@ -536,7 +530,7 @@ fn preflight_client(config: &QdrantVectorStoreConfig) -> MemoryResult<Qdrant> {
         .map_err(|error| MemoryError::Backend(error.to_string()))
 }
 
-fn qdrant_preflight_origin(endpoint: &str) -> String {
+fn endpoint_origin(endpoint: &str) -> String {
     reqwest::Url::parse(endpoint)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| "configured endpoint".into())
@@ -566,7 +560,7 @@ async fn preflight_endpoints(
     let health = client.health_check().await.map_err(|error| {
         MemoryError::Backend(format!(
             "Qdrant gRPC preflight failed for {}: {}; expected the gRPC endpoint (default :6334)",
-            qdrant_preflight_origin(&config.url),
+            endpoint_origin(&config.url),
             qdrant_preflight_grpc_status(error)
         ))
     })?;
@@ -631,16 +625,10 @@ impl VectorStore for QdrantVectorStore {
 
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
         async move {
-            let exists = retry_transient(
-                &self.config.url,
-                || self.client.collection_exists(&collection.name),
-                self.fallback_client().map(|client| {
-                    let name = collection.name.clone();
-                    move || client.collection_exists(name)
-                }),
-            )
-            .await
-            .map_err(qdrant_error)?;
+            let exists = self
+                .retry_request(|client| client.collection_exists(&collection.name))
+                .await
+                .map_err(qdrant_error)?;
             if exists {
                 return Ok(());
             }
@@ -668,16 +656,9 @@ impl VectorStore for QdrantVectorStore {
                 );
             }
 
-            retry_transient(
-                &self.config.url,
-                || self.client.create_collection(builder.clone()),
-                self.fallback_client().map(|client| {
-                    let builder = builder.clone();
-                    move || client.create_collection(builder)
-                }),
-            )
-            .await
-            .map_err(qdrant_error)?;
+            self.retry_request(|client| client.create_collection(builder.clone()))
+                .await
+                .map_err(qdrant_error)?;
             Ok(())
         }
         .boxed()
@@ -694,15 +675,9 @@ impl VectorStore for QdrantVectorStore {
             let builder =
                 CreateFieldIndexCollectionBuilder::new(collection, index.field, field_type)
                     .wait(true);
-            let result = retry_transient(
-                &self.config.url,
-                || self.client.create_field_index(builder.clone()),
-                self.fallback_client().map(|client| {
-                    let builder = builder.clone();
-                    move || client.create_field_index(builder)
-                }),
-            )
-            .await;
+            let result = self
+                .retry_request(|client| client.create_field_index(builder.clone()))
+                .await;
             match result {
                 Ok(_) => Ok(()),
                 Err(error) if error.to_string().contains("already exists") => Ok(()),
@@ -913,16 +888,9 @@ impl VectorStore for QdrantVectorStore {
             }
             if !updates.is_empty() {
                 let request = UpdateBatchPointsBuilder::new(collection, updates).wait(true);
-                retry_transient(
-                    &self.config.url,
-                    || self.client.update_points_batch(request.clone()),
-                    self.fallback_client().map(|client| {
-                        let request = request.clone();
-                        move || client.update_points_batch(request)
-                    }),
-                )
-                .await
-                .map_err(qdrant_error)?;
+                self.retry_request(|client| client.update_points_batch(request.clone()))
+                    .await
+                    .map_err(qdrant_error)?;
             }
             Ok(())
         }
@@ -935,16 +903,9 @@ impl VectorStore for QdrantVectorStore {
             // Send an empty batch with wait=true so Qdrant indexes all preceding no-wait batches.
             let builder =
                 UpsertPointsBuilder::new(&collection, Vec::<PointStruct>::new()).wait(true);
-            retry_transient(
-                &self.config.url,
-                || self.client.upsert_points(builder.clone()),
-                self.fallback_client().map(|client| {
-                    let builder = builder.clone();
-                    move || client.upsert_points(builder)
-                }),
-            )
-            .await
-            .map_err(qdrant_error)?;
+            self.retry_request(|client| client.upsert_points(builder.clone()))
+                .await
+                .map_err(qdrant_error)?;
             Ok(())
         }
         .boxed()
@@ -968,16 +929,10 @@ impl VectorStore for QdrantVectorStore {
                     if let Some(filter) = qdrant_filter(&search.filter) {
                         builder = builder.filter(filter);
                     }
-                    let response = retry_transient(
-                        &self.config.url,
-                        || self.client.query(builder.clone()),
-                        self.fallback_client().map(|client| {
-                            let builder = builder.clone();
-                            move || client.query(builder)
-                        }),
-                    )
-                    .await
-                    .map_err(qdrant_error)?;
+                    let response = self
+                        .retry_request(|client| client.query(builder.clone()))
+                        .await
+                        .map_err(qdrant_error)?;
                     response
                         .result
                         .into_iter()
@@ -1048,16 +1003,10 @@ impl VectorStore for QdrantVectorStore {
                 GetPointsBuilder::new(collection, vec![qdrant_point_id(&point_id).into()])
                     .with_payload(true)
                     .with_vectors(true);
-            let response = retry_transient(
-                &self.config.url,
-                || self.client.get_points(builder.clone()),
-                self.fallback_client().map(|client| {
-                    let builder = builder.clone();
-                    move || client.get_points(builder)
-                }),
-            )
-            .await
-            .map_err(qdrant_error)?;
+            let response = self
+                .retry_request(|client| client.get_points(builder.clone()))
+                .await
+                .map_err(qdrant_error)?;
             match response.result.into_iter().next() {
                 Some(point) => retrieved_memory_point(point),
                 None => Ok(None),
@@ -1159,16 +1108,10 @@ impl VectorStore for QdrantVectorStore {
                 if let Some(off) = offset.clone() {
                     builder = builder.offset(off);
                 }
-                let response = retry_transient(
-                    &self.config.url,
-                    || self.client.scroll(builder.clone()),
-                    self.fallback_client().map(|client| {
-                        let builder = builder.clone();
-                        move || client.scroll(builder)
-                    }),
-                )
-                .await
-                .map_err(qdrant_error)?;
+                let response = self
+                    .retry_request(|client| client.scroll(builder.clone()))
+                    .await
+                    .map_err(qdrant_error)?;
                 let next = response.next_page_offset.clone();
                 for point in response.result {
                     let Some(point) = retrieved_memory_point(point)? else {
@@ -1838,21 +1781,17 @@ fn point_id_to_string(id: &PointId) -> String {
     }
 }
 
-pub(crate) fn qdrant_error(error: qdrant_client::QdrantError) -> MemoryError {
+pub(crate) fn qdrant_error(error: impl std::fmt::Display) -> MemoryError {
     MemoryError::Backend(error.to_string())
 }
 
-/// Build a gRPC `Qdrant` client for `url`. Building only constructs the lazy tonic channel; no
-/// connection is attempted until the first call, which is why this is cheap enough to call again
-/// for a fallback endpoint that may never be used.
-fn build_qdrant_client(url: &str, api_key: Option<&str>) -> MemoryResult<Qdrant> {
+/// The SDK checks the server version during construction. Build the fallback only on demand.
+fn build_qdrant_client(url: &str, api_key: Option<&str>) -> Result<Qdrant, QdrantError> {
     let mut builder = Qdrant::from_url(url);
     if let Some(api_key) = api_key {
         builder = builder.api_key(api_key.to_string());
     }
-    builder
-        .build()
-        .map_err(|error| MemoryError::Backend(error.to_string()))
+    builder.build()
 }
 
 /// Substrings (matched case-insensitively) that identify a transient connect/DNS failure rather
@@ -1896,29 +1835,69 @@ static QDRANT_TRANSIENT_WARNING: Once = Once::new();
 fn warn_qdrant_transient_once(endpoint: &str, display: &str) {
     let class = transient_connect_error_class(display).unwrap_or("connect error");
     QDRANT_TRANSIENT_WARNING.call_once(|| {
-        eprintln!("warn: qdrant endpoint {endpoint} failed transiently ({class}); retrying");
+        eprintln!(
+            "warn: qdrant endpoint {} failed transiently ({class}); retrying",
+            endpoint_origin(endpoint)
+        );
     });
+}
+
+#[derive(Debug)]
+enum RetryFailure<E> {
+    Primary(E),
+    Fallback {
+        primary: String,
+        primary_failure: &'static str,
+        fallback: String,
+        error: Arc<E>,
+    },
+}
+
+impl<E> RetryFailure<E> {
+    fn terminal(&self) -> &E {
+        match self {
+            Self::Primary(error) => error,
+            Self::Fallback { error, .. } => error.as_ref(),
+        }
+    }
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for RetryFailure<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Primary(error) => error.fmt(formatter),
+            Self::Fallback {
+                primary,
+                primary_failure,
+                fallback,
+                error,
+            } => write!(
+                formatter,
+                "Qdrant primary gRPC endpoint {primary} failed ({primary_failure}); fallback gRPC endpoint {fallback} failed: {error}"
+            ),
+        }
+    }
 }
 
 /// Runs `op` and, on a transient connect/DNS error, waits `QDRANT_RETRY_DELAY` and retries `op`
 /// once more against the same endpoint; if that retry also fails transiently and `fallback` is
 /// `Some`, makes one further attempt against the fallback. A non-transient error from any attempt
-/// is returned immediately with no further retries or delay. `endpoint` is only used to label the
-/// one-time stderr warning.
+/// is returned immediately with no further retries or delay. A failed fallback retains the
+/// primary endpoint and cause in the returned diagnostic.
 ///
 /// Attempt accounting (what the unit tests below assert): a single transient failure followed by
 /// success costs exactly 2 calls to `op`; a persistent transient failure with no fallback costs
 /// exactly 2 calls to `op` before returning `Err`; a non-transient error costs exactly 1 call.
-pub(crate) async fn retry_transient<T, E, F, Fut, F2, Fut2>(
+async fn retry_transient<T, E, F, Fut, F2, Fut2>(
     endpoint: &str,
     mut op: F,
-    fallback: Option<F2>,
-) -> Result<T, E>
+    fallback: Option<(&str, F2)>,
+) -> Result<T, RetryFailure<E>>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
     F2: FnOnce() -> Fut2,
-    Fut2: std::future::Future<Output = Result<T, E>>,
+    Fut2: std::future::Future<Output = Result<T, Arc<E>>>,
     E: std::fmt::Display,
 {
     let first_error = match op().await {
@@ -1926,7 +1905,7 @@ where
         Err(error) => error,
     };
     if !is_transient_connect_error(&first_error.to_string()) {
-        return Err(first_error);
+        return Err(RetryFailure::Primary(first_error));
     }
     warn_qdrant_transient_once(endpoint, &first_error.to_string());
     tokio::time::sleep(QDRANT_RETRY_DELAY).await;
@@ -1935,14 +1914,18 @@ where
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
-    if !is_transient_connect_error(&second_error.to_string()) {
-        return Err(second_error);
+    let Some(primary_failure) = transient_connect_error_class(&second_error.to_string()) else {
+        return Err(RetryFailure::Primary(second_error));
+    };
+    if let Some((fallback_endpoint, fallback_op)) = fallback {
+        return fallback_op().await.map_err(|error| RetryFailure::Fallback {
+            primary: endpoint_origin(endpoint),
+            primary_failure,
+            fallback: endpoint_origin(fallback_endpoint),
+            error,
+        });
     }
-
-    match fallback {
-        Some(fallback_op) => fallback_op().await,
-        None => Err(second_error),
-    }
+    Err(RetryFailure::Primary(second_error))
 }
 
 async fn download_snapshot_file(
@@ -2023,10 +2006,16 @@ impl std::fmt::Display for QdrantEndpoints {
 
 #[cfg(test)]
 mod tests {
+    use super::QdrantVectorStore;
     use super::{
-        QdrantEndpoints, QdrantVectorStoreConfig, is_transient_connect_error, retry_transient,
+        QdrantEndpoints, QdrantVectorStoreConfig, RetryFailure, is_transient_connect_error,
+        retry_transient,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use qdrant_client::{Qdrant, QdrantError};
+    use std::sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[test]
     fn derives_grpc_from_rest_qdrant_url() {
@@ -2143,14 +2132,15 @@ mod tests {
     /// A typed `None` fallback for tests that never expect a fallback attempt: the closure type
     /// is never constructed (the `Option` is `None`), it only needs to type-check.
     #[allow(clippy::type_complexity)] // a test helper naming the full fn-pointer type once
-    fn no_fallback<T, E>() -> Option<fn() -> std::future::Ready<Result<T, E>>> {
+    fn no_fallback<T, E>() -> Option<(&'static str, fn() -> std::future::Ready<Result<T, Arc<E>>>)>
+    {
         None
     }
 
     #[tokio::test]
     async fn retry_transient_succeeds_after_one_transient_failure() {
         let attempts = AtomicUsize::new(0);
-        let result: Result<&str, TestError> = retry_transient(
+        let result: Result<&str, RetryFailure<TestError>> = retry_transient(
             "http://primary.local:6334",
             || {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst);
@@ -2176,7 +2166,7 @@ mod tests {
     #[tokio::test]
     async fn retry_transient_fails_after_exactly_two_attempts_without_fallback() {
         let attempts = AtomicUsize::new(0);
-        let result: Result<&str, TestError> = retry_transient(
+        let result: Result<&str, RetryFailure<TestError>> = retry_transient(
             "http://primary.local:6334",
             || {
                 attempts.fetch_add(1, Ordering::SeqCst);
@@ -2196,13 +2186,15 @@ mod tests {
     #[tokio::test]
     async fn retry_transient_makes_single_attempt_on_non_transient_error() {
         let attempts = AtomicUsize::new(0);
-        let result: Result<&str, TestError> = retry_transient(
+        let result: Result<&str, RetryFailure<TestError>> = retry_transient(
             "http://primary.local:6334",
             || {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 async move { Err(non_transient_test_error()) }
             },
-            Some(|| async { Ok("fallback-should-not-run") }),
+            Some(("http://fallback.local:6334", || async {
+                Ok("fallback-should-not-run")
+            })),
         )
         .await;
         assert!(result.is_err(), "fallback must not mask a real error");
@@ -2216,13 +2208,13 @@ mod tests {
     #[tokio::test]
     async fn retry_transient_falls_back_when_primary_keeps_failing() {
         let primary_attempts = AtomicUsize::new(0);
-        let result: Result<&str, TestError> = retry_transient(
+        let result: Result<&str, RetryFailure<TestError>> = retry_transient(
             "http://primary.local:6334",
             || {
                 primary_attempts.fetch_add(1, Ordering::SeqCst);
                 async move { Err(transient_test_error()) }
             },
-            Some(|| async { Ok("fallback-ok") }),
+            Some(("http://fallback.local:6334", || async { Ok("fallback-ok") })),
         )
         .await;
         assert_eq!(result.expect("fallback should recover"), "fallback-ok");
@@ -2230,6 +2222,62 @@ mod tests {
             primary_attempts.load(Ordering::SeqCst),
             2,
             "expected 2 primary attempts before falling back"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_transient_reports_both_failed_endpoint_origins() {
+        let result: Result<(), RetryFailure<TestError>> = retry_transient(
+            "http://fixture:synthetic@primary.local:16334?ignored=synthetic",
+            || async { Err(transient_test_error()) },
+            Some(("http://fallback.local:26334", || async {
+                Err(Arc::new(non_transient_test_error()))
+            })),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert_eq!(error.terminal().0, "collection not found");
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic
+                .contains("primary gRPC endpoint http://primary.local:16334 failed (dns error)")
+        );
+        assert!(diagnostic.contains(
+            "fallback gRPC endpoint http://fallback.local:26334 failed: collection not found"
+        ));
+        assert!(!diagnostic.contains("synthetic"));
+    }
+
+    #[tokio::test]
+    async fn retry_request_retains_lazy_fallback_construction_error() {
+        let mut config = QdrantVectorStoreConfig::new("http://127.0.0.1:16334");
+        // Force a URI rejected by the SDK without opening a socket.
+        config.fallback_url = Some("http://127.0.0.1:26334/contains space".into());
+        let store = QdrantVectorStore {
+            client: Qdrant::from_url(&config.url)
+                .skip_compatibility_check()
+                .build()
+                .unwrap(),
+            config,
+            fallback_client: OnceLock::new(),
+        };
+        assert_eq!(store.retry_request(|_| async { Ok(42) }).await.unwrap(), 42);
+        assert!(store.fallback_client.get().is_none());
+        let attempts = AtomicUsize::new(0);
+        let error = store
+            .retry_request(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(std::io::Error::other("connection refused").into()) }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(matches!(error.terminal(), QdrantError::InvalidUri(_)));
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("primary gRPC endpoint http://127.0.0.1:16334"));
+        assert!(
+            diagnostic
+                .contains("fallback gRPC endpoint http://127.0.0.1:26334 failed: Invalid URI")
         );
     }
 }
