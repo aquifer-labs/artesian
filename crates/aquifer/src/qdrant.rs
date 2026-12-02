@@ -20,6 +20,9 @@ use qdrant_client::{
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
+mod control;
+pub(crate) use control::control_address;
+
 use crate::{
     Distance, Filter as MemoryFilter, FilterCondition, FilterValue, MemoryError, MemoryResult,
     PayloadIndex, RangeFilter, SnapshotReport, VectorCollection, VectorCollectionAdmin,
@@ -515,6 +518,12 @@ pub async fn preflight_qdrant(
 }
 
 impl VectorStore for QdrantVectorStore {
+    fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
+        Some(crate::control::ControlJournal::new(
+            control::QdrantControlStorage::new(self.client.clone(), collection),
+        ))
+    }
+
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
         async move {
             let exists = retry_transient(
@@ -772,24 +781,41 @@ impl VectorStore for QdrantVectorStore {
                             .search_keyword(&collection, &search.filter, text, search.limit)
                             .await;
                     }
-                    // Blank filter-only retrieval remains one bounded page in point-ID order.
-                    let builder = scroll_builder(&collection, &search.filter)
-                        .limit(scroll_candidate_limit(search.limit))
-                        .with_payload(true);
-                    self.scroll_page(builder)
-                        .await
-                        .map_err(qdrant_error)?
-                        .result
-                        .into_iter()
-                        .filter_map(|point| {
-                            filtered_retrieved_point(point, &search.filter)
-                                .map(|point| {
-                                    point.map(|point| VectorSearchHit { point, score: 1.0 })
-                                })
-                                .transpose()
-                        })
-                        .take(search.limit)
-                        .collect()
+                    // Control rows do not consume the bounded memory candidate budget.
+                    let builder = scroll_builder(&collection, &search.filter).with_payload(true);
+                    let mut budget = scroll_candidate_limit(search.limit);
+                    let mut cursor: Option<PointId> = None;
+                    let mut matches = Vec::new();
+                    while budget > 0 {
+                        let mut request = builder.clone().limit(budget);
+                        if let Some(cursor) = &cursor {
+                            request = request.offset(cursor.clone());
+                        }
+                        let page = self.scroll_page(request).await.map_err(qdrant_error)?;
+                        budget = 0;
+                        for raw in page.result {
+                            let Some(point) = retrieved_memory_point(raw)? else {
+                                budget += 1;
+                                continue;
+                            };
+                            if payload_matches_filter(&point.payload, &search.filter) {
+                                matches.push(VectorSearchHit { point, score: 1.0 });
+                                if matches.len() == search.limit {
+                                    return Ok(matches);
+                                }
+                            }
+                        }
+                        let Some(next) = page.next_page_offset else {
+                            break;
+                        };
+                        if budget > 0 && !scroll_cursor_advances(cursor.as_ref(), &next) {
+                            return Err(MemoryError::Backend(
+                                "Qdrant returned a non-advancing browse scroll cursor".to_string(),
+                            ));
+                        }
+                        cursor = Some(next);
+                    }
+                    Ok(matches)
                 }
             }
         }
@@ -818,12 +844,10 @@ impl VectorStore for QdrantVectorStore {
             )
             .await
             .map_err(qdrant_error)?;
-            response
-                .result
-                .into_iter()
-                .next()
-                .map(retrieved_point_to_point)
-                .transpose()
+            match response.result.into_iter().next() {
+                Some(point) => retrieved_memory_point(point),
+                None => Ok(None),
+            }
         }
         .boxed()
     }
@@ -933,7 +957,9 @@ impl VectorStore for QdrantVectorStore {
                 .map_err(qdrant_error)?;
                 let next = response.next_page_offset.clone();
                 for point in response.result {
-                    let point = retrieved_point_to_point(point)?;
+                    let Some(point) = retrieved_memory_point(point)? else {
+                        continue;
+                    };
                     if let Some(value) = json_field_string(&point.payload, &field) {
                         values.insert(value.to_string());
                     }
@@ -1481,7 +1507,9 @@ fn scored_point_to_hit(
     point: ScoredPoint,
     filter: &MemoryFilter,
 ) -> MemoryResult<Option<VectorSearchHit>> {
-    let vector_point = scored_point_to_point(point)?;
+    let Some(vector_point) = scored_point_to_point(point)? else {
+        return Ok(None);
+    };
     if !payload_matches_filter(&vector_point.payload, filter) {
         return Ok(None);
     }
@@ -1500,29 +1528,40 @@ fn filtered_retrieved_point(
     point: RetrievedPoint,
     filter: &MemoryFilter,
 ) -> MemoryResult<Option<VectorPoint>> {
-    let point = retrieved_point_to_point(point)?;
-    Ok(payload_matches_filter(&point.payload, filter).then_some(point))
+    Ok(retrieved_memory_point(point)?
+        .filter(|point| payload_matches_filter(&point.payload, filter)))
 }
 
-fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<VectorPoint> {
+fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<Option<VectorPoint>> {
     let mut payload = json_from_payload(point.payload)?;
+    if is_control_point(point.id.as_ref(), &payload) {
+        return Ok(None);
+    }
     if let JsonValue::Object(map) = &mut payload {
         map.insert("_score".to_string(), JsonValue::from(point.score));
     }
-    Ok(VectorPoint {
+    Ok(Some(VectorPoint {
         id: payload_id(&payload),
         vector: Vec::new(),
         payload,
-    })
+    }))
 }
 
-fn retrieved_point_to_point(point: RetrievedPoint) -> MemoryResult<VectorPoint> {
+fn retrieved_memory_point(point: RetrievedPoint) -> MemoryResult<Option<VectorPoint>> {
     let payload = json_from_payload(point.payload)?;
-    Ok(VectorPoint {
+    if is_control_point(point.id.as_ref(), &payload) {
+        return Ok(None);
+    }
+    Ok(Some(VectorPoint {
         id: payload_id(&payload),
         vector: Vec::new(),
         payload,
-    })
+    }))
+}
+
+fn is_control_point(id: Option<&PointId>, payload: &JsonValue) -> bool {
+    payload.get("kind").and_then(JsonValue::as_str) == Some(crate::control::CONTROL_KIND)
+        && id.is_some_and(|id| control_address(&point_id_to_string(id), payload).is_some())
 }
 
 pub(crate) fn json_from_payload(payload: HashMap<String, Value>) -> MemoryResult<JsonValue> {

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use futures_util::{FutureExt, TryStreamExt, future::BoxFuture, pin_mut};
 use pgvector::Vector;
 use serde_json::Value;
-use tokio_postgres::{Client, NoTls, types::ToSql};
+use tokio_postgres::{Client, NoTls, error::SqlState, types::ToSql};
 
 use crate::{
     Distance, Filter, MemoryError, MemoryResult, PayloadIndex, VectorCollection,
@@ -90,6 +90,14 @@ fn collection_names(collection: &str) -> (String, String) {
 }
 
 impl VectorStore for PgVectorStore {
+    fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
+        Some(crate::control::ControlJournal::new(PgControlStorage {
+            client: self.client.clone(),
+            collection: collection.to_owned(),
+            initialized: tokio::sync::OnceCell::new(),
+        }))
+    }
+
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
         async move {
             let (records, vectors) = collection_names(&collection.name);
@@ -338,6 +346,72 @@ impl VectorStore for PgVectorStore {
             supports_server_side_hybrid: false,
             supports_sparse: false,
         }
+    }
+}
+
+struct PgControlStorage {
+    client: Arc<Client>,
+    collection: String,
+    initialized: tokio::sync::OnceCell<()>,
+}
+
+impl crate::control::ControlStorage for PgControlStorage {
+    fn read<'a>(&'a self, address: &'a str) -> BoxFuture<'a, MemoryResult<Option<String>>> {
+        async move {
+            match self
+                .client
+                .query_opt(
+                    "SELECT value FROM _artesian_control_v1 WHERE collection = $1 AND address = $2",
+                    &[&self.collection, &address],
+                )
+                .await
+            {
+                Ok(row) => Ok(row.map(|row| row.get(0))),
+                Err(error) if error.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(None),
+                Err(error) => Err(MemoryError::Database(error.to_string())),
+            }
+        }
+        .boxed()
+    }
+
+    fn compare_exchange<'a>(
+        &'a self,
+        address: &'a str,
+        expected: Option<&'a str>,
+        replacement: &'a str,
+    ) -> BoxFuture<'a, MemoryResult<crate::control::WriteAck>> {
+        async move {
+            self.initialized.get_or_try_init(|| async {
+                self.client.batch_execute(
+                    "DO $control$ BEGIN
+                         PERFORM pg_advisory_xact_lock(hashtext('_artesian_control_v1'));
+                         CREATE TABLE IF NOT EXISTS _artesian_control_v1 (
+                             collection TEXT NOT NULL, address TEXT NOT NULL, value TEXT NOT NULL,
+                             PRIMARY KEY (collection, address)
+                         );
+                     END $control$;",
+                ).await.map_err(|error| MemoryError::Database(error.to_string()))
+            }).await?;
+            let result = match expected {
+                Some(value) => self.client.execute(
+                    "UPDATE _artesian_control_v1 SET value = $3 WHERE collection = $1 AND address = $2 AND value = $4",
+                    &[&self.collection, &address, &replacement, &value],
+                ).await,
+                None => self.client.execute(
+                    "INSERT INTO _artesian_control_v1 (collection, address, value) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    &[&self.collection, &address, &replacement],
+                ).await,
+            };
+            match result {
+                Ok(_) => Ok(crate::control::WriteAck::Received),
+                Err(error) if error.as_db_error().is_some() => {
+                    Err(MemoryError::Database(error.to_string()))
+                }
+                Err(error) => Ok(crate::control::WriteAck::Indeterminate(
+                    MemoryError::Database(error.to_string())
+                )),
+            }
+        }.boxed()
     }
 }
 

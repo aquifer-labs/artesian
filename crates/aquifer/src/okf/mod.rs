@@ -6,6 +6,7 @@
 
 pub(crate) mod anchors;
 mod codec;
+pub(crate) mod control_file;
 mod disk;
 mod links;
 /// Exact predecessor retained alongside a revision's logical `revision_of` relation.
@@ -406,6 +407,10 @@ impl OkfBackend {
 }
 
 impl MemoryBackend for OkfBackend {
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        Some(crate::control::ControlJournal::files(&self.root))
+    }
+
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         self.blocking(move |this| {
             this.write(|dir| {

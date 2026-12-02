@@ -8,6 +8,7 @@ mod backfill;
 mod chunking;
 #[cfg(feature = "vector")]
 mod compat;
+pub mod control;
 pub mod decay;
 pub mod entity;
 pub mod episode;
