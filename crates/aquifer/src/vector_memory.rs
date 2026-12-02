@@ -27,7 +27,7 @@ use crate::{
         GRAPH_SCAN_LIMIT, by_entity_node_ids, extract_entity_relations, neighbor_node_ids,
         normalize_relations, records_by_node_ids,
     },
-    identity::stable_memory_id,
+    identity::{stable_memory_id, stable_memory_id_for},
     rrf::fuse_channels,
     session::is_whole_checkpoint,
     temporal::{apply_knowledge_supersession, apply_recency_decay},
@@ -1251,6 +1251,19 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         self.store.control_journal(&self.config.collection)
     }
 
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        async {
+            let journal = self.control_journal();
+            if journal.is_some() {
+                self.ensure_ready().await?;
+            }
+            Ok(journal)
+        }
+        .boxed()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
             // When a reranker is attached, fuse a larger candidate pool and rerank it down to
@@ -1442,44 +1455,17 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
 
             let mut representative: Option<MemoryRecord> = None;
             for chunk in chunks {
+                let (id, node_id) =
+                    storage_chunk_identity(&memory, &base_id, &base_node, &chunk, single);
                 let mut metadata = memory.metadata.clone();
-                let node_id = if single {
-                    base_node.clone()
-                } else {
+                if !single {
                     metadata.insert("parent_node".to_string(), base_node.clone());
                     metadata.insert("chunk_index".to_string(), chunk.index.to_string());
                     metadata.insert("chunk_count".to_string(), chunk_count.to_string());
                     if let Some(heading) = &chunk.heading {
                         metadata.insert("heading".to_string(), heading.clone());
                     }
-                    format!("{base_node}#chunk-{}", chunk.index)
-                };
-                let chunk_memory = StoreMemory {
-                    content: chunk.content.clone(),
-                    tags: memory.tags.clone(),
-                    metadata: metadata.clone(),
-                    tier: memory.tier,
-                    node_id: Some(node_id.clone()),
-                    created_at: Some(created_at),
-                    scope: memory.scope,
-                    agent_id: memory.agent_id.clone(),
-                    session_id: memory.session_id.clone(),
-                    task_id: memory.task_id.clone(),
-                    user_id: memory.user_id.clone(),
-                    project: memory.project.clone(),
-                    source: memory.source.clone(),
-                    author_id: memory.author_id.clone(),
-                    confidence: memory.confidence,
-                    relations: Vec::new(),
-                };
-                // Single-chunk content keeps the original id (= stable id of the whole
-                // memory) so existing idempotency/dedup is unchanged; multi-chunk records
-                // each get their own content-addressed id.
-                let id = if single {
-                    base_id.clone()
-                } else {
-                    stable_memory_id(&chunk_memory)
-                };
+                }
                 if let Some(existing) = self.store.get(&self.config.collection, id.as_str()).await?
                 {
                     if representative.is_none() {
@@ -1846,41 +1832,17 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 }
 
                 for chunk in chunks {
+                    let (id, node_id) =
+                        storage_chunk_identity(&memory, &base_id, &base_node, &chunk, single);
                     let mut metadata = memory.metadata.clone();
-                    let node_id = if single {
-                        base_node.clone()
-                    } else {
+                    if !single {
                         metadata.insert("parent_node".to_string(), base_node.clone());
                         metadata.insert("chunk_index".to_string(), chunk.index.to_string());
                         metadata.insert("chunk_count".to_string(), chunk_count.to_string());
                         if let Some(heading) = &chunk.heading {
                             metadata.insert("heading".to_string(), heading.clone());
                         }
-                        format!("{base_node}#chunk-{}", chunk.index)
-                    };
-                    let chunk_memory = StoreMemory {
-                        content: chunk.content.clone(),
-                        tags: memory.tags.clone(),
-                        metadata: metadata.clone(),
-                        tier: memory.tier,
-                        node_id: Some(node_id.clone()),
-                        created_at: Some(created_at),
-                        scope: memory.scope,
-                        agent_id: memory.agent_id.clone(),
-                        session_id: memory.session_id.clone(),
-                        task_id: memory.task_id.clone(),
-                        user_id: memory.user_id.clone(),
-                        project: memory.project.clone(),
-                        source: memory.source.clone(),
-                        author_id: memory.author_id.clone(),
-                        confidence: memory.confidence,
-                        relations: Vec::new(),
-                    };
-                    let id = if single {
-                        base_id.clone()
-                    } else {
-                        stable_memory_id(&chunk_memory)
-                    };
+                    }
                     let id_str = id.to_string();
                     let relations = if single || chunk.index == 0 {
                         base_relations.clone()
@@ -2008,7 +1970,24 @@ fn reconstruct_parent_record(parent_node: &str, siblings: Vec<MemoryRecord>) -> 
     }
 }
 
-fn storage_chunks(memory: &StoreMemory) -> Vec<Chunk> {
+pub(crate) fn storage_chunk_identity(
+    memory: &StoreMemory,
+    base_id: &MemoryId,
+    base_node: &str,
+    chunk: &Chunk,
+    single: bool,
+) -> (MemoryId, String) {
+    // Single-chunk records keep the whole memory ID. A chunk carries its own text
+    // and derived node ID in the existing content-addressed identity.
+    if single {
+        return (base_id.clone(), base_node.to_owned());
+    }
+    let node_id = format!("{base_node}#chunk-{}", chunk.index);
+    let id = stable_memory_id_for(memory, &chunk.content, Some(&node_id));
+    (id, node_id)
+}
+
+pub(crate) fn storage_chunks(memory: &StoreMemory) -> Vec<Chunk> {
     if is_whole_checkpoint(
         &memory.metadata,
         memory.scope,

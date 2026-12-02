@@ -7,7 +7,9 @@ use futures_util::{FutureExt, future::BoxFuture};
 use super::disk;
 use crate::{
     MemoryError, MemoryResult,
-    control::{CONTROL_ID_PREFIX, ControlStorage, MAX_STORED_CONTROL_BYTES, WriteAck},
+    control::{
+        CONTROL_ID_PREFIX, ControlStorage, MAX_STORED_CONTROL_BYTES, WriteAck, address_suffix,
+    },
 };
 
 pub(crate) struct FileControlStorage {
@@ -23,15 +25,8 @@ impl FileControlStorage {
 }
 
 fn file(address: &str) -> MemoryResult<PathBuf> {
-    let address = address
-        .strip_prefix(CONTROL_ID_PREFIX)
-        .filter(|value| {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
-        .ok_or_else(|| disk::invalid("invalid file control address"))?;
+    let address =
+        address_suffix(address).ok_or_else(|| disk::invalid("invalid file control address"))?;
     Ok(PathBuf::from(format!("{address}.json")))
 }
 
@@ -57,6 +52,34 @@ fn sync_parent_of(path: &std::path::Path) -> MemoryResult<()> {
 }
 
 impl ControlStorage for FileControlStorage {
+    fn list_head_addresses<'a>(
+        &'a self,
+        namespace: &'a str,
+    ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+        let root = self.root.clone();
+        let prefix = format!("{namespace}-");
+        blocking(move || {
+            let Some(dir) = disk::open_root(&root, false)? else {
+                return Ok(Vec::new());
+            };
+            disk::consistent_read(Some(&dir), || {
+                let mut addresses = Vec::new();
+                for entry in dir.entries()? {
+                    let name = entry?.file_name();
+                    if let Some(suffix) = name.to_str().and_then(|name| name.strip_suffix(".json"))
+                        && suffix.starts_with(&prefix)
+                    {
+                        let address = format!("{CONTROL_ID_PREFIX}{suffix}");
+                        if address_suffix(&address).is_some() {
+                            addresses.push(address);
+                        }
+                    }
+                }
+                Ok(addresses)
+            })
+        })
+    }
+
     fn read<'a>(&'a self, address: &'a str) -> BoxFuture<'a, MemoryResult<Option<String>>> {
         let root = self.root.clone();
         let file = file(address);
