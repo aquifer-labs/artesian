@@ -150,6 +150,20 @@ sequenceDiagram
 upsert (`vector_memory.rs`), so re-running a backfill never duplicates. This gives the
 idempotency the literature calls for in heterogeneous memory writes.
 
+`memory.find` and `memory.context` can restrict hits by exact stored tags. `tags_all` requires
+all listed tags, and `tags_any` requires at least one listed tag. Supply both lists to enforce
+both conditions. Empty lists leave recall unrestricted by that list. Tag filters apply within
+the existing project and ownership scope. Context keeps its `invariant` requirement for the
+invariants block and applies the supplied tag filters to its memory hits.
+
+For the CLI, repeat `--tags-all TAG` and `--tags-any TAG` for multiple tags. These flags apply to
+`artesian memory find` and `artesian memory context`. For example:
+
+```sh
+artesian memory find 'rotate credentials' --project infrastructure \
+  --tags-all runbook --tags-any service:billing --tags-any service:accounts
+```
+
 ### 3.5 Chunking + small-to-big — bounded, coherent recall [implemented, default]
 
 **On store**, records are split into bounded chunks (`chunking::chunk_text`, deterministic and

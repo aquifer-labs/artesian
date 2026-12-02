@@ -24,10 +24,12 @@ use serde_json::Value;
 use tokio_postgres::{Client, NoTls, types::ToSql};
 
 use crate::{
-    Distance, Filter, MemoryError, MemoryResult, PayloadIndex, VectorCollection,
-    VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchHit,
-    VectorSearchSource, VectorStore, VectorStoreCapabilities,
-    vector::{has_node_selector, is_safe_field_path, must_string_eq, payload_matches_filter},
+    Distance, Filter, FilterCondition, FilterValue, MemoryError, MemoryResult, PayloadIndex,
+    VectorCollection, VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch,
+    VectorSearchHit, VectorSearchSource, VectorStore, VectorStoreCapabilities,
+    vector::{
+        has_node_selector, is_safe_field_path, must_string_eq, payload_matches_filter, tag_groups,
+    },
 };
 
 pub type PgVectorBackend = VectorMemoryBackend<PgVectorStore>;
@@ -392,7 +394,7 @@ impl PgVectorStore {
     ) -> MemoryResult<Vec<VectorSearchHit>> {
         let (records, _) = collection_names(collection);
         if text.trim().is_empty() {
-            let exact = has_node_selector(filter);
+            let exact = has_node_selector(filter) || tag_groups(filter).next().is_some();
             let sql = if exact {
                 format!(
                     "SELECT id, payload FROM {records}
@@ -501,8 +503,81 @@ fn sql_eq_parts(filter: &Filter) -> Vec<String> {
         .collect()
 }
 
+fn sql_filter_parts(filter: &Filter) -> Vec<String> {
+    let mut parts = sql_eq_parts(filter);
+    let mut tags = tag_groups(filter).peekable();
+    if tags.peek().is_none() {
+        return parts;
+    }
+    for group in tags {
+        let values = group.into_iter().filter_map(sql_text).collect::<Vec<_>>();
+        parts.push(format!(
+            "(jsonb_typeof(payload->'tags') IN ('array', 'string') \
+              AND (payload->'tags') ?| ARRAY[{}]::text[])",
+            values.join(",")
+        ));
+    }
+    // Tag-filtered rankings must apply the normal project and lifecycle gates before LIMIT.
+    if !filter.should.is_empty()
+        && let Some(projects) = filter
+            .should
+            .iter()
+            .map(tagged_scope_condition)
+            .collect::<Option<Vec<_>>>()
+    {
+        parts.push(format!("({})", projects.join(" OR ")));
+    }
+    for excluded in filter.must_not.iter().filter_map(tagged_scope_condition) {
+        parts.push(format!("NOT COALESCE(({excluded}), FALSE)"));
+    }
+    parts
+}
+
+fn tagged_scope_condition(condition: &FilterCondition) -> Option<String> {
+    match condition {
+        FilterCondition::Eq {
+            field,
+            value: FilterValue::String(value),
+        } if matches!(field.as_str(), "project" | "state") => {
+            Some(format!("payload->>'{field}' = {}", sql_text(value)?))
+        }
+        FilterCondition::Exists { field } if field == "project" => {
+            Some("(payload->'project' IS NULL OR payload->'project' = 'null'::jsonb)".to_owned())
+        }
+        FilterCondition::Eq {
+            field,
+            value: FilterValue::String(value),
+        } if field == "node_id" => Some(format!("node_id = {}", sql_text(value)?)),
+        FilterCondition::In { field, values } if field == "state" => {
+            let values: Vec<_> = values
+                .iter()
+                .map(|value| match value {
+                    FilterValue::String(value) => sql_text(value),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            Some(format!(
+                "payload->>'state' = ANY(ARRAY[{}]::text[])",
+                values.join(",")
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Escape a PostgreSQL text literal independently of standard_conforming_strings.
+fn sql_text(text: &str) -> Option<String> {
+    if text.contains('\0') {
+        return None;
+    }
+    Some(format!(
+        "E'{}'",
+        text.replace('\\', "\\\\").replace('\'', "''")
+    ))
+}
+
 fn filter_where_clause(filter: &Filter) -> String {
-    let parts = sql_eq_parts(filter);
+    let parts = sql_filter_parts(filter);
     if parts.is_empty() {
         String::new()
     } else {
@@ -511,7 +586,7 @@ fn filter_where_clause(filter: &Filter) -> String {
 }
 
 fn filter_and_clause(filter: &Filter) -> String {
-    let parts = sql_eq_parts(filter);
+    let parts = sql_filter_parts(filter);
     if parts.is_empty() {
         String::new()
     } else {
@@ -686,5 +761,67 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].point.id, point.id);
         assert_eq!(hits[0].score, 1.0);
+
+        other.payload["tags"] = serde_json::json!(["synthetic", "l'équipe 東京"]);
+        other.payload["project"] = serde_json::json!("selected");
+        let mut decoys = Vec::new();
+        for (id, project, owner, state) in [
+            ("outside", "outside", "operator", "active"),
+            ("other-owner", "selected", "other", "active"),
+            ("archived", "selected", "operator", "archived"),
+        ] {
+            let mut decoy = point.clone(); // Higher lexical score than the expected result.
+            decoy.id = id.to_owned();
+            decoy.payload["id"] = serde_json::json!(id);
+            decoy.payload["node_id"] = serde_json::json!(format!("node:{id}"));
+            decoy.payload["tags"] = other.payload["tags"].clone();
+            decoy.payload["project"] = serde_json::json!(project);
+            decoy.payload["user_id"] = serde_json::json!(owner);
+            decoy.payload["state"] = serde_json::json!(state);
+            decoys.push(decoy);
+        }
+        other.payload["user_id"] = serde_json::json!("operator");
+        decoys.push(other.clone());
+        store
+            .upsert(collection, decoys)
+            .await
+            .expect("store scoped ranking fixtures");
+        let mut filter = Filter::project_union("selected");
+        filter.must_eq("user_id", "operator");
+        filter.must_eq("tags", "synthetic");
+        filter.must_not.push(FilterCondition::In {
+            field: "state".into(),
+            values: vec![
+                FilterValue::String("archived".into()),
+                FilterValue::String("retracted".into()),
+            ],
+        });
+        filter.must.push(FilterCondition::In {
+            field: "tags".into(),
+            values: ["no match", "l'équipe 東京"]
+                .map(|value| FilterValue::String(value.into()))
+                .into(),
+        });
+        for (text, source) in [
+            (None, VectorSearchSource::Keyword),
+            (Some("lantern".to_owned()), VectorSearchSource::Keyword),
+            (None, VectorSearchSource::Vector),
+        ] {
+            let hits = store
+                .search(
+                    collection,
+                    VectorSearch {
+                        vector: Some(point.vector.clone()),
+                        text,
+                        filter: filter.clone(),
+                        limit: 1,
+                        source,
+                    },
+                )
+                .await
+                .expect("tag filtering before the cap");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].point.id, other.id);
+        }
     }
 }

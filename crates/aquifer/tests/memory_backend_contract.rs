@@ -463,6 +463,95 @@ async fn sqlite_vec_backend_project_union_prevents_cross_project_leaks() {
     assert_project_union_recall(&backend).await;
 }
 
+#[tokio::test]
+async fn files_backend_applies_tag_filters_before_limit() {
+    let tempdir = TempDir::new("files-tag-filters");
+    assert_tagged_recall(&FilesBackend::new(tempdir.path())).await;
+}
+
+#[cfg(feature = "sqlite-vec")]
+#[tokio::test]
+async fn sqlite_backend_applies_tag_filters_before_limit() {
+    let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
+    let backend = VectorMemoryBackend::with_embedder(
+        store,
+        VectorMemoryConfig {
+            dimensions: TEST_DIMENSIONS,
+            ..VectorMemoryConfig::new("tag-filters")
+        },
+        Arc::new(TestEmbedder),
+    )
+    .expect("backend should construct");
+    assert_tagged_recall(&backend).await;
+}
+
+async fn assert_tagged_recall(backend: &impl MemoryBackend) {
+    for (node, project, owner, tags) in [
+        (
+            "node:wrong-color",
+            "demo",
+            "editor",
+            &["archived", "blue", "checked"][..],
+        ),
+        (
+            "node:missing-all",
+            "demo",
+            "editor",
+            &["green", "checked"][..],
+        ),
+        (
+            "node:prefix",
+            "demo",
+            "editor",
+            &["archived", "greenish", "checked"][..],
+        ),
+        (
+            "node:case",
+            "demo",
+            "editor",
+            &["archived", "Green", "checked"][..],
+        ),
+        (
+            "node:other-project",
+            "other",
+            "editor",
+            &["archived", "green", "checked"][..],
+        ),
+        (
+            "node:other-owner",
+            "demo",
+            "other",
+            &["archived", "green", "checked"][..],
+        ),
+        (
+            "node:expected",
+            "demo",
+            "editor",
+            &["archived", "violet", "checked"][..],
+        ),
+    ] {
+        let mut memory = StoreMemory::atom(format!("tag fixture ordering {node}"));
+        memory.node_id = Some(node.to_owned());
+        memory.project = Some(project.to_owned());
+        memory.user_id = Some(owner.to_owned());
+        memory.tags = tags.iter().map(|tag| (*tag).to_owned()).collect();
+        backend.store(memory).await.expect("store tag fixture");
+    }
+
+    for text in ["", "tag fixture ordering"] {
+        let mut query = MemoryQuery::new(text)
+            .with_project("demo")
+            .with_limit(1)
+            .with_tags(
+                vec!["archived".into(), "checked".into()],
+                vec!["green".into(), "violet".into()],
+            );
+        query.user_id = Some("editor".to_owned());
+        let hits = backend.find(query).await.expect("tagged recall succeeds");
+        assert_eq!(hit_nodes(&hits), ["node:expected"], "query {text:?}");
+    }
+}
+
 async fn assert_project_union_recall<B: MemoryBackend>(backend: &B) {
     for (node, project) in [
         ("node:project-a", Some("A")),
