@@ -123,6 +123,7 @@ pub struct MemoryServer {
     project: Option<String>,
     /// Mirror of `config.memory.track_savings`.
     track_savings: bool,
+    allow_skill_execution: bool,
     #[cfg(unix)]
     shared_tokenizer: bool,
 }
@@ -225,6 +226,7 @@ impl MemoryServer {
             collection: String::new(),
             project: None,
             track_savings: true,
+            allow_skill_execution: false,
             #[cfg(unix)]
             shared_tokenizer: false,
         }
@@ -2569,6 +2571,7 @@ async fn mcp_run_shell_capture(
 impl MemoryServer {
     #[tool(
         name = "memory.find",
+        annotations(read_only_hint = false),
         description = "Find durable project memories by query. ALWAYS search the project memory before non-trivial work."
     )]
     pub async fn memory_find(
@@ -2671,6 +2674,7 @@ impl MemoryServer {
 
     #[tool(
         name = "memory.context",
+        annotations(read_only_hint = false),
         description = "Return a compact index.md slice plus targeted memory.find hits; no LLM call is made."
     )]
     pub async fn memory_context(
@@ -3023,6 +3027,7 @@ the matched task/session ids and any alternative matches."
 
     #[tool(
         name = "memory.savings",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Return cumulative token-savings statistics: how many tokens Artesian's \
 targeted recall saved vs loading the full source records. Baseline assumption: each hit's full \
 record content token count is the baseline; the actual response payload is the returned count; \
@@ -4989,18 +4994,30 @@ goal success. Pass by_usage=true to sort by most-used first."
 
     #[tool(
         name = "memory.skill.replay",
-        description = "Dry-run or explicitly execute a learned skill's guarded procedure. \
-Default execute=false runs no commands. With execute=true, each guard must pass before its run \
-command executes; guard mismatch aborts replay and tells the caller to proceed with normal reasoning."
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        ),
+        description = "Preview a learned skill's guarded procedure without running commands. \
+Execution requires both local stdio operator opt-in and execute=true. When enabled, a failed \
+guard stops replay."
     )]
     pub async fn memory_skill_replay(
         &self,
         Parameters(request): Parameters<SkillReplayRequest>,
     ) -> Result<Json<SkillReplayResponse>, ErrorData> {
+        let execute = request.execute.unwrap_or(false);
+        if execute && !self.allow_skill_execution {
+            return Err(ErrorData::invalid_params(
+                "skill execution is disabled for this server. Use execute=false to preview",
+                None,
+            ));
+        }
         let response = replay_skill_procedure(
             self.backend.as_ref(),
             &request.title,
-            request.execute.unwrap_or(false),
+            execute,
             &self.collection,
             self.track_savings,
         )
@@ -5145,11 +5162,20 @@ pub async fn run_stdio_with_artesian_config_and_routing(
     config: ArtesianConfig,
     routing: RoutingConfig,
 ) -> anyhow::Result<()> {
+    serve_artesian_stdio(config, routing, false).await
+}
+
+async fn serve_artesian_stdio(
+    config: ArtesianConfig,
+    routing: RoutingConfig,
+    allow_skill_execution: bool,
+) -> anyhow::Result<()> {
     let router_enabled = config.coordination.router_enabled;
-    let server = MemoryServer::from_artesian_config(&config)
+    let mut server = MemoryServer::from_artesian_config(&config)
         .await?
         .with_routing_config(routing)
         .with_router_enabled(router_enabled);
+    server.allow_skill_execution = allow_skill_execution;
     stdio::serve_stdio(server).await
 }
 
@@ -6146,6 +6172,42 @@ mod tests {
     use artesian_core::DEFAULT_RERANK_CANDIDATES;
 
     use super::*;
+
+    #[tokio::test]
+    async fn skill_execution_opt_in_is_required_before_lookup() {
+        let temporary = artesian_test_support::TempDir::new("mcp-skill-policy");
+        let mut server = MemoryServer::new(temporary.path());
+        let request = || {
+            Parameters(SkillReplayRequest {
+                title: "Synthetic missing skill".to_string(),
+                execute: Some(true),
+            })
+        };
+        let Err(error) = server.memory_skill_replay(request()).await else {
+            panic!("MCP execution is disabled by default");
+        };
+        assert!(error.message.contains("execution is disabled"));
+
+        // The opt-in reaches the normal lookup, without any command to run.
+        server.allow_skill_execution = true;
+        let result = server.memory_skill_replay(request()).await.unwrap().0;
+        assert_eq!(result.status, "not-found");
+        assert!(result.steps.is_empty());
+    }
+
+    #[test]
+    fn approval_annotations_distinguish_recall_and_skill_replay_from_read_only_stats() {
+        let router = MemoryServer::mode_tool_router(Mode::Memory);
+        assert_eq!(router.list_all().len(), 20);
+        let annotation = |name| router.get(name).unwrap().annotations.as_ref().unwrap();
+        assert_eq!(annotation("memory.savings").read_only_hint, Some(true));
+        assert_eq!(annotation("memory.find").read_only_hint, Some(false));
+        assert_eq!(annotation("memory.context").read_only_hint, Some(false));
+        let replay = annotation("memory.skill.replay");
+        assert_eq!(replay.read_only_hint, Some(false));
+        assert_eq!(replay.destructive_hint, Some(true));
+        assert_eq!(replay.open_world_hint, Some(true));
+    }
 
     #[test]
     fn host_plugin_registers_only_its_two_memory_routes() {
