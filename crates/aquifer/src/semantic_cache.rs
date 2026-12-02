@@ -200,7 +200,7 @@ fn is_cacheable(query: &MemoryQuery) -> bool {
         && query.task_id.is_none()
         && query.user_id.is_none()
         && query.project.is_none()
-        && query.tags.is_empty()
+        && !query.has_tag_filter()
 }
 
 impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBackend<B, V> {

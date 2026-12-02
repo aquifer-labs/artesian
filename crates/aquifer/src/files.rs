@@ -172,7 +172,7 @@ impl FilesBackend {
                     include_archived || record.state == MemoryState::Active
                 })
                 .filter(|record| matches_node_filter(record, query.node_id.as_deref()))
-                .filter(|record| matches_tags(record, &query.tags))
+                .filter(|record| query.matches_tags(&record.tags))
                 .filter(|record| matches_tenancy(record, &query))
                 .filter_map(score)
                 .collect::<Vec<_>>();
@@ -226,7 +226,7 @@ impl MemoryBackend for FilesBackend {
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         let terms = query_terms(&query.text);
         // Ordinary tagged recall can browse records without text overlap.
-        let keep_zero = !query.tags.is_empty();
+        let keep_zero = query.has_tag_filter();
         self.find_scored(query, move |record| score_record(record, &terms, keep_zero))
     }
 
@@ -854,10 +854,6 @@ pub(crate) fn query_terms(input: &str) -> Vec<String> {
 
 pub(crate) fn matches_node_filter(record: &MemoryRecord, node_id: Option<&str>) -> bool {
     node_id.is_none_or(|node_id| record.node_id == node_id || record.id.as_str() == node_id)
-}
-
-pub(crate) fn matches_tags(record: &MemoryRecord, tags: &[String]) -> bool {
-    tags.iter().all(|tag| record.tags.contains(tag))
 }
 
 pub(crate) fn matches_tenancy(record: &MemoryRecord, query: &MemoryQuery) -> bool {
