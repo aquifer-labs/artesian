@@ -551,6 +551,12 @@ impl MemoryServer {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FindRequest {
     pub query: String,
+    /// Require every listed tag exactly as it is stored.
+    #[serde(default)]
+    pub tags_all: Vec<String>,
+    /// Require at least one of these exact tags when the list is nonempty.
+    #[serde(default)]
+    pub tags_any: Vec<String>,
     pub limit: Option<usize>,
     pub node_id: Option<String>,
     pub expand: Option<bool>,
@@ -596,7 +602,7 @@ pub struct FindHit {
     pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
-    #[serde(skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub useful_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_distance: Option<usize>,
@@ -620,6 +626,12 @@ pub struct AnswerResponse {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ContextRequest {
     pub query: String,
+    /// Require every listed tag exactly as it is stored.
+    #[serde(default)]
+    pub tags_all: Vec<String>,
+    /// Require at least one of these exact tags when the list is nonempty.
+    #[serde(default)]
+    pub tags_any: Vec<String>,
     pub limit: Option<usize>,
     pub index_chars: Option<usize>,
     pub expand: Option<bool>,
@@ -1679,17 +1691,20 @@ pub struct SessionResumeByTaskRequest {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionCheckpointResponse {
     pub summary: SessionSummaryPayload,
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionResumeResponse {
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionResumeByTaskResponse {
     /// The full resume packet (same shape as memory.session.resume).
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
     /// The matched session's task_id.
     pub matched_task_id: String,
@@ -2566,7 +2581,8 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<FindRequest>,
     ) -> Result<Json<FindResponse>, ErrorData> {
-        let mut query = MemoryQuery::new(request.query);
+        let mut query =
+            MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
         query.limit = request.limit.unwrap_or(10);
         query.node_id = request.node_id;
         let expand = request.expand.unwrap_or(false);
@@ -2678,7 +2694,8 @@ impl MemoryServer {
                 .take(request.index_chars.unwrap_or(4_000))
                 .collect::<String>()
         });
-        let mut query = MemoryQuery::new(request.query);
+        let mut query =
+            MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
         query.limit = request.limit.unwrap_or(10);
         let expand = request.expand.unwrap_or(false);
         query.scope = request.scope.map(Into::into);
@@ -2689,11 +2706,12 @@ impl MemoryServer {
         query.user_id = request.user_id;
         let project = effective_project(request.project, self.project.as_deref());
         apply_project_scope(&mut query, &project);
-        let invariant_query = request.goal.map(|goal| MemoryQuery {
-            text: goal,
-            tags: vec!["invariant".into()],
-            limit: 8,
-            ..query.clone()
+        let invariant_query = request.goal.map(|goal| {
+            let mut query = query.clone();
+            query.text = goal;
+            query.limit = 8;
+            query.tags.push("invariant".into());
+            query
         });
         let expansion_filter = expand.then(|| query.clone());
         let mut hits = self
