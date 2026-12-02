@@ -464,15 +464,66 @@ pub async fn preflight_qdrant(
     config: QdrantVectorStoreConfig,
 ) -> MemoryResult<QdrantPreflightReport> {
     let config = config.normalized()?;
+    let client = preflight_client(&config)?;
+    preflight_endpoints(&config, &client).await
+}
+
+/// Separate endpoint health from the authorization to inspect the configured collection.
+#[derive(Debug)]
+pub struct QdrantCollectionPreflight {
+    pub endpoints: MemoryResult<QdrantPreflightReport>,
+    /// A successful access check returns whether the collection exists.
+    pub collection_exists: MemoryResult<bool>,
+}
+
+/// Probe only the named collection with a read-only gRPC request.
+/// Both checks run so a REST health error does not obscure the gRPC result.
+pub async fn preflight_qdrant_collection(
+    config: QdrantVectorStoreConfig,
+    collection: &str,
+) -> MemoryResult<QdrantCollectionPreflight> {
+    let config = config.normalized()?;
+    let client = preflight_client(&config)?;
+    let (endpoints, collection_exists) = tokio::join!(
+        preflight_endpoints(&config, &client),
+        client.collection_exists(collection)
+    );
+    let collection_exists = collection_exists.map_err(|error| {
+        let origin = reqwest::Url::parse(&config.url)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| "configured endpoint".into());
+        let status = match error {
+            QdrantError::ResponseError { status } => {
+                format!("{:?} ({})", status.code(), status.code() as i32)
+            }
+            error => error.to_string(),
+        };
+        MemoryError::Backend(format!(
+            "Qdrant gRPC CollectionExists at {origin}: {status}"
+        ))
+    });
+    Ok(QdrantCollectionPreflight {
+        endpoints,
+        collection_exists,
+    })
+}
+
+fn preflight_client(config: &QdrantVectorStoreConfig) -> MemoryResult<Qdrant> {
     let mut builder = Qdrant::from_url(&config.url)
         .timeout(Duration::from_secs(3))
         .connect_timeout(Duration::from_secs(3));
     if let Some(api_key) = &config.api_key {
         builder = builder.api_key(api_key.clone());
     }
-    let client = builder
+    builder
         .build()
-        .map_err(|error| MemoryError::Backend(error.to_string()))?;
+        .map_err(|error| MemoryError::Backend(error.to_string()))
+}
+
+async fn preflight_endpoints(
+    config: &QdrantVectorStoreConfig,
+    client: &Qdrant,
+) -> MemoryResult<QdrantPreflightReport> {
     let health = client.health_check().await.map_err(|error| {
         MemoryError::Backend(format!(
             "Qdrant gRPC preflight failed for {}; expected the gRPC endpoint (default :6334). \
@@ -481,7 +532,7 @@ pub async fn preflight_qdrant(
         ))
     })?;
 
-    let rest_url = rest_url(&config);
+    let rest_url = rest_url(config);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
@@ -510,7 +561,7 @@ pub async fn preflight_qdrant(
     }
 
     Ok(QdrantPreflightReport {
-        grpc_url: config.url,
+        grpc_url: config.url.clone(),
         rest_url,
         grpc_version: health.version,
         rest_status: status.as_u16(),
