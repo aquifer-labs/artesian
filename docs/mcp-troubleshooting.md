@@ -139,3 +139,15 @@ and that make the client-side resume issue diagnosable in isolation:
   version, pid, config path), clean stdin-EOF shutdown, and transport/serve error evidence.
   Defaults to `~/.artesian/logs/mcp.log` when unset and `~/.artesian` already exists; rotates once
   to `.1` if the file exceeds 5 MB at startup. Logging is best-effort and never blocks startup.
+
+## Restoring a session checkpoint
+
+`memory.session.resume` loads the latest checkpoint for the requested user, session, and task.
+`memory.session.resume_by_task` matches a case-insensitive substring of the task ID, returns the
+most recent matching checkpoint, and reports the other matches. Pass `user_id` to restrict the
+task search to one user. Restoration reads the stored packet independently of search excerpts.
+
+Existing checkpoints whose original session JSON is intact remain readable. Older SQLite
+or Qdrant checkpoints may have lost punctuation or spacing during chunking, even when stored
+in a single record. The restore error identifies the affected key. From the producer session, run
+`memory.session.checkpoint` again with that key if the original handoff state is still available.

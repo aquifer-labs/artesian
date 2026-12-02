@@ -15,10 +15,11 @@ use tokio::{fs, io::AsyncWriteExt};
 use crate::{
     MemoryBackend, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope,
     MemoryState, MemoryTier, Relation, RetractReport, SHARED_PROJECT, SearchHit, SearchSource,
-    SessionLaneLock, StoreMemory, annotate_session_distances,
+    SessionLaneLock, SessionListFilter, StoreMemory, annotate_session_distances,
     decay::{DecayConfig, retrieval_strength},
     graph::{by_entity_node_ids, neighbor_node_ids, normalize_relations, records_by_node_ids},
     identity::stable_memory_id,
+    session::matches_checkpoint_record,
 };
 
 #[derive(Debug, Clone)]
@@ -66,19 +67,28 @@ impl FilesBackend {
     }
 
     fn load_records(&self) -> MemoryResult<Vec<MemoryRecord>> {
+        let mut records = Vec::new();
+        self.visit_records(&mut |record| {
+            records.push(record);
+            Ok(())
+        })?;
+        records.sort_by_key(|record| Reverse(record.created_at));
+        Ok(records)
+    }
+
+    fn visit_records(
+        &self,
+        visit: &mut impl FnMut(MemoryRecord) -> MemoryResult<()>,
+    ) -> MemoryResult<()> {
         let memory_dir = self.memory_dir();
         let read_root = if memory_dir.exists() {
             memory_dir
         } else if self.root.exists() {
             self.root.clone()
         } else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-
-        let mut records = Vec::new();
-        collect_records(&read_root, &mut records)?;
-        records.sort_by_key(|record| Reverse(record.created_at));
-        Ok(records)
+        visit_records(&read_root, visit)
     }
 
     async fn ensure_reserved_files(&self) -> MemoryResult<()> {
@@ -270,10 +280,35 @@ impl MemoryBackend for FilesBackend {
     fn get_node(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         let node_id = node_id.to_string();
         async move {
-            Ok(self
-                .load_records()?
-                .into_iter()
-                .find(|record| record.node_id == node_id || record.id.as_str() == node_id))
+            let mut found: Option<MemoryRecord> = None;
+            self.visit_records(&mut |record| {
+                if matches_node_filter(&record, Some(&node_id))
+                    && found
+                        .as_ref()
+                        .is_none_or(|current| record.created_at > current.created_at)
+                {
+                    found = Some(record);
+                }
+                Ok(())
+            })?;
+            Ok(found)
+        }
+        .boxed()
+    }
+
+    fn visit_session_records<'a>(
+        &'a self,
+        filter: SessionListFilter,
+        visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            let query = filter.records_query();
+            self.visit_records(&mut |record| {
+                if matches_checkpoint_record(&record, &query) {
+                    visit(record)?;
+                }
+                Ok(())
+            })
         }
         .boxed()
     }
@@ -537,17 +572,20 @@ async fn write_record_atomically(path: &Path, text: String) -> MemoryResult<()> 
     Ok(())
 }
 
-fn collect_records(dir: &Path, records: &mut Vec<MemoryRecord>) -> MemoryResult<()> {
+fn visit_records(
+    dir: &Path,
+    visit: &mut impl FnMut(MemoryRecord) -> MemoryResult<()>,
+) -> MemoryResult<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
-            collect_records(&path, records)?;
+            visit_records(&path, visit)?;
         } else if path.extension().is_some_and(|extension| extension == "md")
             && !is_reserved_headwater_file(&path)
         {
             let text = std::fs::read_to_string(&path)?;
-            records.push(parse_record(&text)?);
+            visit(parse_record(&text)?)?;
         }
     }
     Ok(())

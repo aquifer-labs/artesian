@@ -71,6 +71,24 @@ pub trait MemoryBackend: Send + Sync {
 
     fn get_node(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>>;
 
+    /// Visit stored checkpoint records matching a session selector, without text ranking.
+    ///
+    /// Backends that chunk search results must return the original records instead of
+    /// retrieval windows. The default suits backends that return whole records from `find`.
+    fn visit_session_records<'a>(
+        &'a self,
+        filter: crate::SessionListFilter,
+        visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            for hit in self.find(filter.records_query()).await? {
+                visit(hit.record)?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     /// Mark a recalled memory as actually used downstream.
     ///
     /// Backends that persist utility signals should increment `useful_count` and return the
@@ -153,6 +171,14 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
 
     fn get_node(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         (**self).get_node(node_id)
+    }
+
+    fn visit_session_records<'a>(
+        &'a self,
+        filter: crate::SessionListFilter,
+        visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        (**self).visit_session_records(filter, visit)
     }
 
     fn mark_used(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {

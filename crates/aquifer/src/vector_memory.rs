@@ -14,10 +14,10 @@ use crate::{
     COMPAT_POINT_ID, CollectionCompat, Distance, Filter, FilterCondition, FilterValue,
     MemoryBackend, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope,
     MemoryState, MemoryTier, PayloadIndex, Relation, RetractReport, RrfOptions, SearchHit,
-    SearchSource, SessionLaneLock, StoreMemory, VectorCollection, VectorPoint, VectorSearch,
-    VectorSearchHit, VectorSearchSource, VectorStore, annotate_session_distances,
+    SearchSource, SessionLaneLock, SessionListFilter, StoreMemory, VectorCollection, VectorPoint,
+    VectorSearch, VectorSearchHit, VectorSearchSource, VectorStore, annotate_session_distances,
     backend::BulkStoreReport,
-    chunking::{ChunkConfig, chunk_text},
+    chunking::{Chunk, ChunkConfig, chunk_text},
     entity::EntityIndex,
     episode::EpisodeIndex,
     graph::{
@@ -26,6 +26,7 @@ use crate::{
     },
     identity::stable_memory_id,
     rrf::fuse_channels,
+    session::is_whole_checkpoint,
     temporal::{apply_knowledge_supersession, apply_recency_decay},
 };
 
@@ -860,7 +861,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             let mut record = point_to_record(point.clone())?;
             mutate(&mut record);
             let vector = if point.vector.is_empty() {
-                self.embedder.embed_passage(&record.content)?
+                self.embedder.embed_passage(searchable_content(&record))?
             } else {
                 point.vector
             };
@@ -1343,7 +1344,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             }
             let base_relations = normalize_relations(base_relations, &base_node);
             let created_at = memory.created_at.unwrap_or_else(Utc::now);
-            let chunks = chunk_text(&memory.content, &ChunkConfig::default());
+            let chunks = storage_chunks(&memory);
             let single = chunks.len() == 1;
             let chunk_count = chunks.len();
 
@@ -1430,7 +1431,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     useful_count: 0,
                     state: MemoryState::Active,
                 };
-                let vector = self.embedder.embed_passage(&record.content)?;
+                let vector = self.embedder.embed_passage(searchable_content(&record))?;
                 self.store
                     .upsert(
                         &self.config.collection,
@@ -1532,6 +1533,25 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 return Ok(None);
             }
             Ok(Some(reconstruct_parent_record(&node_id, siblings)))
+        }
+        .boxed()
+    }
+
+    fn visit_session_records<'a>(
+        &'a self,
+        filter: SessionListFilter,
+        visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            self.ensure_ready().await?;
+            let query = filter.records_query();
+            let mut selector = scoped_recall_filter(&query);
+            selector.must_eq("source", crate::SESSION_RECORD_SOURCE);
+            self.store
+                .visit_payloads(&self.config.collection, selector, &mut |point| {
+                    visit(point_to_record(point)?)
+                })
+                .await
         }
         .boxed()
     }
@@ -1711,7 +1731,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 }
                 let base_relations = normalize_relations(base_relations, &base_node);
                 let created_at = memory.created_at.unwrap_or_else(Utc::now);
-                let chunks = chunk_text(&memory.content, &ChunkConfig::default());
+                let chunks = storage_chunks(&memory);
                 let single = chunks.len() == 1;
                 let chunk_count = chunks.len();
 
@@ -1786,7 +1806,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         useful_count: 0,
                         state: MemoryState::Active,
                     };
-                    match self.embedder.embed_passage(&record.content) {
+                    match self.embedder.embed_passage(searchable_content(&record)) {
                         Ok(vector) => {
                             let payload = match serde_json::to_value(MemoryPayload::from(&record)) {
                                 Ok(p) => p,
@@ -1882,6 +1902,52 @@ fn reconstruct_parent_record(parent_node: &str, siblings: Vec<MemoryRecord>) -> 
         useful_count: first.useful_count,
         state: first.state,
     }
+}
+
+fn storage_chunks(memory: &StoreMemory) -> Vec<Chunk> {
+    if is_whole_checkpoint(
+        &memory.metadata,
+        memory.scope,
+        memory.source.as_deref(),
+        &memory.tags,
+        memory.node_id.as_deref(),
+        [
+            memory.user_id.as_deref(),
+            memory.session_id.as_deref(),
+            memory.task_id.as_deref(),
+        ],
+    ) {
+        // Checkpoint JSON is authoritative. The ordinary prose chunker is lossy.
+        return vec![Chunk {
+            content: memory.content.clone(),
+            index: 1,
+            heading: None,
+        }];
+    }
+    chunk_text(&memory.content, &ChunkConfig::default())
+}
+
+fn searchable_content(record: &MemoryRecord) -> &str {
+    if is_whole_checkpoint(
+        &record.metadata,
+        record.scope,
+        record.source.as_deref(),
+        &record.tags,
+        Some(&record.node_id),
+        [
+            record.user_id.as_deref(),
+            record.session_id.as_deref(),
+            record.task_id.as_deref(),
+        ],
+    ) && let Some((end, _)) = record
+        .content
+        .char_indices()
+        .nth(ChunkConfig::default().max_chars)
+    {
+        // Keep semantic search bounded. Exact checkpoint reads keep the original bytes.
+        return &record.content[..end];
+    }
+    &record.content
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2065,7 +2131,8 @@ fn vector_hits_to_memory_hits(
 ) -> MemoryResult<Vec<SearchHit>> {
     hits.into_iter()
         .filter_map(|hit| match point_to_record(hit.point) {
-            Ok(record) if include_archived || record.state == MemoryState::Active => {
+            Ok(mut record) if include_archived || record.state == MemoryState::Active => {
+                record.content.truncate(searchable_content(&record).len());
                 Some(Ok(SearchHit {
                     record,
                     score: hit.score,

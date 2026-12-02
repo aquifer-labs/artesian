@@ -1606,6 +1606,18 @@ fn push_memory_hit(entries: &mut Vec<SnapshotEntry>, hit: &SearchHit, slot: &str
     });
 }
 
+fn checkpoint_resume_packet(session: &aquifer::Session) -> Result<serde_json::Value, ErrorData> {
+    WorkingContextBundle::resume_packet_from_session(session).map_err(|error| {
+        ErrorData::internal_error(
+            format!(
+                "checkpoint for user_id={} session_id={} task_id={} cannot be restored: {error}",
+                session.key.user_id, session.key.session_id, session.key.task_id,
+            ),
+            None,
+        )
+    })
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AnchorSetRequest {
     pub current_task: String,
@@ -1657,7 +1669,7 @@ pub struct SessionResumeRequest {
 /// sessions match, the most recent is returned and the alternatives are listed in `alternatives`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SessionResumeByTaskRequest {
-    /// Substring to match against session task ids/titles (e.g. "DPT-4477").
+    /// Substring to match against session task IDs (e.g. "DPT-4477").
     pub task_query: String,
     /// Optional user_id to narrow the search scope.
     pub user_id: Option<String>,
@@ -2897,8 +2909,7 @@ stores the committed OCF snapshot for memory.session.resume."
         let session = bundle
             .to_ocf_session(&key, Some(request.agent_id))
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let packet = WorkingContextBundle::resume_packet_from_session(&session)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let packet = checkpoint_resume_packet(&session)?;
         let summary = SessionStore::new(self.backend.clone())
             .store(session)
             .await
@@ -2933,8 +2944,7 @@ and task_id. Restores the OCF snapshot without re-qualifying and never matches o
                 None,
             ));
         };
-        let packet = WorkingContextBundle::resume_packet_from_session(&session)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let packet = checkpoint_resume_packet(&session)?;
         // Baseline = returned for session resume (the packet IS the full bounded output).
         let packet_tokens = count_tokens(&packet.to_string());
         record_savings(
@@ -2950,7 +2960,7 @@ and task_id. Restores the OCF snapshot without re-qualifying and never matches o
     #[tool(
         name = "memory.session.resume_by_task",
         description = "Resume a cross-agent session by fuzzy task query (case-insensitive substring \
-match on task_id/title, recency tiebreak). The operator says 'continue the DPT-4477 work' and the \
+match on task_id, most recent checkpoint first). The operator says 'continue the DPT-4477 work' and the \
 agent resumes the right session WITHOUT knowing the session_id. Returns the full resume packet plus \
 the matched task/session ids and any alternative matches."
     )]
@@ -2958,52 +2968,30 @@ the matched task/session ids and any alternative matches."
         &self,
         Parameters(request): Parameters<SessionResumeByTaskRequest>,
     ) -> Result<Json<SessionResumeByTaskResponse>, ErrorData> {
-        use aquifer::SessionListFilter;
         let store = SessionStore::new(self.backend.clone());
-        let all_summaries = store
-            .list(SessionListFilter {
-                user_id: request.user_id.clone(),
-                ..SessionListFilter::default()
-            })
+        let Some(matched) = store
+            .load_by_task(&request.task_query, request.user_id)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let query_lower = request.task_query.to_lowercase();
-        let mut matches: Vec<_> = all_summaries
-            .iter()
-            .filter(|summary| summary.key.task_id.to_lowercase().contains(&query_lower))
-            .collect();
-        if matches.is_empty() {
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+        else {
             return Err(ErrorData::invalid_params(
                 format!("no session matched task query {:?}", request.task_query),
                 None,
             ));
-        }
-        // Most-recently-updated first.
-        matches.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
-        let best = matches[0];
-        let alternatives: Vec<String> = matches[1..]
+        };
+        let alternatives = matched
+            .alternatives
             .iter()
-            .map(|summary| {
+            .map(|(key, updated_at)| {
                 format!(
                     "{} / {} (updated {})",
-                    summary.key.session_id,
-                    summary.key.task_id,
-                    summary.updated_at.to_rfc3339()
+                    key.session_id,
+                    key.task_id,
+                    updated_at.to_rfc3339()
                 )
             })
             .collect();
-        let Some(session) = store
-            .load(&best.key)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-        else {
-            return Err(ErrorData::internal_error(
-                format!("session {} listed but load failed", best.key.session_id),
-                None,
-            ));
-        };
-        let packet = WorkingContextBundle::resume_packet_from_session(&session)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let packet = checkpoint_resume_packet(&matched.session)?;
         let packet_tokens = count_tokens(&packet.to_string());
         record_savings(
             "memory.session.resume_by_task",
@@ -3014,8 +3002,8 @@ the matched task/session ids and any alternative matches."
         );
         Ok(Json(SessionResumeByTaskResponse {
             packet,
-            matched_task_id: best.key.task_id.clone(),
-            matched_session_id: best.key.session_id.clone(),
+            matched_task_id: matched.session.key.task_id,
+            matched_session_id: matched.session.key.session_id,
             alternatives,
         }))
     }

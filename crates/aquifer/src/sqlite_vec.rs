@@ -313,6 +313,20 @@ impl VectorStore for SqliteVecVectorStore {
         .boxed()
     }
 
+    fn visit_payloads<'a>(
+        &'a self,
+        collection: &str,
+        filter: Filter,
+        visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        let tables = Tables::new(collection);
+        async move {
+            let connection = self.lock()?;
+            visit_matches(&connection, &tables?, &filter, usize::MAX, visit)
+        }
+        .boxed()
+    }
+
     fn distinct_payload_values(
         &self,
         collection: &str,
@@ -563,6 +577,21 @@ fn scan_matches<T>(
     limit: usize,
     take: impl Fn(VectorPoint) -> T,
 ) -> MemoryResult<Vec<T>> {
+    let mut hits = Vec::new();
+    visit_matches(connection, tables, filter, limit, |point| {
+        hits.push(take(point));
+        Ok(())
+    })?;
+    Ok(hits)
+}
+
+fn visit_matches(
+    connection: &Connection,
+    tables: &Tables,
+    filter: &Filter,
+    limit: usize,
+    mut visit: impl FnMut(VectorPoint) -> MemoryResult<()>,
+) -> MemoryResult<()> {
     // Push simple `must` equality conditions into SQL so the query uses an index and
     // returns *all* matching rows (e.g. every sibling chunk of a parent), instead of
     // scanning the first N rows and filtering in Rust — which both was slow and could
@@ -611,17 +640,18 @@ fn scan_matches<T>(
         .map_err(sqlite_error)?;
 
     // For exact lookups excluded rows spend no slots. Browse keeps its SQL headroom.
-    let mut hits = Vec::new();
+    let mut hits = 0;
     for row in rows {
         let point = row.map_err(sqlite_error)?;
         if payload_matches_filter(&point.payload, filter) {
-            hits.push(take(point));
-            if exact && hits.len() == limit {
+            visit(point)?;
+            hits += 1;
+            if exact && hits == limit {
                 break;
             }
         }
     }
-    Ok(hits)
+    Ok(())
 }
 
 fn row_to_point(row: &rusqlite::Row<'_>) -> rusqlite::Result<VectorPoint> {

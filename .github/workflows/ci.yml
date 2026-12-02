@@ -63,6 +63,11 @@ jobs:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
           QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
         run: cargo test --workspace --all-features --test qdrant live_qdrant_keyword_search_ranks_late_matches -- --ignored --exact
+      - name: Verify live Qdrant session checkpoint restoration
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
+          QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
+        run: cargo test -p artesian-mcp --all-features --test session_resume live_qdrant_long_session_checkpoint_roundtrips -- --ignored --exact
   update-identity:
     name: Update process identity (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
