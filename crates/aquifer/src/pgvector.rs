@@ -403,7 +403,7 @@ impl PgVectorStore {
                 &format!(
                     "SELECT id, payload,
                          ts_rank(to_tsvector('english', payload->>'content'),
-                                 plainto_tsquery('english', $1)) AS rank
+                                 plainto_tsquery('english', $1), 32 /* rank/(rank+1) */) AS rank
                      FROM {records}
                      WHERE to_tsvector('english', payload->>'content')
                            @@ plainto_tsquery('english', $1)
@@ -423,11 +423,11 @@ impl PgVectorStore {
                 if !payload_matches_filter(&point.payload, filter) {
                     return None;
                 }
-                let rank: f32 = row.get::<_, f64>(2) as f32;
-                Some(Ok(VectorSearchHit {
-                    point,
-                    score: 1.0 / (1.0 + rank.abs()),
-                }))
+                Some(
+                    row.try_get::<_, f32>(2)
+                        .map(|score| VectorSearchHit { point, score })
+                        .map_err(|error| MemoryError::Database(error.to_string())),
+                )
             })
             .collect()
     }
@@ -560,7 +560,7 @@ mod tests {
 
         point.vector = vec![0.0, 1.0, 0.0];
         point.payload["node_id"] = serde_json::json!("node:test-updated");
-        point.payload["content"] = serde_json::json!("updated lantern fixture");
+        point.payload["content"] = serde_json::json!("updated lantern lantern lantern fixture");
         point.payload["metadata"]["details"] = serde_json::json!([false, 0, "révision"]);
         store
             .upsert(collection, vec![point.clone()])
@@ -595,5 +595,63 @@ mod tests {
         assert_eq!(hits[0].point.id, point.id);
         assert_eq!(hits[0].point.payload, point.payload);
         assert!(hits[0].score > 0.99);
+
+        let mut other = point.clone();
+        other.id = "test-id-2".to_string();
+        other.payload["id"] = serde_json::json!("test-id-2");
+        other.payload["node_id"] = serde_json::json!("node:test-2");
+        other.payload["content"] = serde_json::json!("another lantern story");
+        store
+            .upsert(collection, vec![other.clone()])
+            .await
+            .expect("store the second keyword match");
+
+        let mut keyword = VectorSearch {
+            vector: None,
+            text: Some("lantern".to_string()),
+            filter: Filter::default(),
+            limit: 5,
+            source: VectorSearchSource::Keyword,
+        };
+        let hits = store
+            .search(collection, keyword.clone())
+            .await
+            .expect("rank the two keyword matches");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].point.id, point.id);
+        assert_eq!(hits[1].point.id, other.id);
+        assert_eq!(hits[0].point.payload, point.payload);
+        assert_eq!(hits[1].point.payload, other.payload);
+        // PostgreSQL's normalized ranks for these documents and the query above.
+        assert!((hits[0].score - 0.076_422).abs() < 0.000_1);
+        assert!((hits[1].score - 0.057_309).abs() < 0.000_1);
+
+        keyword.text = Some("lanterns!".to_string());
+        assert_eq!(
+            store
+                .search(collection, keyword.clone())
+                .await
+                .expect("stemmed keyword"),
+            hits
+        );
+
+        keyword.text = Some("compass".to_string());
+        assert!(
+            store
+                .search(collection, keyword.clone())
+                .await
+                .expect("keyword miss")
+                .is_empty()
+        );
+
+        keyword.text = None;
+        keyword.filter = Filter::node_id("node:test-updated");
+        let hits = store
+            .search(collection, keyword)
+            .await
+            .expect("filter-only search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].point.id, point.id);
+        assert_eq!(hits[0].score, 1.0);
     }
 }
