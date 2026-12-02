@@ -128,18 +128,7 @@ Re-embedded memory is rebuilt from headwater.
     .expect("migration fixture should be written");
     let store = MockAdminStore::default();
     store.insert_alias("memory", "memory_old");
-    let plan = MigrationPlan {
-        headwater_root: tempdir.path().to_path_buf(),
-        alias: "memory".to_string(),
-        new_collection: "memory_new".to_string(),
-        retention_days: 30,
-        config: VectorMemoryConfig {
-            embedding_model: "test-model".to_string(),
-            dimensions: TEST_DIMENSIONS,
-            distance: Distance::Cosine,
-            ..VectorMemoryConfig::new("memory")
-        },
-    };
+    let plan = fixture_migration_plan(tempdir.path());
 
     let first = migrate_headwater_bundle(&store, plan.clone(), Arc::new(TestEmbedder))
         .await
@@ -156,6 +145,56 @@ Re-embedded memory is rebuilt from headwater.
     assert!(store.collection_exists("memory_new"));
     assert_eq!(second.imported, 0);
     assert_eq!(second.skipped_duplicates, 1);
+}
+
+#[cfg(feature = "vector")]
+#[tokio::test]
+async fn migration_preserves_alias_until_failed_backfill_is_repaired() {
+    let tempdir = TempDir::new("migration-backfill-failure");
+    std::fs::write(tempdir.join("memory.md"), "A prepared synthetic record.").unwrap();
+    let malformed = tempdir.join("zz-invalid.json");
+    std::fs::write(&malformed, "{").unwrap();
+    let store = MockAdminStore::default();
+    store.insert_alias("memory", "memory_old");
+    let old = VectorPoint {
+        id: "original".into(),
+        vector: vec![1.0, 0.0, 0.0],
+        payload: serde_json::json!({"content": "The original memory survives."}),
+    };
+    store.upsert("memory_old", vec![old.clone()]).await.unwrap();
+    let plan = fixture_migration_plan(tempdir.path());
+    let error = migrate_headwater_bundle(&store, plan.clone(), Arc::new(TestEmbedder))
+        .await
+        .expect_err("a partial backfill must fail before cutover");
+    assert!(error.to_string().contains("zz-invalid.json"), "{error}");
+    assert_eq!(store.active_alias("memory").as_deref(), Some("memory_old"));
+    assert_eq!(
+        store.get("memory_old", "original").await.unwrap(),
+        Some(old)
+    );
+
+    std::fs::remove_file(malformed).unwrap();
+    let retry = migrate_headwater_bundle(&store, plan, Arc::new(TestEmbedder))
+        .await
+        .expect("the repaired retry can switch the alias");
+    assert_eq!(retry.skipped_duplicates, 1);
+    assert_eq!(store.active_alias("memory").as_deref(), Some("memory_new"));
+}
+
+#[cfg(feature = "vector")]
+fn fixture_migration_plan(source: &Path) -> MigrationPlan {
+    MigrationPlan {
+        headwater_root: source.to_path_buf(),
+        alias: "memory".to_string(),
+        new_collection: "memory_new".to_string(),
+        retention_days: 30,
+        config: VectorMemoryConfig {
+            embedding_model: "test-model".to_string(),
+            dimensions: TEST_DIMENSIONS,
+            distance: Distance::Cosine,
+            ..VectorMemoryConfig::new("memory")
+        },
+    }
 }
 
 #[cfg(feature = "vector")]
