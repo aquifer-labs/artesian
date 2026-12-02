@@ -723,7 +723,7 @@ track_savings = false
     assert_eq!(closed, replayed_close);
     assert_eq!(closed["phase"]["state"], "closed");
     assert_eq!(closed["checkpoint_revision"], winner_revision);
-    assert_eq!(exact(None)["packet"], winner["packet"]);
+    assert_eq!(exact(Some(winner_revision))["packet"], winner["packet"]);
     let closed_revision = closed["revision"].as_str().unwrap();
     let too_late = create(
         "closed-write",
