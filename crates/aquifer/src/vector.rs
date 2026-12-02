@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::{cmp::Reverse, collections::BTreeMap};
+
 use futures_util::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{MemoryResult, SHARED_PROJECT, SearchHit};
+use crate::{MemoryResult, SHARED_PROJECT, SearchHit, goal::GoalEvidence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -355,6 +357,53 @@ pub trait VectorStore: Send + Sync {
         .boxed()
     }
 
+    /// Return the best payloads with lexical goal evidence, in descending evidence order.
+    ///
+    /// Stores can push down the scope filter and stop when the bounded result is final.
+    /// The default streams eligible payloads and keeps only the best matches in memory.
+    fn search_goal_keywords<'a>(
+        &'a self,
+        collection: &'a str,
+        filter: Filter,
+        goal: &str,
+        limit: usize,
+    ) -> BoxFuture<'a, MemoryResult<Vec<VectorSearchHit>>> {
+        let evidence = GoalEvidence::new(goal);
+        async move {
+            if evidence.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            let mut top = BTreeMap::new();
+            self.visit_payloads(collection, filter, &mut |point| {
+                let Some(score) = point
+                    .payload
+                    .get("content")
+                    .and_then(|content| evidence.score(content.as_str()?))
+                else {
+                    return Ok(());
+                };
+                let key = (Reverse(score), point.id.clone());
+                if top.len() < limit || top.last_key_value().is_some_and(|(worst, _)| key < *worst)
+                {
+                    top.insert(key, point);
+                    if top.len() > limit {
+                        top.pop_last();
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(top
+                .into_iter()
+                .map(|((Reverse(score), _), point)| VectorSearchHit {
+                    point,
+                    score: score as f32,
+                })
+                .collect())
+        }
+        .boxed()
+    }
+
     fn distinct_payload_values(
         &self,
         _collection: &str,
@@ -438,6 +487,16 @@ impl<T: VectorStore + ?Sized> VectorStore for &T {
         visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
     ) -> BoxFuture<'a, MemoryResult<()>> {
         (**self).visit_payloads(collection, filter, visit)
+    }
+
+    fn search_goal_keywords<'a>(
+        &'a self,
+        collection: &'a str,
+        filter: Filter,
+        goal: &str,
+        limit: usize,
+    ) -> BoxFuture<'a, MemoryResult<Vec<VectorSearchHit>>> {
+        (**self).search_goal_keywords(collection, filter, goal, limit)
     }
 
     fn distinct_payload_values(

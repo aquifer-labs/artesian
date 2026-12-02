@@ -14,6 +14,7 @@ pub mod episode;
 pub mod event;
 pub mod eviction;
 mod files;
+mod goal;
 pub mod graph;
 mod harness_import;
 mod identity;
