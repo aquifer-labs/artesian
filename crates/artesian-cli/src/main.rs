@@ -989,6 +989,11 @@ struct MemoryTagArgs {
 
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
+    /// Reconcile one Qdrant project into a private OKF staging directory.
+    DeliverOkf {
+        #[command(flatten)]
+        args: okf::DeliveryArgs,
+    },
     /// Preview or reconcile an explicitly approved public OKF projection.
     PublishOkf {
         #[command(flatten)]
@@ -3473,6 +3478,7 @@ fn parse_relation(json: &str) -> Result<aquifer::Relation, String> {
 
 async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
     match command {
+        MemoryCommand::DeliverOkf { args } => okf::deliver(args).await?,
         MemoryCommand::PublishOkf { args } => okf::publish(args)?,
         MemoryCommand::PublicationSource {
             id,

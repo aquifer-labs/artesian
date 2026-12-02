@@ -7,6 +7,8 @@
 pub(crate) mod anchors;
 mod codec;
 pub(crate) mod control_file;
+#[cfg(feature = "qdrant")]
+pub(crate) mod delivery;
 mod disk;
 mod links;
 pub mod publication;
@@ -270,9 +272,10 @@ fn plan(
         changes.insert(path, previous);
     }
     if changes.values().any(Option::is_none) {
-        report
-            .conflicts
-            .extend(disk::namespace_conflicts(root, &catalog)?);
+        report.conflicts.extend(disk::namespace_conflicts(
+            root,
+            catalog.keys().map(PathBuf::as_path),
+        )?);
     }
     if !report.conflicts.is_empty() {
         return Ok(report);
