@@ -197,6 +197,7 @@ If older writes left several active records under one node, read its scoped hist
 identify the stored record you want to adopt. Pass that exact ID as the expected predecessor.
 The revision archives the other active rows in that scope and keeps them in the history
 alongside the chosen predecessor, including any retained older fragments.
+For one complete chunked generation, select the first stored ID in that chunk family.
 
 The expansion is **bounded by an adaptive budget** (`parent_context_*`). By default
 (`parent_context_auto`) the budget is the **median size of multi-chunk parent documents** observed
