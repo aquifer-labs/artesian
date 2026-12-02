@@ -33,6 +33,7 @@ mod pgvector;
 mod qdrant;
 pub mod reconcile;
 mod retrieval;
+mod revision;
 mod rrf;
 mod semantic_cache;
 mod session;
