@@ -2,6 +2,7 @@
 
 pub mod cli;
 mod mcplog;
+mod stdio;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -49,14 +50,13 @@ use headrace::{
     ClaimRequest, FilesTaskStore, NewTask, Task, TaskStatus, TaskStore, TransitionTask,
 };
 use rmcp::{
-    ErrorData, Peer, RoleServer, ServerHandler, ServiceExt,
+    ErrorData, Peer, RoleServer, ServerHandler,
     handler::server::{
         router::tool::ToolRouter,
         wrapper::{Json, Parameters},
     },
     model::{Meta, ProgressNotificationParam, ProgressToken, ServerCapabilities, ServerInfo},
     schemars, tool, tool_handler, tool_router,
-    transport::stdio,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -5106,15 +5106,12 @@ pub fn build_session_bundle_for_cli(
 }
 
 pub async fn run_stdio(root: impl Into<PathBuf>) -> anyhow::Result<()> {
-    let server = MemoryServer::new(root);
-    server.serve(stdio()).await?.waiting().await?;
-    Ok(())
+    stdio::serve_stdio(MemoryServer::new(root)).await
 }
 
 pub async fn run_stdio_with_config(config: &MemoryConfig) -> anyhow::Result<()> {
     let server = MemoryServer::from_config(config)?;
-    server.serve(stdio()).await?.waiting().await?;
-    Ok(())
+    stdio::serve_stdio(server).await
 }
 
 pub async fn run_stdio_with_config_and_router(
@@ -5122,8 +5119,7 @@ pub async fn run_stdio_with_config_and_router(
     router_enabled: bool,
 ) -> anyhow::Result<()> {
     let server = MemoryServer::from_config(config)?.with_router_enabled(router_enabled);
-    server.serve(stdio()).await?.waiting().await?;
-    Ok(())
+    stdio::serve_stdio(server).await
 }
 
 pub async fn run_stdio_with_artesian_config(config: ArtesianConfig) -> anyhow::Result<()> {
@@ -5139,8 +5135,7 @@ pub async fn run_stdio_with_artesian_config_and_routing(
         .await?
         .with_routing_config(routing)
         .with_router_enabled(router_enabled);
-    server.serve(stdio()).await?.waiting().await?;
-    Ok(())
+    stdio::serve_stdio(server).await
 }
 
 /// A plugin opens only the configured memory backend, even with an orchestration config.

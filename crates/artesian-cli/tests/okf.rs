@@ -130,6 +130,31 @@ track_savings = false
 }
 
 #[cfg(unix)]
+#[test]
+fn stdio_discovery_probe_falls_back_to_initialize_on_the_same_process() {
+    let temp = artesian_test_support::TempDir::new("mcp-discovery-fallback");
+    for plugin in [false, true] {
+        let mut server = Mcp::start(temp.path(), plugin);
+        if plugin {
+            server.call("ping", serde_json::json!({}));
+        }
+        let discovery = server.request("server/discover", serde_json::json!({}));
+        assert_eq!(discovery["error"]["code"], -32601);
+
+        server.initialize();
+        let listing = server.call("tools/list", serde_json::json!({}));
+        let tools = listing["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == "memory.find"));
+        assert!(tools.iter().any(|tool| tool["name"] == "memory.store"));
+        if plugin {
+            assert_eq!(tools.len(), 2);
+        } else {
+            assert!(tools.iter().any(|tool| tool["name"] == "memory.context"));
+        }
+    }
+}
+
+#[cfg(unix)]
 struct Mcp {
     child: std::process::Child,
     input: Option<std::process::ChildStdin>,
@@ -140,6 +165,12 @@ struct Mcp {
 #[cfg(unix)]
 impl Mcp {
     fn new(root: &Path, plugin: bool) -> Self {
+        let mut server = Self::start(root, plugin);
+        server.initialize();
+        server
+    }
+
+    fn start(root: &Path, plugin: bool) -> Self {
         use std::{io::BufReader, os::unix::fs::symlink, process::Stdio};
 
         let executable = root.join("artesian-mcp");
@@ -161,18 +192,20 @@ impl Mcp {
             .unwrap();
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().unwrap());
-        let mut server = Self {
+        Self {
             child,
             input,
             output,
             next_id: 1,
-        };
-        server.call(
+        }
+    }
+
+    fn initialize(&mut self) {
+        self.call(
             "initialize",
             serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"okf-test","version":"1"}}),
         );
-        server.send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        server
+        self.send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     }
 
     fn send(&mut self, msg: serde_json::Value) {
@@ -194,7 +227,7 @@ impl Mcp {
             assert_ne!(
                 self.output.read_line(&mut line).unwrap(),
                 0,
-                "premature MCP EOF"
+                "premature MCP EOF while awaiting {method}"
             );
             let reply: Value = serde_json::from_str(&line).unwrap();
             if reply["id"] == id {
