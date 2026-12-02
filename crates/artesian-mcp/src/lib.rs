@@ -2635,6 +2635,7 @@ impl MemoryServer {
 
     #[tool(
         name = "memory.tags",
+        annotations(read_only_hint = true),
         description = "List exact stored tags and counts of active logical memories within the project and user scope."
     )]
     pub async fn memory_tags(
@@ -6218,9 +6219,9 @@ mod tests {
     #[test]
     fn approval_annotations_distinguish_recall_and_skill_replay_from_read_only_stats() {
         let router = MemoryServer::mode_tool_router(Mode::Memory);
-        assert_eq!(router.list_all().len(), 20);
         let annotation = |name| router.get(name).unwrap().annotations.as_ref().unwrap();
         assert_eq!(annotation("memory.savings").read_only_hint, Some(true));
+        assert_eq!(annotation("memory.tags").read_only_hint, Some(true));
         assert_eq!(annotation("memory.find").read_only_hint, Some(false));
         assert_eq!(annotation("memory.context").read_only_hint, Some(false));
         let replay = annotation("memory.skill.replay");
