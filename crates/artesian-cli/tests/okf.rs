@@ -968,4 +968,45 @@ track_savings = false
     let hits = current["structuredContent"]["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["content"], replacement_text);
+
+    let active_revision = active["revision"].as_str().unwrap();
+    let lifecycle = |action: &str, previous: &str, options: &[&str]| {
+        let mut args = vec![
+            "session",
+            "lifecycle",
+            action,
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+            "--session",
+            "active",
+            "--task",
+            "PROMOTE-FIXTURE",
+            "--user",
+            "reader",
+            "--branch",
+            "review",
+            "--request-id",
+            action,
+            "--expected-revision",
+            previous,
+        ];
+        args.extend_from_slice(options);
+        serde_json::from_str::<Value>(&cli(root, &args)).unwrap()
+    };
+    let closed = lifecycle("close", active_revision, &["--archive-after-seconds", "0"]);
+    let archived = lifecycle("archive", closed["revision"].as_str().unwrap(), &[]);
+    assert_eq!(archived["phase"]["state"], "archived");
+    let retained = fresh.tool("memory.session.promote", json!({
+        "user_id":"reader","session_id":"active","task_id":"PROMOTE-FIXTURE","branch":"review",
+        "expected_checkpoint_revision":active_revision,"entry_id":selected_entry(&active),"slot":"fact",
+        "node_id":"durable-archived-evidence","content":"Retain the archived fixture's accepted evidence.",
+        "request_id":"promotion-after-archive"
+    }))["structuredContent"].clone();
+    assert_eq!(retained["checkpoint_revision"], active_revision);
+    let unavailable = fresh.request("tools/call", json!({"name":"memory.session.resume","arguments":{
+        "user_id":"reader","session_id":"active","task_id":"PROMOTE-FIXTURE","working_state":{"branch":"review"}
+    }}));
+    assert_eq!(unavailable["error"]["code"], -32602, "{unavailable}");
 }
