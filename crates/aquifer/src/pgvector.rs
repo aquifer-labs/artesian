@@ -182,38 +182,29 @@ impl VectorStore for PgVectorStore {
         let collection = collection.to_string();
         async move {
             let (records, vectors) = collection_names(&collection);
+            // Write the payload and embedding atomically for each point.
+            let sql = format!(
+                "WITH stored_record AS (
+                     INSERT INTO {records}(id, node_id, payload)
+                     VALUES ($1, $2, $3::jsonb)
+                     ON CONFLICT(id) DO UPDATE SET
+                         node_id = EXCLUDED.node_id,
+                         payload = EXCLUDED.payload
+                     RETURNING id
+                 )
+                 INSERT INTO {vectors}(id, embedding)
+                 SELECT id, $4::vector FROM stored_record
+                 ON CONFLICT(id) DO UPDATE SET embedding = EXCLUDED.embedding"
+            );
             for point in points {
-                let payload =
-                    serde_json::to_string(&point.payload).map_err(MemoryError::Payload)?;
                 let node_id = point
                     .payload
                     .get("node_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                self.client
-                    .execute(
-                        &format!(
-                            "INSERT INTO {records}(id, node_id, payload)
-                             VALUES ($1, $2, $3::jsonb)
-                             ON CONFLICT(id) DO UPDATE SET
-                                 node_id = EXCLUDED.node_id,
-                                 payload = EXCLUDED.payload"
-                        ),
-                        &[&point.id, &node_id, &payload],
-                    )
-                    .await
-                    .map_err(|e| MemoryError::Database(e.to_string()))?;
+                    .unwrap_or_default();
                 let vector = Vector::from(point.vector);
                 self.client
-                    .execute(
-                        &format!(
-                            "INSERT INTO {vectors}(id, embedding)
-                             VALUES ($1, $2)
-                             ON CONFLICT(id) DO UPDATE SET embedding = EXCLUDED.embedding"
-                        ),
-                        &[&point.id, &vector],
-                    )
+                    .execute(&sql, &[&point.id, &node_id, &point.payload, &vector])
                     .await
                     .map_err(|e| MemoryError::Database(e.to_string()))?;
             }
@@ -501,7 +492,8 @@ mod tests {
 
     /// Full integration test — requires a PostgreSQL instance with pgvector installed.
     ///
-    /// Run with: PGVECTOR_URL=postgres://user:pass@localhost/testdb cargo test -- --ignored
+    /// Run on a disposable database with `PGVECTOR_URL` set:
+    /// `cargo test -p aquifer --features pgvector --lib pgvector::tests::pgvector_store_roundtrip -- --ignored --exact`
     #[tokio::test]
     #[ignore = "requires PGVECTOR_URL env var pointing to a pgvector-enabled database"]
     async fn pgvector_store_roundtrip() {
@@ -519,15 +511,16 @@ mod tests {
             .await
             .expect("ensure_collection");
 
-        let point = VectorPoint {
+        let mut point = VectorPoint {
             id: "test-id-1".to_string(),
             vector: vec![1.0, 0.0, 0.0],
             payload: serde_json::json!({
                 "id": "test-id-1",
                 "node_id": "node:test-1",
                 "content": "pgvector integration test record",
-                "tags": [],
+                "tags": ["synthetic", "pgvector"],
                 "tier": "l1-atom",
+                "metadata": {"source": "library", "details": [true, 7, null, "O'Brien 東京"]},
                 "created_at": "2024-01-01T00:00:00Z"
             }),
         };
@@ -541,13 +534,14 @@ mod tests {
             .await
             .expect("get")
             .expect("point should exist");
-        assert_eq!(fetched.id, "test-id-1");
+        assert_eq!(fetched.id, point.id);
+        assert_eq!(fetched.payload, point.payload);
 
         let hits = store
             .search(
                 collection,
                 VectorSearch {
-                    vector: Some(vec![1.0, 0.0, 0.0]),
+                    vector: Some(point.vector.clone()),
                     text: None,
                     filter: Filter::default(),
                     limit: 5,
@@ -560,6 +554,46 @@ mod tests {
             !hits.is_empty(),
             "vector search should return at least one hit"
         );
-        assert_eq!(hits[0].point.id, "test-id-1");
+        assert_eq!(hits[0].point.id, point.id);
+        assert_eq!(hits[0].point.payload, point.payload);
+        assert!(hits[0].score > 0.99);
+
+        point.vector = vec![0.0, 1.0, 0.0];
+        point.payload["node_id"] = serde_json::json!("node:test-updated");
+        point.payload["content"] = serde_json::json!("updated lantern fixture");
+        point.payload["metadata"]["details"] = serde_json::json!([false, 0, "révision"]);
+        store
+            .upsert(collection, vec![point.clone()])
+            .await
+            .expect("update the same point ID");
+        let mut invalid = point.clone();
+        invalid.vector.pop();
+        invalid.payload["content"] = serde_json::json!("must not replace the record");
+        assert!(store.upsert(collection, vec![invalid]).await.is_err());
+
+        let fetched = store
+            .get(collection, &point.id)
+            .await
+            .expect("get after rejected update")
+            .expect("the existing point should remain");
+        assert_eq!(fetched.payload, point.payload);
+
+        let hits = store
+            .search(
+                collection,
+                VectorSearch {
+                    vector: Some(point.vector.clone()),
+                    text: None,
+                    filter: Filter::node_id("node:test-updated"),
+                    limit: 5,
+                    source: VectorSearchSource::Vector,
+                },
+            )
+            .await
+            .expect("search the updated point");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].point.id, point.id);
+        assert_eq!(hits[0].point.payload, point.payload);
+        assert!(hits[0].score > 0.99);
     }
 }
