@@ -48,6 +48,12 @@ pub struct BulkStoreReport {
 /// # let _ = (backend, query, RrfOptions::default());
 /// ```
 pub trait MemoryBackend: Send + Sync {
+    /// Return the backend's durable control journal when the adapter supports one.
+    /// Constructing a handle must leave stored memory unchanged.
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        None
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>>;
 
     /// Find goal matches with lexical evidence from their text.
@@ -151,6 +157,17 @@ pub trait MemoryBackend: Send + Sync {
         async { Ok(Vec::new()) }.boxed()
     }
 
+    /// Count tags on active logical nodes within the query's tenancy and project union.
+    /// No text ranking or result cap is applied. Backends may report unsupported enumeration.
+    fn tag_counts(&self, _query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        async {
+            Err(crate::MemoryError::BackendUnavailable(
+                "tag counts".to_owned(),
+            ))
+        }
+        .boxed()
+    }
+
     /// Store many memories in bulk. The default implementation is a sequential loop over
     /// `store()`, which is correct for all backends. Backends that support batch upsert (e.g.
     /// `VectorMemoryBackend<QdrantVectorStore>`) override this to batch the upserts and skip the
@@ -182,6 +199,10 @@ pub trait MemoryBackend: Send + Sync {
 /// Delegating impl so a type-erased `Arc<dyn MemoryBackend>` can be used wherever a
 /// `MemoryBackend` is expected (e.g. wrapping a runtime-selected backend in an adapter).
 impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        (**self).control_journal()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         (**self).find(query)
     }
@@ -239,6 +260,10 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         (**self).projects()
+    }
+
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        (**self).tag_counts(query)
     }
 
     fn bulk_store<'a>(
