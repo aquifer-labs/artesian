@@ -4,8 +4,65 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    MemoryError, MemoryId, MemoryRecord, MemoryResult, MemoryScope, MemoryState, StoreMemory,
+    MemoryError, MemoryId, MemoryRecord, MemoryResult, MemoryScope, StoreMemory,
+    control::{ControlKey, ControlKind, ControlOwner},
 };
+
+mod managed;
+pub use managed::{HistoryValue, ProjectionChange, history, revise, store_canonical};
+
+pub(crate) const GROUP: &str = "artesian_revision_group";
+pub(crate) const PHASE: &str = "artesian_revision_phase";
+pub(crate) const STAGED: &str = "staged";
+
+#[cfg(feature = "vector")]
+pub(crate) fn state_name(state: crate::MemoryState) -> &'static str {
+    match state {
+        crate::MemoryState::Active => "active",
+        crate::MemoryState::Archived => "archived",
+        crate::MemoryState::Retracted => "retracted",
+    }
+}
+
+pub(crate) fn is_staged(record: &MemoryRecord) -> bool {
+    record.state == crate::MemoryState::Archived
+        && record
+            .metadata
+            .get(PHASE)
+            .is_some_and(|phase| phase == STAGED)
+}
+
+pub(crate) fn projection_point_id(generation: &MemoryId, index: usize) -> MemoryResult<MemoryId> {
+    Ok(MemoryId::new(digest(
+        "memory-revision-chunk",
+        &(generation, index),
+    )?))
+}
+
+pub(crate) fn stage_record(id: MemoryId, mut body: StoreMemory) -> MemoryResult<MemoryRecord> {
+    body.metadata.insert(GROUP.into(), id.to_string());
+    body.metadata.insert(PHASE.into(), STAGED.into());
+    let mut record = crate::okf::as_record(body, id, None)?;
+    record.state = crate::MemoryState::Archived;
+    Ok(record)
+}
+
+pub(crate) fn validate_projection(
+    node: &QualifiedNode,
+    generation: &MemoryId,
+    record: &MemoryRecord,
+) -> MemoryResult<()> {
+    if node.matches(record)
+        && record
+            .metadata
+            .get(GROUP)
+            .is_some_and(|group| group == generation.as_str())
+    {
+        Ok(())
+    } else {
+        Err(invalid("revision projection ID belongs to another memory"))
+    }
+}
 
 /// Exact storage namespace of a logical memory. Absent ownership fields are literal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +92,9 @@ impl QualifiedNode {
 
     /// Match exact stored ownership. Ordinary recall may use a broader project union.
     pub fn matches(&self, record: &MemoryRecord) -> bool {
-        self.node_id == record.node_id
+        let matches_node = self.node_id == record.node_id
+            || record.metadata.get("parent_node") == Some(&self.node_id);
+        matches_node
             && self.project == record.project
             && self.scope == record.scope
             && self.agent_id == record.agent_id
@@ -44,8 +103,19 @@ impl QualifiedNode {
             && self.user_id == record.user_id
     }
 
-    pub(crate) fn storage_key(&self) -> MemoryResult<String> {
-        digest("qualified-node", self)
+    fn control_key(&self) -> ControlKey {
+        ControlKey {
+            kind: ControlKind::MemoryRevision,
+            owner: ControlOwner {
+                project: self.project.clone(),
+                scope: self.scope,
+                agent_id: self.agent_id.clone(),
+                session_id: self.session_id.clone(),
+                task_id: self.task_id.clone(),
+                user_id: self.user_id.clone(),
+            },
+            logical_key: self.node_id.clone(),
+        }
     }
 }
 
@@ -109,13 +179,14 @@ impl RevisionIntent {
         digest("revision-intent", self)
     }
 
-    pub(crate) fn next_generation(&self, current: &MemoryRecord) -> MemoryResult<RevisionReceipt> {
+    #[cfg(test)]
+    fn next_generation(&self, current: &MemoryRecord) -> MemoryResult<RevisionReceipt> {
         if !self.node.matches(current) || self.expected_generation_id != current.id {
             return Err(invalid(
                 "the expected generation is not the selected node's head",
             ));
         }
-        if current.state != MemoryState::Active {
+        if current.state != crate::MemoryState::Active {
             return Err(invalid("only an active generation can be revised"));
         }
         self.fingerprint()?;
@@ -197,13 +268,12 @@ mod tests {
         current.project = Some("shared".into());
         assert!(intent.next_generation(&current).is_err());
         assert_ne!(
-            intent.node.storage_key().unwrap(),
+            intent.node.control_key(),
             QualifiedNode {
                 project: current.project.clone(),
                 ..intent.node.clone()
             }
-            .storage_key()
-            .unwrap()
+            .control_key()
         );
     }
 }

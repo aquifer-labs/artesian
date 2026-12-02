@@ -263,6 +263,38 @@ pub trait VectorStore: Send + Sync {
     fn upsert(&self, collection: &str, points: Vec<VectorPoint>)
     -> BoxFuture<'_, MemoryResult<()>>;
 
+    /// Insert native revision rows without replacing an existing point.
+    fn insert_revision_points(
+        &self,
+        _collection: &str,
+        _points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        async {
+            Err(crate::MemoryError::Backend(
+                "revision insertion is unavailable".into(),
+            ))
+        }
+        .boxed()
+    }
+
+    /// Update a point's lifecycle and revision metadata only while its previously
+    /// observed lifecycle still matches. The caller verifies the observed result.
+    fn compare_revision_state(
+        &self,
+        _collection: &str,
+        _id: &str,
+        _expected: crate::MemoryState,
+        _staged: bool,
+        _replacement: serde_json::Value,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        async {
+            Err(crate::MemoryError::Backend(
+                "revision projection is unavailable".into(),
+            ))
+        }
+        .boxed()
+    }
+
     /// Upsert points without waiting for the index to finish building. Returns immediately after
     /// the server accepts the batch. Call `flush_upsert` once after all batches are sent.
     ///
@@ -430,6 +462,25 @@ pub trait VectorStore: Send + Sync {
 impl<T: VectorStore + ?Sized> VectorStore for &T {
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         (**self).control_journal(collection)
+    }
+
+    fn insert_revision_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).insert_revision_points(collection, points)
+    }
+
+    fn compare_revision_state(
+        &self,
+        collection: &str,
+        id: &str,
+        expected: crate::MemoryState,
+        staged: bool,
+        replacement: serde_json::Value,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).compare_revision_state(collection, id, expected, staged, replacement)
     }
 
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {

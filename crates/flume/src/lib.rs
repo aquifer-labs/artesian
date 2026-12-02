@@ -365,9 +365,10 @@ fn is_mutating_capability(capability: &str) -> bool {
 
 fn is_mutating_tool(tool: &str) -> bool {
     let tool = normalize_capability(tool);
-    MUTATING_CAPABILITIES
-        .iter()
-        .any(|mutating| tool == *mutating || tool.contains(mutating))
+    tool.ends_with("memory.revise")
+        || MUTATING_CAPABILITIES
+            .iter()
+            .any(|mutating| tool == *mutating || tool.contains(mutating))
 }
 
 fn estimate_task_tokens(task: &str) -> usize {

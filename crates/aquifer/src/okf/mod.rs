@@ -24,6 +24,9 @@ use crate::{
     goal::GoalEvidence,
     graph::{by_entity_node_ids, normalize_relations, records_by_node_ids},
     identity::stable_memory_id,
+    revision::{
+        GROUP, ProjectionChange, QualifiedNode, is_staged, stage_record, validate_projection,
+    },
     session::matches_checkpoint_record,
 };
 use cap_std::fs::Dir;
@@ -72,9 +75,20 @@ fn find_node<'a>(
     key: &str,
 ) -> MemoryResult<Option<(&'a PathBuf, &'a MemoryRecord)>> {
     if let Some(exact) = records.iter().find(|(_, r)| r.id.as_str() == key) {
-        return Ok(Some(exact));
+        return Ok((!is_staged(exact.1)).then_some(exact));
     }
-    let mut found = records.iter().filter(|(_, r)| r.node_id == key);
+    let active: Vec<_> = records
+        .iter()
+        .filter(|(_, row)| row.node_id == key && row.state == MemoryState::Active)
+        .collect();
+    if let [only] = active.as_slice()
+        && only.1.metadata.contains_key(GROUP)
+    {
+        return Ok(Some(*only));
+    }
+    let mut found = records
+        .iter()
+        .filter(|(_, r)| r.node_id == key && !is_staged(r));
     let first = found.next();
     if found.next().is_some() {
         return Err(invalid(format!(
@@ -82,6 +96,10 @@ fn find_node<'a>(
         )));
     }
     Ok(first)
+}
+
+pub(crate) fn detach_previous_document(memory: &mut StoreMemory) {
+    codec::detach_previous_document(memory);
 }
 
 impl OkfBackend {
@@ -334,7 +352,7 @@ fn no_conflicts(report: OkfWriteReport) -> MemoryResult<()> {
     }
 }
 
-fn as_record(
+pub(crate) fn as_record(
     memory: StoreMemory,
     id: MemoryId,
     existing: Option<&MemoryRecord>,
@@ -382,7 +400,9 @@ impl OkfBackend {
             let decay = DecayConfig::default();
             let mut hits: Vec<_> = records
                 .iter()
-                .filter(|r| query.include_archived || r.state == MemoryState::Active)
+                .filter(|r| {
+                    !is_staged(r) && (query.include_archived || r.state == MemoryState::Active)
+                })
                 .filter(|r| {
                     matches_node_filter(r, query.node_id.as_deref())
                         && matches_tags(r, &query.tags)
@@ -426,6 +446,85 @@ impl MemoryBackend for OkfBackend {
                     false,
                 )?)?;
                 Ok(record)
+            })
+        })
+        .boxed()
+    }
+
+    fn revision_records(
+        &self,
+        node: QualifiedNode,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.blocking(move |this| {
+            Ok(this
+                .read()?
+                .into_values()
+                .filter(|record| node.matches(record))
+                .collect())
+        })
+        .boxed()
+    }
+
+    fn stage_revision(
+        &self,
+        generation: MemoryId,
+        body: StoreMemory,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.blocking(move |this| {
+            this.write(|dir| {
+                let node = QualifiedNode::from_store(&body)
+                    .ok_or_else(|| invalid("a revision requires a node"))?;
+                let catalog = snapshot(Some(dir), disk::Intent::Write)?;
+                if let Some(existing) = catalog.values().find(|record| record.id == generation) {
+                    validate_projection(&node, &generation, existing)?;
+                    return Ok(vec![existing.clone()]);
+                }
+                let record = stage_record(generation, body)?;
+                no_conflicts(plan(
+                    Some(dir),
+                    catalog,
+                    std::slice::from_ref(&record),
+                    &disk::Revisions::new(),
+                    false,
+                )?)?;
+                Ok(vec![record])
+            })
+        })
+        .boxed()
+    }
+
+    fn transition_revision(
+        &self,
+        node: QualifiedNode,
+        ids: Vec<MemoryId>,
+        change: ProjectionChange,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.blocking(move |this| {
+            this.write(|dir| {
+                let mut revisions = disk::Revisions::new();
+                let catalog = snapshot_at(Some(dir), Some(&mut revisions), disk::Intent::Write)?;
+                let mut rows = Vec::new();
+                let mut updated = Vec::new();
+                let mut allowed = BTreeMap::new();
+                for id in ids {
+                    let mut record = catalog
+                        .values()
+                        .find(|record| record.id == id)
+                        .cloned()
+                        .ok_or_else(|| invalid("revision record disappeared"))?;
+                    if !node.matches(&record) {
+                        return Err(invalid("revision points outside its qualified node"));
+                    }
+                    if change.apply(&mut record) {
+                        allowed.insert(id.clone(), revisions[&id]);
+                        updated.push(record.clone());
+                    }
+                    rows.push(record);
+                }
+                if !updated.is_empty() {
+                    no_conflicts(plan(Some(dir), catalog, &updated, &allowed, false)?)?;
+                }
+                Ok(rows)
             })
         })
         .boxed()

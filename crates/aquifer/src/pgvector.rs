@@ -187,38 +187,38 @@ impl VectorStore for PgVectorStore {
         collection: &str,
         points: Vec<VectorPoint>,
     ) -> BoxFuture<'_, MemoryResult<()>> {
-        let collection = collection.to_string();
+        self.write_points(collection, points, false)
+    }
+
+    fn insert_revision_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        self.write_points(collection, points, true)
+    }
+
+    fn compare_revision_state(
+        &self,
+        collection: &str,
+        id: &str,
+        expected: crate::MemoryState,
+        staged: bool,
+        replacement: Value,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_owned();
+        let id = id.to_owned();
         async move {
-            let (records, vectors) = collection_names(&collection);
-            // Write the payload and embedding atomically for each point.
-            let sql = format!(
-                "WITH stored_record AS (
-                     INSERT INTO {records}(id, node_id, payload)
-                     VALUES ($1, $2, $3::jsonb)
-                     ON CONFLICT(id) DO UPDATE SET
-                         node_id = EXCLUDED.node_id,
-                         payload = EXCLUDED.payload
-                     RETURNING id
-                 )
-                 INSERT INTO {vectors}(id, embedding)
-                 SELECT id, $4::vector FROM stored_record
-                 ON CONFLICT(id) DO UPDATE SET embedding = EXCLUDED.embedding"
-            );
-            for point in points {
-                let node_id = point
-                    .payload
-                    .get("node_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let vector = Vector::from(point.vector);
-                self.client
-                    .execute(&sql, &[&point.id, &node_id, &point.payload, &vector])
-                    .await
-                    .map_err(|e| MemoryError::Database(e.to_string()))?;
-            }
+            let (records, _) = collection_names(&collection);
+            let expected = crate::revision::state_name(expected);
+            self.client.execute(&format!(
+                "UPDATE {records} SET payload = payload || $4::jsonb
+                 WHERE id = $1 AND COALESCE(payload->>'state', 'active') = $2
+                       AND COALESCE(payload->'metadata'->>'artesian_revision_phase' = 'staged', false) = $3"
+            ), &[&id, &expected, &staged, &replacement]).await
+                .map_err(|error| MemoryError::Database(error.to_string()))?;
             Ok(())
-        }
-        .boxed()
+        }.boxed()
     }
 
     fn search(
@@ -433,6 +433,49 @@ impl crate::control::ControlStorage for PgControlStorage {
 }
 
 impl PgVectorStore {
+    fn write_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+        insert_only: bool,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_string();
+        async move {
+            let (records, vectors) = collection_names(&collection);
+            let conflict = if insert_only {
+                "DO NOTHING"
+            } else {
+                "DO UPDATE SET node_id = EXCLUDED.node_id, payload = EXCLUDED.payload"
+            };
+            // Write the payload and embedding atomically for each point.
+            let sql = format!(
+                "WITH stored_record AS (
+                     INSERT INTO {records}(id, node_id, payload)
+                     VALUES ($1, $2, $3::jsonb)
+                     ON CONFLICT(id) {conflict}
+                     RETURNING id
+                 )
+                 INSERT INTO {vectors}(id, embedding)
+                 SELECT id, $4::vector FROM stored_record
+                 ON CONFLICT(id) DO UPDATE SET embedding = EXCLUDED.embedding"
+            );
+            for point in points {
+                let node_id = point
+                    .payload
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let vector = Vector::from(point.vector);
+                self.client
+                    .execute(&sql, &[&point.id, &node_id, &point.payload, &vector])
+                    .await
+                    .map_err(|e| MemoryError::Database(e.to_string()))?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     async fn vector_search(
         &self,
         collection: &str,

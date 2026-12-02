@@ -34,6 +34,10 @@ const EXT: &str = "x-artesian-record";
 const SCHEMA: &str = "artesian.memory/1";
 const SOURCE: &str = "artesian.okf.original.v1";
 
+pub(super) fn detach_previous_document(memory: &mut crate::StoreMemory) {
+    memory.metadata.remove(SOURCE);
+}
+
 #[derive(Serialize, Deserialize)]
 struct Original {
     path: String,
