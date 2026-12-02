@@ -8,6 +8,7 @@ mod backfill;
 mod chunking;
 #[cfg(feature = "vector")]
 mod compat;
+pub mod control;
 pub mod decay;
 pub mod entity;
 pub mod episode;
@@ -17,6 +18,8 @@ mod files;
 mod goal;
 pub mod graph;
 mod harness_import;
+#[cfg(feature = "vector")]
+mod headwater_coverage;
 mod identity;
 #[cfg(all(unix, feature = "vector"))]
 mod inference_worker;
@@ -37,6 +40,7 @@ mod semantic_cache;
 mod session;
 #[cfg(feature = "sqlite-vec")]
 mod sqlite_vec;
+mod tag_counts;
 pub mod temporal;
 pub mod txn;
 mod types;
@@ -74,6 +78,8 @@ pub use graph::{
 pub use harness_import::{
     HarnessKind, HarnessMemoryCandidate, HarnessParseReport, parse_harness_candidates,
 };
+#[cfg(feature = "vector")]
+pub use headwater_coverage::{HeadwaterCoverage, check_headwater_coverage};
 pub use identity::stable_memory_id;
 #[cfg(all(unix, feature = "vector"))]
 pub use inference_worker::{INFERENCE_WORKER_ARG, SharedInferenceClient, run_inference_worker};
@@ -101,6 +107,7 @@ pub use session::{
 };
 #[cfg(feature = "sqlite-vec")]
 pub use sqlite_vec::{SqliteVecBackend, SqliteVecVectorStore, SqliteVecVectorStoreConfig};
+pub use tag_counts::TagCount;
 pub use temporal::{
     apply_knowledge_supersession, apply_recency_decay, entity_timeline, sort_hits_by_event_time,
 };

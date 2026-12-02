@@ -164,6 +164,12 @@ artesian memory find 'rotate credentials' --project infrastructure \
   --tags-all runbook --tags-any service:billing --tags-any service:accounts
 ```
 
+Use `artesian memory tags --project infrastructure` or the full MCP server's `memory.tags`
+operation to inspect stored tags and counts before adding a new label. An optional `user_id`
+(`--user-id` in the CLI) narrows the ordinary project recall scope. Counts are sorted by exact
+stored tag, include active logical memories and count each parent once across its chunks. This
+uses stored metadata and does not run an embedding model.
+
 ### 3.5 Chunking + small-to-big — bounded, coherent recall [implemented, default]
 
 **On store**, records are split into bounded chunks (`chunking::chunk_text`, deterministic and
@@ -315,17 +321,20 @@ history — also where the self-repair anchor log lives, see §6). `FilesBackend
 YAML `---` headwater files and keeps a backward-compatible reader for legacy TOML `+++` records.
 Reference: Google's Open Knowledge Format (OKF) v0.1 spec (Apache-2.0).
 
-#### The headwater files are the source of truth; the index is a rebuildable projection
+#### Headwater imports and backend recovery
 
-The durable, human-readable headwater markdown is the **append-only source of truth**; the vector/search
-index is a **derived projection** you can throw away and rebuild from those files at any time — the
-same event-sourcing discipline as a CQRS read model. So memory stays auditable (`cat` the files,
-`git diff` the history) and is never trapped in a database. Two operations make this concrete:
+The Files backend keeps its records in headwater Markdown. With Qdrant, ordinary CLI and MCP
+writes are durable in the configured collection. The configured local root does not mirror
+these writes into headwater files.
 
-- **`artesian memory rebuild [--from <headwater-dir>]`** re-indexes every headwater file into the configured
-  backend transactionally (idempotent, content-hash dedup) — the Artesian equivalent of dropping
-  and rebuilding a read model. Run it after bulk-editing files, after switching/upgrading a vector
-  engine, or to recover an index from the files alone.
+- **`artesian memory rebuild [--from <headwater-dir>]`** adds records from the selected source to
+  the configured backend. It keeps existing records and deduplicates by content-addressed ID.
+  A fresh collection rebuilt from files contains only the records those files can recreate.
+- **`artesian memory rebuild --check-coverage [--from <headwater-dir>]`** compares the current file
+  projection with the configured live Qdrant collection without writing or loading vectors.
+  It reports source-only, backend-only and mismatched records using their stored IDs and selected
+  payload fields, including records that span multiple chunks. Coverage applies to this source
+  and collection at the time of the check. For backup and recovery use a Qdrant snapshot.
 - For the bounded committed-state layer, the [OCF](https://github.com/aquifer-labs/ocf) bundle pairs
   a `snapshot.json` with a **`qualify.jsonl` governance log** — the append-only admit/reject trail
   behind what is in force — so *why* each entry was committed is replayable too.

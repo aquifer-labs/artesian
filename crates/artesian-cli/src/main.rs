@@ -92,6 +92,7 @@ mod artesiand;
 mod import;
 mod mcp_doctor;
 mod okf;
+mod rebuild;
 mod runs;
 mod runtime;
 mod update;
@@ -981,6 +982,19 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    /// List exact stored tags and counts within the project recall scope.
+    Tags {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        user_id: Option<String>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
     Find {
         query: String,
         #[command(flatten)]
@@ -1090,13 +1104,14 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
-    /// Rebuild the searchable projection from the headwater source of truth: re-index every headwater markdown
-    /// file under `--from` into the backend (transactional, idempotent). The durable md files are
-    /// the append-only source; the vector store is a derived projection you can rebuild any time.
+    /// Add records from headwater files to the configured backend. Existing records stay in place.
     Rebuild {
         /// headwater source directory to re-index (defaults to the configured memory root).
         #[arg(long)]
         from: Option<PathBuf>,
+        /// Compare the headwater projection with the configured live Qdrant collection without writing.
+        #[arg(long)]
+        check_coverage: bool,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -3393,6 +3408,27 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 artesian_mcp::answer_memory(backend.as_ref(), &acc, &question, limit).await?;
             println!("{}", serde_json::to_string_pretty(&response)?);
         }
+        MemoryCommand::Tags {
+            project,
+            user_id,
+            config,
+            root,
+            backend,
+        } => {
+            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let project = effective_project(project, &memory_config);
+            let mut query = MemoryQuery::new("");
+            apply_project_scope(&mut query, &project);
+            query.user_id.clone_from(&user_id);
+            let tags = open_memory_backend(&memory_config)?
+                .tag_counts(query)
+                .await?;
+            let report = serde_json::json!({
+                "tags": tags,
+                "scope_applied": scope_applied_value(&project, user_id.as_deref(), &memory_config.collection)
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         MemoryCommand::Find {
             query,
             tags,
@@ -3630,21 +3666,14 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         } => distill(text, file, reference_date, store, config, root, backend).await?,
         MemoryCommand::Rebuild {
             from,
+            check_coverage,
             config,
             root,
             backend,
         } => {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let source = from.unwrap_or_else(|| PathBuf::from(&memory_config.root));
-            let backend = open_memory_backend(&memory_config)?;
-            let report = aquifer::sync_headwater_directory(&source, backend.as_ref()).await?;
-            println!(
-                "rebuilt projection from {}: files_scanned={} records_indexed={} parse_failures={}",
-                source.display(),
-                report.files_scanned,
-                report.records_indexed,
-                report.parse_failures
-            );
+            rebuild::run(&memory_config, &source, check_coverage).await?;
         }
         MemoryCommand::Commit {
             query,

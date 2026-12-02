@@ -204,6 +204,16 @@ fn is_cacheable(query: &MemoryQuery) -> bool {
 }
 
 impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBackend<B, V> {
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        self.inner.control_journal()
+    }
+
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        self.inner.control_journal_for_write()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         if !is_cacheable(&query) {
             return self.inner.find(query);
@@ -271,6 +281,10 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         self.inner.projects()
+    }
+
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        self.inner.tag_counts(query)
     }
 }
 

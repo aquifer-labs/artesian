@@ -2,9 +2,9 @@
 
 # Upgrades — Evolving Artesian Without Losing Memory
 
-Artesian treats the headwater markdown bundle as the durable record of truth. Vector databases are derived
-indexes. If an embedding model, dimension, distance metric, or payload schema changes, rebuild the
-index from headwater files instead of mixing vectors in place.
+The configured backend holds ordinary memory writes. A Qdrant collection can contain memories
+that have never been written to headwater Markdown. Back up the collection before changing the
+engine, model, dimensions, distance metric, or payload schema.
 
 ## Compatibility Guard
 
@@ -27,13 +27,19 @@ metadata remains readable without changing `artesian.toml`. New compatibility po
 
 ## Safe Migration Procedure
 
-1. Verify the headwater bundle:
+1. Verify that headwater represents the records you intend to move before switching an existing
+   Qdrant alias. Check coverage while the original collection is available:
 
    ```sh
-   artesian headwater verify .artesian/memory
+   artesian memory rebuild --check-coverage --from .artesian/memory --config artesian.toml
    ```
 
-2. Rebuild into a new collection under the current model/dimension/schema:
+   The command compares stored record IDs, text, tags, identity fields and lifecycle state with
+   the projected records from the files. It exits unsuccessfully for partial or unverified
+   coverage, including an unavailable source or backend. Run it during a quiet period for a
+   consistent comparison. Use a snapshot for vectors and the full payload.
+
+2. With the verified file source, backfill a new collection under the configured model:
 
    ```sh
    artesian migrate headwater-bundle .artesian/memory --config artesian.toml --retention-days 30
@@ -41,9 +47,9 @@ metadata remains readable without changing `artesian.toml`. New compatibility po
 
 3. Artesian backfills by content hash, so re-running the command resumes and skips duplicates.
 
-4. When the new collection verifies, Artesian swaps the Qdrant alias to the new collection and keeps
-   the old collection for the configured retention window. Rollback is then an alias swap back to
-   the retained collection.
+4. The migration switches the Qdrant alias to the backfilled collection and retains the old
+   collection. This is a different operation from additive `memory rebuild`. Verify the replacement
+   in normal use and keep the old collection available for rollback.
 
 5. Keep the old collection for at least one backup cycle before deleting it manually.
 
@@ -59,16 +65,16 @@ same name.
 
 Use both backups:
 
-- Qdrant snapshot for fast restore of the derived index.
-- headwater export for the durable source of truth.
+- Qdrant snapshot for collection recovery, including Qdrant-only records, payload and vectors.
+- Headwater export for the records already present in the selected file source.
 
 Example schedule:
 
 ```sh
-# daily index snapshot
+# daily collection snapshot
 artesian snapshot --config artesian.toml --output-dir /path/to/qdrant-snapshots
 
-# daily source-of-truth export
+# daily export of headwater files
 artesian headwater export .artesian/memory /path/to/headwater-backups/$(date +%Y-%m-%d)
 artesian headwater verify /path/to/headwater-backups/$(date +%Y-%m-%d)
 ```
@@ -80,8 +86,11 @@ On default ports, one Qdrant URL is enough: `:6333` derives gRPC `:6334`, and `:
 
 ## Recovery Pattern
 
-1. Restore or copy the headwater bundle.
-2. Run `artesian headwater verify <restored-headwater-dir>`.
-3. Run `artesian migrate headwater-bundle <restored-headwater-dir>` to rebuild the current vector index.
-4. Point the alias at the rebuilt collection.
-5. Keep the old collection until the new run has been verified in normal use.
+For full Qdrant recovery, restore the collection snapshot into a separate recovery collection
+using Qdrant's restore procedure. Verify the expected records through Artesian with the recovery
+collection selected before changing any alias. [Qdrant snapshot upload and recovery](https://api.qdrant.tech/api-reference/snapshots/recover-from-uploaded-snapshot)
+
+If you have only a headwater backup, restore the files and run
+`artesian memory rebuild --from <restored-headwater-dir>` against a separate collection. This
+recovers the records present in that source. Keep the old collection until you have verified the
+recovery in normal use.
