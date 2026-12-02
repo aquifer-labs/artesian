@@ -34,6 +34,7 @@ fn request(id: &str, expected: Option<GenerationId>) -> ControlRequest {
         request_id: id.into(),
         fingerprint: format!("digest-{id}"),
         value_ref: format!("snapshot-{id}"),
+        recorded_at: None,
     }
 }
 
@@ -60,7 +61,32 @@ async fn journal_contract(one: &ControlJournal, two: &ControlJournal) {
     }
     assert_eq!(
         two.commit(&node, create.clone()).await.unwrap(),
-        ControlOutcome::Replayed(first)
+        ControlOutcome::Replayed(first.clone())
+    );
+    assert_eq!(
+        two.accepted_generation(&node, &first.id).await.unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(
+        two.accepted_request(&node, "first", "digest-first")
+            .await
+            .unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(
+        two.history(&node, 5).await.unwrap(),
+        [final_head.clone(), first]
+    );
+    let loser = if final_head.request.request_id == "second-a" {
+        "second-b"
+    } else {
+        "second-a"
+    };
+    assert!(
+        two.accepted_generation(&node, &node.generation_id(loser).unwrap())
+            .await
+            .unwrap()
+            .is_none()
     );
     assert!(
         one.commit(
@@ -99,6 +125,178 @@ async fn journal_contract(one: &ControlJournal, two: &ControlJournal) {
     assert!(one.head(&other).await.unwrap().is_none());
 }
 
+async fn prepared_contract(one: &ControlJournal, two: &ControlJournal) {
+    let node = ControlKey {
+        logical_key: "prepared-checkpoint".into(),
+        owner: ControlOwner {
+            scope: Some(crate::MemoryScope::Session),
+            ..key(ControlKind::SessionWorkingState).owner
+        },
+        ..key(ControlKind::SessionWorkingState)
+    };
+    let content = "🧪notes\0\n".repeat(26_000);
+    assert!(content.len() > MAX_CONTROL_BYTES);
+    let reference = one
+        .prepare_once(&node, "request-a", "intent-a", &content)
+        .await
+        .unwrap();
+    assert!(one.head(&node).await.unwrap().is_none());
+    assert_eq!(
+        two.prepared_for_request(&node, "request-a", "intent-a")
+            .await
+            .unwrap(),
+        Some((reference.clone(), content.clone()))
+    );
+    let selection = HeadSelection {
+        kind: ControlKind::SessionWorkingState,
+        project: "example",
+        scope: crate::MemoryScope::Session,
+        users: HeadUsers::Exact(Some("owner")),
+    };
+    assert!(two.list_heads(selection).await.unwrap().is_empty());
+    assert_eq!(
+        two.prepare_once(&node, "request-a", "intent-a", &content)
+            .await
+            .unwrap(),
+        reference,
+    );
+    assert!(
+        two.prepare_once(&node, "request-a", "intent-a", "changed body")
+            .await
+            .is_err()
+    );
+    let request = ControlRequest {
+        expected: None,
+        request_id: "request-a".into(),
+        fingerprint: "intent-a".into(),
+        value_ref: reference.as_str().into(),
+        recorded_at: Some(chrono::DateTime::from_timestamp(1_730_000_000, 0).unwrap()),
+    };
+    let other = ControlKey {
+        owner: ControlOwner {
+            user_id: Some("different-person".into()),
+            ..node.owner.clone()
+        },
+        ..node.clone()
+    };
+    assert!(two.read_prepared(&other, &request).await.is_err());
+    assert!(
+        two.read_prepared(
+            &node,
+            &ControlRequest {
+                fingerprint: "different-intent".into(),
+                ..request.clone()
+            }
+        )
+        .await
+        .is_err()
+    );
+    one.commit(&node, request).await.unwrap();
+    let accepted = two.head(&node).await.unwrap().unwrap();
+    assert_eq!(
+        two.list_heads(selection).await.unwrap(),
+        [(node.clone(), accepted.clone())]
+    );
+    assert_eq!(
+        two.read_prepared(&node, &accepted.request).await.unwrap(),
+        content,
+    );
+}
+
+async fn discovery_contract(one: &ControlJournal, two: &ControlJournal) {
+    let selection = HeadSelection {
+        kind: ControlKind::SessionWorkingState,
+        project: "discovery-demo",
+        scope: crate::MemoryScope::Session,
+        users: HeadUsers::Exact(Some("owner")),
+    };
+    for (name, project, user, scope, kind) in [
+        (
+            "one",
+            "discovery-demo",
+            Some("owner"),
+            crate::MemoryScope::Session,
+            selection.kind,
+        ),
+        (
+            "two",
+            "discovery-demo",
+            Some("another"),
+            crate::MemoryScope::Session,
+            selection.kind,
+        ),
+        (
+            "guest",
+            "discovery-demo",
+            None,
+            crate::MemoryScope::Session,
+            selection.kind,
+        ),
+        (
+            "wrong-project",
+            "elsewhere",
+            Some("owner"),
+            crate::MemoryScope::Session,
+            selection.kind,
+        ),
+        (
+            "wrong-scope",
+            "discovery-demo",
+            Some("owner"),
+            crate::MemoryScope::Task,
+            selection.kind,
+        ),
+        (
+            "private-reject",
+            "discovery-demo",
+            Some("owner"),
+            crate::MemoryScope::Session,
+            ControlKind::SessionWorkingRejection,
+        ),
+    ] {
+        let key = ControlKey {
+            kind,
+            owner: ControlOwner {
+                project: Some(project.into()),
+                user_id: user.map(str::to_owned),
+                scope: Some(scope),
+                agent_id: Some(format!("agent-{name}")),
+                session_id: Some(format!("session-{name}")),
+                task_id: Some("common-task".into()),
+            },
+            logical_key: name.into(),
+        };
+        one.commit(&key, request("initial", None)).await.unwrap();
+    }
+    let names = |heads: Vec<(ControlKey, ControlGeneration)>| {
+        heads
+            .into_iter()
+            .map(|(key, _)| key.logical_key)
+            .collect::<BTreeSet<_>>()
+    };
+    let exact = two.list_heads(selection).await.unwrap();
+    assert_eq!(names(exact), BTreeSet::from(["one".into()]));
+    let exact_unowned = two
+        .list_heads(HeadSelection {
+            users: HeadUsers::Exact(None),
+            ..selection
+        })
+        .await
+        .unwrap();
+    assert_eq!(names(exact_unowned), BTreeSet::from(["guest".into()]));
+    let authorized = two
+        .list_heads(HeadSelection {
+            users: HeadUsers::AuthorizedProjectWide,
+            ..selection
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        names(authorized),
+        BTreeSet::from(["guest".into(), "one".into(), "two".into()]),
+    );
+}
+
 #[tokio::test]
 async fn file_journal_is_durable_and_invisible_to_native_memory_readers() {
     let temp = TempDir::new("durable-control-file");
@@ -114,6 +312,8 @@ async fn file_journal_is_durable_and_invisible_to_native_memory_readers() {
     );
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     journal_contract(&one, &two).await;
+    prepared_contract(&one, &two).await;
+    discovery_contract(&one, &two).await;
     let reopened = FilesBackend::new(temp.path()).control_journal().unwrap();
     assert_eq!(
         reopened
@@ -136,6 +336,24 @@ struct AdvanceAfterCommit {
 }
 
 impl ControlStorage for AdvanceAfterCommit {
+    fn list_head_addresses<'a>(
+        &'a self,
+        namespace: &'a str,
+    ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+        async move {
+            let prefix = format!("{CONTROL_ID_PREFIX}{namespace}-");
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|address| address.starts_with(&prefix))
+                .cloned()
+                .collect())
+        }
+        .boxed()
+    }
+
     fn read<'a>(&'a self, address: &'a str) -> BoxFuture<'a, MemoryResult<Option<String>>> {
         async move { Ok(self.rows.lock().unwrap().get(address).cloned()) }.boxed()
     }
@@ -199,7 +417,7 @@ async fn immutable_ancestry_proves_an_acknowledged_generation_after_head_advance
     let store = AdvanceAfterCommit {
         next: Mutex::new(Some((
             node.head_address().unwrap(),
-            seal(&checked_json(&next_id).unwrap()).unwrap(),
+            seal(&discovery::head_bytes(&node, &next_id).unwrap()).unwrap(),
             node.generation_address(&next_id).unwrap(),
             seal(&checked_json(&next_row).unwrap()).unwrap(),
         ))),
@@ -275,6 +493,16 @@ async fn sqlite_control_is_isolated_across_connections_and_collections() {
         &another.control_journal("active").unwrap(),
     )
     .await;
+    prepared_contract(
+        &store.control_journal("active").unwrap(),
+        &another.control_journal("active").unwrap(),
+    )
+    .await;
+    discovery_contract(
+        &store.control_journal("active").unwrap(),
+        &another.control_journal("active").unwrap(),
+    )
+    .await;
     assert!(
         another
             .control_journal("unrelated")
@@ -314,6 +542,11 @@ async fn live_qdrant_control_arbitrates_across_clients() {
     .await
     .unwrap();
     journal_contract(
+        &one.control_journal(&collection).unwrap(),
+        &two.control_journal(&collection).unwrap(),
+    )
+    .await;
+    prepared_contract(
         &one.control_journal(&collection).unwrap(),
         &two.control_journal(&collection).unwrap(),
     )
@@ -439,6 +672,22 @@ async fn live_qdrant_control_arbitrates_across_clients() {
     .unwrap();
     assert_eq!(report.written, 1);
     assert!(report.skipped_by_reason["service"] > 10);
+    use qdrant_client::qdrant::{StrictModeConfigBuilder, UpdateCollectionBuilder};
+    one.client()
+        .update_collection(
+            UpdateCollectionBuilder::new(&collection).strict_mode_config(
+                StrictModeConfigBuilder::default()
+                    .enabled(true)
+                    .unindexed_filtering_retrieve(false),
+            ),
+        )
+        .await
+        .unwrap();
+    discovery_contract(
+        &one.control_journal(&collection).unwrap(),
+        &two.control_journal(&collection).unwrap(),
+    )
+    .await;
     one.delete_collection(&collection).await.unwrap();
 }
 
@@ -455,6 +704,16 @@ async fn live_pgvector_control_arbitrates_across_connections() {
         chrono::Utc::now().timestamp_micros()
     );
     journal_contract(
+        &one.control_journal(&collection).unwrap(),
+        &two.control_journal(&collection).unwrap(),
+    )
+    .await;
+    prepared_contract(
+        &one.control_journal(&collection).unwrap(),
+        &two.control_journal(&collection).unwrap(),
+    )
+    .await;
+    discovery_contract(
         &one.control_journal(&collection).unwrap(),
         &two.control_journal(&collection).unwrap(),
     )
