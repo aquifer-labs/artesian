@@ -19,7 +19,7 @@ use fs2::FileExt;
 pub(super) type Catalog = BTreeMap<PathBuf, MemoryRecord>;
 const INDEX: &str = "index.md";
 const LOCK: &str = ".artesian-okf.lock";
-const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const BEGIN: &str = "<!-- artesian:concepts begin -->";
 const END: &str = "<!-- artesian:concepts end -->";
 const NEW_INDEX: &str = "---\nokf_version: \"0.3\"\n---\n\n# Knowledge bundle\n";
