@@ -307,6 +307,56 @@ fn plugin_mcp_writes_native_okf_and_reloads_manual_edits() {
 
 #[test]
 #[cfg(unix)]
+fn cli_and_mcp_report_the_same_scoped_tag_counts() {
+    use serde_json::{Value, json};
+    let tmp = TempDir::new("okf-tag-counts");
+    let mut mcp = Mcp::new(tmp.path(), false);
+    for (node, project, owner, tags) in [
+        ("demo", "demo", "reader", vec!["blue", "green", "green"]),
+        ("shared", "shared", "reader", vec!["green"]),
+        ("outside", "outside", "reader", vec!["outside"]),
+        ("other-owner", "demo", "other", vec!["other-owner"]),
+    ] {
+        mcp.tool(
+            "memory.store",
+            json!({
+                "node_id":node,
+                "content":format!("Stored tag fixture for {node}"),
+                "project":project,
+                "user_id":owner,
+                "tags":tags,
+            }),
+        );
+    }
+    let response = mcp.tool("memory.tags", json!({"project":"demo", "user_id":"reader"}));
+    let payload = &response["structuredContent"];
+    assert_eq!(
+        payload["tags"],
+        json!([{"tag":"blue","count":1},{"tag":"green","count":2}])
+    );
+    assert_eq!(payload["scope_applied"]["project"], "demo");
+    assert_eq!(payload["scope_applied"]["user_id"], "reader");
+    let cli_count: Value = serde_json::from_str(&cli(
+        tmp.path(),
+        &[
+            "memory",
+            "tags",
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+            "--project",
+            "demo",
+            "--user-id",
+            "reader",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(&cli_count, payload);
+}
+
+#[test]
+#[cfg(unix)]
 fn native_okf_checkpoint_round_trips_across_mcp_processes() {
     use serde_json::json;
     let temp = TempDir::new("okf-session");

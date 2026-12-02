@@ -1701,6 +1701,26 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         .boxed()
     }
 
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        async move {
+            let mut query = query;
+            query.include_archived = false;
+            let mut counts = crate::tag_counts::TagCounts::default();
+            self.store
+                .visit_payloads(
+                    &self.config.collection,
+                    scoped_recall_filter(&query),
+                    &mut |point| {
+                        counts.add(point_to_record(point)?, &query);
+                        Ok(())
+                    },
+                )
+                .await?;
+            Ok(counts.finish())
+        }
+        .boxed()
+    }
+
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         async move {
             self.ensure_ready().await?;

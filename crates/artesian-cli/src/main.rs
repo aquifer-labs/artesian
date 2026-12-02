@@ -954,6 +954,19 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    /// List exact stored tags and counts within the project recall scope.
+    Tags {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        user_id: Option<String>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
     Find {
         query: String,
         #[arg(long, default_value_t = 10)]
@@ -3316,6 +3329,27 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let response =
                 artesian_mcp::answer_memory(backend.as_ref(), &acc, &question, limit).await?;
             println!("{}", serde_json::to_string_pretty(&response)?);
+        }
+        MemoryCommand::Tags {
+            project,
+            user_id,
+            config,
+            root,
+            backend,
+        } => {
+            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let project = effective_project(project, &memory_config);
+            let mut query = MemoryQuery::new("");
+            apply_project_scope(&mut query, &project);
+            query.user_id.clone_from(&user_id);
+            let tags = open_memory_backend(&memory_config)?
+                .tag_counts(query)
+                .await?;
+            let report = serde_json::json!({
+                "tags": tags,
+                "scope_applied": scope_applied_value(&project, user_id.as_deref(), &memory_config.collection)
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         MemoryCommand::Find {
             query,

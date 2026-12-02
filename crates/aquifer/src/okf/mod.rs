@@ -469,6 +469,16 @@ impl MemoryBackend for OkfBackend {
         .boxed()
     }
 
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        self.blocking(move |this| {
+            Ok(crate::tag_counts::count_records(
+                this.read()?.into_values(),
+                &query,
+            ))
+        })
+        .boxed()
+    }
+
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         self.blocking(|this| {
             Ok(this

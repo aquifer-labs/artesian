@@ -580,6 +580,18 @@ pub struct ProjectsResponse {
     pub projects: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TagsRequest {
+    pub project: Option<String>,
+    pub user_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TagsResponse {
+    pub tags: Vec<aquifer::TagCount>,
+    pub scope_applied: ScopeApplied,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct FindHit {
     /// OKF presentation, lifecycle and evidence signals when supplied by the concept.
@@ -2615,6 +2627,29 @@ impl MemoryServer {
         Ok(Json(ProjectsResponse {
             collection: self.collection.clone(),
             projects,
+        }))
+    }
+
+    #[tool(
+        name = "memory.tags",
+        description = "List exact stored tags and counts of active logical memories within the project and user scope."
+    )]
+    pub async fn memory_tags(
+        &self,
+        Parameters(request): Parameters<TagsRequest>,
+    ) -> Result<Json<TagsResponse>, ErrorData> {
+        let project = effective_project(request.project, self.project.as_deref());
+        let mut query = MemoryQuery::new("");
+        apply_project_scope(&mut query, &project);
+        query.user_id.clone_from(&request.user_id);
+        let tags = self
+            .backend
+            .tag_counts(query)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(Json(TagsResponse {
+            tags,
+            scope_applied: scope_applied(&project, request.user_id, &self.collection),
         }))
     }
 
