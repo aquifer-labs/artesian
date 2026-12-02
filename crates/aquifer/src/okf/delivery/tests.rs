@@ -424,11 +424,29 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
     new.metadata
         .insert(REVISION_PARENT_ID.into(), old.id.to_string());
     let new = backend.store(new).await.unwrap();
+    let archive_stage = OkfBackend::new(&archive_target);
+    let before = archive(true).await.unwrap();
+    assert_eq!((before.pending, before.delivered), (2, 0), "{before:?}");
+    assert_eq!(
+        archive_stage
+            .get_node(old.id.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        MemoryState::Active
+    );
+    assert!(
+        archive_stage
+            .get_node(new.id.as_str())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let updated = archive(false).await.unwrap();
     assert_eq!((updated.pending, updated.delivered), (0, 2), "{updated:?}");
     assert_eq!(updated.skipped["lifecycle"], 1);
     assert!(updated.conflicting.is_empty());
-    let archive_stage = OkfBackend::new(&archive_target);
     assert_eq!(
         archive_stage
             .get_node(old.id.as_str())
@@ -454,6 +472,10 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
             .unwrap()
             .is_none()
     );
+    let journal_dir = open_private(&archive_journal, false).unwrap().unwrap();
+    let receipts = read_receipts(&journal_dir).unwrap();
+    assert_eq!(receipts[&old.id].state, MemoryState::Archived);
+    assert_eq!(receipts[&new.id].state, MemoryState::Active);
     assert_eq!(archive(true).await.unwrap().pending, 0);
     store.delete_collection(&collection).await.unwrap();
 }
