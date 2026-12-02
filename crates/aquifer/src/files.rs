@@ -17,6 +17,7 @@ use crate::{
     MemoryState, MemoryTier, Relation, RetractReport, SHARED_PROJECT, SearchHit, SearchSource,
     SessionLaneLock, SessionListFilter, StoreMemory, annotate_session_distances,
     decay::{DecayConfig, retrieval_strength},
+    goal::GoalEvidence,
     graph::{by_entity_node_ids, neighbor_node_ids, normalize_relations, records_by_node_ids},
     identity::stable_memory_id,
     session::matches_checkpoint_record,
@@ -152,13 +153,14 @@ impl FilesBackend {
         }
         Ok(None)
     }
-}
 
-impl MemoryBackend for FilesBackend {
-    fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+    fn find_scored(
+        &self,
+        query: MemoryQuery,
+        score: impl FnMut(MemoryRecord) -> Option<SearchHit> + Send + 'static,
+    ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
             let now = Utc::now();
-            let terms = query_terms(&query.text);
             let include_archived = query.include_archived;
             let decay_config = self.decay_config.clone();
 
@@ -172,9 +174,7 @@ impl MemoryBackend for FilesBackend {
                 .filter(|record| matches_node_filter(record, query.node_id.as_deref()))
                 .filter(|record| matches_tags(record, &query.tags))
                 .filter(|record| matches_tenancy(record, &query))
-                // A tag filter is an explicit selection (e.g. always-inject invariants), so keep
-                // tag-matched records even with zero term overlap — relevance-ordered, not dropped.
-                .filter_map(|record| score_record(record, &terms, !query.tags.is_empty()))
+                .filter_map(score)
                 .collect::<Vec<_>>();
 
             // Apply recency-aware soft-decay: re-sort by (base_score * retrieval_strength).
@@ -219,6 +219,26 @@ impl MemoryBackend for FilesBackend {
             Ok(hits)
         }
         .boxed()
+    }
+}
+
+impl MemoryBackend for FilesBackend {
+    fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+        let terms = query_terms(&query.text);
+        // Ordinary tagged recall can browse records without text overlap.
+        let keep_zero = !query.tags.is_empty();
+        self.find_scored(query, move |record| score_record(record, &terms, keep_zero))
+    }
+
+    fn find_goal_invariants(
+        &self,
+        query: MemoryQuery,
+    ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+        let evidence = GoalEvidence::new(&query.text);
+        if evidence.is_empty() || query.limit == 0 {
+            return async { Ok(Vec::new()) }.boxed();
+        }
+        self.find_scored(query, move |record| evidence.rank(record))
     }
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {

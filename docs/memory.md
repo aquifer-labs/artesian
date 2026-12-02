@@ -209,7 +209,13 @@ The default path stays cheap and non-intrusive. Artesian now exposes these measu
   tests; `FastembedReranker` wraps a local fastembed cross-encoder behind the vector feature. No API
   or LLM call is made.
 - **Index-first context [implemented]** — `memory.context` returns a compact `index.md` slice and
-  targeted `memory.find` hits, matching the read-first catalog pattern from LLM-wiki.
+  targeted `memory.find` hits, matching the read-first catalog pattern from LLM-wiki. When you
+  supply a `goal`, its `invariants` block returns up to eight scoped, invariant-tagged records
+  with lexical evidence in their text. A multiword goal requires two distinct whole words or an
+  exact identifier such as `qdrant_rest_url`. Common English and Russian filler words do not count.
+  The invariant score counts distinct matched terms. An empty or unmatched goal can produce an
+  empty block. Use the ordinary `query` to retrieve paraphrases and records in another language
+  that do not share goal words.
 - **Entity-overlap channel [implemented, opt-in]** — extract entities deterministically and fuse an
   entity-overlap signal alongside keyword + vector in RRF, linking records that share entities.
 - **Temporal signals [implemented, opt-in]** — recency-weighted scoring ($S \times e^{-\lambda

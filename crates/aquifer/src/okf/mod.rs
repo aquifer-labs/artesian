@@ -20,6 +20,7 @@ use crate::{
     Relation, RetractReport, SearchHit, SessionListFilter, StoreMemory, annotate_session_distances,
     decay::{DecayConfig, retrieval_strength},
     files::{matches_node_filter, matches_tags, matches_tenancy, query_terms, score_record},
+    goal::GoalEvidence,
     graph::{by_entity_node_ids, normalize_relations, records_by_node_ids},
     identity::stable_memory_id,
     session::matches_checkpoint_record,
@@ -368,6 +369,42 @@ fn as_record(
     })
 }
 
+impl OkfBackend {
+    fn find_scored(
+        &self,
+        query: MemoryQuery,
+        mut score: impl FnMut(MemoryRecord) -> Option<SearchHit> + Send + 'static,
+    ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+        self.blocking(move |this| {
+            let records: Vec<_> = this.read()?.into_values().collect();
+            let now = Utc::now();
+            let decay = DecayConfig::default();
+            let mut hits: Vec<_> = records
+                .iter()
+                .filter(|r| query.include_archived || r.state == MemoryState::Active)
+                .filter(|r| {
+                    matches_node_filter(r, query.node_id.as_deref())
+                        && matches_tags(r, &query.tags)
+                        && matches_tenancy(r, &query)
+                })
+                .filter_map(|r| score(r.clone()))
+                .collect();
+            hits.sort_by(|a, b| {
+                let ranked =
+                    |hit: &SearchHit| hit.score * retrieval_strength(&hit.record, &decay, now);
+                ranked(b)
+                    .total_cmp(&ranked(a))
+                    .then_with(|| b.record.created_at.cmp(&a.record.created_at))
+                    .then_with(|| a.record.id.cmp(&b.record.id))
+            });
+            hits.truncate(query.limit);
+            annotate_session_distances(&mut hits, &records, query.session_id.as_deref());
+            Ok(hits)
+        })
+        .boxed()
+    }
+}
+
 impl MemoryBackend for OkfBackend {
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         self.blocking(move |this| {
@@ -390,34 +427,21 @@ impl MemoryBackend for OkfBackend {
     }
 
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
-        self.blocking(move |this| {
-            let records: Vec<_> = this.read()?.into_values().collect();
-            let terms = query_terms(&query.text);
-            let now = Utc::now();
-            let decay = DecayConfig::default();
-            let mut hits: Vec<_> = records
-                .iter()
-                .filter(|r| query.include_archived || r.state == MemoryState::Active)
-                .filter(|r| {
-                    matches_node_filter(r, query.node_id.as_deref())
-                        && matches_tags(r, &query.tags)
-                        && matches_tenancy(r, &query)
-                })
-                .filter_map(|r| score_record(r.clone(), &terms, !query.tags.is_empty()))
-                .collect();
-            hits.sort_by(|a, b| {
-                let ranked =
-                    |hit: &SearchHit| hit.score * retrieval_strength(&hit.record, &decay, now);
-                ranked(b)
-                    .total_cmp(&ranked(a))
-                    .then_with(|| b.record.created_at.cmp(&a.record.created_at))
-                    .then_with(|| a.record.id.cmp(&b.record.id))
-            });
-            hits.truncate(query.limit);
-            annotate_session_distances(&mut hits, &records, query.session_id.as_deref());
-            Ok(hits)
-        })
-        .boxed()
+        let terms = query_terms(&query.text);
+        // Ordinary tagged recall can browse records without text overlap.
+        let keep_zero = !query.tags.is_empty();
+        self.find_scored(query, move |record| score_record(record, &terms, keep_zero))
+    }
+
+    fn find_goal_invariants(
+        &self,
+        query: MemoryQuery,
+    ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+        let evidence = GoalEvidence::new(&query.text);
+        if evidence.is_empty() || query.limit == 0 {
+            return async { Ok(Vec::new()) }.boxed();
+        }
+        self.find_scored(query, move |record| evidence.rank(record))
     }
 
     fn get_node(&self, key: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {

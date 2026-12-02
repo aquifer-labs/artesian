@@ -229,6 +229,13 @@ impl<B: MemoryBackend> MemoryBackend for TransactionalMemory<B> {
         self.inner.find(query)
     }
 
+    fn find_goal_invariants(
+        &self,
+        query: MemoryQuery,
+    ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+        self.inner.find_goal_invariants(query)
+    }
+
     fn get_node(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         self.inner.get_node(node_id)
     }
