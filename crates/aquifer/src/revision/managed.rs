@@ -26,6 +26,7 @@ pub enum HistoryValue {
         evidence: Option<PromotionEvidence>,
     },
     Legacy {
+        #[serde(default)]
         adopted_predecessor_id: Option<MemoryId>,
         records: Vec<MemoryRecord>,
     },
@@ -105,7 +106,10 @@ pub async fn store_canonical(
             if value.body.content != memory.content {
                 return Err(revision_required(&value.id));
             }
-            if initial_write_fingerprint(&value.body)? != initial_write_fingerprint(&memory)? {
+            let generated_parent = value.before.as_ref().map(Predecessor::id);
+            if initial_write_fingerprint(&value.body, generated_parent)?
+                != initial_write_fingerprint(&memory, None)?
+            {
                 return Err(invalid(
                     "this generation already exists with different metadata",
                 ));
@@ -122,7 +126,7 @@ pub async fn store_canonical(
         }
         let id = stable_memory_id(&memory);
         let request_id = format!("initial:{id}");
-        let fingerprint = initial_write_fingerprint(&memory)?;
+        let fingerprint = initial_write_fingerprint(&memory, None)?;
         let mut body = memory.clone();
         body.created_at.get_or_insert_with(Utc::now);
         let value = RevisionValue {
@@ -151,7 +155,10 @@ pub async fn store_canonical(
     }
 }
 
-fn initial_write_fingerprint(memory: &StoreMemory) -> MemoryResult<String> {
+fn initial_write_fingerprint(
+    memory: &StoreMemory,
+    generated_parent: Option<&MemoryId>,
+) -> MemoryResult<String> {
     let mut body = memory.clone();
     body.created_at = None;
     // The admission receipt records this attempt's server-generated operation and time.
@@ -159,12 +166,13 @@ fn initial_write_fingerprint(memory: &StoreMemory) -> MemoryResult<String> {
     if body.scope == Some(crate::MemoryScope::Session) {
         body.metadata.remove("artesian_session_qualification");
     }
-    if let Some(parent) = body.metadata.remove(crate::okf::REVISION_PARENT_ID) {
+    if let Some(parent) = generated_parent {
+        body.metadata.remove(crate::okf::REVISION_PARENT_ID);
         body.relations.retain(|edge| {
             !(edge.predicate == "revision_of"
                 && body.node_id.as_deref() == Some(edge.subject.as_str())
                 && body.node_id.as_deref() == Some(edge.source_node_id.as_str())
-                && edge.object == parent)
+                && edge.object == parent.as_str())
         });
     }
     digest("initial-write", &body)
@@ -211,6 +219,12 @@ async fn revise_request(
         (value.body, Predecessor::Managed(value.id), false)
     } else {
         let rows = active_legacy_records(backend, &intent.node).await?;
+        let needs_adoption = !is_one_legacy_generation(&rows);
+        if !needs_adoption && rows.len() > 1 && rows[0].id != intent.expected_generation_id {
+            return Err(invalid(
+                "a legacy chunk family requires its first stored ID",
+            ));
+        }
         let chosen = rows
             .iter()
             .find(|row| row.id == intent.expected_generation_id)
@@ -223,7 +237,7 @@ async fn revise_request(
                 chosen: chosen.id.clone(),
                 retired: rows.iter().map(|record| record.id.clone()).collect(),
             },
-            !is_one_legacy_generation(&rows),
+            needs_adoption,
         )
     };
     if body.content == intent.content && !needs_adoption {
@@ -596,7 +610,7 @@ async fn active_legacy_records(
         .revision_records(node.clone())
         .await?
         .into_iter()
-        .filter(|record| record.state == MemoryState::Active)
+        .filter(|record| record.state == MemoryState::Active && !is_staged(record))
         .collect();
     rows.sort_by(|a, b| {
         chunk_index(a)
@@ -792,6 +806,11 @@ mod tests {
                 .id,
             accepted.generation_id
         );
+        let mut caller_metadata = write(&intent.content, "synthetic-project");
+        caller_metadata
+            .metadata
+            .insert(crate::okf::REVISION_PARENT_ID.into(), first.id.to_string());
+        assert!(store_canonical(backend, caller_metadata).await.is_err());
         assert!(store_canonical(backend, initial).await.is_err());
         assert_eq!(
             backend
@@ -1172,7 +1191,7 @@ mod tests {
         let mut pending = StoreMemory::atom("Staged text must stay unavailable.");
         pending.node_id = Some(node.node_id.clone());
         pending.project = node.project.clone();
-        let generation = MemoryId::new("unaccepted-synthetic-stage");
+        let generation = MemoryId::new(node.node_id.clone());
         backend
             .stage_revision(generation.clone(), pending)
             .await
@@ -1185,13 +1204,6 @@ mod tests {
         staged.vector = vec![1.0, 0.0, 0.0];
         staged.payload["state"] = serde_json::json!("active");
         store.upsert(&collection, vec![staged]).await.unwrap();
-        assert!(
-            backend
-                .get_node(generation.as_str())
-                .await
-                .unwrap()
-                .is_none()
-        );
         let current = backend.get_node(&node.node_id).await.unwrap().unwrap();
         assert_eq!(current.metadata[GROUP], updated.generation_id.as_str());
         assert!(!current.content.contains("Staged text"));
@@ -1204,6 +1216,63 @@ mod tests {
             hits.iter()
                 .all(|hit| hit.record.metadata[GROUP] == updated.generation_id.as_str())
         );
+        let unattached = write("Unaccepted legacy shadow.", "fresh-project");
+        let unattached_node = QualifiedNode::from_store(&unattached).unwrap();
+        let unattached_id = MemoryId::new("unaccepted-fresh-shadow");
+        backend
+            .stage_revision(unattached_id.clone(), unattached)
+            .await
+            .unwrap();
+        let mut shadow = store
+            .get(&collection, unattached_id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        shadow.vector = vec![1.0, 0.0, 0.0];
+        shadow.payload["state"] = serde_json::json!("active");
+        store.upsert(&collection, vec![shadow]).await.unwrap();
+        assert!(
+            backend
+                .get_node(unattached_id.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::history(&backend, &unattached_node, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let legacy = write(
+            &"An older complete procedure written in multiple chunks.\n\n".repeat(300),
+            "legacy-chunks",
+        );
+        let legacy_node = QualifiedNode::from_store(&legacy).unwrap();
+        let lead = backend.store(legacy).await.unwrap();
+        let legacy_rows = active_legacy_records(&backend, &legacy_node).await.unwrap();
+        assert!(legacy_rows.len() > 1);
+        assert_eq!(legacy_rows[0].id, lead.id);
+        let edit = RevisionIntent {
+            node: legacy_node,
+            expected_generation_id: legacy_rows[1].id.clone(),
+            request_id: "complete-chunk-family".into(),
+            content: "Keep one complete revised procedure.".into(),
+            reason: None,
+            evidence: None,
+        };
+        assert!(revise(&backend, edit.clone()).await.is_err());
+        let revised = revise(
+            &backend,
+            RevisionIntent {
+                expected_generation_id: lead.id.clone(),
+                ..edit
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(revised.predecessor_id, Some(lead.id));
         store.delete_collection(&collection).await.unwrap();
     }
 
