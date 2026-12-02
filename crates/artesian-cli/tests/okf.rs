@@ -817,3 +817,143 @@ async fn default_session_writes_record_actual_qualification_without_changing_the
         packet
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn session_promotion_uses_exact_admitted_evidence_and_durable_revision() {
+    use serde_json::{Value, json};
+
+    let temp = TempDir::new("session-promotion");
+    let root = temp.path();
+    fs::write(
+        root.join("artesian.toml"),
+        r#"mode = "memory"
+agents = []
+[memory]
+backend = "okf"
+root = "bundle"
+project = "demo"
+track_savings = false
+"#,
+    )
+    .unwrap();
+    let mut mcp = Mcp::new(root, false);
+    let observation = "The synthetic cobalt filter used exactly three staged samples.";
+    mcp.tool(
+        "memory.store",
+        json!({"content":observation,"node_id":"working-cobalt","scope":"session",
+            "user_id":"reader","session_id":"active","task_id":"PROMOTE-FIXTURE"}),
+    );
+    let checkpoint = |mcp: &mut Mcp, id: &str, parent: Option<&str>| {
+        mcp.tool(
+            "memory.session.checkpoint",
+            json!({"agent_id":"producer","user_id":"reader","session_id":"active","task_id":"PROMOTE-FIXTURE",
+                "current_task":"Review the synthetic cobalt filter.", "goal":"synthetic cobalt filter",
+                "working_state":{"branch":"review","request_id":id,"expected_revision":parent}}),
+        )["structuredContent"].clone()
+    };
+    let first = checkpoint(&mut mcp, "first", None);
+    let first_revision = first["revision"].as_str().unwrap();
+    let selected_entry = |state: &Value| {
+        state["packet"]["snapshot"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slot"] == "fact" && entry["content"] == observation)
+            .expect("admitted working observation")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let entry_id = selected_entry(&first);
+    let curated = "The cobalt fixture validates its filter with three staged samples.";
+    let original = json!({
+        "user_id":"reader","session_id":"active","task_id":"PROMOTE-FIXTURE","branch":"review",
+        "expected_checkpoint_revision":first_revision,"entry_id":entry_id,"slot":"fact",
+        "node_id":"durable-cobalt","content":curated,"request_id":"promotion-one"
+    });
+    let promoted =
+        mcp.tool("memory.session.promote", original.clone())["structuredContent"].clone();
+    assert_eq!(promoted["checkpoint_revision"], first_revision);
+    assert_eq!(promoted["node_id"], "durable-cobalt");
+    assert!(promoted["predecessor_id"].is_null());
+    let active = checkpoint(&mut mcp, "second", Some(first_revision));
+    assert_ne!(active["revision"], first_revision);
+    let cli_replay = cli(
+        root,
+        &[
+            "session",
+            "promote",
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+            "--user",
+            "reader",
+            "--session",
+            "active",
+            "--task",
+            "PROMOTE-FIXTURE",
+            "--branch",
+            "review",
+            "--expected-checkpoint-revision",
+            first_revision,
+            "--entry-id",
+            &entry_id,
+            "--slot",
+            "fact",
+            "--node-id",
+            "durable-cobalt",
+            "--content",
+            curated,
+            "--request-id",
+            "promotion-one",
+        ],
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&cli_replay).unwrap(),
+        promoted
+    );
+
+    let mut changed_body = original.clone();
+    changed_body["content"] = json!("A different proposed statement under the old identity.");
+    let invalid = mcp.request(
+        "tools/call",
+        json!({"name":"memory.session.promote","arguments":changed_body}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    assert!(invalid.to_string().contains("different"), "{invalid}");
+
+    let mut stale = original;
+    stale["request_id"] = json!("another-promotion");
+    stale["node_id"] = json!("stale-source-cobalt");
+    let invalid = mcp.request(
+        "tools/call",
+        json!({"name":"memory.session.promote","arguments":stale}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    assert!(
+        invalid.to_string().contains("source checkpoint is stale"),
+        "{invalid}"
+    );
+
+    let replacement_text =
+        "The cobalt fixture repeats the three-sample validation before publishing.";
+    let revised = mcp.tool("memory.session.promote", json!({
+        "user_id":"reader","session_id":"active","task_id":"PROMOTE-FIXTURE","branch":"review",
+        "expected_checkpoint_revision":active["revision"],"entry_id":selected_entry(&active),"slot":"fact",
+        "node_id":"durable-cobalt","content":replacement_text,"request_id":"promotion-two",
+        "expected_generation_id":promoted["generation_id"]
+    }))["structuredContent"].clone();
+    assert_eq!(revised["predecessor_id"], promoted["generation_id"]);
+    assert_ne!(revised["generation_id"], promoted["generation_id"]);
+    drop(mcp);
+    let mut fresh = Mcp::new(root, false);
+    let current = fresh.tool(
+        "memory.find",
+        json!({"query":"","node_id":"durable-cobalt","user_id":"reader"}),
+    );
+    let hits = current["structuredContent"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["content"], replacement_text);
+}

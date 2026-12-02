@@ -197,3 +197,14 @@ explicit `archive` action after that delay. A closed branch without that option 
 Archiving removes the head from ordinary resume while keeping its accepted revisions available by
 exact revision. `artesian session lifecycle restore` makes the same accepted packet current again.
 These actions never delete checkpoint content, and legacy checkpoints keep their existing retention.
+
+Use `memory.session.promote` or `artesian session promote` to put one curated fact in durable
+project memory. Supply the branch's accepted checkpoint revision and the entry ID and slot from
+its packet. Artesian verifies that the entry was admitted and records the qualification reference
+with the durable write. A new promotion needs the branch's current admitted checkpoint, including
+the retained checkpoint of a closed or archived branch. A retry resolves the same saved receipt
+when the source has advanced and the request, content and evidence still match.
+
+Set the durable node ID and a stable request ID. Leave the expected destination generation absent
+to create a new node. Give the exact current destination generation to replace an existing node.
+The source checkpoint revision and the destination generation track separate records.
