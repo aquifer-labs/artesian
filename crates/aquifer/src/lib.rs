@@ -17,6 +17,8 @@ mod files;
 mod goal;
 pub mod graph;
 mod harness_import;
+#[cfg(feature = "vector")]
+mod headwater_coverage;
 mod identity;
 #[cfg(all(unix, feature = "vector"))]
 mod inference_worker;
@@ -74,6 +76,8 @@ pub use graph::{
 pub use harness_import::{
     HarnessKind, HarnessMemoryCandidate, HarnessParseReport, parse_harness_candidates,
 };
+#[cfg(feature = "vector")]
+pub use headwater_coverage::{HeadwaterCoverage, check_headwater_coverage};
 pub use identity::stable_memory_id;
 #[cfg(all(unix, feature = "vector"))]
 pub use inference_worker::{INFERENCE_WORKER_ARG, SharedInferenceClient, run_inference_worker};
