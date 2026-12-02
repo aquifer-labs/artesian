@@ -577,6 +577,77 @@ fn cli_backfill_reports_bad_markdown_and_imports_tasks() {
 }
 
 #[test]
+fn cli_recall_accepts_required_and_alternative_tags() {
+    let tmp = TempDir::new("cli-tags");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    for (node, tags) in [
+        ("chosen", ["current", "service:green", "invariant"]),
+        ("other-service", ["current", "service:blue", "invariant"]),
+        ("old", ["previous", "service:green", "invariant"]),
+    ] {
+        let write = Command::new(binary)
+            .args([
+                "memory",
+                "store",
+                &format!("rotate credentials with {node}"),
+                "--node-id",
+                node,
+            ])
+            .args(tags.into_iter().flat_map(|tag| ["--tag", tag]))
+            .current_dir(tmp.path())
+            .output()
+            .expect("store fixture");
+        assert!(write.status.success(), "{}", stderr(&write));
+    }
+
+    let required = [
+        "--tags-all",
+        "current",
+        "--tags-any",
+        "service:green",
+        "--tags-any",
+        "service:violet",
+    ];
+    for command in ["find", "context"] {
+        let read = Command::new(binary)
+            .args(["memory", command, "rotate credentials", "--limit", "1"])
+            .args(required)
+            .current_dir(tmp.path())
+            .output()
+            .expect("recall fixture");
+        assert!(read.status.success(), "{}", stderr(&read));
+        let result = stdout(&read);
+        assert!(
+            result.contains("rotate credentials with chosen"),
+            "{result}"
+        );
+        assert!(
+            !result.contains("rotate credentials with other-service"),
+            "{result}"
+        );
+        assert!(!result.contains("rotate credentials with old"), "{result}");
+    }
+
+    let goal = Command::new(binary)
+        .args(["memory", "context", "", "--goal", "rotate credentials"])
+        .args(required)
+        .current_dir(tmp.path())
+        .output()
+        .expect("recall goal packet");
+    assert!(goal.status.success(), "{}", stderr(&goal));
+    let result = stdout(&goal);
+    assert!(
+        result.contains("# Invariants (must hold)\n- rotate credentials with chosen"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("rotate credentials with other-service"),
+        "{result}"
+    );
+    assert!(!result.contains("rotate credentials with old"), "{result}");
+}
+
+#[test]
 fn cli_memory_find_expand_includes_relation_neighbor() {
     let tempdir = TempDir::new("cli-expand");
     let binary = env!("CARGO_BIN_EXE_artesian");

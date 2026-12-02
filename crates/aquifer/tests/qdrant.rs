@@ -362,6 +362,154 @@ async fn live_qdrant_keyword_search_ranks_late_matches() {
 
 #[tokio::test]
 #[ignore = "requires a local Qdrant instance and QDRANT_URL"]
+async fn live_qdrant_filters_any_and_all_tags_before_ranking() {
+    let mut config =
+        QdrantVectorStoreConfig::new(env::var("QDRANT_URL").expect("disposable Qdrant URL"));
+    config.rest_url = env::var("QDRANT_REST_URL").ok();
+    config.api_key = env::var("QDRANT_API_KEY").ok();
+    let store = QdrantVectorStore::connect(config).expect("connect to Qdrant");
+    let collection = format!("artesian_tags_{}", Utc::now().timestamp_millis());
+    let backend = VectorMemoryBackend::with_embedder(
+        store,
+        VectorMemoryConfig {
+            dimensions: 2,
+            entity_linking: true,
+            episode_context_window: 4,
+            ..VectorMemoryConfig::new(collection.clone())
+        },
+        Arc::new(KeywordFixtureEmbedder),
+    )
+    .expect("create fixed-embedding backend");
+    for (node, project, owner, tags, content) in [
+        (
+            "other-color",
+            "demo",
+            "editor",
+            ["current", "service:blue"],
+            "credential credential credential",
+        ),
+        (
+            "previous",
+            "demo",
+            "editor",
+            ["previous", "service:green"],
+            "credential credential credential",
+        ),
+        (
+            "other-project",
+            "other",
+            "editor",
+            ["current", "service:green"],
+            "credential credential credential",
+        ),
+        (
+            "other-owner",
+            "demo",
+            "other",
+            ["current", "service:green"],
+            "credential credential credential",
+        ),
+        (
+            "prefix",
+            "demo",
+            "editor",
+            ["current", "service:greenish"],
+            "credential credential credential",
+        ),
+        (
+            "case",
+            "demo",
+            "editor",
+            ["current", "service:Green"],
+            "credential credential credential",
+        ),
+        (
+            "retired",
+            "demo",
+            "editor",
+            ["current", "service:green"],
+            "CREDENTIAL credential credential",
+        ),
+        (
+            "wanted",
+            "demo",
+            "editor",
+            ["current", "service:green"],
+            "credential policy",
+        ),
+    ] {
+        let mut memory = StoreMemory::atom(content);
+        memory.node_id = Some(node.to_owned());
+        memory.project = Some(project.to_owned());
+        memory.user_id = Some(owner.to_owned());
+        memory.tags = tags.map(str::to_owned).into();
+        let record = backend.store(memory).await.expect("store tag fixture");
+        if node == "retired" {
+            let mut point = backend
+                .vector_store()
+                .get(&collection, record.id.as_str())
+                .await
+                .expect("load retired fixture")
+                .expect("fixture exists");
+            point.vector = vec![0.0, 1.0]; // The fixture passage embedding.
+            point.payload["state"] = serde_json::json!("archived");
+            backend
+                .vector_store()
+                .upsert(&collection, vec![point])
+                .await
+                .expect("archive fixture");
+        }
+    }
+    let mut query = MemoryQuery::new("credential")
+        .with_project("demo")
+        .with_limit(1)
+        .with_tags(
+            vec!["current".into()],
+            vec!["service:green".into(), "service:violet".into()],
+        );
+    query.user_id = Some("editor".into());
+    let hits = backend
+        .find(query.clone())
+        .await
+        .expect("filter tags inside Qdrant");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.node_id, "wanted");
+
+    let mut cached = query.clone().with_limit(10);
+    cached.text = "CREDENTIAL".into();
+    let hits = backend
+        .find(cached)
+        .await
+        .expect("tagged recall with the warmed entity index");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.node_id, "wanted");
+
+    let mut neighbor = StoreMemory::atom("credential credential with CREDENTIAL and the same tags");
+    neighbor.node_id = Some("neighbor".into());
+    neighbor.project = Some("demo".into());
+    neighbor.user_id = Some("editor".into());
+    neighbor.tags = vec!["current".into(), "service:green".into()];
+    backend
+        .store(neighbor)
+        .await
+        .expect("store a scoped neighbor");
+    query.text = "CREDENTIAL".into();
+    query.node_id = Some("wanted".into());
+    let hits = backend
+        .find(query)
+        .await
+        .expect("find the exact tagged node");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.node_id, "wanted");
+    backend
+        .vector_store()
+        .delete_collection(&collection)
+        .await
+        .expect("clean up fixture");
+}
+
+#[tokio::test]
+#[ignore = "requires a local Qdrant instance and QDRANT_URL"]
 async fn live_qdrant_vector_backend_satisfies_memory_contract() {
     let Ok(url) = env::var("QDRANT_URL") else {
         eprintln!("QDRANT_URL is not set; skipping live Qdrant test");
