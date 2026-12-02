@@ -409,6 +409,7 @@ pub async fn governed_checkpoint(
                 fingerprint: fingerprint.clone(),
                 value_ref: reference.as_str().to_owned(),
                 recorded_at: Some(checkpoint.session.updated_at),
+                visible_until: None,
             },
         )
         .await?
@@ -638,6 +639,30 @@ pub async fn governed_resume(
     session: &SessionKey,
     read: &WorkingSessionRead,
 ) -> Result<Option<WorkingSessionResume>> {
+    governed_resume_at(backend, project, session, read, Utc::now()).await
+}
+
+fn ordinary_checkpoint_at(
+    generation: &ControlGeneration,
+    now: chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
+    if generation
+        .request
+        .visible_until
+        .is_some_and(|until| now >= until)
+    {
+        return None;
+    }
+    generation.request.recorded_at
+}
+
+async fn governed_resume_at(
+    backend: &dyn MemoryBackend,
+    project: &str,
+    session: &SessionKey,
+    read: &WorkingSessionRead,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<WorkingSessionResume>> {
     let key = control_key(project, session, &read.branch);
     let journal = journal(backend)?;
     let generation = match &read.revision {
@@ -648,8 +673,13 @@ pub async fn governed_resume(
         }
         None => journal.head(&key).await?,
     };
-    let Some(generation) = generation.filter(|revision| revision.request.recorded_at.is_some())
-    else {
+    let Some(generation) = generation.filter(|revision| {
+        if read.revision.is_some() {
+            revision.request.recorded_at.is_some()
+        } else {
+            ordinary_checkpoint_at(revision, now).is_some()
+        }
+    }) else {
         return Ok(None);
     };
     let checkpoint = read_checkpoint(&journal, &key, &generation).await?;
@@ -667,6 +697,17 @@ pub async fn governed_resume_by_task(
     user_id: Option<String>,
     task_query: &str,
     read: &WorkingSessionTaskRead,
+) -> Result<Option<WorkingTaskResume>> {
+    governed_resume_by_task_at(backend, project, user_id, task_query, read, Utc::now()).await
+}
+
+async fn governed_resume_by_task_at(
+    backend: &dyn MemoryBackend,
+    project: &str,
+    user_id: Option<String>,
+    task_query: &str,
+    read: &WorkingSessionTaskRead,
+    now: chrono::DateTime<Utc>,
 ) -> Result<Option<WorkingTaskResume>> {
     use aquifer::control::{HeadSelection, HeadUsers};
 
@@ -693,7 +734,7 @@ pub async fn governed_resume_by_task(
             {
                 return None;
             }
-            let updated_at = generation.request.recorded_at?;
+            let updated_at = ordinary_checkpoint_at(&generation, now)?;
             Some((updated_at, key, generation))
         })
         .collect();

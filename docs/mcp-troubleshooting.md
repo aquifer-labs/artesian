@@ -200,11 +200,13 @@ continues to qualify individual records in the unbranched legacy scope. It canno
 reopen a governed branch.
 
 For a governed branch, `artesian session lifecycle close` accepts its exact current revision and
-an operator request ID. Add `--archive-after-seconds` on close to make the branch eligible for the
-explicit `archive` action after that delay. A closed branch without that option stays retained.
-Archiving removes the head from ordinary resume while keeping its accepted revisions available by
-exact revision. `artesian session lifecycle restore` makes the same accepted packet current again.
-These actions never delete checkpoint content, and legacy checkpoints keep their existing retention.
+an operator request ID. Add `--archive-after-seconds` on close to hide the branch from ordinary
+exact and task-based resume when the delay elapses. No background job or write during resume is
+needed. Accepted revisions and their content remain available by exact revision. A closed branch
+without an explicit delay remains available. `artesian session lifecycle restore` makes the same
+accepted packet current again using the closed or explicitly archived head. An operator can also
+record an explicit `archive` transition after the deadline. Closure, archive and restore preserve
+checkpoint bytes, and legacy checkpoints keep their existing retention.
 
 Use `memory.session.promote` or `artesian session promote` to put one curated fact in durable
 project memory. Supply the branch's accepted checkpoint revision and the entry ID and slot from

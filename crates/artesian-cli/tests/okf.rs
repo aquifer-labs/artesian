@@ -1104,6 +1104,20 @@ track_savings = false
         }))["structuredContent"].clone()
     };
     let closed = lifecycle("close", revision, &["--archive-after-seconds", "0"]);
+    let mut expired = Mcp::new(root, false);
+    for (name, arguments) in [
+        (
+            "memory.session.resume",
+            json!({"user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE","working_state":{"branch":"main"}}),
+        ),
+        (
+            "memory.session.resume_by_task",
+            json!({"user_id":"reader","task_query":"light-fixture","working_state":{"branch":"main"}}),
+        ),
+    ] {
+        let unavailable = expired.request("tools/call", json!({"name":name,"arguments":arguments}));
+        assert_eq!(unavailable["error"]["code"], -32602, "{unavailable}");
+    }
     assert_eq!(
         try_entry(&mut mcp, "closed-entry", &closed["revision"])["qualification"]["reason_code"],
         "session_closed"

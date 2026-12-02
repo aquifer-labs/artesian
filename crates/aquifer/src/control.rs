@@ -76,6 +76,9 @@ pub struct ControlRequest {
     /// Optional timestamp frozen with the prepared domain value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at: Option<DateTime<Utc>>,
+    /// Optional exclusive deadline for the domain's ordinary reads of this head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_until: Option<DateTime<Utc>>,
 }
 
 /// A durable accepted receipt. Its predecessor and request binding cannot change.

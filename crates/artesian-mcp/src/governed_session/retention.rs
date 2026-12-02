@@ -99,7 +99,7 @@ fn outcome(revision: &GenerationId, transition: Transition) -> SessionLifecycleO
 }
 
 /// Close, archive or restore a governed session without copying or deleting its admitted packet.
-/// Archive is reversible and only eligible after an explicitly configured closure delay.
+/// A configured closure deadline hides the packet from ordinary resume without mutating its head.
 pub async fn change_session_phase(
     backend: &dyn MemoryBackend,
     project: &str,
@@ -188,6 +188,10 @@ pub async fn change_session_phase(
         }
     };
     let archived = transition.phase == SessionPhase::Archived;
+    let visible_until = match &transition.phase {
+        SessionPhase::Closed { archive_after } => *archive_after,
+        _ => None,
+    };
     match journal
         .commit(
             &key,
@@ -197,6 +201,7 @@ pub async fn change_session_phase(
                 fingerprint: fingerprint.clone(),
                 value_ref: reference.as_str().to_owned(),
                 recorded_at: (!archived).then_some(transition.checkpoint_at),
+                visible_until,
             },
         )
         .await?
@@ -226,6 +231,14 @@ pub async fn change_session_phase(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SessionCheckpointRequest, WorkingCheckpointOutcome, WorkingSessionEntry};
+    use artesian_test_support::TempDir;
+    use serde_json::json;
+
+    use super::super::{
+        WorkingSessionRead, WorkingSessionTaskRead, WorkingSessionWrite, governed_checkpoint,
+        governed_resume_at, governed_resume_by_task_at,
+    };
 
     #[test]
     fn archive_requires_explicit_closure_and_an_elapsed_opt_in_delay() {
@@ -277,6 +290,154 @@ mod tests {
         assert_eq!(
             next_phase(archived, SessionLifecycleAction::Restore, None, now).unwrap(),
             SessionPhase::Open
+        );
+    }
+
+    #[tokio::test]
+    async fn elapsed_close_hides_current_reads_and_keeps_history_and_restore() {
+        let directory = TempDir::new("session-visibility");
+        let backend = aquifer::FilesBackend::new(directory.path());
+        let project = "fixture-project";
+        let branch = "fixture";
+        let user = "fixture-owner";
+        let task = "CLOCK-FIXTURE";
+        let request: SessionCheckpointRequest = serde_json::from_value(json!({
+            "agent_id": "fixture-producer", "user_id": user,
+            "session_id": "fixture-session", "task_id": task,
+        }))
+        .unwrap();
+        let key = SessionKey::new(
+            request.user_id.clone(),
+            request.session_id.clone(),
+            request.task_id.clone(),
+        );
+        let WorkingCheckpointOutcome::Admitted {
+            revision, packet, ..
+        } = governed_checkpoint(
+            &backend,
+            project,
+            &request,
+            &WorkingSessionWrite {
+                request_id: "create".into(),
+                branch: branch.into(),
+                expected_revision: None,
+                max_tokens: None,
+                entry: Some(WorkingSessionEntry {
+                    id: "fixture-entry".into(),
+                    content: "Keep the exact admitted packet.".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected a committed checkpoint");
+        };
+        let mutate =
+            |action, id, expected_revision, archive_after_seconds| SessionLifecycleRequest {
+                branch,
+                request_id: id,
+                expected_revision,
+                action,
+                archive_after_seconds,
+            };
+        let closed = change_session_phase(
+            &backend,
+            project,
+            &key,
+            &mutate(SessionLifecycleAction::Close, "close", &revision, Some(0)),
+        )
+        .await
+        .unwrap();
+        let SessionPhase::Closed {
+            archive_after: Some(deadline),
+        } = closed.phase
+        else {
+            panic!("expected an opt-in archive deadline");
+        };
+        let current = WorkingSessionRead {
+            branch: branch.into(),
+            revision: None,
+        };
+        let historical = WorkingSessionRead {
+            branch: branch.into(),
+            revision: Some(revision.clone()),
+        };
+        let task_read = WorkingSessionTaskRead {
+            branch: branch.into(),
+        };
+        let resolve_task = |at| {
+            governed_resume_by_task_at(&backend, project, Some(user.into()), task, &task_read, at)
+        };
+        for (elapsed_millis, visible) in [(-1, true), (0, false), (1, false)] {
+            let at = deadline + TimeDelta::milliseconds(elapsed_millis);
+            assert_eq!(
+                governed_resume_at(&backend, project, &key, &current, at)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                visible
+            );
+            assert_eq!(resolve_task(at).await.unwrap().is_some(), visible);
+            assert_eq!(
+                governed_resume_at(&backend, project, &key, &historical, at)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .packet,
+                packet
+            );
+        }
+        assert!(Utc::now() >= deadline);
+        let restored = change_session_phase(
+            &backend,
+            project,
+            &key,
+            &mutate(
+                SessionLifecycleAction::Restore,
+                "restore",
+                &closed.revision,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.phase, SessionPhase::Open);
+        let later = deadline + TimeDelta::days(365);
+        assert_eq!(
+            governed_resume_at(&backend, project, &key, &current, later)
+                .await
+                .unwrap()
+                .unwrap()
+                .packet,
+            packet
+        );
+        assert_eq!(
+            resolve_task(later).await.unwrap().unwrap().state.packet,
+            packet
+        );
+        let retained = change_session_phase(
+            &backend,
+            project,
+            &key,
+            &mutate(
+                SessionLifecycleAction::Close,
+                "retain",
+                &restored.revision,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            retained.phase,
+            SessionPhase::Closed {
+                archive_after: None
+            }
+        );
+        assert_eq!(
+            resolve_task(later).await.unwrap().unwrap().state.packet,
+            packet
         );
     }
 }

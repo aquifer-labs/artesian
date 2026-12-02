@@ -146,6 +146,7 @@ pub async fn store_canonical(
                     fingerprint,
                     value_ref: reference,
                     recorded_at: value.body.created_at,
+                    visible_until: None,
                 },
             )
             .await?;
@@ -283,6 +284,7 @@ async fn revise_request(
                 fingerprint,
                 value_ref: reference,
                 recorded_at: value.body.created_at,
+                visible_until: None,
             },
         )
         .await?;
@@ -387,6 +389,7 @@ pub async fn promote(
                 fingerprint,
                 value_ref: reference,
                 recorded_at: value.body.created_at,
+                visible_until: None,
             },
         )
         .await?;
@@ -999,6 +1002,7 @@ mod tests {
             fingerprint: format!("digest-{request}"),
             value_ref: format!("fixture-{request}"),
             recorded_at: None,
+            visible_until: None,
         };
         let ControlOutcome::Committed(source) = journal
             .commit(&source_key, source_write("source-a", None))

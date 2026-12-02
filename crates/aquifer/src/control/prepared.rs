@@ -227,6 +227,7 @@ mod tests {
             fingerprint: "intent-a".into(),
             value_ref: reference.as_str().into(),
             recorded_at: None,
+            visible_until: None,
         };
         assert!(
             journal
