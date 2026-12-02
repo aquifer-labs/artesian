@@ -1247,6 +1247,10 @@ fn build_parent_window(
 }
 
 impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        self.store.control_journal(&self.config.collection)
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
             // When a reranker is attached, fuse a larger candidate pool and rerank it down to
@@ -1714,6 +1718,26 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             let records = self.graph_records().await?;
             let node_ids = by_entity_node_ids(&records, &entity);
             self.graph_records_for_node_ids(&records, node_ids).await
+        }
+        .boxed()
+    }
+
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        async move {
+            let mut query = query;
+            query.include_archived = false;
+            let mut counts = crate::tag_counts::TagCounts::default();
+            self.store
+                .visit_payloads(
+                    &self.config.collection,
+                    scoped_recall_filter(&query),
+                    &mut |point| {
+                        counts.add(point_to_record(point)?, &query);
+                        Ok(())
+                    },
+                )
+                .await?;
+            Ok(counts.finish())
         }
         .boxed()
     }

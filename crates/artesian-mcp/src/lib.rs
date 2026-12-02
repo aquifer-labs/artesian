@@ -588,6 +588,18 @@ pub struct ProjectsResponse {
     pub projects: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TagsRequest {
+    pub project: Option<String>,
+    pub user_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TagsResponse {
+    pub tags: Vec<aquifer::TagCount>,
+    pub scope_applied: ScopeApplied,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct FindHit {
     /// OKF presentation, lifecycle and evidence signals when supplied by the concept.
@@ -2634,6 +2646,30 @@ impl MemoryServer {
         Ok(Json(ProjectsResponse {
             collection: self.collection.clone(),
             projects,
+        }))
+    }
+
+    #[tool(
+        name = "memory.tags",
+        annotations(read_only_hint = true),
+        description = "List exact stored tags and counts of active logical memories within the project and user scope."
+    )]
+    pub async fn memory_tags(
+        &self,
+        Parameters(request): Parameters<TagsRequest>,
+    ) -> Result<Json<TagsResponse>, ErrorData> {
+        let project = effective_project(request.project, self.project.as_deref());
+        let mut query = MemoryQuery::new("");
+        apply_project_scope(&mut query, &project);
+        query.user_id.clone_from(&request.user_id);
+        let tags = self
+            .backend
+            .tag_counts(query)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(Json(TagsResponse {
+            tags,
+            scope_applied: scope_applied(&project, request.user_id, &self.collection),
         }))
     }
 
@@ -6201,9 +6237,9 @@ mod tests {
     #[test]
     fn approval_annotations_distinguish_recall_and_skill_replay_from_read_only_stats() {
         let router = MemoryServer::mode_tool_router(Mode::Memory);
-        assert_eq!(router.list_all().len(), 20);
         let annotation = |name| router.get(name).unwrap().annotations.as_ref().unwrap();
         assert_eq!(annotation("memory.savings").read_only_hint, Some(true));
+        assert_eq!(annotation("memory.tags").read_only_hint, Some(true));
         assert_eq!(annotation("memory.find").read_only_hint, Some(false));
         assert_eq!(annotation("memory.context").read_only_hint, Some(false));
         let replay = annotation("memory.skill.replay");

@@ -8,6 +8,7 @@ mod backfill;
 mod chunking;
 #[cfg(feature = "vector")]
 mod compat;
+pub mod control;
 pub mod decay;
 pub mod entity;
 pub mod episode;
@@ -39,6 +40,7 @@ mod semantic_cache;
 mod session;
 #[cfg(feature = "sqlite-vec")]
 mod sqlite_vec;
+mod tag_counts;
 pub mod temporal;
 pub mod txn;
 mod types;
@@ -105,6 +107,7 @@ pub use session::{
 };
 #[cfg(feature = "sqlite-vec")]
 pub use sqlite_vec::{SqliteVecBackend, SqliteVecVectorStore, SqliteVecVectorStoreConfig};
+pub use tag_counts::TagCount;
 pub use temporal::{
     apply_knowledge_supersession, apply_recency_decay, entity_timeline, sort_hits_by_event_time,
 };

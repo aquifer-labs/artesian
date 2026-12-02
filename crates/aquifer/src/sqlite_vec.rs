@@ -89,6 +89,13 @@ impl SqliteVecVectorStore {
 }
 
 impl VectorStore for SqliteVecVectorStore {
+    fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
+        Some(crate::control::ControlJournal::new(SqliteControlStorage {
+            store: self.clone(),
+            collection: collection.to_owned(),
+        }))
+    }
+
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
         async move {
             let tables = Tables::new(&collection.name)?;
@@ -366,6 +373,67 @@ impl VectorStore for SqliteVecVectorStore {
             supports_server_side_hybrid: false,
             supports_sparse: false,
         }
+    }
+}
+
+struct SqliteControlStorage {
+    store: SqliteVecVectorStore,
+    collection: String,
+}
+
+impl crate::control::ControlStorage for SqliteControlStorage {
+    fn read<'a>(&'a self, address: &'a str) -> BoxFuture<'a, MemoryResult<Option<String>>> {
+        async move {
+            let connection = self.store.lock()?;
+            let present = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = '_artesian_control_v1' AND type = 'table')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sqlite_error)?;
+            if !present {
+                return Ok(None);
+            }
+            connection
+                .query_row(
+                    "SELECT value FROM _artesian_control_v1 WHERE collection = ?1 AND address = ?2",
+                    params![self.collection, address],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)
+        }.boxed()
+    }
+
+    fn compare_exchange<'a>(
+        &'a self,
+        address: &'a str,
+        expected: Option<&'a str>,
+        replacement: &'a str,
+    ) -> BoxFuture<'a, MemoryResult<crate::control::WriteAck>> {
+        async move {
+            let connection = self.store.lock()?;
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS _artesian_control_v1 (
+                         collection TEXT NOT NULL, address TEXT NOT NULL, value TEXT NOT NULL,
+                         PRIMARY KEY (collection, address)
+                     );",
+                )
+                .map_err(sqlite_error)?;
+            match expected {
+                Some(value) => connection.execute(
+                    "UPDATE _artesian_control_v1 SET value = ?3 WHERE collection = ?1 AND address = ?2 AND value = ?4",
+                    params![self.collection, address, replacement, value],
+                ),
+                None => connection.execute(
+                    "INSERT INTO _artesian_control_v1 (collection, address, value) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                    params![self.collection, address, replacement],
+                ),
+            }.map_err(sqlite_error)?;
+            Ok(crate::control::WriteAck::Received)
+        }.boxed()
     }
 }
 

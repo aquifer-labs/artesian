@@ -982,6 +982,19 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    /// List exact stored tags and counts within the project recall scope.
+    Tags {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        user_id: Option<String>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
     Find {
         query: String,
         #[command(flatten)]
@@ -2185,13 +2198,8 @@ async fn doctor_qdrant(config: &MemoryConfig) -> usize {
         ),
         Err(error) => {
             problems += 1;
-            if let Some(diagnostic) = qdrant_backend_diagnostic(config, &error.to_string()) {
-                println!("  qdrant:  ERROR — {}", diagnostic.summary);
-                println!("           fix: {}", diagnostic.fix);
-            } else {
-                println!("  qdrant:  UNREACHABLE — {error}");
-                println!("           fix: check the URL + API key env, and that the server is up");
-            }
+            println!("  qdrant:  ERROR — {error}");
+            println!("           settings: qdrant_url (gRPC), qdrant_rest_url (REST)");
         }
     }
     let collection_exists = match probe.collection_exists {
@@ -2199,7 +2207,7 @@ async fn doctor_qdrant(config: &MemoryConfig) -> usize {
         Err(error) => {
             println!("  qdrant access:  ERROR — {error}");
             println!(
-                "           fix: verify that the configured key permits reading this collection"
+                "           fix: check reachability and read permissions for this gRPC collection"
             );
             return problems + 1;
         }
@@ -3399,6 +3407,27 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let response =
                 artesian_mcp::answer_memory(backend.as_ref(), &acc, &question, limit).await?;
             println!("{}", serde_json::to_string_pretty(&response)?);
+        }
+        MemoryCommand::Tags {
+            project,
+            user_id,
+            config,
+            root,
+            backend,
+        } => {
+            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let project = effective_project(project, &memory_config);
+            let mut query = MemoryQuery::new("");
+            apply_project_scope(&mut query, &project);
+            query.user_id.clone_from(&user_id);
+            let tags = open_memory_backend(&memory_config)?
+                .tag_counts(query)
+                .await?;
+            let report = serde_json::json!({
+                "tags": tags,
+                "scope_applied": scope_applied_value(&project, user_id.as_deref(), &memory_config.collection)
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         MemoryCommand::Find {
             query,

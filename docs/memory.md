@@ -164,6 +164,12 @@ artesian memory find 'rotate credentials' --project infrastructure \
   --tags-all runbook --tags-any service:billing --tags-any service:accounts
 ```
 
+Use `artesian memory tags --project infrastructure` or the full MCP server's `memory.tags`
+operation to inspect stored tags and counts before adding a new label. An optional `user_id`
+(`--user-id` in the CLI) narrows the ordinary project recall scope. Counts are sorted by exact
+stored tag, include active logical memories and count each parent once across its chunks. This
+uses stored metadata and does not run an embedding model.
+
 ### 3.5 Chunking + small-to-big — bounded, coherent recall [implemented, default]
 
 **On store**, records are split into bounded chunks (`chunking::chunk_text`, deterministic and

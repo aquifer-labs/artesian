@@ -6,6 +6,7 @@
 
 pub(crate) mod anchors;
 mod codec;
+pub(crate) mod control_file;
 mod disk;
 mod links;
 pub mod publication;
@@ -407,6 +408,10 @@ impl OkfBackend {
 }
 
 impl MemoryBackend for OkfBackend {
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        Some(crate::control::ControlJournal::files(&self.root))
+    }
+
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         self.blocking(move |this| {
             this.write(|dir| {
@@ -467,6 +472,16 @@ impl MemoryBackend for OkfBackend {
             }
             Ok(())
         }
+        .boxed()
+    }
+
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        self.blocking(move |this| {
+            Ok(crate::tag_counts::count_records(
+                this.read()?.into_values(),
+                &query,
+            ))
+        })
         .boxed()
     }
 

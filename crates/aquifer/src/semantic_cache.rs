@@ -272,6 +272,10 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         self.inner.projects()
     }
+
+    fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+        self.inner.tag_counts(query)
+    }
 }
 
 #[cfg(test)]

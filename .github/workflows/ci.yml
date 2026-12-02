@@ -41,6 +41,16 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 10
+      qdrant_minimum:
+        image: qdrant/qdrant:v1.17.0@sha256:f1c7272cdac52b38c1a0e89313922d940ba50afd90d593a1605dbbc214e66ffb
+        ports:
+          - 6333/tcp
+          - 6334/tcp
+        options: >-
+          --health-cmd "bash -c 'true </dev/tcp/127.0.0.1/6334'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
       qdrant_roles:
         image: qdrant/qdrant:v1.18.0@sha256:b3063c673f3973877c038eeecc392bad5011f072ee7892b56c9a8e204a3bdea9
         env:
@@ -71,6 +81,15 @@ jobs:
         env:
           PGVECTOR_URL: postgres://postgres:pgvector-ci@127.0.0.1:${{ job.services.pgvector.ports[5432] }}/postgres
         run: cargo test --workspace --all-features --lib pgvector::tests::pgvector_store_roundtrip -- --ignored --exact
+      - name: Verify live pgvector control state
+        env:
+          PGVECTOR_URL: postgres://postgres:pgvector-ci@127.0.0.1:${{ job.services.pgvector.ports[5432] }}/postgres
+        run: cargo test -p aquifer --all-features --lib control::tests::live_pgvector_control_arbitrates_across_connections -- --ignored --exact
+      - name: Verify live Qdrant control state on the supported minimum
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant_minimum.ports[6334] }}
+          QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant_minimum.ports[6333] }}
+        run: cargo test -p aquifer --all-features --lib control::tests::live_qdrant_control_arbitrates_across_clients -- --ignored --exact
       - name: Verify live Qdrant keyword recall
         env:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
@@ -83,6 +102,11 @@ jobs:
           QDRANT_API_KEY: doctor-fixture-admin
           QDRANT_READ_ONLY_API_KEY: doctor-fixture-read-only
         run: cargo test --locked -p aquifer --all-features --test qdrant live_qdrant_doctor_checks_access_without_writes -- --ignored --exact
+      - name: Verify doctor distinguishes Qdrant REST status from connection failure
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant_roles.ports[6334] }}
+          QDRANT_API_KEY: doctor-fixture-admin
+        run: cargo test --locked -p artesian-cli --all-features --test cli live_qdrant_doctor_reports_rest_failure_separately -- --ignored --exact
       - name: Verify live Qdrant session checkpoint restoration
         env:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
