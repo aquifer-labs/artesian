@@ -214,6 +214,39 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         self.inner.control_journal_for_write()
     }
 
+    fn revision_records(
+        &self,
+        node: crate::revision::QualifiedNode,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.inner.revision_records(node)
+    }
+
+    fn matches_legacy_revision(&self, memory: &StoreMemory, rows: &[MemoryRecord]) -> bool {
+        self.inner.matches_legacy_revision(memory, rows)
+    }
+
+    fn stage_revision(
+        &self,
+        generation: crate::MemoryId,
+        body: StoreMemory,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.inner.stage_revision(generation, body)
+    }
+
+    fn transition_revision(
+        &self,
+        node: crate::revision::QualifiedNode,
+        ids: Vec<crate::MemoryId>,
+        change: crate::revision::ProjectionChange,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async move {
+            let result = self.inner.transition_revision(node, ids, change).await;
+            self.cache.clear();
+            result
+        }
+        .boxed()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         if !is_cacheable(&query) {
             return self.inner.find(query);

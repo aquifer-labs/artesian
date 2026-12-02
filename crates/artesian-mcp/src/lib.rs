@@ -786,6 +786,70 @@ pub struct StoreResponse {
     pub node_id: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RevisionNodeRequest {
+    pub node_id: String,
+    pub project: Option<String>,
+    pub scope: Option<ScopeRequest>,
+    pub agent_id: Option<String>,
+    pub session_id: Option<String>,
+    pub task_id: Option<String>,
+    pub user_id: Option<String>,
+}
+
+impl RevisionNodeRequest {
+    fn resolve(self, default_project: Option<&str>) -> aquifer::revision::QualifiedNode {
+        aquifer::revision::QualifiedNode {
+            node_id: self.node_id,
+            project: Some(effective_project(self.project, default_project)),
+            scope: self.scope.map(Into::into),
+            agent_id: self.agent_id,
+            session_id: self.session_id,
+            task_id: self.task_id,
+            user_id: self.user_id,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReviseMemoryRequest {
+    #[serde(flatten)]
+    pub node: RevisionNodeRequest,
+    pub expected_generation_id: String,
+    pub request_id: String,
+    pub content: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemoryHistoryRequest {
+    #[serde(flatten)]
+    pub node: RevisionNodeRequest,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ReviseMemoryResponse {
+    pub request_id: String,
+    pub generation_id: String,
+    pub predecessor_id: Option<String>,
+    pub node: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MemoryHistoryResponse {
+    pub versions: Vec<serde_json::Value>,
+}
+
+fn revision_error(error: aquifer::MemoryError) -> ErrorData {
+    let message = error.to_string();
+    if matches!(error, aquifer::MemoryError::InvalidFile(_)) {
+        ErrorData::invalid_params(message, None)
+    } else {
+        ErrorData::internal_error(message, None)
+    }
+}
+
 /// Request for `memory.learn`: commit a curated, governed SKILL memory record.
 ///
 /// Skills committed here carry provenance (`sources`), usage signals (`access_count`), and
@@ -2838,15 +2902,72 @@ impl MemoryServer {
             .with_concept_fields(request.concept_type, request.title),
         )
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        let record = self
-            .backend
-            .store(memory)
+        let record = aquifer::revision::store_canonical(self.backend.as_ref(), memory)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(revision_error)?;
         Ok(Json(StoreResponse {
             id: record.id.to_string(),
             node_id: record.node_id,
         }))
+    }
+
+    #[tool(
+        name = "memory.revise",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Explicitly replace an exact node's current text using its expected generation and a stable request ID."
+    )]
+    pub async fn memory_revise(
+        &self,
+        Parameters(request): Parameters<ReviseMemoryRequest>,
+    ) -> Result<Json<ReviseMemoryResponse>, ErrorData> {
+        let node = request.node.resolve(self.project.as_deref());
+        let receipt = aquifer::revision::revise(
+            self.backend.as_ref(),
+            aquifer::revision::RevisionIntent {
+                node,
+                expected_generation_id: aquifer::MemoryId::new(request.expected_generation_id),
+                request_id: request.request_id,
+                content: request.content,
+                reason: request.reason,
+                evidence: None,
+            },
+        )
+        .await
+        .map_err(revision_error)?;
+        let node = serde_json::to_value(receipt.node)
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(Json(ReviseMemoryResponse {
+            request_id: receipt.request_id,
+            generation_id: receipt.generation_id.to_string(),
+            predecessor_id: receipt.predecessor_id.map(|id| id.to_string()),
+            node,
+        }))
+    }
+
+    #[tool(
+        name = "memory.history",
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Read accepted revisions for one exact project and owner, newest first."
+    )]
+    pub async fn memory_history(
+        &self,
+        Parameters(request): Parameters<MemoryHistoryRequest>,
+    ) -> Result<Json<MemoryHistoryResponse>, ErrorData> {
+        let node = request.node.resolve(self.project.as_deref());
+        let entries =
+            aquifer::revision::history(self.backend.as_ref(), &node, request.limit.unwrap_or(20))
+                .await
+                .map_err(revision_error)?;
+        let versions = entries
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(Json(MemoryHistoryResponse { versions }))
     }
 
     #[tool(
@@ -5525,6 +5646,14 @@ fn tool_registry() -> &'static [RegisteredTool] {
             description: "Store durable reusable learnings in project memory.",
         },
         RegisteredTool {
+            name: "memory.revise",
+            description: "Revise an exact logical memory with its expected generation.",
+        },
+        RegisteredTool {
+            name: "memory.history",
+            description: "Read accepted versions of an exact logical memory.",
+        },
+        RegisteredTool {
             name: "memory.answer",
             description: "Answer one question from committed memory with node_id citations.",
         },
@@ -6323,11 +6452,13 @@ mod tests {
     #[test]
     fn approval_annotations_distinguish_recall_and_skill_replay_from_read_only_stats() {
         let router = MemoryServer::mode_tool_router(Mode::Memory);
-        assert_eq!(router.list_all().len(), 20);
+        assert_eq!(router.list_all().len(), 22);
         let annotation = |name| router.get(name).unwrap().annotations.as_ref().unwrap();
         assert_eq!(annotation("memory.savings").read_only_hint, Some(true));
         assert_eq!(annotation("memory.find").read_only_hint, Some(false));
         assert_eq!(annotation("memory.context").read_only_hint, Some(false));
+        assert_eq!(annotation("memory.history").read_only_hint, Some(true));
+        assert_eq!(annotation("memory.revise").read_only_hint, Some(false));
         let replay = annotation("memory.skill.replay");
         assert_eq!(replay.read_only_hint, Some(false));
         assert_eq!(replay.destructive_hint, Some(true));

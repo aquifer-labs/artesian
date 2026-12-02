@@ -3,8 +3,9 @@
 use futures_util::{FutureExt, future::BoxFuture};
 
 use crate::{
-    MemoryQuery, MemoryRecord, MemoryResult, RetractReport, RrfOptions, SearchHit, StoreMemory,
-    reciprocal_rank_fusion,
+    MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, RetractReport, RrfOptions,
+    SearchHit, StoreMemory, reciprocal_rank_fusion,
+    revision::{ProjectionChange, QualifiedNode},
 };
 
 /// Aggregate counts returned by `MemoryBackend::bulk_store`.
@@ -86,6 +87,55 @@ pub trait MemoryBackend: Send + Sync {
     }
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>>;
+
+    /// Visit all retained physical records for exactly this logical node.
+    fn revision_records(
+        &self,
+        _node: QualifiedNode,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async {
+            Err(MemoryError::Backend(
+                "memory revisions are unavailable".into(),
+            ))
+        }
+        .boxed()
+    }
+
+    /// Check whether an ordinary retry matches a complete retained legacy write.
+    fn matches_legacy_revision(&self, memory: &StoreMemory, rows: &[MemoryRecord]) -> bool {
+        matches!(rows, [row] if row.content == memory.content)
+    }
+
+    /// Insert the immutable projection for an accepted generation. New rows must
+    /// start hidden, and an existing row (including its state) is preserved.
+    fn stage_revision(
+        &self,
+        _generation: MemoryId,
+        _body: StoreMemory,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async {
+            Err(MemoryError::Backend(
+                "memory revisions are unavailable".into(),
+            ))
+        }
+        .boxed()
+    }
+
+    /// Apply a monotone lifecycle transition to exactly these native rows. An
+    /// already retired or retracted row must never be activated again.
+    fn transition_revision(
+        &self,
+        _node: QualifiedNode,
+        _ids: Vec<MemoryId>,
+        _change: ProjectionChange,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async {
+            Err(MemoryError::Backend(
+                "memory revisions are unavailable".into(),
+            ))
+        }
+        .boxed()
+    }
 
     fn hybrid_rrf(
         &self,
@@ -219,6 +269,34 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         (**self).store(memory)
+    }
+
+    fn revision_records(
+        &self,
+        node: QualifiedNode,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        (**self).revision_records(node)
+    }
+
+    fn matches_legacy_revision(&self, memory: &StoreMemory, rows: &[MemoryRecord]) -> bool {
+        (**self).matches_legacy_revision(memory, rows)
+    }
+
+    fn stage_revision(
+        &self,
+        generation: MemoryId,
+        body: StoreMemory,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        (**self).stage_revision(generation, body)
+    }
+
+    fn transition_revision(
+        &self,
+        node: QualifiedNode,
+        ids: Vec<MemoryId>,
+        change: ProjectionChange,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        (**self).transition_revision(node, ids, change)
     }
 
     fn get_node(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {

@@ -90,6 +90,18 @@ fn collection_names(collection: &str) -> (String, String) {
 }
 
 impl VectorStore for PgVectorStore {
+    fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        let (records, _) = collection_names(collection);
+        async move {
+            self.client
+                .query_one("SELECT to_regclass($1) IS NOT NULL", &[&records])
+                .await
+                .map(|row| row.get(0))
+                .map_err(|error| MemoryError::Database(error.to_string()))
+        }
+        .boxed()
+    }
+
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         Some(crate::control::ControlJournal::new(PgControlStorage {
             client: self.client.clone(),
@@ -187,38 +199,86 @@ impl VectorStore for PgVectorStore {
         collection: &str,
         points: Vec<VectorPoint>,
     ) -> BoxFuture<'_, MemoryResult<()>> {
-        let collection = collection.to_string();
+        self.write_points(collection, points, false)
+    }
+
+    fn insert_revision_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        self.write_points(collection, points, true)
+    }
+
+    fn record_revision_usefulness(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let (records, _) = collection_names(collection);
+        let id = id.to_owned();
         async move {
-            let (records, vectors) = collection_names(&collection);
-            // Write the payload and embedding atomically for each point.
-            let sql = format!(
-                "WITH stored_record AS (
-                     INSERT INTO {records}(id, node_id, payload)
-                     VALUES ($1, $2, $3::jsonb)
-                     ON CONFLICT(id) DO UPDATE SET
-                         node_id = EXCLUDED.node_id,
-                         payload = EXCLUDED.payload
-                     RETURNING id
-                 )
-                 INSERT INTO {vectors}(id, embedding)
-                 SELECT id, $4::vector FROM stored_record
-                 ON CONFLICT(id) DO UPDATE SET embedding = EXCLUDED.embedding"
-            );
-            for point in points {
-                let node_id = point
-                    .payload
-                    .get("node_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let vector = Vector::from(point.vector);
-                self.client
-                    .execute(&sql, &[&point.id, &node_id, &point.payload, &vector])
-                    .await
-                    .map_err(|e| MemoryError::Database(e.to_string()))?;
-            }
+            self.client
+                .execute(
+                    &format!(
+                "UPDATE {records} SET payload = payload || jsonb_build_object('useful_count',
+                    LEAST(4294967295, COALESCE((payload->>'useful_count')::bigint, 0) + 1))
+                 WHERE id = $1"
+            ),
+                    &[&id],
+                )
+                .await
+                .map_err(|error| MemoryError::Database(error.to_string()))?;
             Ok(())
         }
         .boxed()
+    }
+
+    fn record_access<'a>(
+        &'a self,
+        collection: &'a str,
+        hits: &'a [crate::SearchHit],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            let (records, _) = collection_names(collection);
+            let timestamp = at.to_rfc3339();
+            let sql = format!(
+                "UPDATE {records} SET payload = payload || jsonb_build_object(
+                    'access_count', LEAST(4294967295, COALESCE((payload->>'access_count')::bigint, 0) + 1),
+                    'last_access', CASE WHEN ((payload->>'last_access')::timestamptz) > ($2::text)::timestamptz
+                        THEN payload->>'last_access' ELSE $2 END)
+                 WHERE id = $1"
+            );
+            for hit in hits {
+                self.client.execute(&sql, &[&hit.record.id.as_str(), &timestamp]).await
+                    .map_err(|error| MemoryError::Database(error.to_string()))?;
+            }
+            Ok(())
+        }.boxed()
+    }
+
+    fn compare_revision_state(
+        &self,
+        collection: &str,
+        id: &str,
+        expected: crate::MemoryState,
+        staged: bool,
+        replacement: Value,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_owned();
+        let id = id.to_owned();
+        async move {
+            let (records, _) = collection_names(&collection);
+            let expected = crate::revision::state_name(expected);
+            self.client.execute(&format!(
+                "UPDATE {records} SET payload = payload || $4::jsonb
+                 WHERE id = $1 AND COALESCE(payload->>'state', 'active') = $2
+                       AND COALESCE(payload->'metadata'->>'artesian_revision_phase' = 'staged', false) = $3"
+            ), &[&id, &expected, &staged, &replacement]).await
+                .map_err(|error| MemoryError::Database(error.to_string()))?;
+            Ok(())
+        }.boxed()
     }
 
     fn search(
@@ -433,6 +493,49 @@ impl crate::control::ControlStorage for PgControlStorage {
 }
 
 impl PgVectorStore {
+    fn write_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+        insert_only: bool,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_string();
+        async move {
+            let (records, vectors) = collection_names(&collection);
+            let conflict = if insert_only {
+                "DO NOTHING"
+            } else {
+                "DO UPDATE SET node_id = EXCLUDED.node_id, payload = EXCLUDED.payload"
+            };
+            // Write the payload and embedding atomically for each point.
+            let sql = format!(
+                "WITH stored_record AS (
+                     INSERT INTO {records}(id, node_id, payload)
+                     VALUES ($1, $2, $3::jsonb)
+                     ON CONFLICT(id) {conflict}
+                     RETURNING id
+                 )
+                 INSERT INTO {vectors}(id, embedding)
+                 SELECT id, $4::vector FROM stored_record
+                 ON CONFLICT(id) DO UPDATE SET embedding = EXCLUDED.embedding"
+            );
+            for point in points {
+                let node_id = point
+                    .payload
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let vector = Vector::from(point.vector);
+                self.client
+                    .execute(&sql, &[&point.id, &node_id, &point.payload, &vector])
+                    .await
+                    .map_err(|e| MemoryError::Database(e.to_string()))?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     async fn vector_search(
         &self,
         collection: &str,

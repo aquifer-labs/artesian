@@ -12,6 +12,57 @@ use aquifer::{FilesBackend, SessionKey, SessionStore};
 use artesian_test_support::TempDir;
 use headgate::{LifecycleEntry, SnapshotEntry, WorkingContextBundle, WorkingContextSnapshot};
 
+#[test]
+fn cli_explicit_revise_requires_expected_generation_and_keeps_history_separate() {
+    let temp = TempDir::new("memory-cli-explicit-revision");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_artesian"))
+            .current_dir(temp.path())
+            .env("HOME", temp.path())
+            .env("ARTESIAN_HOME", temp.path())
+            .args(["memory"])
+            .args(args)
+            .args(["--project", "revision-test", "--backend", "files"])
+            .output()
+            .unwrap()
+    };
+    let original = run(&["store", "First synthetic checklist", "--node-id", "fixture"]);
+    assert!(original.status.success(), "{}", stderr(&original));
+    let text = stdout(&original);
+    let generation = text
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("id="))
+        .unwrap();
+    let implicit = run(&["store", "Implicit conflicting text", "--node-id", "fixture"]);
+    assert!(!implicit.status.success());
+    assert!(stderr(&implicit).contains("explicitly revise"));
+
+    let change = run(&[
+        "revise",
+        "fixture",
+        "Revised synthetic checklist",
+        "--expected",
+        generation,
+        "--request-id",
+        "revise-checklist",
+    ]);
+    assert!(change.status.success(), "{}", stderr(&change));
+    let receipt: serde_json::Value = serde_json::from_slice(&change.stdout).unwrap();
+    assert_eq!(receipt["predecessor_id"], generation);
+    let found = run(&["find", "", "--node-id", "fixture"]);
+    assert!(found.status.success(), "{}", stderr(&found));
+    assert!(stdout(&found).contains("Revised synthetic checklist"));
+    assert!(!stdout(&found).contains("First synthetic checklist"));
+    let history = run(&["history", "fixture"]);
+    assert!(history.status.success(), "{}", stderr(&history));
+    let versions: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert_eq!(
+        versions[0]["body"]["content"],
+        "Revised synthetic checklist"
+    );
+    assert_eq!(versions[1]["body"]["content"], "First synthetic checklist");
+}
+
 struct IsolatedRegistrationEnv {
     artesian_home: PathBuf,
     real_home: PathBuf,

@@ -14,7 +14,8 @@ use qdrant_client::{
         FieldType, Filter, GetPointsBuilder, HnswConfigDiffBuilder, PointId, PointStruct,
         PointsIdsList, QuantizationType, QueryPointsBuilder, RetrievedPoint,
         ScalarQuantizationBuilder, ScoredPoint, ScrollPointsBuilder, ScrollResponse,
-        UpsertPointsBuilder, Value, VectorParamsBuilder, VectorsOutput, point_id::PointIdOptions,
+        SetPayloadPointsBuilder, UpdateMode, UpsertPointsBuilder, Value, VectorParamsBuilder,
+        VectorsOutput, WriteOrdering, WriteOrderingType, point_id::PointIdOptions,
     },
 };
 use serde_json::Value as JsonValue;
@@ -367,6 +368,16 @@ impl QdrantVectorStore {
         points: Vec<VectorPoint>,
         wait: bool,
     ) -> MemoryResult<()> {
+        self.write_points(collection, points, wait, false).await
+    }
+
+    async fn write_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+        wait: bool,
+        insert_only: bool,
+    ) -> MemoryResult<()> {
         if points.is_empty() {
             return Ok(());
         }
@@ -382,7 +393,19 @@ impl QdrantVectorStore {
                 ))
             })
             .collect::<MemoryResult<Vec<_>>>()?;
-        let builder = UpsertPointsBuilder::new(collection, qdrant_points).wait(wait);
+        let mut builder = UpsertPointsBuilder::new(collection, qdrant_points).wait(wait);
+        if insert_only {
+            builder = builder
+                .update_mode(UpdateMode::InsertOnly)
+                .ordering(WriteOrdering {
+                    r#type: WriteOrderingType::Strong as i32,
+                });
+            self.client
+                .upsert_points(builder)
+                .await
+                .map_err(qdrant_error)?;
+            return Ok(());
+        }
         retry_transient(
             &self.config.url,
             || self.client.upsert_points(builder.clone()),
@@ -518,6 +541,17 @@ pub async fn preflight_qdrant(
 }
 
 impl VectorStore for QdrantVectorStore {
+    fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        let collection = collection.to_owned();
+        async move {
+            self.client
+                .collection_exists(&collection)
+                .await
+                .map_err(qdrant_error)
+        }
+        .boxed()
+    }
+
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         Some(crate::control::ControlJournal::new(
             control::QdrantControlStorage::new(self.client.clone(), collection),
@@ -614,6 +648,113 @@ impl VectorStore for QdrantVectorStore {
     ) -> BoxFuture<'_, MemoryResult<()>> {
         let collection = collection.to_string();
         async move { self.upsert_points_internal(&collection, points, true).await }.boxed()
+    }
+
+    fn insert_revision_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_owned();
+        async move { self.write_points(&collection, points, true, true).await }.boxed()
+    }
+
+    fn record_revision_usefulness(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_owned();
+        let id = id.to_owned();
+        async move {
+            let Some(point) = self.get(&collection, &id).await? else {
+                return Ok(());
+            };
+            let count = point.payload["useful_count"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or_default();
+            let payload =
+                Payload::try_from(serde_json::json!({"useful_count": count.saturating_add(1)}))
+                    .map_err(|error| MemoryError::InvalidFile(error.to_string()))?;
+            self.client
+                .set_payload(
+                    SetPayloadPointsBuilder::new(&collection, payload)
+                        .points_selector(PointsIdsList {
+                            ids: vec![qdrant_point_id(&id).into()],
+                        })
+                        .wait(true),
+                )
+                .await
+                .map_err(qdrant_error)?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn compare_revision_state(
+        &self,
+        collection: &str,
+        id: &str,
+        expected: crate::MemoryState,
+        staged: bool,
+        replacement: JsonValue,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_owned();
+        let point = qdrant_point_id(id);
+        async move {
+            let phase_field = format!("metadata.{}", crate::revision::PHASE);
+            let phase = Condition::matches(phase_field.clone(), crate::revision::STAGED.to_owned());
+            let mut predicate = Filter::must([Condition::has_id([point])]);
+            if expected == crate::MemoryState::Active {
+                predicate.must_not.extend(
+                    ["archived", "retracted"]
+                        .into_iter()
+                        .map(|state| Condition::matches("state", state.to_owned())),
+                );
+            } else {
+                predicate.must.push(Condition::matches(
+                    "state",
+                    crate::revision::state_name(expected).to_owned(),
+                ));
+            }
+            if staged {
+                predicate.must.push(phase);
+            } else {
+                predicate.must_not.push(phase);
+            }
+            let payload = Payload::try_from(replacement)
+                .map_err(|error| MemoryError::InvalidFile(error.to_string()))?;
+            let request = SetPayloadPointsBuilder::new(&collection, payload)
+                .points_selector(predicate)
+                .wait(true)
+                .ordering(WriteOrdering {
+                    r#type: WriteOrderingType::Strong as i32,
+                });
+            match self.client.set_payload(request.clone()).await {
+                Ok(_) => Ok(()),
+                Err(QdrantError::ResponseError { status })
+                    if status.message().contains("Index required") =>
+                {
+                    for field in ["state", &phase_field] {
+                        self.ensure_payload_index(
+                            &collection,
+                            PayloadIndex {
+                                field: field.to_owned(),
+                            },
+                        )
+                        .await?;
+                    }
+                    self.client
+                        .set_payload(request)
+                        .await
+                        .map_err(qdrant_error)?;
+                    Ok(())
+                }
+                Err(error) => Err(qdrant_error(error)),
+            }
+        }
+        .boxed()
     }
 
     fn upsert_no_wait(

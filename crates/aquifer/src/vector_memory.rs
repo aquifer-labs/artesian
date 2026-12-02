@@ -27,6 +27,10 @@ use crate::{
         normalize_relations, records_by_node_ids,
     },
     identity::stable_memory_id,
+    revision::{
+        GROUP, ProjectionChange, QualifiedNode, is_staged, projection_point_id, stage_record,
+        validate_projection,
+    },
     rrf::fuse_channels,
     session::is_whole_checkpoint,
     temporal::{apply_knowledge_supersession, apply_recency_decay},
@@ -934,14 +938,16 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
 
         let max_overlap = ChunkConfig::default().overlap_chars;
 
-        // Group hits by parent (chunks) or by node_id (whole records), preserving
-        // first-seen rank order.
-        let mut order: Vec<String> = Vec::new();
-        let mut groups: std::collections::HashMap<String, SmallToBigGroup> =
+        // Keep physical revisions separate even when they share a logical parent.
+        let mut order = Vec::new();
+        let mut groups: std::collections::HashMap<_, SmallToBigGroup> =
             std::collections::HashMap::new();
         for hit in hits {
             let parent = hit.record.metadata.get("parent_node").cloned();
-            let key = parent.clone().unwrap_or_else(|| hit.record.node_id.clone());
+            let key = (
+                parent.clone().unwrap_or_else(|| hit.record.node_id.clone()),
+                hit.record.metadata.get(GROUP).cloned(),
+            );
             let idx = chunk_index_of(&hit.record);
             match groups.get_mut(&key) {
                 Some(group) => {
@@ -997,9 +1003,17 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 .get("chunk_count")
                 .and_then(|value| value.parse::<usize>().ok())
                 .map_or(256, |count| count + 1);
-            let siblings = self
-                .fetch_siblings(&parent_node, cap, scoped_recall_filter(query))
-                .await?;
+            let generation = group.record.metadata.get(GROUP);
+            let mut filter = scoped_recall_filter(query);
+            if let Some(generation) = generation {
+                filter.must_eq(format!("metadata.{GROUP}"), generation);
+            }
+            let siblings: Vec<_> = self
+                .fetch_siblings(&parent_node, cap, filter)
+                .await?
+                .into_iter()
+                .filter(|record| record.metadata.get(GROUP) == generation)
+                .collect();
             if siblings.is_empty() {
                 out.push(SearchHit {
                     score: group.score,
@@ -1240,6 +1254,188 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 self.ensure_ready().await?;
             }
             Ok(journal)
+        }
+        .boxed()
+    }
+
+    fn revision_records(
+        &self,
+        node: QualifiedNode,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async move {
+            if !self
+                .store
+                .collection_present(&self.config.collection)
+                .await?
+            {
+                return Ok(Vec::new());
+            }
+            let mut rows = std::collections::BTreeMap::new();
+            for field in ["node_id", "metadata.parent_node"] {
+                let mut filter = Filter::default();
+                filter.must_eq(field, &node.node_id);
+                if let Some(project) = &node.project {
+                    filter.must_eq("project", project);
+                }
+                self.store
+                    .visit_payloads(&self.config.collection, filter, &mut |point| {
+                        let record = point_to_record(point)?;
+                        if node.matches(&record) {
+                            rows.insert(record.id.clone(), record);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            Ok(rows.into_values().collect())
+        }
+        .boxed()
+    }
+
+    fn matches_legacy_revision(&self, memory: &StoreMemory, rows: &[MemoryRecord]) -> bool {
+        let chunks = storage_chunks(memory);
+        chunks.len() == rows.len()
+            && chunks
+                .iter()
+                .zip(rows)
+                .all(|(chunk, row)| chunk.content == row.content)
+    }
+
+    fn stage_revision(
+        &self,
+        generation: MemoryId,
+        body: StoreMemory,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async move {
+            let collection = &self.config.collection;
+            let node = QualifiedNode::from_store(&body)
+                .ok_or_else(|| MemoryError::InvalidFile("a revision requires a node".into()))?;
+            let chunks = storage_chunks(&body);
+            let count = chunks.len();
+            if count > 1 {
+                self.store
+                    .ensure_payload_index(
+                        collection,
+                        PayloadIndex {
+                            field: format!("metadata.{GROUP}"),
+                        },
+                    )
+                    .await?;
+            }
+            let mut base = stage_record(generation.clone(), body)?;
+            if self.config.relation_extraction {
+                base.relations = normalize_relations(
+                    base.relations.into_iter().chain(extract_entity_relations(
+                        &base.content,
+                        &base.tags,
+                        &node.node_id,
+                    )),
+                    &node.node_id,
+                );
+            }
+            base.content.clear();
+            let mut observed = Vec::new();
+            for chunk in chunks {
+                let mut desired = base.clone();
+                desired.content = chunk.content;
+                if count > 1 {
+                    if chunk.index != 1 {
+                        desired.id = projection_point_id(&generation, chunk.index)?;
+                    }
+                    desired.node_id = format!("{}#chunk-{}", node.node_id, chunk.index);
+                    desired
+                        .metadata
+                        .insert("parent_node".into(), node.node_id.clone());
+                    desired
+                        .metadata
+                        .insert("chunk_index".into(), chunk.index.to_string());
+                    desired
+                        .metadata
+                        .insert("chunk_count".into(), count.to_string());
+                    if let Some(heading) = chunk.heading {
+                        desired.metadata.insert("heading".into(), heading);
+                    }
+                    if chunk.index != 1 {
+                        desired.relations.clear();
+                    }
+                }
+                let id = desired.id.as_str();
+                let point = match self.store.get(collection, id).await? {
+                    Some(point) => point,
+                    None => {
+                        self.store
+                            .insert_revision_points(
+                                collection,
+                                vec![VectorPoint {
+                                    id: id.into(),
+                                    vector: self
+                                        .embedder
+                                        .embed_passage(searchable_content(&desired))?,
+                                    payload: serde_json::to_value(MemoryPayload::from(&desired))?,
+                                }],
+                            )
+                            .await?;
+                        self.store.get(collection, id).await?.ok_or_else(|| {
+                            MemoryError::Backend("staged revision point was not observed".into())
+                        })?
+                    }
+                };
+                let existing = point_to_record(point)?;
+                validate_projection(&node, &generation, &existing)?;
+                if existing.id != desired.id || existing.content != desired.content {
+                    return Err(MemoryError::InvalidFile(
+                        "revision projection content differs".into(),
+                    ));
+                }
+                observed.push(existing);
+            }
+            Ok(observed)
+        }
+        .boxed()
+    }
+
+    fn transition_revision(
+        &self,
+        node: QualifiedNode,
+        ids: Vec<MemoryId>,
+        change: ProjectionChange,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async move {
+            let collection = &self.config.collection;
+            let mut rows = Vec::new();
+            for id in ids {
+                let mut observed = None;
+                for _ in 0..4 {
+                    let point =
+                        self.store
+                            .get(collection, id.as_str())
+                            .await?
+                            .ok_or_else(|| {
+                                MemoryError::InvalidFile("revision record disappeared".into())
+                            })?;
+                    let mut record = point_to_record(point)?;
+                    if id != record.id || !node.matches(&record) {
+                        return Err(MemoryError::InvalidFile(
+                            "revision points outside its qualified node".into(),
+                        ));
+                    }
+                    let state = record.state;
+                    let staged = is_staged(&record);
+                    if !change.apply(&mut record) {
+                        observed = Some(record);
+                        break;
+                    }
+                    let patched =
+                        serde_json::json!({"state": record.state, "metadata": record.metadata});
+                    self.store
+                        .compare_revision_state(collection, id.as_str(), state, staged, patched)
+                        .await?;
+                }
+                rows.push(observed.ok_or_else(|| {
+                    MemoryError::Backend("native revision transition was not observed".into())
+                })?);
+            }
+            Ok(rows)
         }
         .boxed()
     }
@@ -1569,23 +1765,37 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         async move {
             self.ensure_ready().await?;
             if let Some(point) = self.store.get(&self.config.collection, &node_id).await? {
-                return point_to_record(point).map(Some);
+                let record = point_to_record(point)?;
+                return Ok((!is_staged(&record)).then_some(record));
             }
-            let mut hits = self
-                .filter_hits(Filter::node_id(node_id.clone()), 1)
-                .await?;
+            let mut filter = Filter::node_id(node_id.clone());
+            exclude_inactive(&MemoryQuery::new(""), &mut filter);
+            let mut hits = self.filter_hits(filter, 1).await?;
             if let Some(hit) = hits.pop() {
                 return point_to_record(hit.point).map(Some);
             }
             // Drill-down: a chunked document has no point at the bare parent node_id;
             // reconstruct the full record from its chunk siblings in index order.
+            let mut active = Filter::default();
+            exclude_inactive(&MemoryQuery::new(""), &mut active);
+            let siblings = self.fetch_siblings(&node_id, 4_096, active).await?;
+            if !siblings.is_empty() {
+                return Ok(Some(reconstruct_parent_record(&node_id, siblings)));
+            }
+            let mut historical = self
+                .filter_hits(Filter::node_id(node_id.clone()), 1)
+                .await?;
+            if let Some(hit) = historical.pop() {
+                let record = point_to_record(hit.point)?;
+                return Ok((!is_staged(&record)).then_some(record));
+            }
             let siblings = self
                 .fetch_siblings(&node_id, 4_096, Filter::default())
-                .await?;
-            if siblings.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some(reconstruct_parent_record(&node_id, siblings)))
+                .await?
+                .into_iter()
+                .filter(|record| !is_staged(record))
+                .collect::<Vec<_>>();
+            Ok((!siblings.is_empty()).then(|| reconstruct_parent_record(&node_id, siblings)))
         }
         .boxed()
     }
@@ -1615,6 +1825,21 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             let points = self.points_for_node_or_parent(&node_id).await?;
             if points.is_empty() {
                 return Ok(None);
+            }
+            if self.control_journal().is_some() {
+                let mut last = None;
+                for point in points {
+                    self.store
+                        .record_revision_usefulness(&self.config.collection, &point.id)
+                        .await?;
+                    last = self
+                        .store
+                        .get(&self.config.collection, &point.id)
+                        .await?
+                        .map(point_to_record)
+                        .transpose()?;
+                }
+                return Ok(last);
             }
             let mut updated = self
                 .rewrite_record_points(points, |record| {
@@ -2184,7 +2409,10 @@ fn vector_hits_to_memory_hits(
 ) -> MemoryResult<Vec<SearchHit>> {
     hits.into_iter()
         .filter_map(|hit| match point_to_record(hit.point) {
-            Ok(mut record) if include_archived || record.state == MemoryState::Active => {
+            Ok(mut record)
+                if !is_staged(&record)
+                    && (include_archived || record.state == MemoryState::Active) =>
+            {
                 record.content.truncate(searchable_content(&record).len());
                 Some(Ok(SearchHit {
                     record,

@@ -87,6 +87,21 @@ impl SqliteVecVectorStore {
 }
 
 impl VectorStore for SqliteVecVectorStore {
+    fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        let name = sanitize_collection(collection).map(|name| format!("{name}_records"));
+        async move {
+            let connection = self.lock()?;
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1 AND type = 'table')",
+                    params![name?],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_error)
+        }
+        .boxed()
+    }
+
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         Some(crate::control::ControlJournal::new(SqliteControlStorage {
             store: self.clone(),
@@ -195,69 +210,91 @@ impl VectorStore for SqliteVecVectorStore {
         collection: &str,
         points: Vec<VectorPoint>,
     ) -> BoxFuture<'_, MemoryResult<()>> {
-        let collection = collection.to_string();
+        self.write_points(collection, points, false)
+    }
+
+    fn insert_revision_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        self.write_points(collection, points, true)
+    }
+
+    fn record_revision_usefulness(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let tables = Tables::new(collection);
+        let id = id.to_owned();
         async move {
-            let tables = Tables::new(&collection)?;
-            let mut connection = self.lock()?;
-            // Read quantization mode before starting the write transaction so the
-            // explicit transaction doesn't need to mix reads of its own writes with
-            // metadata reads (avoids WAL snapshot edge cases on some SQLite builds).
-            let quant = collection_quantization(&connection, &collection);
-            let transaction = connection.transaction().map_err(sqlite_error)?;
-            for point in points {
-                let point_id = point.id;
-                let node_id = point
-                    .payload
-                    .get("node_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let content = point
-                    .payload
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let payload = serde_json::to_string(&point.payload)?;
-                transaction
-                    .execute(
-                        &format!(
-                            "INSERT INTO {records}(id, node_id, payload)
-                             VALUES (?1, ?2, ?3)
-                             ON CONFLICT(id) DO UPDATE SET
-                                 node_id = excluded.node_id,
-                                 payload = excluded.payload",
-                            records = tables.records,
-                        ),
-                        params![&point_id, node_id, payload],
-                    )
-                    .map_err(sqlite_error)?;
-                transaction
-                    .execute(
-                        &format!("DELETE FROM {fts} WHERE id = ?1", fts = tables.fts),
-                        params![&point_id],
-                    )
-                    .map_err(sqlite_error)?;
-                transaction
-                    .execute(
-                        &format!(
-                            "INSERT INTO {fts}(id, content)
-                             VALUES (?1, ?2)",
-                            fts = tables.fts,
-                        ),
-                        params![&point_id, content],
-                    )
-                    .map_err(sqlite_error)?;
-                let (vec_sql, vec_val) =
-                    vector_insert_sql_and_value(quant, &tables.vectors, &point.vector);
-                transaction
-                    .execute(&vec_sql, params![&point_id, vec_val])
-                    .map_err(sqlite_error)?;
-            }
-            transaction.commit().map_err(sqlite_error)?;
+            let connection = self.lock()?;
+            let records = tables?.records;
+            connection
+                .execute(
+                    &format!(
+                        "UPDATE {records} SET payload = json_set(payload, '$.useful_count',
+                    MIN(4294967295, COALESCE(json_extract(payload, '$.useful_count'), 0) + 1))
+                 WHERE id = ?1"
+                    ),
+                    params![id],
+                )
+                .map_err(sqlite_error)?;
             Ok(())
         }
         .boxed()
+    }
+
+    fn record_access<'a>(
+        &'a self,
+        collection: &'a str,
+        hits: &'a [crate::SearchHit],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            let records = Tables::new(collection)?.records;
+            let timestamp = at.to_rfc3339();
+            let mut connection = self.lock()?;
+            let transaction = connection.transaction().map_err(sqlite_error)?;
+            let sql = format!(
+                "UPDATE {records} SET payload = json_set(payload,
+                   '$.access_count', MIN(4294967295, COALESCE(json_extract(payload, '$.access_count'), 0) + 1),
+                   '$.last_access', CASE WHEN julianday(json_extract(payload, '$.last_access')) > julianday(?2)
+                       THEN json_extract(payload, '$.last_access') ELSE ?2 END)
+                 WHERE id = ?1"
+            );
+            for hit in hits {
+                transaction.execute(&sql, params![hit.record.id.as_str(), timestamp]).map_err(sqlite_error)?;
+            }
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(())
+        }.boxed()
+    }
+
+    fn compare_revision_state(
+        &self,
+        collection: &str,
+        id: &str,
+        expected: crate::MemoryState,
+        staged: bool,
+        replacement: Value,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_owned();
+        let id = id.to_owned();
+        async move {
+            let connection = self.lock()?;
+            let records = Tables::new(&collection)?.records;
+            let state = replacement.get("state").and_then(Value::as_str);
+            let metadata = serde_json::to_string(&replacement["metadata"])?;
+            connection.execute(&format!(
+                "UPDATE {records} SET payload = json_set(payload, '$.state', ?4, '$.metadata', json(?5))
+                 WHERE id = ?1 AND COALESCE(json_extract(payload, '$.state'), 'active') = ?2
+                   AND COALESCE(json_extract(payload, '$.metadata.artesian_revision_phase') = 'staged', 0) = ?3"
+            ), params![id, crate::revision::state_name(expected), staged, state, metadata])
+                .map_err(sqlite_error)?;
+            Ok(())
+        }.boxed()
     }
 
     fn search(
@@ -463,6 +500,83 @@ impl crate::control::ControlStorage for SqliteControlStorage {
 }
 
 impl SqliteVecVectorStore {
+    fn write_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+        insert_only: bool,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_string();
+        async move {
+            let tables = Tables::new(&collection)?;
+            let mut connection = self.lock()?;
+            // Read quantization mode before starting the write transaction so the
+            // explicit transaction doesn't need to mix reads of its own writes with
+            // metadata reads (avoids WAL snapshot edge cases on some SQLite builds).
+            let quant = collection_quantization(&connection, &collection);
+            let transaction = connection.transaction().map_err(sqlite_error)?;
+            let conflict = if insert_only {
+                "DO NOTHING"
+            } else {
+                "DO UPDATE SET node_id = excluded.node_id, payload = excluded.payload"
+            };
+            for point in points {
+                let point_id = point.id;
+                let node_id = point
+                    .payload
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let content = point
+                    .payload
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let payload = serde_json::to_string(&point.payload)?;
+                let affected = transaction
+                    .execute(
+                        &format!(
+                            "INSERT INTO {records}(id, node_id, payload)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(id) {conflict}",
+                            records = tables.records,
+                        ),
+                        params![&point_id, node_id, payload],
+                    )
+                    .map_err(sqlite_error)?;
+                if affected == 0 {
+                    continue;
+                }
+                transaction
+                    .execute(
+                        &format!("DELETE FROM {fts} WHERE id = ?1", fts = tables.fts),
+                        params![&point_id],
+                    )
+                    .map_err(sqlite_error)?;
+                transaction
+                    .execute(
+                        &format!(
+                            "INSERT INTO {fts}(id, content)
+                             VALUES (?1, ?2)",
+                            fts = tables.fts,
+                        ),
+                        params![&point_id, content],
+                    )
+                    .map_err(sqlite_error)?;
+                let (vec_sql, vec_val) =
+                    vector_insert_sql_and_value(quant, &tables.vectors, &point.vector);
+                transaction
+                    .execute(&vec_sql, params![&point_id, vec_val])
+                    .map_err(sqlite_error)?;
+            }
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn lock(&self) -> MemoryResult<std::sync::MutexGuard<'_, Connection>> {
         self.connection
             .lock()

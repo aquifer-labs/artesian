@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    GROUP, PHASE, PromotionEvidence, QualifiedNode, RevisionIntent, RevisionReceipt, digest,
+    invalid, is_staged,
+};
+use crate::{
+    MemoryBackend, MemoryError, MemoryId, MemoryRecord, MemoryResult, MemoryState, StoreMemory,
+    control::{ControlGeneration, ControlJournal, ControlKey, ControlOutcome, ControlRequest},
+    stable_memory_id,
+};
+
+/// The separately selected history of one exact logical memory.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum HistoryValue {
+    Revision {
+        generation_id: MemoryId,
+        predecessor_id: Option<MemoryId>,
+        recorded_at: Option<DateTime<Utc>>,
+        body: StoreMemory,
+        reason: Option<String>,
+        evidence: Option<PromotionEvidence>,
+    },
+    Legacy {
+        records: Vec<MemoryRecord>,
+    },
+}
+
+/// A monotone transition of a verified native projection row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionChange {
+    Activate,
+    Retire,
+}
+
+impl ProjectionChange {
+    pub(crate) fn apply(self, record: &mut MemoryRecord) -> bool {
+        let staged = is_staged(record);
+        let next = match self {
+            Self::Activate if staged => MemoryState::Active,
+            Self::Retire if staged || record.state == MemoryState::Active => MemoryState::Archived,
+            _ => return false,
+        };
+        record.state = next;
+        record.metadata.remove(PHASE);
+        true
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RevisionValue {
+    id: MemoryId,
+    before: Option<Predecessor>,
+    body: StoreMemory,
+    reason: Option<String>,
+    evidence: Option<PromotionEvidence>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum Predecessor {
+    Managed(MemoryId),
+    Legacy(Vec<MemoryId>),
+}
+
+impl Predecessor {
+    fn id(&self) -> Option<&MemoryId> {
+        match self {
+            Self::Managed(id) => Some(id),
+            Self::Legacy(ids) => ids.first(),
+        }
+    }
+}
+
+/// Store through the canonical CLI or MCP writer. A different body for an
+/// existing explicitly identified node requires an expected revision.
+pub async fn store_canonical(
+    backend: &dyn MemoryBackend,
+    memory: StoreMemory,
+) -> MemoryResult<MemoryRecord> {
+    let Some(node) = QualifiedNode::from_store(&memory) else {
+        return backend.store(memory).await;
+    };
+    if backend.control_journal().is_none() {
+        return backend.store(memory).await;
+    }
+    memory.validate_confidence()?;
+    if memory.content.trim().is_empty() {
+        return Err(invalid("a canonical memory requires text"));
+    }
+    let journal = writable_journal(backend).await?;
+    let key = node.control_key();
+    loop {
+        if let Some(head) = journal.head(&key).await? {
+            let value = read_value(&journal, &key, &head).await?;
+            if value.body.content != memory.content {
+                return Err(revision_required(&value.id));
+            }
+            return project(backend, &node, &value).await;
+        }
+        let legacy = current_legacy(backend, &node).await?;
+        if let Some(first) = legacy.first() {
+            return if backend.matches_legacy_revision(&memory, &legacy) {
+                Ok(first.clone())
+            } else {
+                Err(revision_required(&first.id))
+            };
+        }
+        let id = stable_memory_id(&memory);
+        let request_id = format!("initial:{id}");
+        let fingerprint = digest("initial-write", &id)?;
+        let mut body = memory.clone();
+        body.created_at.get_or_insert_with(Utc::now);
+        let value = RevisionValue {
+            id,
+            before: None,
+            body,
+            reason: None,
+            evidence: None,
+        };
+        let (reference, value) = prepare(&journal, &key, &request_id, &fingerprint, &value).await?;
+        let result = journal
+            .commit(
+                &key,
+                ControlRequest {
+                    expected: None,
+                    request_id,
+                    fingerprint,
+                    value_ref: reference,
+                    recorded_at: value.body.created_at,
+                },
+            )
+            .await?;
+        if !matches!(result, ControlOutcome::Conflict { .. }) {
+            return project(backend, &node, &value).await;
+        }
+    }
+}
+
+/// Accept an explicit edit only when its exact predecessor is still current.
+pub async fn revise(
+    backend: &dyn MemoryBackend,
+    intent: RevisionIntent,
+) -> MemoryResult<RevisionReceipt> {
+    let key = intent.node.control_key();
+    let request_id = format!("revision:{}", intent.request_id);
+    let fingerprint = intent.fingerprint()?;
+    let journal = writable_journal(backend).await?;
+    if let Some(accepted) = journal
+        .accepted_request(&key, &request_id, &fingerprint)
+        .await?
+    {
+        let value = read_value(&journal, &key, &accepted).await?;
+        if let Some(current) = journal.head(&key).await? {
+            project(
+                backend,
+                &intent.node,
+                &read_value(&journal, &key, &current).await?,
+            )
+            .await?;
+        }
+        return Ok(receipt(&intent, &value));
+    }
+    let head = journal.head(&key).await?;
+    let (mut body, before, current_id) = if let Some(head) = &head {
+        let value = read_value(&journal, &key, head).await?;
+        let current = project(backend, &intent.node, &value).await?;
+        if current.state != MemoryState::Active {
+            return Err(invalid("only an active generation can be revised"));
+        }
+        (value.body, Predecessor::Managed(value.id.clone()), value.id)
+    } else {
+        let rows = current_legacy(backend, &intent.node).await?;
+        let first = rows
+            .first()
+            .ok_or_else(|| invalid("no active memory matches this qualified node"))?;
+        let id = first.id.clone();
+        (
+            body_from_record(first),
+            Predecessor::Legacy(rows.iter().map(|record| record.id.clone()).collect()),
+            id,
+        )
+    };
+    if current_id != intent.expected_generation_id {
+        return Err(invalid(
+            "the expected generation is not the selected node's head",
+        ));
+    }
+    if body.content == intent.content {
+        return Err(invalid("a revision must provide different text"));
+    }
+    body.content.clone_from(&intent.content);
+    body.created_at = Some(Utc::now());
+    body.metadata.retain(|name, _| {
+        !matches!(
+            name.as_str(),
+            GROUP | PHASE | "parent_node" | "chunk_index" | "chunk_count" | "heading"
+        )
+    });
+    crate::okf::detach_previous_document(&mut body);
+    if let Some(parent) = before.id() {
+        body.metadata
+            .insert(crate::okf::REVISION_PARENT_ID.into(), parent.to_string());
+        body.relations.retain(|edge| {
+            !(edge.predicate == "revision_of"
+                && edge.subject == intent.node.node_id
+                && edge.source_node_id == intent.node.node_id)
+        });
+        body.relations.push(crate::Relation::new(
+            &intent.node.node_id,
+            "revision_of",
+            parent.as_str(),
+            &intent.node.node_id,
+        ));
+    }
+    let value = RevisionValue {
+        id: MemoryId::new(digest("memory-revision-projection", &(&key, &request_id))?),
+        before: Some(before),
+        body,
+        reason: intent.reason.clone(),
+        evidence: intent.evidence.clone(),
+    };
+    let (reference, value) = prepare(&journal, &key, &request_id, &fingerprint, &value).await?;
+    let result = journal
+        .commit(
+            &key,
+            ControlRequest {
+                expected: head.map(|head| head.id),
+                request_id,
+                fingerprint,
+                value_ref: reference,
+                recorded_at: value.body.created_at,
+            },
+        )
+        .await?;
+    if matches!(result, ControlOutcome::Conflict { .. }) {
+        return Err(invalid(
+            "the memory acquired another revision; review the new head before revising",
+        ));
+    }
+    project(backend, &intent.node, &value).await?;
+    Ok(receipt(&intent, &value))
+}
+
+/// Return accepted history for exactly the selected logical node, newest first.
+/// Legacy chunked history returns its retained fragments.
+pub async fn history(
+    backend: &dyn MemoryBackend,
+    node: &QualifiedNode,
+    limit: usize,
+) -> MemoryResult<Vec<HistoryValue>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let journal = required_journal(backend)?;
+    let key = node.control_key();
+    let accepted = journal.history(&key, limit).await?;
+    if accepted.is_empty() {
+        let records = current_legacy(backend, node).await?;
+        return Ok((!records.is_empty())
+            .then_some(HistoryValue::Legacy { records })
+            .into_iter()
+            .collect());
+    }
+    let mut values = Vec::new();
+    let mut legacy = None;
+    for generation in accepted {
+        let value = read_value(&journal, &key, &generation).await?;
+        let predecessor_id = value.before.as_ref().and_then(Predecessor::id).cloned();
+        if let Some(Predecessor::Legacy(ids)) = value.before {
+            legacy = Some(ids);
+        }
+        values.push(HistoryValue::Revision {
+            generation_id: value.id,
+            predecessor_id,
+            recorded_at: generation.request.recorded_at,
+            body: value.body,
+            reason: value.reason,
+            evidence: value.evidence,
+        });
+    }
+    if let Some(ids) = legacy
+        && values.len() < limit
+    {
+        let records = backend
+            .revision_records(node.clone())
+            .await?
+            .into_iter()
+            .filter(|record| ids.contains(&record.id))
+            .collect();
+        values.push(HistoryValue::Legacy { records });
+    }
+    Ok(values)
+}
+
+fn required_journal(backend: &dyn MemoryBackend) -> MemoryResult<ControlJournal> {
+    backend
+        .control_journal()
+        .ok_or_else(|| invalid("this backend does not support explicit revisions"))
+}
+
+async fn writable_journal(backend: &dyn MemoryBackend) -> MemoryResult<ControlJournal> {
+    backend
+        .control_journal_for_write()
+        .await?
+        .ok_or_else(|| invalid("this backend does not support explicit revisions"))
+}
+
+async fn prepare(
+    journal: &ControlJournal,
+    key: &ControlKey,
+    request_id: &str,
+    fingerprint: &str,
+    value: &RevisionValue,
+) -> MemoryResult<(String, RevisionValue)> {
+    let read = || journal.prepared_for_request(key, request_id, fingerprint);
+    if let Some((id, existing)) = read().await? {
+        return Ok((id.as_str().to_owned(), serde_json::from_str(&existing)?));
+    }
+    let body = serde_json::to_string(value)?;
+    match journal
+        .prepare_once(key, request_id, fingerprint, &body)
+        .await
+    {
+        Ok(id) => Ok((id.as_str().to_owned(), value.clone())),
+        Err(error) => match read().await? {
+            Some((id, existing)) => Ok((id.as_str().to_owned(), serde_json::from_str(&existing)?)),
+            None => Err(error),
+        },
+    }
+}
+
+async fn read_value(
+    journal: &ControlJournal,
+    key: &ControlKey,
+    generation: &ControlGeneration,
+) -> MemoryResult<RevisionValue> {
+    Ok(serde_json::from_str(
+        &journal.read_prepared(key, &generation.request).await?,
+    )?)
+}
+
+async fn project(
+    backend: &dyn MemoryBackend,
+    node: &QualifiedNode,
+    value: &RevisionValue,
+) -> MemoryResult<MemoryRecord> {
+    let stage = backend
+        .stage_revision(value.id.clone(), value.body.clone())
+        .await?;
+    if let Some(previous) = &value.before {
+        let ids = match previous {
+            Predecessor::Legacy(ids) => ids.clone(),
+            Predecessor::Managed(id) => backend
+                .revision_records(node.clone())
+                .await?
+                .into_iter()
+                .filter(|record| {
+                    record
+                        .metadata
+                        .get(GROUP)
+                        .is_some_and(|group| group == id.as_str())
+                })
+                .map(|record| record.id)
+                .collect(),
+        };
+        backend
+            .transition_revision(node.clone(), ids, ProjectionChange::Retire)
+            .await?;
+    }
+    let ids = stage.iter().map(|record| record.id.clone()).collect();
+    let mut records = backend
+        .transition_revision(node.clone(), ids, ProjectionChange::Activate)
+        .await?;
+    records.sort_by_key(chunk_index);
+    let mut representative = records
+        .into_iter()
+        .next()
+        .ok_or_else(|| invalid("revision projection has no readable record"))?;
+    representative.id = value.id.clone();
+    representative.node_id = node.node_id.clone();
+    representative.content.clone_from(&value.body.content);
+    Ok(representative)
+}
+
+async fn current_legacy(
+    backend: &dyn MemoryBackend,
+    node: &QualifiedNode,
+) -> MemoryResult<Vec<MemoryRecord>> {
+    let mut rows: Vec<_> = backend
+        .revision_records(node.clone())
+        .await?
+        .into_iter()
+        .filter(|record| record.state == MemoryState::Active)
+        .collect();
+    rows.sort_by_key(chunk_index);
+    if (rows.len() > 1
+        || rows
+            .iter()
+            .any(|row| row.metadata.contains_key("chunk_count")))
+        && !rows.iter().enumerate().all(|(index, record)| {
+            record
+                .metadata
+                .get("chunk_count")
+                .and_then(|value| value.parse::<usize>().ok())
+                == Some(rows.len())
+                && record.created_at == rows[0].created_at
+                && record
+                    .metadata
+                    .get("chunk_index")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    == Some(index + 1)
+        })
+    {
+        return Err(invalid(
+            "active legacy memory generations are ambiguous or incomplete for this qualified node",
+        ));
+    }
+    Ok(rows)
+}
+
+fn chunk_index(record: &MemoryRecord) -> usize {
+    record
+        .metadata
+        .get("chunk_index")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default()
+}
+
+fn body_from_record(record: &MemoryRecord) -> StoreMemory {
+    StoreMemory {
+        content: record.content.clone(),
+        tags: record.tags.clone(),
+        metadata: record.metadata.clone(),
+        tier: record.tier,
+        node_id: Some(
+            record
+                .metadata
+                .get("parent_node")
+                .unwrap_or(&record.node_id)
+                .clone(),
+        ),
+        created_at: Some(record.created_at),
+        scope: record.scope,
+        agent_id: record.agent_id.clone(),
+        session_id: record.session_id.clone(),
+        task_id: record.task_id.clone(),
+        user_id: record.user_id.clone(),
+        project: record.project.clone(),
+        source: record.source.clone(),
+        author_id: record.author_id.clone(),
+        confidence: record.confidence,
+        relations: record.relations.clone(),
+    }
+}
+
+fn receipt(intent: &RevisionIntent, value: &RevisionValue) -> RevisionReceipt {
+    RevisionReceipt {
+        request_id: intent.request_id.clone(),
+        generation_id: value.id.clone(),
+        predecessor_id: value.before.as_ref().and_then(Predecessor::id).cloned(),
+        node: intent.node.clone(),
+    }
+}
+
+fn revision_required(current: &MemoryId) -> MemoryError {
+    MemoryError::InvalidFile(format!(
+        "this node already has different text; explicitly revise current generation {current}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FilesBackend, MemoryQuery, OkfBackend};
+    use artesian_test_support::TempDir;
+
+    #[cfg(feature = "vector")]
+    struct FixtureEmbedder;
+
+    #[cfg(feature = "vector")]
+    impl crate::TextEmbedder for FixtureEmbedder {
+        fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+
+        fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+    }
+
+    #[cfg(feature = "vector")]
+    fn configured<V: crate::VectorStore>(
+        store: V,
+        collection: &str,
+    ) -> crate::VectorMemoryBackend<V> {
+        let mut config = crate::VectorMemoryConfig::new(collection);
+        config.dimensions = 3;
+        config.embedding_model = "synthetic-explicit-revision".into();
+        crate::VectorMemoryBackend::with_embedder(
+            store,
+            config,
+            std::sync::Arc::new(FixtureEmbedder),
+        )
+        .unwrap()
+    }
+
+    fn write(content: &str, project: &str) -> StoreMemory {
+        let mut memory = StoreMemory::atom(content);
+        memory.node_id = Some("fixture-procedure".into());
+        memory.project = Some(project.into());
+        memory.user_id = Some("owner".into());
+        memory
+    }
+
+    async fn contract(backend: &dyn MemoryBackend) {
+        let initial = write("alpha retained original", "synthetic-project");
+        let other = write("independent owner copy", "other-project");
+        let node = QualifiedNode::from_store(&initial).unwrap();
+        let first = store_canonical(backend, initial.clone()).await.unwrap();
+        assert_eq!(
+            store_canonical(backend, initial.clone()).await.unwrap().id,
+            first.id
+        );
+        let outside = store_canonical(backend, other).await.unwrap();
+        assert!(
+            store_canonical(
+                backend,
+                write("implicit conflicting text", "synthetic-project")
+            )
+            .await
+            .is_err()
+        );
+        let intent = RevisionIntent {
+            node: node.clone(),
+            expected_generation_id: first.id.clone(),
+            request_id: "explicit-first".into(),
+            content: "beta canonical replacement".into(),
+            reason: Some("correct synthetic test procedure".into()),
+            evidence: None,
+        };
+        let accepted = revise(backend, intent.clone()).await.unwrap();
+        assert_eq!(accepted.predecessor_id, Some(first.id.clone()));
+        assert_ne!(accepted.generation_id, first.id);
+        assert_eq!(revise(backend, intent.clone()).await.unwrap(), accepted);
+        assert!(
+            revise(
+                backend,
+                RevisionIntent {
+                    request_id: "stale".into(),
+                    ..intent.clone()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            revise(
+                backend,
+                RevisionIntent {
+                    content: "changed request binding".into(),
+                    ..intent.clone()
+                }
+            )
+            .await
+            .is_err()
+        );
+
+        let mut node_query = MemoryQuery::new("").with_limit(10);
+        node_query.node_id = Some(node.node_id.clone());
+        node_query.project.clone_from(&node.project);
+        node_query.user_id.clone_from(&node.user_id);
+        let hits = backend.find(node_query).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.id, accepted.generation_id);
+        assert_eq!(hits[0].record.content, intent.content);
+        assert_eq!(
+            hits[0].record.metadata[crate::okf::REVISION_PARENT_ID],
+            first.id.as_str()
+        );
+        assert!(store_canonical(backend, initial).await.is_err());
+        assert_eq!(
+            backend
+                .get_node(outside.id.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "independent owner copy"
+        );
+        let records = backend.revision_records(node.clone()).await.unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.state == MemoryState::Active)
+                .count(),
+            1
+        );
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.id == first.id)
+                .unwrap()
+                .state,
+            MemoryState::Archived
+        );
+        let history = history(backend, &node, 10).await.unwrap();
+        assert!(
+            matches!(history.as_slice(), [HistoryValue::Revision { body: newest, .. }, HistoryValue::Revision { body: oldest, .. }]
+            if newest.content == "beta canonical replacement" && oldest.content == "alpha retained original")
+        );
+
+        let (one, two) = tokio::join!(
+            revise(
+                backend,
+                RevisionIntent {
+                    expected_generation_id: accepted.generation_id.clone(),
+                    request_id: "concurrent-a".into(),
+                    content: "concurrent candidate A".into(),
+                    ..intent.clone()
+                }
+            ),
+            revise(
+                backend,
+                RevisionIntent {
+                    expected_generation_id: accepted.generation_id.clone(),
+                    request_id: "concurrent-b".into(),
+                    content: "concurrent candidate B".into(),
+                    ..intent.clone()
+                }
+            ),
+        );
+        assert_ne!(one.is_ok(), two.is_ok());
+        assert_eq!(revise(backend, intent).await.unwrap(), accepted);
+        let records = backend.revision_records(node.clone()).await.unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.state == MemoryState::Active)
+                .count(),
+            1
+        );
+        assert_eq!(history_shape(backend, &node).await, 3);
+    }
+
+    async fn history_shape(backend: &dyn MemoryBackend, node: &QualifiedNode) -> usize {
+        super::history(backend, node, 10).await.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn files_and_okf_preserve_exact_revision_history_and_head() {
+        let files = TempDir::new("governed-revision-files");
+        contract(&FilesBackend::new(files.path())).await;
+        let okf = TempDir::new("governed-revision-okf");
+        contract(&OkfBackend::new(okf.path())).await;
+    }
+
+    #[cfg(feature = "sqlite-vec")]
+    #[tokio::test]
+    async fn sqlite_preserves_exact_revision_history_and_head() {
+        let tmp = TempDir::new("governed-revision-sqlite");
+        let store = crate::SqliteVecVectorStore::open(crate::SqliteVecVectorStoreConfig::new(
+            tmp.join("synthetic.sqlite3"),
+        ))
+        .unwrap();
+        let backend = configured(store, "fixture");
+        let initial = write("previously absent", "synthetic-project");
+        assert!(
+            super::history(&backend, &QualifiedNode::from_store(&initial).unwrap(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        contract(&backend).await;
+    }
+
+    #[cfg(feature = "qdrant")]
+    #[tokio::test]
+    #[ignore = "requires QDRANT_URL pointing to a disposable server"]
+    async fn live_qdrant_explicit_revisions_preserve_latest_and_history() {
+        use crate::VectorCollectionAdmin;
+        let mut config = crate::QdrantVectorStoreConfig::new(std::env::var("QDRANT_URL").unwrap());
+        config.rest_url = std::env::var("QDRANT_REST_URL").ok();
+        config.api_key = std::env::var("QDRANT_API_KEY").ok();
+        let store = crate::QdrantVectorStore::connect(config).unwrap();
+        let collection = format!(
+            "artesian_revision_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let backend = configured(&store, &collection);
+        let initial = write("previously absent", "synthetic-project");
+        assert!(
+            super::history(&backend, &QualifiedNode::from_store(&initial).unwrap(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!store.client().collection_exists(&collection).await.unwrap());
+        contract(&backend).await;
+
+        let mut first_body =
+            StoreMemory::atom("Fixture paragraph alpha stays stable.\n\n".repeat(300));
+        first_body.node_id = Some("long-revision".into());
+        first_body.project = Some("synthetic-project".into());
+        let source = store_canonical(&backend, first_body.clone()).await.unwrap();
+        let node = QualifiedNode::from_store(&first_body).unwrap();
+        let before = backend.revision_records(node.clone()).await.unwrap();
+        assert!(before.len() > 1);
+        let mut after_body = first_body.content;
+        after_body.push_str("Latest terminal sentence beta.\n");
+        let updated = revise(
+            &backend,
+            RevisionIntent {
+                node: node.clone(),
+                expected_generation_id: source.id.clone(),
+                request_id: "long-checkpoint".into(),
+                content: after_body.clone(),
+                reason: None,
+                evidence: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rows = backend.revision_records(node.clone()).await.unwrap();
+        let active: Vec<_> = rows
+            .iter()
+            .filter(|row| row.state == MemoryState::Active)
+            .collect();
+        assert!(active.len() > 1);
+        assert!(
+            active
+                .iter()
+                .all(|row| row.metadata[GROUP] == updated.generation_id.as_str())
+        );
+        assert!(
+            before
+                .iter()
+                .all(|old| !active.iter().any(|row| row.id == old.id))
+        );
+        assert!(
+            matches!(super::history(&backend, &node, 10).await.unwrap().first(),
+            Some(HistoryValue::Revision { body, .. }) if body.content == after_body)
+        );
+        store.delete_collection(&collection).await.unwrap();
+    }
+
+    #[cfg(feature = "pgvector")]
+    #[tokio::test]
+    #[ignore = "requires PGVECTOR_URL pointing to a disposable server"]
+    async fn live_pgvector_explicit_revisions_preserve_latest_and_history() {
+        let store = crate::PgVectorStore::connect(&std::env::var("PGVECTOR_URL").unwrap())
+            .await
+            .unwrap();
+        let collection = format!(
+            "rev_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        );
+        let backend = configured(store, &collection);
+        let value = write("previously absent", "synthetic-project");
+        assert!(
+            super::history(&backend, &QualifiedNode::from_store(&value).unwrap(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        contract(&backend).await;
+    }
+}
