@@ -20,6 +20,7 @@ use crate::{
     COMPAT_POINT_ID, CollectionCompat, MemoryError, MemoryId, MemoryRecord, MemoryResult,
     MemoryScope, MemoryState, MemoryTier, QdrantVectorStore, VectorCollection, VectorMemoryConfig,
     VectorStore,
+    compat::decode_compat_payload,
     okf::OkfBackend,
     qdrant::{json_from_payload, qdrant_error, qdrant_point_id},
 };
@@ -229,9 +230,13 @@ fn curated_skip(r: &MemoryRecord) -> Option<&'static str> {
     }
 }
 
-fn service(address: &Address, payload: &Value) -> MemoryResult<bool> {
+fn service_compat(
+    collection: &str,
+    address: &Address,
+    payload: &Value,
+) -> MemoryResult<Option<CollectionCompat>> {
     if *address != Address::canonical(COMPAT_POINT_ID) {
-        return Ok(false);
+        return Ok(None);
     }
     for (field, expected) in [
         ("kind", "artesian.compat"),
@@ -245,8 +250,7 @@ fn service(address: &Address, payload: &Value) -> MemoryResult<bool> {
             return Err(invalid("unexpected payload at Qdrant compatibility point"));
         }
     }
-    serde_json::from_value::<CollectionCompat>(payload.clone())?;
-    Ok(true)
+    decode_compat_payload(collection, payload.clone()).map(Some)
 }
 
 async fn scan(
@@ -303,7 +307,7 @@ pub async fn export_qdrant_okf(
         ])
     });
     scan(store, collection, filter, |address, payload| {
-        if service(&address, &payload)? {
+        if service_compat(collection, &address, &payload)?.is_some() {
             report.skip("service");
             return Ok(());
         }
@@ -544,12 +548,12 @@ async fn compat(
         return Ok(false);
     };
     let payload = json_from_payload(p.payload)?;
-    if !service(&Address::of(p.id)?, &payload)? {
+    let Some(compat) = service_compat(collection, &Address::of(p.id)?, &payload)? else {
         return Err(invalid(
             "unexpected point returned for collection compatibility",
         ));
-    }
-    serde_json::from_value::<CollectionCompat>(payload)?.validate_compatible(expected)?;
+    };
+    compat.validate_compatible(expected)?;
     Ok(true)
 }
 

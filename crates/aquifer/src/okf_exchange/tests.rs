@@ -128,9 +128,12 @@ fn compatibility_sentinel_is_checked_and_insert_only_requires_server_support() {
     let id = Address::canonical(COMPAT_POINT_ID);
     let mut payload = serde_json::to_value(CollectionCompat::current()).unwrap();
     payload["kind"] = json!("artesian.compat");
-    assert!(service(&id, &payload).unwrap());
+    assert_eq!(
+        service_compat("fixture", &id, &payload).unwrap(),
+        Some(CollectionCompat::current())
+    );
     payload["kind"] = json!("unrelated");
-    assert!(service(&id, &payload).is_err());
+    assert!(service_compat("fixture", &id, &payload).is_err());
     assert!(Incoming::new(serde_json::from_value(legacy(COMPAT_POINT_ID)).unwrap()).is_err());
     assert!(supports_insert_only("1.17.0"));
     assert!(supports_insert_only("1.18.0"));

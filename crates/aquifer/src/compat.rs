@@ -2,7 +2,8 @@
 
 use std::sync::Once;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use crate::{
     Distance, HEADWATER_VERSION, MemoryError, MemoryResult, PINNED_FASTEMBED_DIMENSIONS,
@@ -38,9 +39,6 @@ impl<'de> Deserialize<'de> for CollectionCompat {
         D: serde::Deserializer<'de>,
     {
         let wire = CollectionCompatWire::deserialize(deserializer)?;
-        if wire.okf_version.is_some() {
-            warn_legacy_okf_version_once();
-        }
         Ok(Self {
             artesian_version: wire.artesian_version,
             headwater_version: wire
@@ -56,10 +54,22 @@ impl<'de> Deserialize<'de> for CollectionCompat {
 
 static LEGACY_OKF_VERSION_WARNING: Once = Once::new();
 
-fn warn_legacy_okf_version_once() {
-    LEGACY_OKF_VERSION_WARNING.call_once(|| {
-        eprintln!("warning: compatibility key okf_version is deprecated; use headwater_version");
-    });
+pub(crate) fn decode_compat_payload<T: DeserializeOwned>(
+    collection: &str,
+    payload: Value,
+) -> MemoryResult<T> {
+    let legacy_key = payload.get("okf_version").is_some_and(Value::is_string);
+    let compat = serde_json::from_value(payload)?;
+    if legacy_key {
+        LEGACY_OKF_VERSION_WARNING.call_once(|| {
+            eprintln!(
+                "warning: stored metadata for collection {collection:?} (point {COMPAT_POINT_ID}) \
+                 contains the deprecated key okf_version. Artesian still reads this alias and writes new \
+                 compatibility metadata with headwater_version."
+            );
+        });
+    }
+    Ok(compat)
 }
 
 impl CollectionCompat {
