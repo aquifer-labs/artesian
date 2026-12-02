@@ -62,4 +62,4 @@ jobs:
         env:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
           QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
-        run: cargo test --workspace --all-features --test qdrant live_qdrant_keyword_search_requires_a_complete_filtered_page -- --ignored --exact
+        run: cargo test --workspace --all-features --test qdrant live_qdrant_keyword_search_ranks_late_matches -- --ignored --exact

@@ -336,6 +336,13 @@ pub trait VectorStore: Send + Sync {
     }
 
     fn capabilities(&self) -> VectorStoreCapabilities;
+
+    /// Whether keyword ranking scans raw point payloads. The memory backend
+    /// supplies lifecycle visibility before ranking and preserves a substring match
+    /// against a dense-only hit at equal fused scores.
+    fn uses_payload_keyword_scan(&self) -> bool {
+        false
+    }
 }
 
 impl<T: VectorStore + ?Sized> VectorStore for &T {
@@ -406,6 +413,10 @@ impl<T: VectorStore + ?Sized> VectorStore for &T {
 
     fn capabilities(&self) -> VectorStoreCapabilities {
         (**self).capabilities()
+    }
+
+    fn uses_payload_keyword_scan(&self) -> bool {
+        (**self).uses_payload_keyword_scan()
     }
 }
 

@@ -2,16 +2,17 @@
 
 #![cfg(feature = "qdrant")]
 
-use std::{collections::BTreeMap, env};
+use std::{collections::BTreeMap, env, sync::Arc};
 
 use aquifer::{
-    Distance, Filter, MemoryBackend, MemoryQuery, MemoryTier, PINNED_FASTEMBED_DIMENSIONS,
-    PINNED_FASTEMBED_MODEL, QdrantEndpoints, QdrantVectorStore, QdrantVectorStoreConfig,
-    RrfOptions, StoreMemory, VectorCollection, VectorCollectionAdmin, VectorMemoryBackend,
-    VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchSource, VectorStore,
-    preflight_qdrant,
+    Distance, Filter, FilterCondition, FilterValue, MemoryBackend, MemoryQuery, MemoryResult,
+    MemoryTier, PINNED_FASTEMBED_DIMENSIONS, PINNED_FASTEMBED_MODEL, PayloadIndex, QdrantEndpoints,
+    QdrantVectorStore, QdrantVectorStoreConfig, RrfOptions, StoreMemory, TextEmbedder,
+    VectorCollection, VectorCollectionAdmin, VectorMemoryBackend, VectorMemoryConfig, VectorPoint,
+    VectorSearch, VectorSearchSource, VectorStore, preflight_qdrant,
 };
 use chrono::Utc;
+use qdrant_client::qdrant::{StrictModeConfigBuilder, UpdateCollectionBuilder};
 
 #[test]
 fn qdrant_vector_backend_pins_fastembed_model_and_dimensions() {
@@ -61,9 +62,22 @@ async fn qdrant_preflight_reports_actionable_custom_port_error_without_network()
     );
 }
 
+// Keep dense ranking deterministic without loading an embedding model in CI.
+struct KeywordFixtureEmbedder;
+
+impl TextEmbedder for KeywordFixtureEmbedder {
+    fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+        Ok(vec![1.0, 0.0])
+    }
+
+    fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+        Ok(vec![0.0, 1.0])
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a local Qdrant instance and QDRANT_URL"]
-async fn live_qdrant_keyword_search_requires_a_complete_filtered_page() {
+async fn live_qdrant_keyword_search_ranks_late_matches() {
     let url = env::var("QDRANT_URL").expect("QDRANT_URL must point to a disposable database");
     let mut config = QdrantVectorStoreConfig::new(url);
     config.api_key = env::var("QDRANT_API_KEY").ok();
@@ -80,25 +94,42 @@ async fn live_qdrant_keyword_search_requires_a_complete_filtered_page() {
         .await
         .expect("create the fixture collection");
 
-    let points = (0..12)
+    let timestamp = Utc::now();
+    let points = (0..515)
         .map(|index| {
             let id = format!("{index:032x}");
-            let content = match index {
-                0 => "lantern фонарь",
-                9 => "путевой ФОНАРЬ CAFÉteria",
-                10 | 11 => "distant lantern compass ФОНАРЬ CAFÉ",
-                _ => "filler",
+            let (node, content) = match index {
+                0 => ("first", "lantern"),
+                1 => ("a-dense", "coastal beacon"),
+                2 => ("earlier", "путевой ФОНАРЬ CAFÉteria"),
+                400 => ("z-late", "preLANTERNpost путевой ФОНАРЬ CAFÉteria"),
+                405 => ("other-tie", "lantern ФОНАРЬ café"),
+                510 => ("archived", "archivium lantern ФОНАРЬ café"),
+                511 => ("outside-project", "lantern ФОНАРЬ café compass"),
+                _ => ("filler", "filler"),
             };
+            let mut payload = serde_json::json!({
+                "id": id,
+                "node_id": format!("fixture:{node}"),
+                "content": content,
+                "project": if index == 511 { "elsewhere" } else { "keyword-test" },
+                "tags": if index <= 2 { vec!["early"] } else { vec!["late"] },
+                "created_at": timestamp,
+                "metadata": {},
+                "tier": "l1-atom",
+                "ordinal": index,
+            });
+            if index == 510 {
+                payload["state"] = "archived".into();
+            }
             VectorPoint {
-                id: id.clone(),
-                vector: vec![1.0, 0.0],
-                payload: serde_json::json!({
-                    "id": id,
-                    "node_id": format!("fixture:{index}"),
-                    "content": content,
-                    "project": if index == 11 { "elsewhere" } else { "keyword-test" },
-                    "group": if index == 10 { "extra" } else { "complete" },
-                }),
+                id,
+                vector: if index == 1 {
+                    vec![1.0, 0.0]
+                } else {
+                    vec![0.0, 1.0]
+                },
+                payload,
             }
         })
         .collect();
@@ -107,57 +138,221 @@ async fn live_qdrant_keyword_search_requires_a_complete_filtered_page() {
         .await
         .expect("store the ordered fixture points");
 
-    let mut search = VectorSearch {
+    let text = "lantern фонарь café compass";
+    let search = VectorSearch {
         vector: None,
-        text: Some("lantern compass".to_string()),
+        text: Some(text.to_string()),
         filter: Filter::project_union("keyword-test"),
-        limit: 1,
+        limit: 3,
         source: VectorSearchSource::Keyword,
     };
     let hits = store
         .search(&collection, search.clone())
         .await
-        .expect("search the incomplete page");
-    assert!(
-        hits.is_empty(),
-        "a partial keyword page must stay out of fusion"
+        .expect("search all pages");
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.point.payload["node_id"].as_str().unwrap(), hit.score))
+            .collect::<Vec<_>>(),
+        vec![
+            ("fixture:z-late", 3.0),
+            ("fixture:other-tie", 3.0),
+            ("fixture:archived", 3.0)
+        ],
+        "late lexical hits keep substring term scores and point-ID order across pages"
     );
 
-    search.text = None;
-    let hits = store
-        .search(&collection, search.clone())
-        .await
-        .expect("filter-only retrieval can use the first page");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].point.payload["node_id"], "fixture:0");
-    assert_eq!(hits[0].score, 1.0);
+    let mut full_match = search.clone();
+    full_match.text = Some("lantern фонарь café".to_string());
+    full_match.limit = 2;
+    assert_eq!(
+        store
+            .search(&collection, full_match)
+            .await
+            .expect("rank full matches"),
+        hits[..2],
+        "provable full matches produce the same top-k as an exhaustive search"
+    );
 
-    search.filter.must_eq("group", "complete");
-    search.text = Some("фонарь café".to_string());
+    let mut short = search.clone();
+    short.text = Some("te te".to_string());
+    short.limit = 1;
     let hits = store
-        .search(&collection, search.clone())
+        .search(&collection, short)
         .await
-        .expect("rank the complete page at the limit");
+        .expect("rank short duplicate terms");
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].point.payload["node_id"], "fixture:9");
+    assert_eq!(hits[0].point.payload["node_id"], "fixture:first");
     assert_eq!(hits[0].score, 2.0);
 
-    search.text = Some("compass".to_string());
+    let mut residual = search.clone();
+    residual.filter.should = vec![
+        FilterCondition::Eq {
+            field: "ordinal".to_string(),
+            value: FilterValue::Number(400.0),
+        },
+        FilterCondition::Eq {
+            field: "tags".to_string(),
+            value: FilterValue::String("missing-tag".to_string()),
+        },
+    ];
+    let hits = store
+        .search(&collection, residual)
+        .await
+        .expect("rank the residual disjunction");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].point.payload["node_id"], "fixture:z-late");
+
+    let mut browse = search.clone();
+    browse.text = None;
+    browse.limit = 1;
+    let hits = store.search(&collection, browse).await.expect("browse");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].point.payload["node_id"], "fixture:first");
+    assert_eq!(hits[0].score, 1.0);
+
+    let mut filtered = search.clone();
+    filtered.filter.must_eq("tags", "early");
+    filtered.text = Some("фонарь café".to_string());
+    let hits = store
+        .search(&collection, filtered.clone())
+        .await
+        .expect("rank the early tagged records");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].point.payload["node_id"], "fixture:earlier");
+    assert_eq!(hits[0].score, 2.0);
+
+    filtered.text = Some("compass".to_string());
     assert!(
         store
-            .search(&collection, search.clone())
+            .search(&collection, filtered.clone())
             .await
             .expect("keyword miss")
             .is_empty()
     );
-    search.limit = 0;
+    let missing = format!("{collection}_missing");
+    assert!(store.search(&missing, filtered.clone()).await.is_err());
+    filtered.limit = 0;
     assert!(
         store
-            .search(&format!("{collection}_missing"), search)
+            .search(&missing, filtered)
             .await
             .expect("zero limit needs no collection")
             .is_empty()
     );
+
+    let dense = store
+        .search(
+            &collection,
+            VectorSearch {
+                vector: Some(vec![1.0, 0.0]),
+                text: None,
+                limit: 1,
+                source: VectorSearchSource::Vector,
+                ..search.clone()
+            },
+        )
+        .await
+        .expect("query the independent dense lane");
+    assert_eq!(dense.len(), 1);
+    assert_eq!(dense[0].point.payload["node_id"], "fixture:a-dense");
+
+    let mut config = VectorMemoryConfig::new(collection.clone()).with_track_access(false);
+    config.dimensions = 2;
+    let backend =
+        VectorMemoryBackend::with_embedder(&store, config, Arc::new(KeywordFixtureEmbedder))
+            .expect("build a backend with controlled embeddings");
+    let query = MemoryQuery::new(text)
+        .with_project("keyword-test")
+        .with_limit(1);
+    let hits = backend
+        .find(query.clone())
+        .await
+        .expect("hybrid keyword and dense recall");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.node_id, "fixture:z-late");
+    let overlap = MemoryQuery {
+        text: "фонарь café beacon".to_string(),
+        ..query.clone()
+    };
+    let hits = backend
+        .hybrid_rrf(
+            overlap.clone().with_limit(4),
+            overlap,
+            RrfOptions {
+                limit: 1,
+                ..RrfOptions::default()
+            },
+        )
+        .await
+        .expect("fuse the dense leader's lower-ranked lexical hit");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.node_id, "fixture:a-dense");
+    assert!(hits[0].score > 1.0 / 61.0, "a strict fused-score lead wins");
+
+    let hits = backend
+        .find(MemoryQuery {
+            text: "lantern archivium".to_string(),
+            ..query.clone()
+        })
+        .await
+        .expect("rank eligible lexical matches");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.node_id, "fixture:first");
+    let hits = backend
+        .find(MemoryQuery {
+            text: "lantern archivium".to_string(),
+            include_archived: true,
+            ..query
+        })
+        .await
+        .expect("rank explicitly included archived records");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.node_id, "fixture:archived");
+
+    store
+        .ensure_payload_index(
+            &collection,
+            PayloadIndex {
+                field: "content".to_string(),
+            },
+        )
+        .await
+        .expect("add a native content index with different tokenization");
+    store
+        .client()
+        .update_collection(
+            UpdateCollectionBuilder::new(&collection).strict_mode_config(
+                StrictModeConfigBuilder::default()
+                    .enabled(true)
+                    .max_query_limit(64),
+            ),
+        )
+        .await
+        .expect("enforce a smaller scroll limit for the indexed collection");
+    let mut late = store
+        .get(&collection, &format!("{:032x}", 400))
+        .await
+        .expect("retrieve the late point")
+        .expect("late point exists");
+    late.vector = vec![0.0, 1.0];
+    late.payload["content"] = "preUPDATEpost".into();
+    store
+        .upsert(&collection, vec![late])
+        .await
+        .expect("update the fixture point");
+    let hits = store
+        .search(
+            &collection,
+            VectorSearch {
+                text: Some("update".to_string()),
+                ..search
+            },
+        )
+        .await
+        .expect("find the updated substring on an indexed collection");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].point.payload["node_id"], "fixture:z-late");
 
     store
         .delete_collection(&collection)
