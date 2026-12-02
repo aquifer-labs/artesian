@@ -52,5 +52,8 @@ nix = { workspace = true, features = ["event"] }
 artesian-test-support.workspace = true
 rusqlite.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
+
 [lints]
 workspace = true

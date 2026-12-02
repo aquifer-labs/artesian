@@ -627,8 +627,7 @@ pub struct ContextRequest {
     pub task_id: Option<String>,
     pub user_id: Option<String>,
     pub project: Option<String>,
-    /// When set, also return the project invariants relevant to this goal (memories tagged
-    /// `invariant`), so the caller can assemble a goal-scoped packet rather than a flat dump.
+    /// When set, also return invariant-tagged records with whole-word evidence for this goal.
     pub goal: Option<String>,
 }
 
@@ -2718,13 +2717,12 @@ impl MemoryServer {
             full_index.as_deref().zip(index.as_deref()),
         );
 
-        // When a goal is given, also surface the invariants relevant to it (tag-filtered), so the
-        // caller can assemble a goal-scoped packet — goal + invariants + relevant memory.
+        // A rank alone can reflect a dense neighbor or a substring with no goal evidence.
         let mut invariants = Vec::new();
         if let Some(invariant_query) = invariant_query {
             invariants = self
                 .backend
-                .find(invariant_query)
+                .find_goal_invariants(invariant_query)
                 .await
                 .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
                 .into_iter()

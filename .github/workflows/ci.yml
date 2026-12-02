@@ -68,6 +68,11 @@ jobs:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
           QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
         run: cargo test -p artesian-mcp --all-features --test session_resume live_qdrant_long_session_checkpoint_roundtrips -- --ignored --exact
+      - name: Verify live Qdrant goal invariant relevance
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
+          QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
+        run: cargo test -p artesian-mcp --all-features --test memory_tools live_qdrant_context_requires_goal_evidence_for_invariants -- --ignored --exact
   update-identity:
     name: Update process identity (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

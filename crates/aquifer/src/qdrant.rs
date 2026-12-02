@@ -25,6 +25,7 @@ use crate::{
     PayloadIndex, RangeFilter, SnapshotReport, VectorCollection, VectorCollectionAdmin,
     VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorQuantization, VectorSearch,
     VectorSearchHit, VectorSearchSource, VectorStore, VectorStoreCapabilities,
+    goal::GoalEvidence,
     vector::{is_safe_field_path, payload_matches_filter},
 };
 
@@ -247,6 +248,21 @@ impl QdrantVectorStore {
     ) -> MemoryResult<Vec<VectorSearchHit>> {
         let text = text.to_lowercase();
         let terms: Vec<_> = text.split_whitespace().collect();
+        self.search_keyword_matching(collection, filter, limit, terms.len(), |content| {
+            let content = content.to_lowercase();
+            terms.iter().filter(|term| content.contains(**term)).count()
+        })
+        .await
+    }
+
+    async fn search_keyword_matching(
+        &self,
+        collection: &str,
+        filter: &MemoryFilter,
+        limit: usize,
+        max_score: usize,
+        score: impl Fn(&str) -> usize + Send,
+    ) -> MemoryResult<Vec<VectorSearchHit>> {
         let mut builder = ScrollPointsBuilder::new(collection)
             .with_payload(true)
             .with_vectors(false);
@@ -288,8 +304,7 @@ impl QdrantVectorStore {
                 let Some(content) = point.payload.get("content").and_then(Value::as_str) else {
                     continue;
                 };
-                let content = content.to_lowercase();
-                let score = terms.iter().filter(|term| content.contains(**term)).count();
+                let score = score(content);
                 if score == 0
                     || (top.len() == limit
                         && top
@@ -309,7 +324,7 @@ impl QdrantVectorStore {
                 if top.len() == limit
                     && top
                         .last_key_value()
-                        .is_some_and(|((Reverse(worst), _), _)| *worst == terms.len())
+                        .is_some_and(|((Reverse(worst), _), _)| *worst == max_score)
                 {
                     break 'pages;
                 }
@@ -809,6 +824,30 @@ impl VectorStore for QdrantVectorStore {
                 .next()
                 .map(retrieved_point_to_point)
                 .transpose()
+        }
+        .boxed()
+    }
+
+    fn search_goal_keywords<'a>(
+        &'a self,
+        collection: &'a str,
+        filter: MemoryFilter,
+        goal: &str,
+        limit: usize,
+    ) -> BoxFuture<'a, MemoryResult<Vec<VectorSearchHit>>> {
+        let evidence = GoalEvidence::new(goal);
+        async move {
+            if evidence.is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            self.search_keyword_matching(
+                collection,
+                &filter,
+                limit,
+                evidence.max_score(),
+                |content| evidence.score(content).unwrap_or(0),
+            )
+            .await
         }
         .boxed()
     }

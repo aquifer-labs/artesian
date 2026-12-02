@@ -29,6 +29,160 @@ use tokio_util::sync::CancellationToken;
 type TestProgressCallback = Arc<dyn Fn(f64, Option<f64>, Option<String>) + Send + Sync>;
 
 #[tokio::test]
+async fn files_context_requires_goal_evidence_for_invariants() {
+    let dir = TempDir::new("files-goal-evidence");
+    check_context_goal_evidence(MemoryServer::new(dir.path())).await;
+}
+
+#[tokio::test]
+async fn sqlite_context_requires_goal_evidence_for_invariants() {
+    let store = SqliteVecVectorStore::in_memory().unwrap();
+    let mut config = VectorMemoryConfig::new("goal_fixture").with_track_access(false);
+    config.dimensions = TEST_DIMENSIONS;
+    let backend = VectorMemoryBackend::with_embedder(store, config, Arc::new(TestEmbedder))
+        .expect("construct disposable SQLite backend");
+    check_context_goal_evidence(MemoryServer::with_backend(Arc::new(backend))).await;
+}
+
+#[cfg(feature = "qdrant")]
+#[tokio::test]
+#[ignore = "requires QDRANT_URL pointing to a disposable server"]
+async fn live_qdrant_context_requires_goal_evidence_for_invariants() {
+    use aquifer::{QdrantVectorStore, QdrantVectorStoreConfig};
+
+    let mut store_config = QdrantVectorStoreConfig::new(
+        std::env::var("QDRANT_URL").expect("QDRANT_URL must point to a disposable server"),
+    );
+    store_config.rest_url = std::env::var("QDRANT_REST_URL").ok();
+    store_config.api_key = std::env::var("QDRANT_API_KEY").ok();
+    let store = QdrantVectorStore::connect(store_config).unwrap();
+    let collection = format!(
+        "issue56-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    );
+    let mut config = VectorMemoryConfig::new(collection).with_track_access(false);
+    config.dimensions = TEST_DIMENSIONS;
+    let backend = VectorMemoryBackend::with_embedder(store, config, Arc::new(TestEmbedder))
+        .expect("construct disposable Qdrant backend");
+    check_context_goal_evidence(MemoryServer::with_backend(Arc::new(backend))).await;
+}
+
+async fn check_context_goal_evidence(server: MemoryServer) {
+    use serde_json::json;
+
+    for (node_id, content, tag, project, user_id) in [
+        (
+            "match",
+            "Check qdrant_rest_url before restart.",
+            "invariant",
+            "demo",
+            "editor-a",
+        ),
+        (
+            "unrelated",
+            "Fold origami in the main pipeline.",
+            "invariant",
+            "demo",
+            "editor-a",
+        ),
+        (
+            "database",
+            "Rotate database credentials with two reviewers.",
+            "invariant",
+            "demo",
+            "editor-a",
+        ),
+        (
+            "generic-database",
+            "Run database schema maintenance at midnight.",
+            "invariant",
+            "demo",
+            "editor-a",
+        ),
+        (
+            "russian",
+            "Перезапуск клиента оформляют в журнале.",
+            "invariant",
+            "demo",
+            "editor-a",
+        ),
+        (
+            "ordinary",
+            "Check qdrant_rest_url.",
+            "note",
+            "demo",
+            "editor-a",
+        ),
+        (
+            "other-project",
+            "Check qdrant_rest_url.",
+            "invariant",
+            "outside",
+            "editor-a",
+        ),
+        (
+            "other-user",
+            "Check qdrant_rest_url.",
+            "invariant",
+            "demo",
+            "editor-b",
+        ),
+    ] {
+        let request = serde_json::from_value(json!({
+            "node_id": node_id, "content": content, "tags": [tag],
+            "project": project, "user_id": user_id
+        }))
+        .unwrap();
+        server.memory_store(Parameters(request)).await.unwrap();
+    }
+    // Substring hits that were stronger than the exact word could fill the entire old window.
+    for ordinal in 0..12 {
+        let request = serde_json::from_value(json!({
+            "node_id": format!("checksum-{ordinal}"),
+            "content": format!("Check {ordinal}: log qdrant_rest_url_checksum before duplicating qdrant_rest_url_checksum."),
+            "tags": ["invariant"], "project": "demo", "user_id": "editor-a"
+        }))
+        .unwrap();
+        server.memory_store(Parameters(request)).await.unwrap();
+    }
+
+    let query = json!({"query":"origami", "project":"demo", "user_id":"editor-a"});
+    let plain = server
+        .memory_context(Parameters(serde_json::from_value(query.clone()).unwrap()))
+        .await
+        .unwrap()
+        .0;
+    let ordinary_hits = serde_json::to_value(&plain.hits).unwrap();
+    assert!(!plain.hits.is_empty());
+    assert!(plain.invariants.is_empty());
+    for (goal, expected) in [
+        ("QDRANT_REST_URL, in the", &["match"][..]),
+        ("configure the QDRANT_REST_URL", &["match"][..]),
+        ("rotate database credentials", &["database"][..]),
+        ("database database credentials", &["database"][..]),
+        ("ПЕРЕЗАПУСК клиента", &["russian"][..]),
+        ("repair satellite antennas in polar orbit", &[][..]),
+        ("in the and", &[][..]),
+        ("   ", &[][..]),
+    ] {
+        let mut query = query.clone();
+        query["goal"] = json!(goal);
+        let got = server
+            .memory_context(Parameters(serde_json::from_value(query).unwrap()))
+            .await
+            .unwrap()
+            .0;
+        let nodes: Vec<_> = got
+            .invariants
+            .iter()
+            .map(|hit| hit.node_id.as_str())
+            .collect();
+        assert_eq!(nodes, expected, "goal: {goal}");
+        assert_eq!(serde_json::to_value(&got.hits).unwrap(), ordinary_hits);
+    }
+}
+
+#[tokio::test]
 async fn okf_context_keeps_goal_invariants_in_the_requested_user_scope() {
     let dir = TempDir::new("okf-goal");
     let server = MemoryServer::with_backend(Arc::new(aquifer::OkfBackend::new(dir.path())));

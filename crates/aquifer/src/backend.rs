@@ -50,6 +50,27 @@ pub struct BulkStoreReport {
 pub trait MemoryBackend: Send + Sync {
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>>;
 
+    /// Find goal matches with lexical evidence from their text.
+    ///
+    /// The caller sets the invariant tag and scope in the query.
+    /// Implementations can qualify hits before ranking and applying the limit.
+    /// The default checks the candidates from an ordinary backend search.
+    fn find_goal_invariants(
+        &self,
+        query: MemoryQuery,
+    ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+        async move {
+            let evidence = crate::goal::GoalEvidence::new(&query.text);
+            if evidence.is_empty() || query.limit == 0 {
+                return Ok(Vec::new());
+            }
+            let mut hits = self.find(query).await?;
+            hits.retain(|hit| evidence.score(&hit.record.content).is_some());
+            Ok(hits)
+        }
+        .boxed()
+    }
+
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>>;
 
     fn hybrid_rrf(
@@ -163,6 +184,13 @@ pub trait MemoryBackend: Send + Sync {
 impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         (**self).find(query)
+    }
+
+    fn find_goal_invariants(
+        &self,
+        query: MemoryQuery,
+    ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+        (**self).find_goal_invariants(query)
     }
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {

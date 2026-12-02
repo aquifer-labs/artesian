@@ -20,6 +20,7 @@ use crate::{
     chunking::{Chunk, ChunkConfig, chunk_text},
     entity::EntityIndex,
     episode::EpisodeIndex,
+    goal::GoalEvidence,
     graph::{
         GRAPH_SCAN_LIMIT, by_entity_node_ids, extract_entity_relations, neighbor_node_ids,
         normalize_relations, records_by_node_ids,
@@ -880,10 +881,42 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(updated_records)
     }
 
-    /// Small-to-big expansion: collapse same-parent chunk hits into one hit whose
-    /// content is the bounded parent-section window around the matched chunk(s).
-    /// Hits that are not chunks (no `parent_node`) pass through unchanged and keep
-    /// their order, so a result set without chunks is returned byte-for-byte.
+    async fn finish_search(
+        &self,
+        raw_hits: Vec<SearchHit>,
+        query: &MemoryQuery,
+        goal: Option<&GoalEvidence>,
+    ) -> MemoryResult<Vec<SearchHit>> {
+        // Small-to-big: expand each chunk hit to its bounded parent-section
+        // context and collapse same-parent hits. A no-op when disabled or when
+        // no hit is a chunk (e.g. single-chunk records), keeping small-document
+        // recall byte-identical.
+        let mut hits = match self.effective_parent_budget() {
+            Some(budget) => self.expand_small_to_big(raw_hits, query, budget).await,
+            None => Ok(raw_hits),
+        }?;
+        if let Some(evidence) = goal {
+            hits.retain(|hit| evidence.score(&hit.record.content).is_some());
+        }
+        let telemetry_corpus = hits
+            .iter()
+            .map(|hit| hit.record.clone())
+            .collect::<Vec<_>>();
+        annotate_session_distances(&mut hits, &telemetry_corpus, query.session_id.as_deref());
+
+        // Access tracking is best effort; a failed telemetry write must not fail the recall.
+        if self.config.track_access && !hits.is_empty() {
+            let _ = self
+                .store
+                .record_access(&self.config.collection, &hits, Utc::now())
+                .await;
+        }
+
+        Ok(hits)
+    }
+
+    /// Collapse same-parent chunk hits into a bounded parent-section window.
+    /// Whole records pass through unchanged and keep their order.
     async fn expand_small_to_big(
         &self,
         hits: Vec<SearchHit>,
@@ -1290,29 +1323,30 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 );
             }
 
-            // Small-to-big: expand each chunk hit to its bounded parent-section
-            // context and collapse same-parent hits. A no-op when disabled or when
-            // no hit is a chunk (e.g. single-chunk records), keeping small-document
-            // recall byte-identical.
-            let mut hits = match self.effective_parent_budget() {
-                Some(budget) => self.expand_small_to_big(raw_hits, &query, budget).await,
-                None => Ok(raw_hits),
-            }?;
-            let telemetry_corpus = hits
-                .iter()
-                .map(|hit| hit.record.clone())
-                .collect::<Vec<_>>();
-            annotate_session_distances(&mut hits, &telemetry_corpus, query.session_id.as_deref());
+            self.finish_search(raw_hits, &query, None).await
+        }
+        .boxed()
+    }
 
-            // Access tracking is best effort; a failed telemetry write must not fail the recall.
-            if self.config.track_access && !hits.is_empty() {
-                let _ = self
-                    .store
-                    .record_access(&self.config.collection, &hits, Utc::now())
-                    .await;
+    fn find_goal_invariants(
+        &self,
+        query: MemoryQuery,
+    ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+        async move {
+            let evidence = GoalEvidence::new(&query.text);
+            if evidence.is_empty() || query.limit == 0 {
+                return Ok(Vec::new());
             }
-
-            Ok(hits)
+            self.ensure_ready().await?;
+            let mut filter = filter_from_query(&query);
+            exclude_inactive(&query, &mut filter);
+            let ranked = self
+                .store
+                .search_goal_keywords(&self.config.collection, filter, &query.text, query.limit)
+                .await?;
+            let hits =
+                vector_hits_to_memory_hits(ranked, SearchSource::Keyword, query.include_archived)?;
+            self.finish_search(hits, &query, Some(&evidence)).await
         }
         .boxed()
     }

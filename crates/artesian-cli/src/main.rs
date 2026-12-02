@@ -2219,7 +2219,12 @@ async fn doctor(
             ),
             Err(error) => {
                 problems += 1;
-                if let Some(diagnostic) =
+                if error.is_inference_worker_deadline() {
+                    println!("  memory:  ERROR — local inference worker timed out — {error}");
+                    println!(
+                        "           fix: wait for the local model to load or finish its request, then rerun the same doctor command"
+                    );
+                } else if let Some(diagnostic) =
                     qdrant_backend_diagnostic(&memory_config, &error.to_string())
                 {
                     println!("  memory:  ERROR — {}", diagnostic.summary);
