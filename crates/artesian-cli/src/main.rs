@@ -524,9 +524,12 @@ enum Command {
     /// Update Artesian via its package manager, then report installed surfaces and stale MCP
     /// servers. A convenience wrapper — config, MCP registrations, and stored memory are untouched.
     Update {
-        /// Best-effort restart of stale artesian-mcp servers after the update.
+        /// Request exit for verified older Homebrew stdio MCP servers after the update.
         #[arg(long)]
         restart_stale: bool,
+        /// Inspect installed versions and live executable images without upgrading or signaling.
+        #[arg(long, conflicts_with = "restart_stale")]
+        report_only: bool,
     },
 }
 
@@ -1693,7 +1696,10 @@ async fn main() -> Result<()> {
             backend,
             mcp,
         } => doctor(config, root, backend, mcp).await,
-        Command::Update { restart_stale } => update::update(restart_stale),
+        Command::Update {
+            restart_stale,
+            report_only,
+        } => update::update(restart_stale, report_only),
     }
 }
 

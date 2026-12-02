@@ -63,3 +63,47 @@ jobs:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
           QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
         run: cargo test --workspace --all-features --test qdrant live_qdrant_keyword_search_ranks_late_matches -- --ignored --exact
+  update-identity:
+    name: Update process identity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            old_sha256: 94c368f7caf74d739f4567969d41430d5cb7b48b2da78d32b4aabce3851d9cbe
+            current_sha256: 522ed5c6baad73914518dca737c281481854ba3937dc5bfeb1caa6c7c40e37c2
+          - os: macos-15
+            target: aarch64-apple-darwin
+            old_sha256: fa4ed07d14db017c69428e14ddedf551bebe7a66595350cf3833a2c9003b2fb1
+            current_sha256: 13c5c53dcf83337460c42b564702bcd59406050f84faeaf1cdbb1c24bf67d0a2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify and extract published MCP fixtures
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OLD_SHA256: ${{ matrix.old_sha256 }}
+          CURRENT_SHA256: ${{ matrix.current_sha256 }}
+        run: |
+          fetch_fixture() {
+            local version="$1" digest="$2" variable="$3"
+            local dir="$RUNNER_TEMP/artesian-fixture-$version"
+            local asset="artesian-$version-$TARGET.tar.gz"
+            mkdir -p "$dir"
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://github.com/aquifer-labs/artesian/releases/download/v$version/$asset" \
+              --output "$dir/$asset"
+            printf '%s  %s\n' "$digest" "$dir/$asset" | shasum -a 256 --check
+            tar -xzf "$dir/$asset" -C "$dir" artesian
+            printf '%s=%s/artesian\n' "$variable" "$dir" >> "$GITHUB_ENV"
+          }
+          fetch_fixture 0.5.11 "$OLD_SHA256" ARTESIAN_UPDATE_TEST_OLD
+          fetch_fixture 0.5.16 "$CURRENT_SHA256" ARTESIAN_UPDATE_TEST_CURRENT
+      - name: Verify scoped stale MCP termination
+        run: >-
+          cargo test --locked -p artesian-cli --bin artesian
+          update::identity_tests::owned_homebrew_mcp_restarts_only_verified_old_image -- --ignored --exact
