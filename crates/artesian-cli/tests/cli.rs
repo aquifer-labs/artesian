@@ -1178,6 +1178,29 @@ fn cli_learn_and_skills_list() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_skill_execution_startup_flag_is_limited_to_full_stdio() {
+    let temporary = TempDir::new("mcp-skill-startup-policy");
+    let mcp = temporary.join("artesian-mcp");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_artesian"), &mcp).unwrap();
+    for (mode, expected) in [
+        (&["--transport", "http"][..], "requires stdio"),
+        (&["--plugin-memory"][..], "cannot be used with"),
+    ] {
+        let output = Command::new(&mcp)
+            .args(["--allow-skill-execution", "--config", "absent.toml"])
+            .args(mode)
+            .current_dir(temporary.path())
+            .env("HOME", temporary.path())
+            .env("ARTESIAN_HOME", temporary.path())
+            .output()
+            .expect("MCP launch check should run");
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(expected), "{}", stderr(&output));
+    }
+}
+
 #[test]
 fn cli_skill_replay_guards_dry_run_and_savings() {
     let tempdir = TempDir::new("cli-skill-replay");

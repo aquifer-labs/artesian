@@ -31,6 +31,9 @@ retrieval:
 pr-evidence-test:
     python3 -B -m doctest .github/scripts/pr_evidence.py
 
+bot-approve-test:
+    python3 -B .github/scripts/test_bot_approve.py
+
 diagrams:
     for source in docs/diagrams/*.mmd; do \
         output="${source%.mmd}.png"; \
@@ -87,4 +90,4 @@ check-qdrant-only:
 test-aquifer-no-features:
     cargo test --locked -p aquifer --no-default-features
 
-ci: fmt pr-evidence-test plugins check-qdrant-only test-aquifer-no-features clippy test retrieval build
+ci: fmt pr-evidence-test bot-approve-test plugins check-qdrant-only test-aquifer-no-features clippy test retrieval build
