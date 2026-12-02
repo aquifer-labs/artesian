@@ -15,6 +15,9 @@ struct Args {
     /// Serve only memory.find and memory.store over stdio for a host plugin.
     #[arg(long)]
     plugin_memory: bool,
+    /// Permit stored skill execution in full local stdio mode. Off by default.
+    #[arg(long, conflicts_with = "plugin_memory")]
+    allow_skill_execution: bool,
     #[arg(long, env = "ARTESIAN_MEMORY_ROOT", default_value = ".artesian")]
     root: PathBuf,
     #[arg(long, value_enum, default_value_t = BackendArg::Files)]
@@ -82,6 +85,10 @@ pub async fn run() -> anyhow::Result<()> {
     }
     aquifer::enable_shared_inference();
     let args = Args::parse();
+    anyhow::ensure!(
+        !args.allow_skill_execution || matches!(args.transport, TransportArg::Stdio),
+        "--allow-skill-execution requires stdio"
+    );
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
@@ -103,7 +110,7 @@ pub async fn run() -> anyhow::Result<()> {
         }
         TransportArg::Http if args.plugin_memory => anyhow::bail!("--plugin-memory requires stdio"),
         TransportArg::Stdio => {
-            crate::run_stdio_with_artesian_config_and_routing(config, routing).await
+            crate::serve_artesian_stdio(config, routing, args.allow_skill_execution).await
         }
         TransportArg::Http => run_http_transport(config, routing, &args.bind).await,
     };
