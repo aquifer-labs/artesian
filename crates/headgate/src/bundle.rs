@@ -649,21 +649,33 @@ impl WorkingContextBundle {
         key: &SessionKey,
         handed_off_from: Option<String>,
     ) -> Result<Session, BundleError> {
-        let mut bundle = self.clone();
-        bundle.manifest.agent_id = handed_off_from.clone();
-        bundle.manifest.session = Some(OcfSession::new(key, handed_off_from));
-        bundle.validate()?;
-        Ok(Session::new(
-            key.clone(),
-            serde_json::to_value(bundle.ocf_manifest())?,
-            serde_json::to_value(bundle.ocf_schema())?,
-            serde_json::to_value(bundle.ocf_snapshot())?,
-            bundle
-                .ocf_qualify()
-                .into_iter()
-                .map(serde_json::to_value)
-                .collect::<Result<Vec<_>, _>>()?,
-        ))
+        let receipts = self
+            .ocf_qualify()
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()?;
+        self.to_ocf_session_with_receipts(key, handed_off_from, receipts, Utc::now())
+    }
+
+    pub(crate) fn to_ocf_session_with_receipts(
+        &self,
+        key: &SessionKey,
+        handed_off_from: Option<String>,
+        receipts: Vec<serde_json::Value>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<Session, BundleError> {
+        self.validate()?;
+        let mut manifest = self.ocf_manifest();
+        manifest.agent_id = handed_off_from.clone();
+        manifest.session = Some(OcfSession::new(key, handed_off_from));
+        Ok(Session {
+            key: key.clone(),
+            manifest: serde_json::to_value(manifest)?,
+            schema: serde_json::to_value(self.ocf_schema())?,
+            snapshot: serde_json::to_value(self.ocf_snapshot())?,
+            qualify: receipts,
+            updated_at,
+        })
     }
 
     /// Rehydrate a persisted OCF session bundle into a working-context bundle.

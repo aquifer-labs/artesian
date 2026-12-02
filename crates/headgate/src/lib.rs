@@ -49,6 +49,7 @@ mod metrics;
 mod position;
 mod recall;
 mod savings;
+mod session_admission;
 mod tier;
 
 pub use bundle::{
@@ -107,3 +108,7 @@ pub enum HeadgateError {
     #[error("memory backend error: {0}")]
     Memory(#[from] aquifer::MemoryError),
 }
+
+pub use session_admission::{
+    SessionAdmission, SessionAssessment, SessionQualifyReceipt, assess_session,
+};
