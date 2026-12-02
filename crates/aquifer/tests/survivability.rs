@@ -182,6 +182,38 @@ async fn migration_preserves_alias_until_failed_backfill_is_repaired() {
 }
 
 #[cfg(feature = "vector")]
+#[tokio::test]
+async fn migration_preserves_alias_when_no_sources_are_scanned() {
+    let tempdir = TempDir::new("migration-empty-source");
+    let store = MockAdminStore::default();
+    store.insert_alias("memory", "memory_old");
+    store
+        .ensure_collection(VectorCollection {
+            name: "memory_new".into(),
+            dimensions: TEST_DIMENSIONS,
+            distance: Distance::Cosine,
+            quantization: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    for source in [tempdir.path().to_path_buf(), tempdir.join("missing")] {
+        let error = migrate_headwater_bundle(
+            &store,
+            fixture_migration_plan(&source),
+            Arc::new(TestEmbedder),
+        )
+        .await
+        .expect_err("a migration without inputs must fail before cutover");
+        assert!(
+            error.to_string().contains("no supported memory files"),
+            "{error}"
+        );
+        assert_eq!(store.active_alias("memory").as_deref(), Some("memory_old"));
+    }
+}
+
+#[cfg(feature = "vector")]
 fn fixture_migration_plan(source: &Path) -> MigrationPlan {
     MigrationPlan {
         headwater_root: source.to_path_buf(),
