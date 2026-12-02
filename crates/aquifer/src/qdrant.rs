@@ -20,6 +20,9 @@ use qdrant_client::{
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
+mod control;
+pub(crate) use control::control_address;
+
 use crate::{
     Distance, Filter as MemoryFilter, FilterCondition, FilterValue, MemoryError, MemoryResult,
     PayloadIndex, RangeFilter, SnapshotReport, VectorCollection, VectorCollectionAdmin,
@@ -486,17 +489,10 @@ pub async fn preflight_qdrant_collection(
         client.collection_exists(collection)
     );
     let collection_exists = collection_exists.map_err(|error| {
-        let origin = reqwest::Url::parse(&config.url)
-            .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_else(|_| "configured endpoint".into());
-        let status = match error {
-            QdrantError::ResponseError { status } => {
-                format!("{:?} ({})", status.code(), status.code() as i32)
-            }
-            error => error.to_string(),
-        };
         MemoryError::Backend(format!(
-            "Qdrant gRPC CollectionExists at {origin}: {status}"
+            "Qdrant gRPC CollectionExists at {}: {}",
+            qdrant_preflight_origin(&config.url),
+            qdrant_preflight_grpc_status(error)
         ))
     });
     Ok(QdrantCollectionPreflight {
@@ -517,43 +513,70 @@ fn preflight_client(config: &QdrantVectorStoreConfig) -> MemoryResult<Qdrant> {
         .map_err(|error| MemoryError::Backend(error.to_string()))
 }
 
+fn qdrant_preflight_origin(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|_| "configured endpoint".into())
+}
+
+fn qdrant_preflight_grpc_status(error: QdrantError) -> String {
+    let (status, retry_after) = match error {
+        QdrantError::ResponseError { status } => (status, None),
+        QdrantError::ResourceExhaustedError {
+            status,
+            retry_after_seconds,
+        } => (status, Some(retry_after_seconds)),
+        error => return error.to_string(),
+    };
+    let code = status.code();
+    let mut diagnostic = format!("{code:?} ({})", code as i32);
+    if let Some(seconds) = retry_after {
+        diagnostic.push_str(&format!(", retry after {seconds}s"));
+    }
+    diagnostic
+}
+
 async fn preflight_endpoints(
     config: &QdrantVectorStoreConfig,
     client: &Qdrant,
 ) -> MemoryResult<QdrantPreflightReport> {
     let health = client.health_check().await.map_err(|error| {
         MemoryError::Backend(format!(
-            "Qdrant gRPC preflight failed for {}; expected the gRPC endpoint (default :6334). \
-             Check that the gRPC port is exposed and that --qdrant-url is not pointing at an unrelated service. details: {error}",
-            config.url
+            "Qdrant gRPC preflight failed for {}: {}; expected the gRPC endpoint (default :6334)",
+            qdrant_preflight_origin(&config.url),
+            qdrant_preflight_grpc_status(error)
         ))
     })?;
 
     let rest_url = rest_url(config);
+    let rest_health_url = format!("{rest_url}/healthz");
+    let rest_health_endpoint = reqwest::Url::parse(&rest_health_url)
+        .map(|url| format!("{}{}", url.origin().ascii_serialization(), url.path()))
+        .unwrap_or_else(|_| "configured REST endpoint".into());
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(|error| MemoryError::Backend(error.to_string()))?;
-    let mut request = client.get(format!("{rest_url}/healthz"));
+    let mut request = client.get(rest_health_url);
     if let Some(api_key) = &config.api_key {
         request = request.header("api-key", api_key);
     }
     let response = request.send().await.map_err(|error| {
         MemoryError::Backend(format!(
-            "Qdrant REST preflight failed for {rest_url}/healthz; expected the REST endpoint \
-             (default :6333). Check the REST port or pass --qdrant-rest-url explicitly. details: {error}"
+            "Qdrant REST preflight failed for {rest_health_endpoint}: {}; expected the REST endpoint (default :6333)",
+            error.without_url()
         ))
     })?;
     let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(MemoryError::Backend(format!(
-            "Qdrant REST preflight failed for {rest_url}/healthz with {status}; set the configured API key env var or remove Qdrant auth for local testing"
-        )));
-    }
     if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
+        let guidance = match status {
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                ". Check authentication or proxy access policy for this REST endpoint"
+            }
+            _ => "",
+        };
         return Err(MemoryError::Backend(format!(
-            "Qdrant REST preflight failed for {rest_url}/healthz with {status}: {text}"
+            "Qdrant REST preflight failed for {rest_health_endpoint} with HTTP {status}{guidance}"
         )));
     }
 
@@ -566,6 +589,12 @@ async fn preflight_endpoints(
 }
 
 impl VectorStore for QdrantVectorStore {
+    fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
+        Some(crate::control::ControlJournal::new(
+            control::QdrantControlStorage::new(self.client.clone(), collection),
+        ))
+    }
+
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
         async move {
             let exists = retry_transient(
@@ -823,24 +852,41 @@ impl VectorStore for QdrantVectorStore {
                             .search_keyword(&collection, &search.filter, text, search.limit)
                             .await;
                     }
-                    // Blank filter-only retrieval remains one bounded page in point-ID order.
-                    let builder = scroll_builder(&collection, &search.filter)
-                        .limit(scroll_candidate_limit(search.limit))
-                        .with_payload(true);
-                    self.scroll_page(builder)
-                        .await
-                        .map_err(qdrant_error)?
-                        .result
-                        .into_iter()
-                        .filter_map(|point| {
-                            filtered_retrieved_point(point, &search.filter)
-                                .map(|point| {
-                                    point.map(|point| VectorSearchHit { point, score: 1.0 })
-                                })
-                                .transpose()
-                        })
-                        .take(search.limit)
-                        .collect()
+                    // Control rows do not consume the bounded memory candidate budget.
+                    let builder = scroll_builder(&collection, &search.filter).with_payload(true);
+                    let mut budget = scroll_candidate_limit(search.limit);
+                    let mut cursor: Option<PointId> = None;
+                    let mut matches = Vec::new();
+                    while budget > 0 {
+                        let mut request = builder.clone().limit(budget);
+                        if let Some(cursor) = &cursor {
+                            request = request.offset(cursor.clone());
+                        }
+                        let page = self.scroll_page(request).await.map_err(qdrant_error)?;
+                        budget = 0;
+                        for raw in page.result {
+                            let Some(point) = retrieved_memory_point(raw)? else {
+                                budget += 1;
+                                continue;
+                            };
+                            if payload_matches_filter(&point.payload, &search.filter) {
+                                matches.push(VectorSearchHit { point, score: 1.0 });
+                                if matches.len() == search.limit {
+                                    return Ok(matches);
+                                }
+                            }
+                        }
+                        let Some(next) = page.next_page_offset else {
+                            break;
+                        };
+                        if budget > 0 && !scroll_cursor_advances(cursor.as_ref(), &next) {
+                            return Err(MemoryError::Backend(
+                                "Qdrant returned a non-advancing browse scroll cursor".to_string(),
+                            ));
+                        }
+                        cursor = Some(next);
+                    }
+                    Ok(matches)
                 }
             }
         }
@@ -869,12 +915,10 @@ impl VectorStore for QdrantVectorStore {
             )
             .await
             .map_err(qdrant_error)?;
-            response
-                .result
-                .into_iter()
-                .next()
-                .map(retrieved_point_to_point)
-                .transpose()
+            match response.result.into_iter().next() {
+                Some(point) => retrieved_memory_point(point),
+                None => Ok(None),
+            }
         }
         .boxed()
     }
@@ -984,7 +1028,9 @@ impl VectorStore for QdrantVectorStore {
                 .map_err(qdrant_error)?;
                 let next = response.next_page_offset.clone();
                 for point in response.result {
-                    let point = retrieved_point_to_point(point)?;
+                    let Some(point) = retrieved_memory_point(point)? else {
+                        continue;
+                    };
                     if let Some(value) = json_field_string(&point.payload, &field) {
                         values.insert(value.to_string());
                     }
@@ -1532,7 +1578,9 @@ fn scored_point_to_hit(
     point: ScoredPoint,
     filter: &MemoryFilter,
 ) -> MemoryResult<Option<VectorSearchHit>> {
-    let vector_point = scored_point_to_point(point)?;
+    let Some(vector_point) = scored_point_to_point(point)? else {
+        return Ok(None);
+    };
     if !payload_matches_filter(&vector_point.payload, filter) {
         return Ok(None);
     }
@@ -1551,29 +1599,40 @@ fn filtered_retrieved_point(
     point: RetrievedPoint,
     filter: &MemoryFilter,
 ) -> MemoryResult<Option<VectorPoint>> {
-    let point = retrieved_point_to_point(point)?;
-    Ok(payload_matches_filter(&point.payload, filter).then_some(point))
+    Ok(retrieved_memory_point(point)?
+        .filter(|point| payload_matches_filter(&point.payload, filter)))
 }
 
-fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<VectorPoint> {
+fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<Option<VectorPoint>> {
     let mut payload = json_from_payload(point.payload)?;
+    if is_control_point(point.id.as_ref(), &payload) {
+        return Ok(None);
+    }
     if let JsonValue::Object(map) = &mut payload {
         map.insert("_score".to_string(), JsonValue::from(point.score));
     }
-    Ok(VectorPoint {
+    Ok(Some(VectorPoint {
         id: payload_id(&payload),
         vector: Vec::new(),
         payload,
-    })
+    }))
 }
 
-fn retrieved_point_to_point(point: RetrievedPoint) -> MemoryResult<VectorPoint> {
+fn retrieved_memory_point(point: RetrievedPoint) -> MemoryResult<Option<VectorPoint>> {
     let payload = json_from_payload(point.payload)?;
-    Ok(VectorPoint {
+    if is_control_point(point.id.as_ref(), &payload) {
+        return Ok(None);
+    }
+    Ok(Some(VectorPoint {
         id: payload_id(&payload),
         vector: Vec::new(),
         payload,
-    })
+    }))
+}
+
+fn is_control_point(id: Option<&PointId>, payload: &JsonValue) -> bool {
+    payload.get("kind").and_then(JsonValue::as_str) == Some(crate::control::CONTROL_KIND)
+        && id.is_some_and(|id| control_address(&point_id_to_string(id), payload).is_some())
 }
 
 pub(crate) fn json_from_payload(payload: HashMap<String, Value>) -> MemoryResult<JsonValue> {

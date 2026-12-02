@@ -22,7 +22,7 @@ use crate::{
     VectorStore,
     compat::decode_compat_payload,
     okf::OkfBackend,
-    qdrant::{json_from_payload, qdrant_error, qdrant_point_id},
+    qdrant::{control_address, json_from_payload, qdrant_error, qdrant_point_id},
 };
 
 const PAGE: usize = 128;
@@ -307,7 +307,9 @@ pub async fn export_qdrant_okf(
         ])
     });
     scan(store, collection, filter, |address, payload| {
-        if service_compat(collection, &address, &payload)?.is_some() {
+        if service_compat(collection, &address, &payload)?.is_some()
+            || matches!(&address, Address::Uuid(id) if control_address(id, &payload).is_some())
+        {
             report.skip("service");
             return Ok(());
         }

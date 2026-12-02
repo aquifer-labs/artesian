@@ -267,6 +267,11 @@ pub struct VectorStoreCapabilities {
 /// assert!(!store.capabilities().supports_server_side_hybrid);
 /// ```
 pub trait VectorStore: Send + Sync {
+    /// Return the control transport for this exact collection, when supported.
+    fn control_journal(&self, _collection: &str) -> Option<crate::control::ControlJournal> {
+        None
+    }
+
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>>;
 
     fn ensure_payload_index(
@@ -443,6 +448,10 @@ pub trait VectorStore: Send + Sync {
 }
 
 impl<T: VectorStore + ?Sized> VectorStore for &T {
+    fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
+        (**self).control_journal(collection)
+    }
+
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
         (**self).ensure_collection(collection)
     }
