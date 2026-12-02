@@ -386,7 +386,7 @@ impl MemoryServer {
     pub fn from_config(config: &MemoryConfig) -> anyhow::Result<Self> {
         let mut server = Self::with_backend_and_anchor(
             open_memory_backend(config)?,
-            Some(AnchorAnchorStore::new(&config.root)),
+            Some(open_anchor_store(config)),
         )
         .with_headwater_root(Some(PathBuf::from(&config.root)));
         server.native_okf = config.backend == MemoryBackendKind::Okf;
@@ -2839,7 +2839,7 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
 
     #[tool(
         name = "memory.anchor.get",
-        description = "Read the current Anchor session anchor from headwater log.md before resuming work."
+        description = "Read the current session anchor from local storage before resuming work."
     )]
     pub async fn memory_anchor_get(&self) -> Result<Json<AnchorGetResponse>, ErrorData> {
         let store = self.anchor_store.as_ref().ok_or_else(|| {
@@ -2855,7 +2855,7 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
 
     #[tool(
         name = "memory.anchor.set",
-        description = "Write the current task, plan pointer, decisions, and next step to headwater log.md."
+        description = "Save the current task, plan pointer, decisions, and next step as a session anchor."
     )]
     pub async fn memory_anchor_set(
         &self,
@@ -3608,7 +3608,12 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         let stop_file = loop_core::loop_stop_file()
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let anchor_store = AnchorAnchorStore::new(&self.repo_root);
+        let legacy_anchors = AnchorAnchorStore::new(&self.repo_root);
+        let anchor_store = self
+            .anchor_store
+            .as_ref()
+            .filter(|_| self.native_okf)
+            .unwrap_or(&legacy_anchors);
         // Re-use the server's already-open memory backend for recall/commit.
         let backend_ref: &dyn aquifer::MemoryBackend = self.backend.as_ref();
         let options = loop_core::LoopRunOptions {
@@ -3632,7 +3637,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         };
         let mut commands = McpShellLoopCommands;
         let report =
-            loop_core::run_loop_core(options, Some(backend_ref), &anchor_store, &mut commands)
+            loop_core::run_loop_core(options, Some(backend_ref), anchor_store, &mut commands)
                 .await
                 .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         let failure_trail: Vec<serde_json::Value> = report
@@ -5190,6 +5195,15 @@ pub async fn run_http_with_routing(
     Ok(())
 }
 
+/// Open the session anchor store appropriate for the configured memory backend.
+pub fn open_anchor_store(config: &MemoryConfig) -> AnchorAnchorStore {
+    if config.backend == MemoryBackendKind::Okf {
+        AnchorAnchorStore::for_okf_bundle(&config.root)
+    } else {
+        AnchorAnchorStore::new(&config.root)
+    }
+}
+
 pub fn open_memory_backend(config: &MemoryConfig) -> anyhow::Result<Arc<dyn MemoryBackend>> {
     match config.backend {
         MemoryBackendKind::Okf => Ok(Arc::new(aquifer::OkfBackend::new(&config.root))),
@@ -5361,11 +5375,11 @@ fn tool_registry() -> &'static [RegisteredTool] {
         },
         RegisteredTool {
             name: "memory.anchor.get",
-            description: "Read Anchor session anchor from headwater log.md before resuming work.",
+            description: "Read the current session anchor from local storage before resuming work.",
         },
         RegisteredTool {
             name: "memory.anchor.set",
-            description: "Write current task, plan pointer, decisions, and next step to headwater log.md.",
+            description: "Save the current task, plan pointer, decisions, and next step as a session anchor.",
         },
         RegisteredTool {
             name: "memory.session.checkpoint",

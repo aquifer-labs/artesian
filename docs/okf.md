@@ -55,6 +55,17 @@ Recall exposes the concept type, available title, lifecycle, current verificatio
 
 Artesian maintains a marked navigation section in `index.md` and preserves surrounding prose. Add `.artesian-okf.lock` to the repository’s ignore rules. Artesian uses this local file to coordinate writers. Generated files have deterministic names under `concepts/`. A hand-written concept keeps its bundle-relative path. Standard Markdown links, including reference-style links, and OKF path fields connect existing concepts. Relative and bundle-rooted paths are supported. Link resolution never fetches external URLs or reads files outside the bundle. Native typed edges retain their assertions. Resolvable targets gain ordinary Markdown links. An unambiguous replacement for a retired concept can also appear as standard `superseded_by`.
 
+Native OKF stores the current anchor for each session key in `.artesian-okf-anchors/`, outside the
+visible OKF bundle. Add this directory and `.artesian-okf-legacy-*/` to your Git ignore rules. Checkpoints
+remain ordinary OKF records and can be restored by either MCP resume tool in a new process.
+Artesian leaves existing user `log.md` files in place and can still recover older anchors from
+complete blocks in them.
+
+On the next anchor write, Artesian archives an old YAML-prefixed log only when it recognizes the
+entire generated file. The original bytes remain in a hidden archive and its anchors stay
+readable. If a mixed or edited reserved log still has frontmatter, keep a copy and repair or move
+the invalid log before retrying. OKF reserves `log.md` at every level and forbids frontmatter in it.
+
 ## Exchange with Qdrant
 
 Use separate config files for source and destination; each selects a Qdrant collection and the appropriate credentials. Use the Qdrant-enabled Artesian binary. A selected project means exactly that project's records. Ordinary recall has a broader scope. Use `--all-projects` explicitly to transfer the whole configured collection.

@@ -32,6 +32,26 @@ async fn anchor_anchor_round_trips_through_log() {
 }
 
 #[tokio::test]
+async fn headwater_reads_legacy_anchor_with_markdown_spacing() {
+    let tempdir = TempDir::new("anchor-markdown-spacing");
+    let log = tempdir.path().join("log.md");
+    let anchor = SessionAnchor::new("Keep the old plan", "Continue in a new agent");
+    let json = serde_json::to_string_pretty(&anchor).unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "# Log\r\n\r\n  <!-- artesian:anchor -->\r\n\r\n```json\r\n{json}\r\n```\r\n<!-- /artesian:anchor -->\r\n"
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(
+        AnchorAnchorStore::new(tempdir.path()).get().await.unwrap(),
+        Some(anchor)
+    );
+}
+
+#[tokio::test]
 async fn keyed_anchor_does_not_replace_default_anchor() {
     let tempdir = TempDir::new("anchor-keyed");
     let store = AnchorAnchorStore::new(tempdir.path());

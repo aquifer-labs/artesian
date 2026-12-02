@@ -10,6 +10,10 @@ use crate::{MemoryBackend, MemoryError, MemoryQuery, MemoryResult, SearchHit, Se
 
 const ANCHOR_START: &str = "<!-- artesian:anchor -->";
 const ANCHOR_END: &str = "<!-- /artesian:anchor -->";
+const BLOCK_START: &str = "<!-- artesian:anchor -->\n```json\n";
+const BLOCK_END: &str = "\n```\n<!-- /artesian:anchor -->";
+pub(crate) const LEGACY_LOG_HEADER: &str =
+    "---\ntype: log\ntitle: Artesian Memory Log\n---\n\n# Log\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionAnchor {
@@ -38,6 +42,7 @@ impl SessionAnchor {
 #[derive(Debug, Clone)]
 pub struct AnchorAnchorStore {
     log_path: PathBuf,
+    okf_root: Option<PathBuf>,
 }
 
 impl AnchorAnchorStore {
@@ -48,12 +53,25 @@ impl AnchorAnchorStore {
         } else {
             root.join("memory").join("log.md")
         };
-        Self { log_path }
+        Self {
+            log_path,
+            okf_root: None,
+        }
+    }
+
+    /// Keep Artesian runtime anchors outside the visible contents of a native OKF bundle.
+    pub fn for_okf_bundle(root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref();
+        Self {
+            log_path: root.join(crate::okf::anchors::STATE_DIR),
+            okf_root: Some(root.to_path_buf()),
+        }
     }
 
     pub fn from_log_path(log_path: impl Into<PathBuf>) -> Self {
         Self {
             log_path: log_path.into(),
+            okf_root: None,
         }
     }
 
@@ -76,27 +94,24 @@ impl AnchorAnchorStore {
     }
 
     async fn write(&self, mut anchor: SessionAnchor) -> MemoryResult<SessionAnchor> {
+        if let Some(root) = self.okf_root.clone() {
+            return tokio::task::spawn_blocking(move || crate::okf::anchors::write(&root, anchor))
+                .await
+                .map_err(|error| MemoryError::Backend(error.to_string()))?;
+        }
         anchor.updated_at = Utc::now();
         if let Some(parent) = self.log_path.parent() {
             fs::create_dir_all(parent).await?;
         }
         if !self.log_path.exists() {
-            fs::write(
-                &self.log_path,
-                "---\ntype: log\ntitle: Artesian Memory Log\n---\n\n# Log\n",
-            )
-            .await?;
+            fs::write(&self.log_path, LEGACY_LOG_HEADER).await?;
         }
         let mut file = fs::OpenOptions::new()
             .append(true)
             .create(true)
             .open(&self.log_path)
             .await?;
-        let payload = serde_json::to_string_pretty(&anchor)?;
-        file.write_all(
-            format!("\n{ANCHOR_START}\n```json\n{payload}\n```\n{ANCHOR_END}\n").as_bytes(),
-        )
-        .await?;
+        file.write_all(render_anchor(&anchor)?.as_bytes()).await?;
         file.flush().await?;
         Ok(anchor)
     }
@@ -106,6 +121,12 @@ impl AnchorAnchorStore {
     }
 
     pub async fn get_for_session(&self, key: &SessionKey) -> MemoryResult<Option<SessionAnchor>> {
+        if let Some(root) = self.okf_root.clone() {
+            let key = key.clone();
+            return tokio::task::spawn_blocking(move || crate::okf::anchors::read(&root, &key))
+                .await
+                .map_err(|error| MemoryError::Backend(error.to_string()))?;
+        }
         if !self.log_path.exists() {
             return Ok(None);
         }
@@ -140,7 +161,59 @@ fn latest_anchor_for(text: &str, key: &SessionKey) -> MemoryResult<Option<Sessio
     Ok(anchors
         .into_iter()
         .rev()
-        .find(|anchor| anchor.session.as_ref().cloned().unwrap_or_default() == *key))
+        .find(|anchor| anchor_matches(anchor, key)))
+}
+
+pub(crate) fn anchor_matches(anchor: &SessionAnchor, key: &SessionKey) -> bool {
+    anchor
+        .session
+        .as_ref()
+        .map_or_else(|| key.is_default(), |session| session == key)
+}
+
+pub(crate) fn render_anchor(anchor: &SessionAnchor) -> MemoryResult<String> {
+    let payload = serde_json::to_string_pretty(anchor)?;
+    Ok(format!("\n{BLOCK_START}{payload}{BLOCK_END}\n"))
+}
+
+pub(crate) fn parse_anchor_at_start(text: &str) -> MemoryResult<(SessionAnchor, &str)> {
+    let (json, rest) = text
+        .strip_prefix(BLOCK_START)
+        .and_then(|block| block.split_once(BLOCK_END))
+        .ok_or_else(|| MemoryError::InvalidFile("incomplete Artesian anchor block".to_string()))?;
+    Ok((serde_json::from_str(json)?, rest))
+}
+
+/// Human OKF logs may mention the markers. Only complete blocks from the old writer are donors.
+pub(crate) fn latest_attached_anchor(text: &str, key: &SessionKey) -> Option<SessionAnchor> {
+    let text = normalize_lines(text);
+    text.match_indices(BLOCK_START)
+        .filter(|(offset, _)| at_line_start(&text, *offset))
+        .filter_map(|(offset, _)| {
+            let block = &text[offset..];
+            let (anchor, unread) = parse_anchor_at_start(block).ok()?;
+            if !anchor_matches(&anchor, key) {
+                return None;
+            }
+            let generated = render_anchor(&anchor).ok()?;
+            let consumed = &block[..block.len() - unread.len()];
+            ((unread.is_empty() || unread.starts_with('\n'))
+                && consumed == generated.trim_matches('\n'))
+            .then_some(anchor)
+        })
+        .last()
+}
+
+fn normalize_lines(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn at_line_start(text: &str, offset: usize) -> bool {
+    offset == 0 || text.as_bytes()[offset - 1] == b'\n'
 }
 
 fn parse_anchors(text: &str) -> MemoryResult<Vec<SessionAnchor>> {
