@@ -26,7 +26,7 @@ mod mmr;
 mod okf;
 #[cfg(feature = "qdrant")]
 pub mod okf_exchange;
-pub use okf::{OkfBackend, OkfContext, okf_context};
+pub use okf::{OkfBackend, OkfContext, okf_context, publication as okf_publication};
 #[cfg(feature = "pgvector")]
 mod pgvector;
 #[cfg(feature = "qdrant")]
