@@ -679,6 +679,8 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             let mut filter = scope.clone();
             filter.must_eq(field, node_id);
             let hits = self.filter_hits(filter.clone(), query.limit).await?;
+            let hits =
+                vector_hits_to_memory_hits(hits, SearchSource::Keyword, query.include_archived)?;
             if hits.is_empty() {
                 continue;
             }
@@ -695,8 +697,6 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                     return Ok(ranked);
                 }
             }
-            let hits =
-                vector_hits_to_memory_hits(hits, SearchSource::Keyword, query.include_archived)?;
             return Ok(self.fuse_hits(&[hits], options, ""));
         }
         Ok(Vec::new())
@@ -729,7 +729,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             if seen.contains(&mate_id) {
                 continue;
             }
-            if let Some(record) = self.get_node(&mate_id).await? {
+            if let Some(record) = self.get_node(&mate_id).await?
+                && record.state == MemoryState::Active
+            {
                 seen.insert(mate_id);
                 result.push(SearchHit {
                     score: 0.01,
@@ -778,8 +780,37 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             .into_iter()
             .map(|hit| point_to_record(hit.point))
             .collect::<MemoryResult<Vec<_>>>()?;
+        records.retain(|record| !is_staged(record));
         records.sort_by_key(chunk_index_of);
         Ok(records)
+    }
+
+    async fn stored_node(
+        &self,
+        node_id: &str,
+        active_only: bool,
+    ) -> MemoryResult<Option<MemoryRecord>> {
+        let mut filter = Filter::node_id(node_id);
+        if active_only {
+            exclude_inactive(&MemoryQuery::new(""), &mut filter);
+        }
+        let mut record = None;
+        self.store
+            .visit_payloads(&self.config.collection, filter, &mut |point| {
+                let candidate = point_to_record(point)?;
+                if is_staged(&candidate) || (active_only && candidate.state != MemoryState::Active)
+                {
+                    return Ok(());
+                }
+                if let Some(prior) = record.as_ref() {
+                    same_lookup_generation(prior, &candidate)?;
+                } else {
+                    record = Some(candidate);
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(record)
     }
 
     async fn graph_records(&self) -> MemoryResult<Vec<MemoryRecord>> {
@@ -850,8 +881,20 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 }
             }
         }
-
-        Ok(points)
+        let rows = points
+            .into_iter()
+            .map(|point| point_to_record(point.clone()).map(|record| (point, record)))
+            .collect::<MemoryResult<Vec<_>>>()?;
+        let managed = rows
+            .iter()
+            .any(|(_, record)| record.metadata.contains_key(GROUP));
+        Ok(rows
+            .into_iter()
+            .filter(|(_, record)| {
+                !is_staged(record) && (!managed || record.state == MemoryState::Active)
+            })
+            .map(|(point, _)| point)
+            .collect())
     }
 
     async fn rewrite_record_points<F>(
@@ -1488,11 +1531,29 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 ];
 
                 if self.config.entity_linking {
-                    let guard = self
+                    let mut entity_hits = self
                         .entity_index
                         .lock()
-                        .map_err(|e| MemoryError::Database(e.to_string()))?;
-                    let entity_hits = guard.entity_hits(&pool_query.text, pool_limit);
+                        .map_err(|e| MemoryError::Database(e.to_string()))?
+                        .entity_hits(&pool_query.text, pool_limit);
+                    if self.control_journal().is_some() {
+                        let selector = scoped_recall_filter(&pool_query);
+                        let mut visible = Vec::new();
+                        for mut hit in entity_hits {
+                            if let Some(point) = self
+                                .store
+                                .get(&self.config.collection, hit.record.id.as_str())
+                                .await?
+                                && crate::vector::payload_matches_filter(&point.payload, &selector)
+                            {
+                                hit.record = point_to_record(point)?;
+                                if !is_staged(&hit.record) {
+                                    visible.push(hit);
+                                }
+                            }
+                        }
+                        entity_hits = visible;
+                    }
                     if !entity_hits.is_empty() {
                         channels.push(entity_hits);
                     }
@@ -1768,11 +1829,8 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 let record = point_to_record(point)?;
                 return Ok((!is_staged(&record)).then_some(record));
             }
-            let mut filter = Filter::node_id(node_id.clone());
-            exclude_inactive(&MemoryQuery::new(""), &mut filter);
-            let mut hits = self.filter_hits(filter, 1).await?;
-            if let Some(hit) = hits.pop() {
-                return point_to_record(hit.point).map(Some);
+            if let Some(record) = self.stored_node(&node_id, true).await? {
+                return Ok(Some(record));
             }
             // Drill-down: a chunked document has no point at the bare parent node_id;
             // reconstruct the full record from its chunk siblings in index order.
@@ -1780,22 +1838,15 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             exclude_inactive(&MemoryQuery::new(""), &mut active);
             let siblings = self.fetch_siblings(&node_id, 4_096, active).await?;
             if !siblings.is_empty() {
-                return Ok(Some(reconstruct_parent_record(&node_id, siblings)));
+                return reconstruct_visible_parent(&node_id, siblings);
             }
-            let mut historical = self
-                .filter_hits(Filter::node_id(node_id.clone()), 1)
-                .await?;
-            if let Some(hit) = historical.pop() {
-                let record = point_to_record(hit.point)?;
-                return Ok((!is_staged(&record)).then_some(record));
+            if let Some(record) = self.stored_node(&node_id, false).await? {
+                return Ok(Some(record));
             }
             let siblings = self
                 .fetch_siblings(&node_id, 4_096, Filter::default())
-                .await?
-                .into_iter()
-                .filter(|record| !is_staged(record))
-                .collect::<Vec<_>>();
-            Ok((!siblings.is_empty()).then(|| reconstruct_parent_record(&node_id, siblings)))
+                .await?;
+            reconstruct_visible_parent(&node_id, siblings)
         }
         .boxed()
     }
@@ -2141,6 +2192,29 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         }
         .boxed()
     }
+}
+
+fn reconstruct_visible_parent(
+    node_id: &str,
+    siblings: Vec<MemoryRecord>,
+) -> MemoryResult<Option<MemoryRecord>> {
+    let Some(first) = siblings.first() else {
+        return Ok(None);
+    };
+    for sibling in &siblings[1..] {
+        same_lookup_generation(first, sibling)?;
+    }
+    Ok(Some(reconstruct_parent_record(node_id, siblings)))
+}
+
+fn same_lookup_generation(first: &MemoryRecord, other: &MemoryRecord) -> MemoryResult<()> {
+    if first.metadata.get(GROUP) != other.metadata.get(GROUP) {
+        return Err(MemoryError::InvalidFile(format!(
+            "ambiguous node_id {}; use scoped revision history",
+            first.node_id
+        )));
+    }
+    Ok(())
 }
 
 /// Reconstruct a full parent record from all of its chunk siblings (no budget cap —

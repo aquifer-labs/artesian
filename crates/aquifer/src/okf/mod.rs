@@ -79,7 +79,9 @@ fn find_node<'a>(
     }
     let active: Vec<_> = records
         .iter()
-        .filter(|(_, row)| row.node_id == key && row.state == MemoryState::Active)
+        .filter(|(_, row)| {
+            row.node_id == key && row.state == MemoryState::Active && !is_staged(row)
+        })
         .collect();
     if let [only] = active.as_slice()
         && only.1.metadata.contains_key(GROUP)

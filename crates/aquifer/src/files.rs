@@ -20,7 +20,9 @@ use crate::{
     goal::GoalEvidence,
     graph::{by_entity_node_ids, neighbor_node_ids, normalize_relations, records_by_node_ids},
     identity::stable_memory_id,
-    revision::{ProjectionChange, QualifiedNode, is_staged, stage_record, validate_projection},
+    revision::{
+        GROUP, ProjectionChange, QualifiedNode, is_staged, stage_record, validate_projection,
+    },
     session::matches_checkpoint_record,
 };
 
@@ -145,14 +147,25 @@ impl FilesBackend {
         }
         let mut paths = Vec::new();
         collect_paths(&memory_dir, &mut paths)?;
+        let mut first = None;
         for path in paths {
             let text = std::fs::read_to_string(&path)?;
             let record = parse_record(&text)?;
-            if record.node_id == node_id || record.id.as_str() == node_id {
+            if is_staged(&record) {
+                continue;
+            }
+            let managed = record.metadata.contains_key(GROUP);
+            if managed && record.state != MemoryState::Active {
+                continue;
+            }
+            if (managed && record.node_id == node_id) || record.id.as_str() == node_id {
                 return Ok(Some((path, record)));
             }
+            if first.is_none() && record.node_id == node_id {
+                first = Some((path, record));
+            }
         }
-        Ok(None)
+        Ok(first)
     }
 
     fn find_revision_record(&self, id: &MemoryId) -> MemoryResult<Option<PathBuf>> {
@@ -382,10 +395,20 @@ impl MemoryBackend for FilesBackend {
         async move {
             let mut found: Option<MemoryRecord> = None;
             self.visit_records(&mut |record| {
-                if matches_node_filter(&record, Some(&node_id))
-                    && found
-                        .as_ref()
-                        .is_none_or(|current| record.created_at > current.created_at)
+                if !is_staged(&record)
+                    && matches_node_filter(&record, Some(&node_id))
+                    && found.as_ref().is_none_or(|current| {
+                        if record.id.as_str() == node_id || current.id.as_str() == node_id {
+                            return record.id.as_str() == node_id;
+                        }
+                        if record.metadata.contains_key(GROUP)
+                            || current.metadata.contains_key(GROUP)
+                        {
+                            return (record.state == MemoryState::Active, record.created_at)
+                                > (current.state == MemoryState::Active, current.created_at);
+                        }
+                        record.created_at > current.created_at
+                    })
                 {
                     found = Some(record);
                 }
@@ -704,6 +727,9 @@ async fn track_record_access(root: &Path, id: &MemoryId, now: DateTime<Utc>) -> 
         return Ok(());
     };
     let mut record = parse_record(&fs::read_to_string(&path).await?)?;
+    if record.state != MemoryState::Active || is_staged(&record) {
+        return Ok(());
+    }
     record.access_count = record.access_count.saturating_add(1);
     record.last_access = Some(record.last_access.map_or(now, |previous| previous.max(now)));
     write_record_atomically(&path, render_record(&record)?).await

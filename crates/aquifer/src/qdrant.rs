@@ -707,10 +707,12 @@ impl VectorStore for QdrantVectorStore {
             let phase = Condition::matches(phase_field.clone(), crate::revision::STAGED.to_owned());
             let mut predicate = Filter::must([Condition::has_id([point])]);
             if expected == crate::MemoryState::Active {
-                predicate.must_not.extend(
-                    ["archived", "retracted"]
-                        .into_iter()
-                        .map(|state| Condition::matches("state", state.to_owned())),
+                predicate.must.push(
+                    Filter::should([
+                        Condition::matches("state", "active".to_owned()),
+                        Condition::is_empty("state"),
+                    ])
+                    .into(),
                 );
             } else {
                 predicate.must.push(Condition::matches(

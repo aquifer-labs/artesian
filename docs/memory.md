@@ -177,8 +177,9 @@ center the window on the most relevant passage.
 #### Explicit revisions
 
 For a memory with an explicit node ID, `memory.store` and `artesian memory store` accept an
-identical body as an idempotent retry. To change the text, supply the current generation ID
-and your own stable request ID. Use the same project and owner fields as the original write.
+identical body and caller metadata as an idempotent retry. A session retry keeps the original
+qualification receipt. To change the text, supply the current generation ID and your own
+stable request ID. Use the same project and owner fields as the original write.
 
 ```bash
 artesian memory revise workshop "Check the gauge before opening the valve" \
