@@ -28,7 +28,7 @@ use artesian_core::{
 };
 use artesian_mcp::{
     QualifyResponse, SessionCheckpointRequest, SessionLifecycleAction, SessionLifecycleRequest,
-    SessionPromotionRequest, WorkingSessionTaskRead, WorkingSessionWrite,
+    SessionPromotionRequest, WorkingSessionEntry, WorkingSessionTaskRead, WorkingSessionWrite,
     build_session_bundle_for_cli, change_session_phase, governed_checkpoint,
     governed_resume_by_task, open_anchor_store, prepare_checkpoint_anchor_for_cli,
     promote_session_entry, qualify_memory_candidate, qualify_session_store,
@@ -810,6 +810,11 @@ enum SessionCommand {
         expected_revision: Option<String>,
         #[arg(long, requires = "request_id")]
         max_tokens: Option<usize>,
+        /// Submit one complete working-state entry instead of recalling a handoff packet.
+        #[arg(long, requires_all = ["request_id", "entry_content"])]
+        entry_id: Option<String>,
+        #[arg(long, requires = "entry_id")]
+        entry_content: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -4697,6 +4702,8 @@ async fn session(command: SessionCommand) -> Result<()> {
             branch,
             expected_revision,
             max_tokens,
+            entry_id,
+            entry_content,
             config,
             root,
             backend,
@@ -4728,6 +4735,9 @@ async fn session(command: SessionCommand) -> Result<()> {
                     branch: branch.unwrap_or_else(|| "main".to_owned()),
                     expected_revision,
                     max_tokens,
+                    entry: entry_id
+                        .zip(entry_content)
+                        .map(|(id, content)| WorkingSessionEntry { id, content }),
                 };
                 let project = effective_project(None, &memory);
                 let outcome =

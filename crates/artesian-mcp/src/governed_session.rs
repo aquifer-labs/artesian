@@ -42,6 +42,15 @@ pub struct WorkingSessionWrite {
     pub expected_revision: Option<String>,
     /// An explicit admission budget. Its absence keeps the existing checkpoint size behavior.
     pub max_tokens: Option<usize>,
+    /// A complete lightweight proposal. Its single entry becomes the current branch packet.
+    pub entry: Option<WorkingSessionEntry>,
+}
+
+/// A direct working-state fact with a caller-selected stable entry ID.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct WorkingSessionEntry {
+    pub id: String,
+    pub content: String,
 }
 
 /// Durable outcome of a governed checkpoint operation.
@@ -256,7 +265,11 @@ pub async fn governed_checkpoint(
         &request.last_failed_check,
         request.limit.unwrap_or(8),
     );
-    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&intent)?));
+    let serialized_intent = match &write.entry {
+        None => serde_json::to_vec(&intent)?,
+        Some(entry) => serde_json::to_vec(&(intent, entry))?,
+    };
+    let fingerprint = format!("{:x}", Sha256::digest(serialized_intent));
     if let Some(generation) = journal
         .accepted_request(&key, request_id, &fingerprint)
         .await?
@@ -340,16 +353,27 @@ pub async fn governed_checkpoint(
                         }
                         None => None,
                     };
-                    assess_checkpoint(
-                        backend,
-                        project,
-                        &session_key,
-                        request,
-                        previous_anchor,
-                        &policy,
-                        current_revision.cloned(),
-                    )
-                    .await?
+                    if let Some(entry) = &write.entry {
+                        assess_direct_entry(
+                            entry,
+                            &session_key,
+                            request,
+                            previous_anchor,
+                            &policy,
+                            current_revision.cloned(),
+                        )?
+                    } else {
+                        assess_checkpoint(
+                            backend,
+                            project,
+                            &session_key,
+                            request,
+                            previous_anchor,
+                            &policy,
+                            current_revision.cloned(),
+                        )
+                        .await?
+                    }
                 }
             }
         };
@@ -415,6 +439,57 @@ pub async fn governed_checkpoint(
     }
 }
 
+fn assess_direct_entry(
+    proposal: &WorkingSessionEntry,
+    session_key: &SessionKey,
+    request: &SessionCheckpointRequest,
+    previous_anchor: Option<SessionAnchor>,
+    policy: &SessionAdmission<'_>,
+    current_revision: Option<GenerationId>,
+) -> Result<PreparedCheckpoint> {
+    let mut entry = headgate::SnapshotEntry::now(&proposal.id, "fact", &proposal.content, 1.0);
+    entry.committed_at = policy.decided_at;
+    let mut bundle = build_session_bundle(None, &[], &[], None);
+    bundle.manifest.created_at = policy.decided_at;
+    bundle.snapshot.token_count = entry.tokens;
+    bundle.snapshot.entries.push(entry);
+    let required = BTreeSet::from([proposal.id.clone()]);
+    let policy = SessionAdmission {
+        required_entries: &required,
+        ..*policy
+    };
+    let anchor = prepare_checkpoint_anchor(previous_anchor, session_key, request);
+    require_admission(
+        bundle,
+        session_key,
+        request,
+        anchor,
+        &policy,
+        current_revision,
+    )
+}
+
+fn require_admission(
+    bundle: WorkingContextBundle,
+    key: &SessionKey,
+    request: &SessionCheckpointRequest,
+    anchor: SessionAnchor,
+    policy: &SessionAdmission<'_>,
+    current_revision: Option<GenerationId>,
+) -> Result<PreparedCheckpoint> {
+    Ok(
+        match assess_session(bundle, key, Some(request.agent_id.clone()), policy)? {
+            SessionAssessment::Admitted(session) => {
+                PreparedCheckpoint::Admitted(Checkpoint { anchor, session })
+            }
+            SessionAssessment::Rejected(qualification) => PreparedCheckpoint::Rejected(Rejection {
+                current_revision,
+                qualification: *qualification,
+            }),
+        },
+    )
+}
+
 async fn assess_checkpoint(
     backend: &dyn MemoryBackend,
     project: &str,
@@ -474,21 +549,13 @@ async fn assess_checkpoint(
         required_entries: &required,
         ..*policy
     };
-    Ok(
-        match assess_session(
-            bundle,
-            session_key,
-            Some(request.agent_id.clone()),
-            &proposal_policy,
-        )? {
-            SessionAssessment::Admitted(session) => {
-                PreparedCheckpoint::Admitted(Checkpoint { anchor, session })
-            }
-            SessionAssessment::Rejected(qualification) => PreparedCheckpoint::Rejected(Rejection {
-                current_revision,
-                qualification: *qualification,
-            }),
-        },
+    require_admission(
+        bundle,
+        session_key,
+        request,
+        anchor,
+        &proposal_policy,
+        current_revision,
     )
 }
 

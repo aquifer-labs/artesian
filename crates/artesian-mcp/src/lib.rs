@@ -6,10 +6,10 @@ mod mcplog;
 
 pub use governed_session::{
     SessionLifecycleAction, SessionLifecycleOutcome, SessionLifecycleRequest, SessionPhase,
-    SessionPromotionOutcome, SessionPromotionRequest, WorkingCheckpointOutcome, WorkingSessionRead,
-    WorkingSessionResume, WorkingSessionTaskRead, WorkingSessionWrite, WorkingTaskResume,
-    change_session_phase, governed_checkpoint, governed_resume, governed_resume_by_task,
-    promote_session_entry, qualify_session_store,
+    SessionPromotionOutcome, SessionPromotionRequest, WorkingCheckpointOutcome,
+    WorkingSessionEntry, WorkingSessionRead, WorkingSessionResume, WorkingSessionTaskRead,
+    WorkingSessionWrite, WorkingTaskResume, change_session_phase, governed_checkpoint,
+    governed_resume, governed_resume_by_task, promote_session_entry, qualify_session_store,
 };
 mod stdio;
 

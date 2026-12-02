@@ -191,6 +191,14 @@ The CLI accepts `artesian session checkpoint --request-id ... --branch ...` with
 `--expected-revision` and `--max-tokens`. Use `artesian session resume <task-query> --branch ...`
 for the latest accepted branch match. These calls use the project in the selected config.
 
+For lightweight working state, give `working_state.entry` an `id` and `content`, or pass
+`--entry-id` and `--entry-content` to the CLI checkpoint. This qualifies one submitted fact
+directly without a recall pass. The accepted entry is the new branch packet and earlier packets
+stay available by revision. An explicit budget must fit that entry. A new direct proposal to a
+closed or archived branch receives `session_closed`. Plain `memory.store` with `scope: "session"`
+continues to qualify individual records in the unbranched legacy scope. It cannot change or
+reopen a governed branch.
+
 For a governed branch, `artesian session lifecycle close` accepts its exact current revision and
 an operator request ID. Add `--archive-after-seconds` on close to make the branch eligible for the
 explicit `archive` action after that delay. A closed branch without that option stays retained.

@@ -1010,3 +1010,132 @@ track_savings = false
     }}));
     assert_eq!(unavailable["error"]["code"], -32602, "{unavailable}");
 }
+
+#[test]
+#[cfg(unix)]
+fn governed_lightweight_entry_obeys_branch_closure_and_can_be_promoted() {
+    use serde_json::{Value, json};
+
+    let temp = TempDir::new("governed-lightweight-session");
+    let root = temp.path();
+    fs::write(
+        root.join("artesian.toml"),
+        r#"mode = "memory"
+agents = []
+[memory]
+backend = "okf"
+root = "bundle"
+project = "demo"
+track_savings = false
+"#,
+    )
+    .unwrap();
+    let content = "Record this fixture: café.\r\nСохранить  два пробела.";
+    let attempt = cli(
+        root,
+        &[
+            "session",
+            "checkpoint",
+            "--session",
+            "actual",
+            "--task",
+            "LIGHT-FIXTURE",
+            "--user",
+            "reader",
+            "--agent-id",
+            "producer",
+            "--branch",
+            "main",
+            "--request-id",
+            "direct-first",
+            "--entry-id",
+            "direct-fact",
+            "--entry-content",
+            content,
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+        ],
+    );
+    let first: Value = serde_json::from_str(&attempt).unwrap();
+    assert_eq!(first["status"], "admitted", "{first}");
+    let entries = first["packet"]["snapshot"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], "direct-fact");
+    assert_eq!(entries[0]["content"], content);
+    let revision = first["revision"].as_str().unwrap();
+    let mut mcp = Mcp::new(root, false);
+    let exact = mcp.tool("memory.session.resume", json!({
+        "user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE","working_state":{"branch":"main"}
+    }));
+    assert_eq!(exact["structuredContent"]["packet"], first["packet"]);
+
+    let lifecycle = |action: &str, previous: &str, options: &[&str]| {
+        let mut args = vec![
+            "session",
+            "lifecycle",
+            action,
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+            "--session",
+            "actual",
+            "--task",
+            "LIGHT-FIXTURE",
+            "--user",
+            "reader",
+            "--branch",
+            "main",
+            "--request-id",
+            action,
+            "--expected-revision",
+            previous,
+        ];
+        args.extend_from_slice(options);
+        serde_json::from_str::<Value>(&cli(root, &args)).unwrap()
+    };
+    let try_entry = |mcp: &mut Mcp, operation: &str, previous: &Value| {
+        mcp.tool("memory.session.checkpoint", json!({
+            "agent_id":"producer","user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE",
+            "working_state":{"branch":"main","request_id":operation,"expected_revision":previous,
+                "entry":{"id":"late-fact","content":"Different synthetic working text."}}
+        }))["structuredContent"].clone()
+    };
+    let closed = lifecycle("close", revision, &["--archive-after-seconds", "0"]);
+    assert_eq!(
+        try_entry(&mut mcp, "closed-entry", &closed["revision"])["qualification"]["reason_code"],
+        "session_closed"
+    );
+    let archived = lifecycle("archive", closed["revision"].as_str().unwrap(), &[]);
+    let rejected = try_entry(&mut mcp, "archived-entry", &archived["revision"]);
+    assert_eq!(rejected["qualification"]["reason_code"], "session_closed");
+    assert!(
+        !rejected
+            .to_string()
+            .contains("Different synthetic working text.")
+    );
+
+    let plain = mcp.tool(
+        "memory.store",
+        json!({"content":"A legacy unbranched observation.","node_id":"plain-fixture",
+        "scope":"session","user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE"}),
+    );
+    assert_eq!(plain["structuredContent"]["node_id"], "plain-fixture");
+    let archived_stays = mcp.request("tools/call", json!({"name":"memory.session.resume","arguments":{
+        "user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE","working_state":{"branch":"main"}
+    }}));
+    assert_eq!(archived_stays["error"]["code"], -32602, "{archived_stays}");
+
+    let promotion = mcp.tool("memory.session.promote", json!({
+        "user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE","branch":"main",
+        "expected_checkpoint_revision":revision,"entry_id":"direct-fact","slot":"fact",
+        "node_id":"durable-direct-fixture","content":"Curate the accepted direct observation into one synthetic fact.",
+        "request_id":"promote-direct"
+    }));
+    assert_eq!(
+        promotion["structuredContent"]["checkpoint_revision"],
+        revision
+    );
+}
