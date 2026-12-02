@@ -31,6 +31,16 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 10
+      qdrant:
+        image: qdrant/qdrant:v1.18.0@sha256:b3063c673f3973877c038eeecc392bad5011f072ee7892b56c9a8e204a3bdea9
+        ports:
+          - 6333/tcp
+          - 6334/tcp
+        options: >-
+          --health-cmd "bash -c 'true </dev/tcp/127.0.0.1/6334'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -48,3 +58,8 @@ jobs:
         env:
           PGVECTOR_URL: postgres://postgres:pgvector-ci@127.0.0.1:${{ job.services.pgvector.ports[5432] }}/postgres
         run: cargo test --workspace --all-features --lib pgvector::tests::pgvector_store_roundtrip -- --ignored --exact
+      - name: Verify live Qdrant keyword recall
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
+          QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
+        run: cargo test --workspace --all-features --test qdrant live_qdrant_keyword_search_requires_a_complete_filtered_page -- --ignored --exact

@@ -122,8 +122,9 @@ Hybrid behavior:
 
 - `supports_server_side_hybrid = false` today because Artesian does not yet configure a sparse
   vector channel.
-- Artesian runs vector search through Qdrant and keyword fallback over Qdrant payload scroll, then
-  fuses with RRF.
+- Artesian fuses Qdrant vector search with substring matches after Unicode lowercasing when one
+  filtered payload page covers the entire candidate set. The page holds up to ten times the
+  requested candidate count. When Qdrant reports another page, the keyword channel returns no hits.
 - Future sparse support can flip capabilities without changing `MemoryBackend` callers.
 
 Run a local Qdrant for development:

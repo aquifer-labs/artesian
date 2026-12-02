@@ -589,9 +589,14 @@ impl VectorStore for QdrantVectorStore {
                 }
                 VectorSearchSource::Vector => Ok(Vec::new()),
                 VectorSearchSource::Keyword | VectorSearchSource::Hybrid => {
-                    let text = search.text.unwrap_or_default();
+                    if search.limit == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let text = search.text.as_deref().unwrap_or_default().trim();
+                    let page_limit =
+                        u32::try_from(search.limit.saturating_mul(10)).unwrap_or(u32::MAX);
                     let builder = scroll_builder(&collection, &search.filter)
-                        .limit((search.limit.max(1) * 10) as u32)
+                        .limit(page_limit)
                         .with_payload(true);
                     let response = retry_transient(
                         &self.config.url,
@@ -603,6 +608,11 @@ impl VectorStore for QdrantVectorStore {
                     )
                     .await
                     .map_err(qdrant_error)?;
+                    // A partial page in point-ID order cannot establish the keyword ranking.
+                    if !text.is_empty() && response.next_page_offset.is_some() {
+                        return Ok(Vec::new());
+                    }
+                    let text = text.to_lowercase();
                     let mut hits = response
                         .result
                         .into_iter()
@@ -1181,19 +1191,22 @@ fn retrieved_point_to_hit(
     if !payload_matches_filter(&vector_point.payload, filter) {
         return Ok(None);
     }
-    let content = vector_point
-        .payload
-        .get("content")
-        .and_then(JsonValue::as_str)
-        .unwrap_or_default();
     // Filter-only retrieval (empty query text — e.g. small-to-big sibling lookups or
     // node_id drill-down) keeps every point the filter already selected; we only drop on
     // a genuine keyword miss. Without this, an empty query scored 0 and dropped all
     // filter-matched rows, silently breaking sibling/parent retrieval on Qdrant.
-    let score = if text.trim().is_empty() {
+    let score = if text.is_empty() {
         1.0
     } else {
-        keyword_score(content, text)
+        let content = vector_point
+            .payload
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        text.split_whitespace()
+            .filter(|term| content.contains(*term))
+            .count() as f32
     };
     if score == 0.0 {
         return Ok(None);
@@ -1251,17 +1264,6 @@ fn strip_score(mut point: VectorPoint) -> VectorPoint {
         map.remove("_score");
     }
     point
-}
-
-fn keyword_score(content: &str, query: &str) -> f32 {
-    if query.trim().is_empty() {
-        return 1.0;
-    }
-    let content = content.to_ascii_lowercase();
-    query
-        .split_whitespace()
-        .filter(|term| content.contains(&term.to_ascii_lowercase()))
-        .count() as f32
 }
 
 pub(crate) fn qdrant_point_id(memory_id: &str) -> String {

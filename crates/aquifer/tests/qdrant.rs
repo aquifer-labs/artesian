@@ -5,9 +5,11 @@
 use std::{collections::BTreeMap, env};
 
 use aquifer::{
-    MemoryBackend, MemoryQuery, MemoryTier, PINNED_FASTEMBED_DIMENSIONS, PINNED_FASTEMBED_MODEL,
-    QdrantEndpoints, QdrantVectorStore, QdrantVectorStoreConfig, RrfOptions, StoreMemory,
-    VectorCollectionAdmin, VectorMemoryBackend, VectorMemoryConfig, preflight_qdrant,
+    Distance, Filter, MemoryBackend, MemoryQuery, MemoryTier, PINNED_FASTEMBED_DIMENSIONS,
+    PINNED_FASTEMBED_MODEL, QdrantEndpoints, QdrantVectorStore, QdrantVectorStoreConfig,
+    RrfOptions, StoreMemory, VectorCollection, VectorCollectionAdmin, VectorMemoryBackend,
+    VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchSource, VectorStore,
+    preflight_qdrant,
 };
 use chrono::Utc;
 
@@ -57,6 +59,110 @@ async fn qdrant_preflight_reports_actionable_custom_port_error_without_network()
             .to_string()
             .contains("pass --qdrant-rest-url explicitly")
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a local Qdrant instance and QDRANT_URL"]
+async fn live_qdrant_keyword_search_requires_a_complete_filtered_page() {
+    let url = env::var("QDRANT_URL").expect("QDRANT_URL must point to a disposable database");
+    let mut config = QdrantVectorStoreConfig::new(url);
+    config.api_key = env::var("QDRANT_API_KEY").ok();
+    config.rest_url = env::var("QDRANT_REST_URL").ok();
+    let store = QdrantVectorStore::connect(config).expect("connect to Qdrant");
+    let collection = format!("artesian_test_keywords_{}", Utc::now().timestamp_millis());
+    store
+        .ensure_collection(VectorCollection {
+            name: collection.clone(),
+            dimensions: 2,
+            distance: Distance::Cosine,
+            quantization: Default::default(),
+        })
+        .await
+        .expect("create the fixture collection");
+
+    let points = (0..12)
+        .map(|index| {
+            let id = format!("{index:032x}");
+            let content = match index {
+                0 => "lantern фонарь",
+                9 => "путевой ФОНАРЬ CAFÉteria",
+                10 | 11 => "distant lantern compass ФОНАРЬ CAFÉ",
+                _ => "filler",
+            };
+            VectorPoint {
+                id: id.clone(),
+                vector: vec![1.0, 0.0],
+                payload: serde_json::json!({
+                    "id": id,
+                    "node_id": format!("fixture:{index}"),
+                    "content": content,
+                    "project": if index == 11 { "elsewhere" } else { "keyword-test" },
+                    "group": if index == 10 { "extra" } else { "complete" },
+                }),
+            }
+        })
+        .collect();
+    store
+        .upsert(&collection, points)
+        .await
+        .expect("store the ordered fixture points");
+
+    let mut search = VectorSearch {
+        vector: None,
+        text: Some("lantern compass".to_string()),
+        filter: Filter::project_union("keyword-test"),
+        limit: 1,
+        source: VectorSearchSource::Keyword,
+    };
+    let hits = store
+        .search(&collection, search.clone())
+        .await
+        .expect("search the incomplete page");
+    assert!(
+        hits.is_empty(),
+        "a partial keyword page must stay out of fusion"
+    );
+
+    search.text = None;
+    let hits = store
+        .search(&collection, search.clone())
+        .await
+        .expect("filter-only retrieval can use the first page");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].point.payload["node_id"], "fixture:0");
+    assert_eq!(hits[0].score, 1.0);
+
+    search.filter.must_eq("group", "complete");
+    search.text = Some("фонарь café".to_string());
+    let hits = store
+        .search(&collection, search.clone())
+        .await
+        .expect("rank the complete page at the limit");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].point.payload["node_id"], "fixture:9");
+    assert_eq!(hits[0].score, 2.0);
+
+    search.text = Some("compass".to_string());
+    assert!(
+        store
+            .search(&collection, search.clone())
+            .await
+            .expect("keyword miss")
+            .is_empty()
+    );
+    search.limit = 0;
+    assert!(
+        store
+            .search(&format!("{collection}_missing"), search)
+            .await
+            .expect("zero limit needs no collection")
+            .is_empty()
+    );
+
+    store
+        .delete_collection(&collection)
+        .await
+        .expect("remove fixture collection");
 }
 
 #[tokio::test]
