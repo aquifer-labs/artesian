@@ -602,6 +602,132 @@ fn doctor_reports_an_inference_worker_startup_deadline() {
     assert!(!runtime.join("v1.sock").exists());
 }
 
+#[cfg(all(unix, feature = "qdrant"))]
+#[tokio::test]
+#[ignore = "requires the auth-enabled Qdrant CI fixture"]
+async fn live_qdrant_doctor_reports_rest_failure_separately() {
+    use std::{net::SocketAddr, os::unix::fs::DirBuilderExt, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpSocket},
+        time::timeout,
+    };
+
+    let tempdir = TempDir::new("rest");
+    let runtime = tempdir.join("i");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&runtime)
+        .unwrap();
+    let grpc = env::var("QDRANT_URL").expect("Qdrant fixture gRPC URL");
+    let key = env::var("QDRANT_API_KEY").expect("Qdrant fixture API key");
+    let rest = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = rest.local_addr().unwrap();
+    // Keep a bound socket without calling listen so the fixture port cannot be reused.
+    let (_reserved, refused) = [31401, 32401, 33401]
+        .into_iter()
+        .find_map(|port| {
+            let socket = TcpSocket::new_v4().unwrap();
+            let address = SocketAddr::from(([127, 0, 0, 1], port));
+            socket.bind(address).ok()?;
+            Some((socket, address))
+        })
+        .expect("a fixture port ending in 401 must be available");
+    let collection = format!(
+        "artesian_test_rest_{}",
+        chrono::Utc::now().timestamp_millis()
+    );
+    // Simulate a proxy that denies REST while passing authenticated gRPC to Qdrant.
+    let expected_key_header = format!("api-key: {key}");
+    let serve = tokio::spawn(async move {
+        let (mut connection, _) = timeout(Duration::from_secs(8), rest.accept())
+            .await
+            .expect("doctor did not check REST")
+            .unwrap();
+        let mut reader = BufReader::new(&mut connection);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET /forwarded-qdrant/healthz HTTP/1.1\r\n");
+        let mut saw_expected_key = false;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            saw_expected_key |= line.trim_end() == expected_key_header;
+        }
+        assert!(
+            saw_expected_key,
+            "REST did not send the configured fixture key"
+        );
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    for (rest_url, expected, auth_guidance) in [
+        (
+            format!("http://{address}/forwarded-qdrant"),
+            format!("http://{address}/forwarded-qdrant/healthz with HTTP 403"),
+            true,
+        ),
+        (
+            format!("http://{refused}"),
+            format!("http://{refused}/healthz: error sending request"),
+            false,
+        ),
+    ] {
+        std::fs::write(
+            tempdir.join("artesian.toml"),
+            format!(
+                r#"mode = "memory"
+agents = []
+[memory]
+backend = "qdrant"
+root = "memory"
+collection = "{collection}"
+qdrant_url = "{grpc}"
+qdrant_rest_url = "{rest_url}"
+qdrant_api_key_env = "ARTESIAN_DIAGNOSTIC_TEST_KEY"
+"#
+            ),
+        )
+        .unwrap();
+        let result = tokio::process::Command::new(env!("CARGO_BIN_EXE_artesian"))
+            .args(["doctor", "--config", "artesian.toml"])
+            .current_dir(tempdir.path())
+            .env("HOME", tempdir.path())
+            .env("ARTESIAN_HOME", tempdir.path())
+            .env("ARTESIAN_INFERENCE_RUNTIME_DIR", &runtime)
+            .env_remove("QDRANT_API_KEY")
+            .env("ARTESIAN_DIAGNOSTIC_TEST_KEY", &key)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .expect("doctor should run");
+        let report = stdout(&result);
+        assert!(!result.status.success());
+        assert!(report.contains(&expected), "{report}\n{}", stderr(&result));
+        assert_eq!(
+            report.contains("Check authentication or proxy access policy for this REST endpoint"),
+            auth_guidance,
+            "{report}"
+        );
+        assert!(
+            report.contains("collection check permitted (gRPC)"),
+            "{report}"
+        );
+        assert!(report.contains("memory:  responsive"), "{report}");
+        assert!(
+            !report.contains("rejected the configured API key"),
+            "{report}"
+        );
+    }
+    serve.await.unwrap();
+}
+
 #[test]
 fn doctor_reports_which_config_it_checked() {
     let tempdir = TempDir::new("doctor-config");
