@@ -208,8 +208,10 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         self.inner.control_journal()
     }
 
-    fn prepare_revision_backend(&self) -> BoxFuture<'_, MemoryResult<()>> {
-        self.inner.prepare_revision_backend()
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        self.inner.control_journal_for_write()
     }
 
     fn revision_records(

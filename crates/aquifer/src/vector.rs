@@ -252,6 +252,11 @@ pub trait VectorStore: Send + Sync {
         None
     }
 
+    /// Check for an existing data collection without initializing it.
+    fn collection_present(&self, _collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        async { Ok(true) }.boxed()
+    }
+
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>>;
 
     fn ensure_payload_index(
@@ -462,6 +467,10 @@ pub trait VectorStore: Send + Sync {
 impl<T: VectorStore + ?Sized> VectorStore for &T {
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         (**self).control_journal(collection)
+    }
+
+    fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        (**self).collection_present(collection)
     }
 
     fn insert_revision_points(

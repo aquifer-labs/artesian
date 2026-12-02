@@ -541,6 +541,17 @@ pub async fn preflight_qdrant(
 }
 
 impl VectorStore for QdrantVectorStore {
+    fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        let collection = collection.to_owned();
+        async move {
+            self.client
+                .collection_exists(&collection)
+                .await
+                .map_err(qdrant_error)
+        }
+        .boxed()
+    }
+
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         Some(crate::control::ControlJournal::new(
             control::QdrantControlStorage::new(self.client.clone(), collection),

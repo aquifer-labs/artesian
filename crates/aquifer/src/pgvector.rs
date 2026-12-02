@@ -90,6 +90,18 @@ fn collection_names(collection: &str) -> (String, String) {
 }
 
 impl VectorStore for PgVectorStore {
+    fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        let (records, _) = collection_names(collection);
+        async move {
+            self.client
+                .query_one("SELECT to_regclass($1) IS NOT NULL", &[&records])
+                .await
+                .map(|row| row.get(0))
+                .map_err(|error| MemoryError::Database(error.to_string()))
+        }
+        .boxed()
+    }
+
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         Some(crate::control::ControlJournal::new(PgControlStorage {
             client: self.client.clone(),

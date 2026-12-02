@@ -84,14 +84,14 @@ pub async fn store_canonical(
     let Some(node) = QualifiedNode::from_store(&memory) else {
         return backend.store(memory).await;
     };
-    let Some(journal) = backend.control_journal() else {
+    if backend.control_journal().is_none() {
         return backend.store(memory).await;
-    };
+    }
     memory.validate_confidence()?;
     if memory.content.trim().is_empty() {
         return Err(invalid("a canonical memory requires text"));
     }
-    backend.prepare_revision_backend().await?;
+    let journal = writable_journal(backend).await?;
     let key = node.control_key();
     loop {
         if let Some(head) = journal.head(&key).await? {
@@ -145,11 +145,10 @@ pub async fn revise(
     backend: &dyn MemoryBackend,
     intent: RevisionIntent,
 ) -> MemoryResult<RevisionReceipt> {
-    let journal = required_journal(backend)?;
-    backend.prepare_revision_backend().await?;
     let key = intent.node.control_key();
     let request_id = format!("revision:{}", intent.request_id);
     let fingerprint = intent.fingerprint()?;
+    let journal = writable_journal(backend).await?;
     if let Some(accepted) = journal
         .accepted_request(&key, &request_id, &fingerprint)
         .await?
@@ -257,7 +256,6 @@ pub async fn history(
         return Ok(Vec::new());
     }
     let journal = required_journal(backend)?;
-    backend.prepare_revision_backend().await?;
     let key = node.control_key();
     let accepted = journal.history(&key, limit).await?;
     if accepted.is_empty() {
@@ -301,6 +299,13 @@ pub async fn history(
 fn required_journal(backend: &dyn MemoryBackend) -> MemoryResult<ControlJournal> {
     backend
         .control_journal()
+        .ok_or_else(|| invalid("this backend does not support explicit revisions"))
+}
+
+async fn writable_journal(backend: &dyn MemoryBackend) -> MemoryResult<ControlJournal> {
+    backend
+        .control_journal_for_write()
+        .await?
         .ok_or_else(|| invalid("this backend does not support explicit revisions"))
 }
 

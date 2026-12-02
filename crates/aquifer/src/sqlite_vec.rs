@@ -87,6 +87,21 @@ impl SqliteVecVectorStore {
 }
 
 impl VectorStore for SqliteVecVectorStore {
+    fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        let tables = Tables::new(collection);
+        async move {
+            let connection = self.lock()?;
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1 AND type = 'table')",
+                    params![tables?.records],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_error)
+        }
+        .boxed()
+    }
+
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         Some(crate::control::ControlJournal::new(SqliteControlStorage {
             store: self.clone(),

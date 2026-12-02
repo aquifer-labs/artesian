@@ -1235,8 +1235,17 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         self.store.control_journal(&self.config.collection)
     }
 
-    fn prepare_revision_backend(&self) -> BoxFuture<'_, MemoryResult<()>> {
-        self.ensure_ready().boxed()
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        async {
+            let journal = self.control_journal();
+            if journal.is_some() {
+                self.ensure_ready().await?;
+            }
+            Ok(journal)
+        }
+        .boxed()
     }
 
     fn revision_records(
@@ -1244,6 +1253,13 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         node: QualifiedNode,
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         async move {
+            if !self
+                .store
+                .collection_present(&self.config.collection)
+                .await?
+            {
+                return Ok(Vec::new());
+            }
             let mut rows = std::collections::BTreeMap::new();
             for field in ["node_id", "metadata.parent_node"] {
                 let mut filter = Filter::default();

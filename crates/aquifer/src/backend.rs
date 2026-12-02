@@ -55,6 +55,14 @@ pub trait MemoryBackend: Send + Sync {
         None
     }
 
+    /// Open a writable control journal after normal backend initialization.
+    /// Read-only callers should use `control_journal`.
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        async { Ok(self.control_journal()) }.boxed()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>>;
 
     /// Find goal matches with lexical evidence from their text.
@@ -79,11 +87,6 @@ pub trait MemoryBackend: Send + Sync {
     }
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>>;
-
-    /// Make the configured backend available before applying a revision.
-    fn prepare_revision_backend(&self) -> BoxFuture<'_, MemoryResult<()>> {
-        async { Ok(()) }.boxed()
-    }
 
     /// Visit all retained physical records for exactly this logical node.
     fn revision_records(
@@ -247,6 +250,12 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
         (**self).control_journal()
     }
 
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        (**self).control_journal_for_write()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         (**self).find(query)
     }
@@ -267,10 +276,6 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
         node: QualifiedNode,
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         (**self).revision_records(node)
-    }
-
-    fn prepare_revision_backend(&self) -> BoxFuture<'_, MemoryResult<()>> {
-        (**self).prepare_revision_backend()
     }
 
     fn matches_legacy_revision(&self, memory: &StoreMemory, rows: &[MemoryRecord]) -> bool {
