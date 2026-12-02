@@ -5,10 +5,18 @@ use sha2::{Digest, Sha256};
 use crate::{MemoryId, MemoryRecord, MemoryScope, MemoryTier, StoreMemory};
 
 pub fn stable_memory_id(memory: &StoreMemory) -> MemoryId {
+    stable_memory_id_for(memory, &memory.content, memory.node_id.as_deref())
+}
+
+pub(crate) fn stable_memory_id_for(
+    memory: &StoreMemory,
+    content: &str,
+    node_id: Option<&str>,
+) -> MemoryId {
     stable_id(
-        &memory.content,
+        content,
         memory.tier,
-        memory.node_id.as_deref(),
+        node_id,
         memory.scope,
         [
             memory.agent_id.as_deref(),

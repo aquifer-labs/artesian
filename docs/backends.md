@@ -106,6 +106,9 @@ Storage:
 
 - Qdrant owns the collection and vector index.
 - Artesian stores the normalized memory payload in Qdrant point payload.
+- Ordinary CLI and MCP writes live in Qdrant. The local memory root does not receive a
+  headwater copy. Keep a Qdrant snapshot for full recovery and use headwater rebuild to
+  import records already present in files. See [Upgrades](upgrades.md#snapshots-and-headwater-exports).
 - Upserts use `wait=true` for read-after-write behavior.
 - New collections are created with a collection-level HNSW config (`m=16`, `ef_construct=100`) —
   a balanced recall/build trade-off for the 10³–10⁵-point collections Artesian targets.
