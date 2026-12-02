@@ -1247,6 +1247,10 @@ fn build_parent_window(
 }
 
 impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        self.store.control_journal(&self.config.collection)
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
             // When a reranker is attached, fuse a larger candidate pool and rerank it down to

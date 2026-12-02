@@ -223,6 +223,10 @@ impl FilesBackend {
 }
 
 impl MemoryBackend for FilesBackend {
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        Some(crate::control::ControlJournal::files(&self.root))
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         let terms = query_terms(&query.text);
         // Ordinary tagged recall can browse records without text overlap.

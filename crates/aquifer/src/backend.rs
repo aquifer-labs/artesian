@@ -48,6 +48,12 @@ pub struct BulkStoreReport {
 /// # let _ = (backend, query, RrfOptions::default());
 /// ```
 pub trait MemoryBackend: Send + Sync {
+    /// Return the backend's durable control journal when the adapter supports one.
+    /// Constructing a handle must leave stored memory unchanged.
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        None
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>>;
 
     /// Find goal matches with lexical evidence from their text.
@@ -182,6 +188,10 @@ pub trait MemoryBackend: Send + Sync {
 /// Delegating impl so a type-erased `Arc<dyn MemoryBackend>` can be used wherever a
 /// `MemoryBackend` is expected (e.g. wrapping a runtime-selected backend in an adapter).
 impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
+    fn control_journal(&self) -> Option<crate::control::ControlJournal> {
+        (**self).control_journal()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         (**self).find(query)
     }
