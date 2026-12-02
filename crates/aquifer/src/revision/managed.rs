@@ -223,10 +223,13 @@ async fn revise_request(
     let key = intent.node.control_key();
     let journal = writable_journal(backend).await?;
     let requires_qualification = qualify.is_some();
-    if let Some(accepted) = journal
-        .accepted_request(&key, &request_id, &fingerprint)
-        .await?
-    {
+    let replay = async || {
+        let Some(accepted) = journal
+            .accepted_request(&key, &request_id, &fingerprint)
+            .await?
+        else {
+            return Ok::<_, MemoryError>(None);
+        };
         let value = read_value(&journal, &key, &accepted).await?;
         if requires_qualification && !has_qualification(&value) {
             return Err(invalid(
@@ -234,35 +237,42 @@ async fn revise_request(
             ));
         }
         project_latest(backend, &journal, &intent.node, &key).await?;
-        return Ok(receipt(&intent.node, &intent.request_id, &value));
+        Ok(Some(receipt(&intent.node, &intent.request_id, &value)))
+    };
+    if let Some(accepted) = replay().await? {
+        return Ok(accepted);
     }
     let head = journal.head(&key).await?;
     let (mut body, before, needs_adoption) = if let Some(head) = &head {
         let value = read_value(&journal, &key, head).await?;
         if value.id != intent.expected_generation_id {
-            return Err(invalid(
-                "the expected generation is not the selected node's head",
-            ));
+            return replay()
+                .await?
+                .ok_or_else(|| invalid("the expected generation is not the selected node's head"));
         }
         let current = project(backend, &intent.node, &value).await?;
         if current.state != MemoryState::Active {
-            return Err(invalid("only an active generation can be revised"));
+            return replay()
+                .await?
+                .ok_or_else(|| invalid("only an active generation can be revised"));
         }
         (value.body, Predecessor::Managed(value.id), false)
     } else {
         let rows = active_legacy_records(backend, &intent.node).await?;
         let needs_adoption = !is_one_legacy_generation(&rows);
         if !needs_adoption && rows.len() > 1 && rows[0].id != intent.expected_generation_id {
-            return Err(invalid(
-                "a legacy chunk family requires its first stored ID",
-            ));
+            return replay()
+                .await?
+                .ok_or_else(|| invalid("a legacy chunk family requires its first stored ID"));
         }
-        let chosen = rows
+        let Some(chosen) = rows
             .iter()
             .find(|row| row.id == intent.expected_generation_id)
-            .ok_or_else(|| {
+        else {
+            return replay().await?.ok_or_else(|| {
                 invalid("the expected legacy record is not active in this qualified node")
-            })?;
+            });
+        };
         (
             body_from_record(chosen),
             Predecessor::Legacy {
@@ -449,9 +459,9 @@ pub async fn promote(
         return Ok(receipt(&node, request_id, &value));
     }
     if journal.head(&key).await?.is_some() || !current_legacy(backend, &node).await?.is_empty() {
-        return Err(invalid(
-            "the promotion destination already has a current memory",
-        ));
+        return replay_promotion(backend, &body, request_id, None, &evidence)
+            .await?
+            .ok_or_else(|| invalid("the promotion destination already has a current memory"));
     }
     body.created_at = Some(Utc::now());
     let value = RevisionValue {
@@ -845,7 +855,12 @@ mod tests {
             reason: Some("correct synthetic test procedure".into()),
             evidence: None,
         };
-        let accepted = revise(backend, intent.clone()).await.unwrap();
+        let (first_writer, duplicate_writer) = tokio::join!(
+            revise(backend, intent.clone()),
+            revise(backend, intent.clone()),
+        );
+        let accepted = first_writer.unwrap();
+        assert_eq!(duplicate_writer.unwrap(), accepted);
         assert_eq!(accepted.predecessor_id, Some(first.id.clone()));
         assert_ne!(accepted.generation_id, first.id);
         assert_eq!(revise(backend, intent.clone()).await.unwrap(), accepted);
@@ -1186,15 +1201,24 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let first = promote(
-            &backend,
-            body.clone(),
-            "promotion-a",
-            None,
-            evidence.clone(),
-        )
-        .await
-        .unwrap();
+        let (first, duplicate) = tokio::join!(
+            promote(
+                &backend,
+                body.clone(),
+                "promotion-a",
+                None,
+                evidence.clone()
+            ),
+            promote(
+                &backend,
+                body.clone(),
+                "promotion-a",
+                None,
+                evidence.clone()
+            ),
+        );
+        let first = first.unwrap();
+        assert_eq!(duplicate.unwrap(), first);
 
         let ControlOutcome::Committed(advanced) = journal
             .commit(&source_key, source_write("source-b", Some(source.id)))
