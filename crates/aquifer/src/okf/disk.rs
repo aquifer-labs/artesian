@@ -145,6 +145,21 @@ pub(super) fn scan(
     intent: Intent,
 ) -> MemoryResult<Catalog> {
     let mut catalog = Catalog::new();
+    visit_records(root, intent, |path, record, text| {
+        if let Some(hashes) = revisions.as_deref_mut() {
+            hashes.insert(record.id.clone(), revision(text));
+        }
+        catalog.insert(path, record);
+        Ok(())
+    })?;
+    Ok(catalog)
+}
+
+pub(super) fn visit_records(
+    root: &Dir,
+    intent: Intent,
+    mut visit: impl FnMut(PathBuf, MemoryRecord, &str) -> MemoryResult<()>,
+) -> MemoryResult<()> {
     let mut ids = BTreeSet::<MemoryId>::new();
     let mut dirs = vec![PathBuf::new()];
     while let Some(prefix) = dirs.pop() {
@@ -192,15 +207,12 @@ pub(super) fn scan(
                             path.display()
                         )));
                     }
-                    if let Some(hashes) = revisions.as_deref_mut() {
-                        hashes.insert(record.id.clone(), revision(&text));
-                    }
-                    catalog.insert(path, record);
+                    visit(path, record, &text)?;
                 }
             }
         }
     }
-    Ok(catalog)
+    Ok(())
 }
 
 pub(super) fn validate_target(root: Option<&Dir>, path: &Path) -> MemoryResult<()> {
@@ -243,19 +255,15 @@ pub(super) fn validate_target(root: Option<&Dir>, path: &Path) -> MemoryResult<(
 /// Detect contradictions in a proposed namespace before publishing any concepts.
 /// An alternate spelling that resolves on disk, yet has no directory entry of
 /// its own, demonstrates a case-insensitive destination without a probe write.
-pub(super) fn namespace_conflicts(
+pub(super) fn namespace_conflicts<'a>(
     root: Option<&Dir>,
-    catalog: &Catalog,
+    files: impl IntoIterator<Item = &'a Path>,
 ) -> MemoryResult<Vec<String>> {
     let mut paths = BTreeMap::new();
     let mut folded = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
     let mut case_conflicts = BTreeSet::new();
-    for file in catalog
-        .keys()
-        .map(PathBuf::as_path)
-        .chain([Path::new(INDEX)])
-    {
+    for file in files.into_iter().chain([Path::new(INDEX)]) {
         for path in file.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
             let is_file = path == file;
             if let Some(previous) = paths.insert(path, is_file) {

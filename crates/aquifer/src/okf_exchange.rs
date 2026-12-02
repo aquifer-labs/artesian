@@ -59,7 +59,7 @@ fn invalid(message: impl Into<String>) -> MemoryError {
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(untagged)]
-enum Address {
+pub(crate) enum Address {
     Number(u64),
     Uuid(String),
 }
@@ -212,6 +212,10 @@ impl Incoming {
 }
 
 fn curated_skip(r: &MemoryRecord) -> Option<&'static str> {
+    curated_skip_for_state(r, r.state)
+}
+
+fn curated_skip_for_state(r: &MemoryRecord, state: MemoryState) -> Option<&'static str> {
     if r.metadata.contains_key("chunk_index")
         && r.metadata
             .get("chunk_count")
@@ -219,7 +223,7 @@ fn curated_skip(r: &MemoryRecord) -> Option<&'static str> {
             .is_some_and(|count| count > 1)
     {
         Some("chunk")
-    } else if r.state != MemoryState::Active {
+    } else if state != MemoryState::Active {
         Some("lifecycle")
     } else if r.tier == MemoryTier::L0Raw {
         Some("raw")
@@ -229,6 +233,124 @@ fn curated_skip(r: &MemoryRecord) -> Option<&'static str> {
         None
     }
 }
+
+/// Reconcile the eligible, retained history of one exact Qdrant project into a private
+/// OKF directory. The source is read-only. Receipts and interrupted delivery work are
+/// stored outside that directory. A dry run performs no writes.
+pub async fn deliver_qdrant_okf(
+    store: &QdrantVectorStore,
+    collection: &str,
+    project: &str,
+    destination: &std::path::Path,
+    state_dir: &std::path::Path,
+    dry_run: bool,
+) -> MemoryResult<DeliveryReport> {
+    use crate::okf::delivery::{DeliveryTarget, SourceRecord};
+
+    validate_selection(collection, Some(project))?;
+    let destination = destination.to_path_buf();
+    let state_dir = state_dir.to_path_buf();
+    let target = tokio::task::spawn_blocking(move || {
+        DeliveryTarget::open(&destination, &state_dir, dry_run)
+    })
+    .await
+    .map_err(|error| MemoryError::Backend(error.to_string()))??;
+    let mut records = BTreeMap::new();
+    let mut report = DeliveryReport::default();
+    scan(
+        store,
+        collection,
+        Some(Filter::must([Condition::matches(
+            "project",
+            project.to_owned(),
+        )])),
+        |address, payload| {
+            if service_compat(collection, &address, &payload)?.is_some() {
+                *report.skipped.entry("service").or_default() += 1;
+                return Ok(());
+            }
+            let record: MemoryRecord = serde_json::from_value(payload)?;
+            check_record(&record)?;
+            let reason = if record.project.as_deref() != Some(project) {
+                Some("other-project")
+            } else if record.source.as_deref() == Some("artesian.retract") {
+                Some("retraction-audit")
+            } else if record.metadata.contains_key("parent_node") {
+                Some("chunk")
+            } else {
+                curated_skip_for_state(
+                    &record,
+                    if record.state == MemoryState::Retracted {
+                        MemoryState::Active
+                    } else {
+                        record.state
+                    },
+                )
+            };
+            if let Some(reason) = reason {
+                *report.skipped.entry(reason).or_default() += 1;
+                if reason == "chunk" {
+                    let parent = record
+                        .metadata
+                        .get("parent_node")
+                        .unwrap_or(&record.node_id);
+                    *report
+                        .skipped_chunk_parents
+                        .entry(parent.clone())
+                        .or_default() += 1;
+                }
+            } else {
+                let summary = SourceRecord::new(address, &record)?;
+                if records.insert(record.id.clone(), summary).is_some() {
+                    report
+                        .conflicting
+                        .push("duplicate Qdrant record identity".into());
+                }
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    let source = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            &store.config().url,
+            collection,
+            project,
+        ))?)
+    );
+    match target {
+        Ok(target) => {
+            target
+                .reconcile(&source, records, report, async |summary| {
+                    let response = store
+                        .client()
+                        .get_points(
+                            GetPointsBuilder::new(collection, vec![summary.address.point_id()])
+                                .with_payload(true)
+                                .with_vectors(false),
+                        )
+                        .await
+                        .map_err(qdrant_error)?;
+                    let point = response.result.into_iter().next().ok_or_else(|| {
+                        invalid(format!("{} disappeared during delivery", summary.id))
+                    })?;
+                    if Address::of(point.id)? != summary.address {
+                        return Err(invalid("Qdrant returned a different delivery point"));
+                    }
+                    Ok(serde_json::from_value(json_from_payload(point.payload)?)?)
+                })
+                .await
+        }
+        Err(message) => {
+            report.pending = records.len();
+            report.unavailable = Some(message);
+            Ok(report)
+        }
+    }
+}
+
+pub use crate::okf::delivery::DeliveryReport;
 
 fn service_compat(
     collection: &str,

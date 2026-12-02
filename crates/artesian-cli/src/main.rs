@@ -887,6 +887,11 @@ impl From<TaskKindArg> for TaskKind {
 
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
+    /// Reconcile one Qdrant project into a private OKF staging directory.
+    DeliverOkf {
+        #[command(flatten)]
+        args: okf::DeliveryArgs,
+    },
     /// Export portable concepts from Qdrant to an OKF 0.3 bundle.
     ExportOkf {
         #[command(flatten)]
@@ -3246,6 +3251,7 @@ fn parse_relation(json: &str) -> Result<aquifer::Relation, String> {
 
 async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
     match command {
+        MemoryCommand::DeliverOkf { args } => okf::deliver(args).await?,
         MemoryCommand::ExportOkf {
             args,
             include_history,

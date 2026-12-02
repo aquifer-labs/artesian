@@ -4,6 +4,82 @@ use std::path::PathBuf;
 
 use clap::Args;
 
+/// One private, opt-in Qdrant delivery profile.
+#[derive(Debug, Args)]
+#[cfg_attr(not(feature = "qdrant"), allow(dead_code))]
+pub(super) struct DeliveryArgs {
+    /// Existing private OKF staging directory.
+    destination: PathBuf,
+    /// Private journal directory outside the OKF staging directory.
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Exact project to stage.
+    #[arg(long)]
+    project: String,
+    /// Configured Qdrant endpoint and collection.
+    #[arg(long, default_value = super::DEFAULT_CONFIG)]
+    config: PathBuf,
+    /// Report pending work and conflicts without changing either store.
+    #[arg(long)]
+    dry_run: bool,
+    /// Keep reconciling at this interval in seconds.
+    #[arg(long, conflicts_with = "dry_run", value_parser = clap::value_parser!(u64).range(1..))]
+    watch_interval: Option<u64>,
+}
+
+#[cfg(feature = "qdrant")]
+pub(super) async fn deliver(args: DeliveryArgs) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use aquifer::{QdrantVectorStore, okf_exchange::deliver_qdrant_okf};
+    use artesian_core::MemoryBackendKind;
+
+    let memory = super::runtime::load_config(&args.config)?.memory;
+    ensure!(
+        memory.backend == MemoryBackendKind::Qdrant,
+        "OKF delivery requires a Qdrant configuration"
+    );
+    ensure!(
+        !args.project.is_empty() && args.project.trim() == args.project,
+        "delivery requires an exact project"
+    );
+    let store = QdrantVectorStore::connect(super::runtime::qdrant_config_from(&memory)?)?;
+    loop {
+        let report = deliver_qdrant_okf(
+            &store,
+            &memory.collection,
+            &args.project,
+            &args.destination,
+            &args.state_dir,
+            args.dry_run,
+        )
+        .await;
+        let result = report.map_err(anyhow::Error::from).and_then(|report| {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if let Some(message) = report.unavailable {
+                anyhow::bail!("{message}");
+            }
+            ensure!(
+                report.conflicting.is_empty(),
+                "OKF delivery has {} conflicts",
+                report.conflicting.len()
+            );
+            Ok(())
+        });
+        let Some(interval) = args.watch_interval else {
+            return result;
+        };
+        if let Err(error) = result {
+            eprintln!("OKF delivery: {error:#}");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+    }
+}
+
+#[cfg(not(feature = "qdrant"))]
+pub(super) async fn deliver(_args: DeliveryArgs) -> anyhow::Result<()> {
+    anyhow::bail!("OKF delivery requires building artesian-cli with the qdrant feature")
+}
+
 /// Exchange one Qdrant partition with an OKF directory.
 #[derive(Debug, Args)]
 pub(super) struct ExchangeArgs {

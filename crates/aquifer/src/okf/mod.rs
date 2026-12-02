@@ -6,6 +6,8 @@
 
 pub(crate) mod anchors;
 mod codec;
+#[cfg(feature = "qdrant")]
+pub(crate) mod delivery;
 mod disk;
 mod links;
 /// Exact predecessor retained alongside a revision's logical `revision_of` relation.
@@ -248,9 +250,10 @@ fn plan(
         changes.insert(path, previous);
     }
     if changes.values().any(Option::is_none) {
-        report
-            .conflicts
-            .extend(disk::namespace_conflicts(root, &catalog)?);
+        report.conflicts.extend(disk::namespace_conflicts(
+            root,
+            catalog.keys().map(PathBuf::as_path),
+        )?);
     }
     if !report.conflicts.is_empty() {
         return Ok(report);

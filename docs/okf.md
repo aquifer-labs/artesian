@@ -66,6 +66,44 @@ entire generated file. The original bytes remain in a hidden archive and its anc
 readable. If a mixed or edited reserved log still has frontmatter, keep a copy and repair or move
 the invalid log before retrying. OKF reserves `log.md` at every level and forbids frontmatter in it.
 
+## Continuous private delivery from Qdrant
+
+Run the opt-in delivery worker for one exact project to stage its eligible concepts in a private
+OKF directory. Ordinary CLI and MCP writes still commit to Qdrant. The worker reads retained source
+records without fetching vectors or writing to Qdrant. It separates private staging from editorial
+approval. Restrict access to the staging directory and journal.
+
+```sh
+mkdir ./private-okf
+artesian memory deliver-okf ./private-okf --config ./qdrant.toml --project example \
+  --state-dir ./private-okf-journal --dry-run
+artesian memory deliver-okf ./private-okf --config ./qdrant.toml --project example \
+  --state-dir ./private-okf-journal --watch-interval 60
+```
+
+Omit `--watch-interval` to reconcile once. The existing destination and its separate journal
+must remain available for the worker. If the destination is unavailable, the source points
+remain pending in Qdrant. Restart with the same paths and project to resume. Reports list
+pending and delivered counts, conflicts, and the reasons that records were skipped.
+The worker reads Qdrant in pages and holds a compact identity and revision map. It fetches and
+journals one changed document at a time, within the usual OKF document limit.
+
+The worker stages active and explicitly retracted, complete, shareable concepts. It skips raw
+notes, private scopes, retrieval chunks and separate retraction audit records. The report counts
+skipped retrieval fragments by parent. It delivers retained
+revisions in predecessor order and stages retracted records with their retracted state. Changes
+to retrieval counters do not trigger delivery. The worker reconciles the history still retained
+in the collection. Source records that have disappeared require investigation.
+
+Keep the journal outside Git. The worker uses it to resume interrupted writes and detect changed
+files. A changed managed document produces a conflict. The worker coordinates with Artesian
+writers through the OKF lock and leaves navigation and other unrelated files alone. An existing
+directory used for archival exchange has no delivery receipts. Use a fresh staging directory
+for the first reconciliation.
+Add `.artesian-delivery-*.undo` to Git ignore rules for the private directory. An interrupted or
+conflicted replacement can leave the prior bytes in one of these sibling files. The worker
+reports conflicts before overwriting either copy.
+
 ## Exchange with Qdrant
 
 Use separate config files for source and destination; each selects a Qdrant collection and the appropriate credentials. Use the Qdrant-enabled Artesian binary. A selected project means exactly that project's records. Ordinary recall has a broader scope. Use `--all-projects` explicitly to transfer the whole configured collection.

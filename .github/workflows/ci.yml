@@ -58,6 +58,11 @@ jobs:
         env:
           PGVECTOR_URL: postgres://postgres:pgvector-ci@127.0.0.1:${{ job.services.pgvector.ports[5432] }}/postgres
         run: cargo test --workspace --all-features --lib pgvector::tests::pgvector_store_roundtrip -- --ignored --exact
+      - name: Verify live Qdrant private delivery recovery
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
+          QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
+        run: cargo test -p aquifer --all-features --lib okf::delivery::tests::live_qdrant_delivery_recovers_committed_writes_and_retractions -- --ignored --exact
       - name: Verify live Qdrant keyword recall
         env:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
