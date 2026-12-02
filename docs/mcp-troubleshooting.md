@@ -165,3 +165,28 @@ Existing checkpoints whose original session JSON is intact remain readable. Olde
 or Qdrant checkpoints may have lost punctuation or spacing during chunking, even when stored
 in a single record. The restore error identifies the affected key. From the producer session, run
 `memory.session.checkpoint` again with that key if the original handoff state is still available.
+
+### Checkpoint admission and branches
+
+New checkpoints include OCF qualification decisions. Existing callers can keep sending the
+same requests. A checkpoint keeps the established packet shape and size behavior. Ordinary
+`memory.store` requests with `scope: "session"` qualify the working entry before storing it and
+retain the accepted decision with the record. An anchor is a draft used to prepare a checkpoint.
+It can also help a host recover a working view after compaction.
+
+For conditional writes and retry recovery, set `working_state` on `memory.session.checkpoint`.
+Use a unique `request_id`, a `branch`, and the last accepted `expected_revision` when advancing
+that branch. Omit the expected revision when creating a branch. An optional `max_tokens` is an
+explicit admission limit. A rejected operation returns its qualification reason and the
+observed current revision. A retry of an accepted operation returns that same revision and
+packet even after another write advances the head. Reuse an ID only for the same operation.
+Conditional writes with Qdrant require 1.18 or later.
+
+Set `working_state: {"branch":"review"}` on either resume tool to read the accepted branch
+head. Exact `memory.session.resume` also accepts `revision` in that object to restore an earlier
+accepted packet. Task search in this mode compares accepted timestamps within the configured
+project and selected owner. If omitted, the owner is `default`.
+
+The CLI accepts `artesian session checkpoint --request-id ... --branch ...` with optional
+`--expected-revision` and `--max-tokens`. Use `artesian session resume <task-query> --branch ...`
+for the latest accepted branch match. These calls use the project in the selected config.

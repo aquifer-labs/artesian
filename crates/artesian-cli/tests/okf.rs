@@ -542,3 +542,205 @@ fn native_okf_checkpoint_keeps_case_distinct_concept() {
     );
     assert_eq!(fs::read_to_string(&concept).unwrap(), text);
 }
+
+#[test]
+#[cfg(unix)]
+fn governed_checkpoint_replays_and_resumes_through_fresh_cli_and_mcp() {
+    use serde_json::{Value, json};
+
+    let temp = TempDir::new("governed-okf-session");
+    let root = temp.path();
+    fs::write(
+        root.join("artesian.toml"),
+        r#"mode = "memory"
+agents = []
+[memory]
+backend = "okf"
+root = "bundle"
+project = "demo"
+track_savings = false
+"#,
+    )
+    .unwrap();
+    let create = |request_id: &str, body: &str, expected: Option<&str>| {
+        let mut args = vec![
+            "session",
+            "checkpoint",
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+            "--agent-id",
+            "producer",
+            "--session",
+            "governed",
+            "--task",
+            "SYNTH-TASK",
+            "--user",
+            "reader",
+            "--branch",
+            "review",
+            "--request-id",
+            request_id,
+            "--current-task",
+            body,
+        ];
+        if let Some(expected) = expected {
+            args.extend(["--expected-revision", expected]);
+        }
+        serde_json::from_str::<Value>(&cli(root, &args)).unwrap()
+    };
+    let first_text = "Preserve café.\r\nСохранить   три пробела.";
+    let first = create("request-a", first_text, None);
+    assert_eq!(first["status"], "admitted", "{first}");
+    assert_eq!(first["packet"]["goal"], first_text);
+    let first_revision = first["revision"].as_str().unwrap();
+    assert!(!root.join("bundle/.artesian-okf-anchors").exists());
+
+    let exact = |revision: Option<&str>| {
+        let mut mcp = Mcp::new(root, false);
+        mcp.tool(
+            "memory.session.resume",
+            json!({"user_id":"reader", "session_id":"governed", "task_id":"SYNTH-TASK",
+                "working_state":{"branch":"review", "revision":revision}}),
+        )["structuredContent"]
+            .clone()
+    };
+    assert_eq!(exact(None)["packet"], first["packet"]);
+    {
+        let mut mcp = Mcp::new(root, false);
+        let scoped = mcp.tool(
+            "memory.session.resume_by_task",
+            json!({"task_query":"synth-task", "user_id":"reader", "working_state":{"branch":"review"}}),
+        );
+        assert_eq!(scoped["structuredContent"]["packet"], first["packet"]);
+    }
+
+    let second = create(
+        "request-b",
+        "A more recent synthetic task",
+        Some(first_revision),
+    );
+    assert_eq!(second["status"], "admitted", "{second}");
+    assert_ne!(second["revision"], first["revision"]);
+    assert_eq!(exact(None)["packet"], second["packet"]);
+    assert_eq!(exact(Some(first_revision))["packet"], first["packet"]);
+    assert_eq!(create("request-a", first_text, None), first);
+
+    let stale = create("stale", "discarded synthetic text", Some(first_revision));
+    assert_eq!(stale["status"], "rejected");
+    assert_eq!(stale["qualification"]["reason_code"], "stale_version");
+    assert_eq!(stale["current_revision"], second["revision"]);
+    assert!(!stale.to_string().contains("discarded synthetic text"));
+
+    let mut mcp = Mcp::new(root, false);
+    let budget = json!({
+        "agent_id":"producer", "user_id":"reader", "session_id":"governed", "task_id":"SYNTH-TASK",
+        "current_task":"private synthetic candidate rejected by explicit budget",
+        "working_state":{"request_id":"low-budget", "branch":"review",
+            "expected_revision":second["revision"], "max_tokens":0}
+    });
+    let rejected =
+        mcp.tool("memory.session.checkpoint", budget.clone())["structuredContent"].clone();
+    assert_eq!(rejected["status"], "rejected", "{rejected}");
+    assert_eq!(rejected["qualification"]["reason_code"], "budget_saturated");
+    assert_eq!(rejected["qualification"]["admitted"], false);
+    assert!(!rejected.to_string().contains("private synthetic candidate"));
+    drop(mcp);
+    let mut restarted = Mcp::new(root, false);
+    assert_eq!(
+        restarted.tool("memory.session.checkpoint", budget)["structuredContent"],
+        rejected
+    );
+    assert_eq!(exact(None)["packet"], second["packet"]);
+
+    let predecessor = second["revision"].as_str().unwrap();
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| create("left", "Left synthetic revision", Some(predecessor)));
+        let right = create("right", "Right synthetic revision", Some(predecessor));
+        (left.join().unwrap(), right)
+    });
+    let (winner, loser) = if left["status"] == "admitted" {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(winner["status"], "admitted");
+    assert_eq!(loser["status"], "rejected");
+    assert_eq!(loser["qualification"]["reason_code"], "stale_version");
+    assert_eq!(exact(None)["packet"], winner["packet"]);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn default_session_writes_record_actual_qualification_without_changing_the_packet() {
+    use std::sync::Arc;
+
+    use aquifer::{MemoryBackend, OkfBackend, SessionKey, SessionStore};
+    use serde_json::{Value, json};
+
+    let temp = TempDir::new("qualified-session-defaults");
+    let mut mcp = Mcp::new(temp.path(), false);
+    let session = json!({"user_id":"reader", "session_id":"active", "task_id":"SYNTH-TASK"});
+    let saved = mcp.tool(
+        "memory.store",
+        json!({"content":"Preserve the café state.", "node_id":"fixture-state", "scope":"session",
+            "user_id":"reader", "session_id":"active", "task_id":"SYNTH-TASK"}),
+    );
+    assert_eq!(saved["structuredContent"]["node_id"], "fixture-state");
+    let backend = Arc::new(OkfBackend::new(temp.join("bundle")));
+    let record = backend.get_node("fixture-state").await.unwrap().unwrap();
+    assert_eq!(record.content, "Preserve the café state.");
+    let receipt: Value =
+        serde_json::from_str(&record.metadata["artesian_session_qualification"]).unwrap();
+    assert_eq!(receipt["admitted"], true);
+    assert_eq!(receipt["reason_code"], "qualified");
+    assert_eq!(receipt["unit_ref"], "fixture-state");
+
+    let rejected = mcp.request(
+        "tools/call",
+        json!({"name":"memory.store", "arguments":{"content":" \t\n ", "node_id":"empty-fixture-state", "scope":"session",
+            "user_id":"reader", "session_id":"active", "task_id":"SYNTH-TASK"}}),
+    );
+    assert!(
+        rejected.to_string().contains("empty_session_entry"),
+        "{rejected}"
+    );
+    assert!(
+        backend
+            .get_node("empty-fixture-state")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut request = session.clone();
+    request["agent_id"] = json!("producer");
+    request["current_task"] = json!("Preserve the accepted synthetic state.");
+    let packet =
+        mcp.tool("memory.session.checkpoint", request)["structuredContent"]["packet"].clone();
+    drop(mcp);
+    let store = SessionStore::new(backend);
+    let saved = store
+        .load(&SessionKey::new(
+            Some("reader".into()),
+            Some("active".into()),
+            Some("SYNTH-TASK".into()),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        saved
+            .qualify
+            .iter()
+            .any(|receipt| receipt["entry_id"] == "anchor-task"
+                && receipt["policy_version"] == 1
+                && receipt["reason_code"] == "qualified")
+    );
+    let mut fresh = Mcp::new(temp.path(), false);
+    assert_eq!(
+        fresh.tool("memory.session.resume", session)["structuredContent"]["packet"],
+        packet
+    );
+}

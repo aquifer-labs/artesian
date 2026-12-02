@@ -27,8 +27,9 @@ use artesian_core::{
     Agent, AgentBinding, ArtesianConfig, MemoryBackendKind, MemoryConfig, Mode, Role, SpawnRequest,
 };
 use artesian_mcp::{
-    QualifyResponse, SessionCheckpointRequest, build_session_bundle_for_cli,
-    checkpoint_anchor_for_cli, open_anchor_store, qualify_memory_candidate,
+    QualifyResponse, SessionCheckpointRequest, WorkingSessionTaskRead, WorkingSessionWrite,
+    build_session_bundle_for_cli, governed_checkpoint, governed_resume_by_task, open_anchor_store,
+    prepare_checkpoint_anchor_for_cli, qualify_memory_candidate, qualify_session_store,
     session_scoped_hits_for_cli,
 };
 use artesian_process_agent::{
@@ -50,7 +51,7 @@ use flume::{
 use headgate::{
     Headgate, HeadgateConfig, LifecycleEntry, MemoryRecallStore, RecallStore, SnapshotEntry,
     WorkingContextBundle, WorkingContextSnapshot, count_tokens, load_savings_rollup,
-    record_savings,
+    qualify_legacy_checkpoint, record_savings,
 };
 use headrace::{
     ClaimRequest, CommandVerifier, FilesTaskStore, NewTask, TaskKind, TaskStore, VectorTaskStore,
@@ -797,6 +798,16 @@ enum SessionCommand {
         plan_pointer: Option<String>,
         #[arg(long)]
         last_failed_check: Option<String>,
+        /// Stable operation ID for a governed checkpoint. Reuse it for retries.
+        #[arg(long)]
+        request_id: Option<String>,
+        /// Branch name. Defaults to main for a governed checkpoint.
+        #[arg(long, requires = "request_id")]
+        branch: Option<String>,
+        #[arg(long, requires = "request_id")]
+        expected_revision: Option<String>,
+        #[arg(long, requires = "request_id")]
+        max_tokens: Option<usize>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -811,6 +822,9 @@ enum SessionCommand {
         task_query: String,
         #[arg(long = "user")]
         user_id: Option<String>,
+        /// Select the latest accepted working-state revision on this branch.
+        #[arg(long)]
+        branch: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -3277,29 +3291,28 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let project = effective_project(project, &memory_config);
             let backend = open_memory_backend(&memory_config)?;
-            let record = backend
-                .store(
-                    StoreMemory {
-                        content,
-                        tags,
-                        metadata: Default::default(),
-                        tier: MemoryTier::L1Atom,
-                        node_id,
-                        created_at: None,
-                        scope: scope.map(Into::into),
-                        agent_id,
-                        session_id,
-                        task_id,
-                        user_id,
-                        project: Some(project),
-                        source,
-                        author_id,
-                        confidence,
-                        relations,
-                    }
-                    .with_concept_fields(concept_type, title),
-                )
-                .await?;
+            let memory = qualify_session_store(
+                StoreMemory {
+                    content,
+                    tags,
+                    metadata: Default::default(),
+                    tier: MemoryTier::L1Atom,
+                    node_id,
+                    created_at: None,
+                    scope: scope.map(Into::into),
+                    agent_id,
+                    session_id,
+                    task_id,
+                    user_id,
+                    project: Some(project),
+                    source,
+                    author_id,
+                    confidence,
+                    relations,
+                }
+                .with_concept_fields(concept_type, title),
+            )?;
+            let record = backend.store(memory).await?;
             println!("stored memory id={} node_id={}", record.id, record.node_id);
         }
         MemoryCommand::Answer {
@@ -4238,7 +4251,7 @@ async fn claude_pre_compact(
         .await
         .unwrap_or_default();
     let bundle = hook_recovery_bundle(&anchor, &hits);
-    let session = bundle.to_ocf_session(&key, Some("claude-code".to_string()))?;
+    let session = qualify_legacy_checkpoint(bundle, &key, "claude-code")?;
     let packet = WorkingContextBundle::resume_packet_from_session(&session)?;
     let summary = SessionStore::new(backend_handle).store(session).await?;
 
@@ -4523,6 +4536,10 @@ async fn session(command: SessionCommand) -> Result<()> {
             last_decisions,
             plan_pointer,
             last_failed_check,
+            request_id,
+            branch,
+            expected_revision,
+            max_tokens,
             config,
             root,
             backend,
@@ -4548,7 +4565,20 @@ async fn session(command: SessionCommand) -> Result<()> {
                 last_failed_check,
                 limit: None,
             };
-            let anchor = checkpoint_anchor_for_cli(&anchor_store, &key, &request).await?;
+            if let Some(request_id) = request_id {
+                let working = WorkingSessionWrite {
+                    request_id,
+                    branch: branch.unwrap_or_else(|| "main".to_owned()),
+                    expected_revision,
+                    max_tokens,
+                };
+                let project = effective_project(None, &memory);
+                let outcome =
+                    governed_checkpoint(backend.as_ref(), &project, &request, &working).await?;
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                return Ok(());
+            }
+            let anchor = prepare_checkpoint_anchor_for_cli(&anchor_store, &key, &request).await?;
             let session_hits = session_scoped_hits_for_cli(backend.as_ref(), &key, 8).await?;
             let bundle = build_session_bundle_for_cli(
                 Some(&anchor),
@@ -4556,18 +4586,37 @@ async fn session(command: SessionCommand) -> Result<()> {
                 &[],
                 request.last_failed_check.as_deref(),
             );
-            let session = bundle.to_ocf_session(&key, Some(request.agent_id.clone()))?;
+            let session = qualify_legacy_checkpoint(bundle, &key, &request.agent_id)?;
+            anchor_store.set_for_session(&key, anchor).await?;
             let summary = SessionStore::new(backend).store(session).await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         SessionCommand::Resume {
             task_query,
             user_id,
+            branch,
             config,
             root,
             backend,
         } => {
-            let backend = open_backend_for_command(&config, root, backend)?;
+            let memory = memory_config_for_command(&config, root, backend)?;
+            let backend = open_memory_backend(&memory)?;
+            if let Some(branch) = branch {
+                let project = effective_project(None, &memory);
+                let Some(matched) = governed_resume_by_task(
+                    backend.as_ref(),
+                    &project,
+                    user_id,
+                    &task_query,
+                    &WorkingSessionTaskRead { branch },
+                )
+                .await?
+                else {
+                    bail!("no admitted checkpoint matched on the requested branch");
+                };
+                println!("{}", serde_json::to_string_pretty(&matched)?);
+                return Ok(());
+            }
             let Some(matched) = SessionStore::new(backend)
                 .load_by_task(&task_query, user_id)
                 .await?

@@ -15,7 +15,9 @@ use std::{
 
 use aquifer::{MemoryBackend, SessionAnchor, SessionKey, SessionStore};
 use chrono::{DateTime, TimeZone, Utc};
-use headgate::{SnapshotEntry, WorkingContextBundle, WorkingContextSnapshot};
+use headgate::{
+    SnapshotEntry, WorkingContextBundle, WorkingContextSnapshot, qualify_legacy_checkpoint,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -289,9 +291,9 @@ pub async fn write_quota_continuation(
         quota_line,
         format!("checkpoint written before loop turn {}", context.turn),
     ];
-    let anchor = anchor_store.set_for_session(&key, anchor).await?;
     let bundle = quota_continuation_bundle(&anchor, context);
-    let session = bundle.to_ocf_session(&key, Some(context.event.status.agent.clone()))?;
+    let session = qualify_legacy_checkpoint(bundle, &key, &context.event.status.agent)?;
+    let anchor = anchor_store.set_for_session(&key, anchor).await?;
     let resume_packet = WorkingContextBundle::resume_packet_from_session(&session).ok();
     if let Some(backend) = backend {
         SessionStore::store_to(backend, session).await?;

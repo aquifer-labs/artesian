@@ -111,4 +111,5 @@ pub enum HeadgateError {
 
 pub use session_admission::{
     SessionAdmission, SessionAssessment, SessionQualifyReceipt, assess_session,
+    new_session_operation_id, qualify_legacy_checkpoint,
 };

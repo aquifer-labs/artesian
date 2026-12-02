@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aquifer::{Session, SessionKey};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::{BundleError, QualifyRecord, ReasonCode, SnapshotEntry, WorkingContextBundle};
+use crate::{
+    BundleError, QualifyRecord, ReasonCode, Resolution, SnapshotEntry, WorkingContextBundle,
+};
 
 const SESSION_POLICY_VERSION: u8 = 1;
 
@@ -31,7 +33,7 @@ pub enum SessionAssessment {
 }
 
 /// An OCF qualify entry with the operation and policy metadata needed for replay and audit.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SessionQualifyReceipt {
     #[serde(flatten)]
     pub outcome: QualifyRecord,
@@ -41,6 +43,8 @@ pub struct SessionQualifyReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<String>,
     pub policy_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
 }
@@ -77,6 +81,7 @@ impl SessionAdmission<'_> {
             branch: self.branch.to_owned(),
             expected_revision: self.expected_revision.map(str::to_owned),
             policy_version: SESSION_POLICY_VERSION,
+            entry_id: accepted.map(|entry| entry.id.clone()),
             max_tokens: self.max_tokens,
         }
     }
@@ -85,6 +90,23 @@ impl SessionAdmission<'_> {
         Ok(SessionAssessment::Rejected(
             self.receipt(reason, None, None),
         ))
+    }
+
+    /// Record a proposal that lost its expected revision before publication.
+    pub fn stale_revision(&self) -> SessionQualifyReceipt {
+        self.receipt(ReasonCode::StaleVersion, None, None)
+    }
+
+    /// Qualify a single lightweight entry before writing it to a session working set.
+    pub fn assess_working_entry(&self, entry: &SnapshotEntry) -> SessionQualifyReceipt {
+        let reason = entry_rejection(entry).unwrap_or_else(|| {
+            if self.max_tokens.is_some_and(|budget| entry.tokens > budget) {
+                ReasonCode::BudgetSaturated
+            } else {
+                ReasonCode::Qualified
+            }
+        });
+        self.receipt(reason, None, Some(entry))
     }
 }
 
@@ -114,8 +136,8 @@ pub fn assess_session(
     let mut required_tokens = 0;
     let mut duplicates = Vec::with_capacity(bundle.snapshot.entries.len());
     for entry in &bundle.snapshot.entries {
-        if entry.id.is_empty() || !entry.score.is_finite() {
-            return admission.reject(ReasonCode::Other("invalid_session_entry".to_owned()));
+        if let Some(reason) = entry_rejection(entry) {
+            return admission.reject(reason);
         }
         // Checkpoint recall can select one memory as both an invariant and a session fact.
         // Each declared slot is part of the addressed snapshot entry.
@@ -189,6 +211,16 @@ pub fn assess_session(
     Ok(SessionAssessment::Admitted(session))
 }
 
+fn entry_rejection(entry: &SnapshotEntry) -> Option<ReasonCode> {
+    if entry.id.trim().is_empty() || !entry.score.is_finite() {
+        return Some(ReasonCode::Other("invalid_session_entry".to_owned()));
+    }
+    if entry.resolution != Resolution::Pointer && entry.content.trim().is_empty() {
+        return Some(ReasonCode::Other("empty_session_entry".to_owned()));
+    }
+    None
+}
+
 fn same_entry(left: &SnapshotEntry, right: &SnapshotEntry) -> bool {
     left.content == right.content
         && left.tokens == right.tokens
@@ -196,10 +228,49 @@ fn same_entry(left: &SnapshotEntry, right: &SnapshotEntry) -> bool {
         && left.unit_ref == right.unit_ref
 }
 
+/// Apply the same OCF qualification on the backwards-compatible checkpoint API. It has no
+/// caller-supplied operation identity or explicit policy limit. Legacy checkpoints remain readable.
+pub fn qualify_legacy_checkpoint(
+    bundle: WorkingContextBundle,
+    key: &SessionKey,
+    actor: &str,
+) -> Result<Session, BundleError> {
+    let decided_at = Utc::now();
+    let operation = new_session_operation_id(decided_at);
+    let policy = SessionAdmission {
+        operation_ref: &operation,
+        actor,
+        branch: "main",
+        expected_revision: None,
+        max_tokens: None,
+        required_entries: &BTreeSet::new(),
+        decided_at,
+    };
+    match assess_session(bundle, key, Some(actor.to_owned()), &policy)? {
+        SessionAssessment::Admitted(session) => Ok(session),
+        SessionAssessment::Rejected(receipt) => Err(BundleError::Format(format!(
+            "session checkpoint rejected: {}",
+            receipt.outcome.reason_code.as_str()
+        ))),
+    }
+}
+
+/// Give a write without a caller request ID its own opaque operation ID for audit.
+pub fn new_session_operation_id(decided_at: DateTime<Utc>) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "legacy-{}-{}-{}",
+        std::process::id(),
+        decided_at.to_rfc3339(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Resolution, WorkingContextSnapshot};
+    use crate::WorkingContextSnapshot;
 
     fn entry(id: &str, content: &str, tokens: usize) -> SnapshotEntry {
         SnapshotEntry {
@@ -264,12 +335,14 @@ mod tests {
         assert_eq!(session.snapshot["token_count"], 7);
         assert_eq!(session.qualify[0]["reason_code"], "budget_saturated");
         assert_eq!(session.qualify[0]["admitted"], false);
+        assert!(session.qualify[0].get("entry_id").is_none());
         assert!(
             !session.qualify[0]
                 .to_string()
                 .contains("unadmitted payload")
         );
         assert_eq!(session.qualify[1]["reason_code"], "qualified");
+        assert_eq!(session.qualify[1]["entry_id"], "anchor-next");
         assert_eq!(session.qualify[1]["operation_ref"], "fixture-operation-1");
         assert_eq!(session.qualify[1]["admitted"], true);
         let packet = WorkingContextBundle::resume_packet_from_session(&session).unwrap();

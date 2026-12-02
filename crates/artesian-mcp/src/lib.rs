@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod cli;
+mod governed_session;
 mod mcplog;
+
+pub use governed_session::{
+    WorkingCheckpointOutcome, WorkingSessionRead, WorkingSessionResume, WorkingSessionTaskRead,
+    WorkingSessionWrite, WorkingTaskResume, governed_checkpoint, governed_resume,
+    governed_resume_by_task, qualify_session_store,
+};
 mod stdio;
 
 use std::{
@@ -44,7 +51,7 @@ use headgate::{
     JudgeCostSavings, LifecycleEntry, MemoryRecallStore, OpSavings, QualifyAudit, QualifyDecision,
     QualifyGate, QualifySignal, RecallItem, RecallStore, Resolution, SnapshotEntry,
     TokenSavingsRollup, WorkingContextBundle, WorkingContextSnapshot, count_tokens,
-    load_savings_rollup, record_savings,
+    load_savings_rollup, qualify_legacy_checkpoint, record_savings,
 };
 use headrace::{
     ClaimRequest, FilesTaskStore, NewTask, Task, TaskStatus, TaskStore, TransitionTask,
@@ -1424,15 +1431,7 @@ async fn checkpoint_anchor(
     } else {
         None
     };
-    let anchor = prepare_checkpoint_anchor(existing, key, request);
-    if let Some(store) = store {
-        store
-            .set_for_session(key, anchor)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))
-    } else {
-        Ok(anchor)
-    }
+    Ok(prepare_checkpoint_anchor(existing, key, request))
 }
 
 fn prepare_checkpoint_anchor(
@@ -1650,7 +1649,7 @@ pub struct AnchorPayload {
     pub updated_at: String,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SessionCheckpointRequest {
     pub agent_id: String,
     pub session_id: Option<String>,
@@ -1663,6 +1662,28 @@ pub struct SessionCheckpointRequest {
     pub goal: Option<String>,
     pub last_failed_check: Option<String>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SessionCheckpointWireRequest {
+    #[serde(flatten)]
+    checkpoint: SessionCheckpointRequest,
+    working_state: Option<WorkingSessionWrite>,
+}
+
+fn object_wire_schema(schema: &mut schemars::Schema) {
+    schema.ensure_object().insert(
+        "type".to_owned(),
+        serde_json::Value::String("object".to_owned()),
+    );
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = object_wire_schema)]
+enum SessionCheckpointWireResponse {
+    Legacy(SessionCheckpointResponse),
+    Governed(WorkingCheckpointOutcome),
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1683,6 +1704,36 @@ pub struct SessionResumeByTaskRequest {
     pub task_query: String,
     /// Optional user_id to narrow the search scope.
     pub user_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SessionResumeWireRequest {
+    #[serde(flatten)]
+    resume: SessionResumeRequest,
+    working_state: Option<WorkingSessionRead>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SessionResumeByTaskWireRequest {
+    #[serde(flatten)]
+    resume: SessionResumeByTaskRequest,
+    working_state: Option<WorkingSessionTaskRead>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = object_wire_schema)]
+enum SessionResumeWireResponse {
+    Legacy(SessionResumeResponse),
+    Governed(WorkingSessionResume),
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = object_wire_schema)]
+enum SessionResumeByTaskWireResponse {
+    Legacy(SessionResumeByTaskResponse),
+    Governed(WorkingTaskResume),
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -2759,34 +2810,36 @@ impl MemoryServer {
         Parameters(request): Parameters<StoreRequest>,
     ) -> Result<Json<StoreResponse>, ErrorData> {
         let confidence = validate_confidence(request.confidence)?;
+        let memory = qualify_session_store(
+            StoreMemory {
+                content: request.content,
+                tags: request.tags.unwrap_or_default(),
+                metadata: Default::default(),
+                tier: MemoryTier::L1Atom,
+                node_id: request.node_id,
+                created_at: None,
+                scope: request.scope.map(Into::into),
+                agent_id: request.agent_id,
+                session_id: request.session_id,
+                task_id: request.task_id,
+                user_id: request.user_id,
+                project: Some(effective_project(request.project, self.project.as_deref())),
+                source: request.source,
+                author_id: request.author_id,
+                confidence,
+                relations: request
+                    .relations
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            }
+            .with_concept_fields(request.concept_type, request.title),
+        )
+        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let record = self
             .backend
-            .store(
-                StoreMemory {
-                    content: request.content,
-                    tags: request.tags.unwrap_or_default(),
-                    metadata: Default::default(),
-                    tier: MemoryTier::L1Atom,
-                    node_id: request.node_id,
-                    created_at: None,
-                    scope: request.scope.map(Into::into),
-                    agent_id: request.agent_id,
-                    session_id: request.session_id,
-                    task_id: request.task_id,
-                    user_id: request.user_id,
-                    project: Some(effective_project(request.project, self.project.as_deref())),
-                    source: request.source,
-                    author_id: request.author_id,
-                    confidence,
-                    relations: request
-                        .relations
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(Into::into)
-                        .collect(),
-                }
-                .with_concept_fields(request.concept_type, request.title),
-            )
+            .store(memory)
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(Json(StoreResponse {
@@ -2893,6 +2946,28 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
 Addresses the bundle by user_id/session_id/task_id, records this producer as handed_off_from, and \
 stores the committed OCF snapshot for memory.session.resume."
     )]
+    async fn memory_session_checkpoint_wire(
+        &self,
+        Parameters(request): Parameters<SessionCheckpointWireRequest>,
+    ) -> Result<Json<SessionCheckpointWireResponse>, ErrorData> {
+        if let Some(working_state) = request.working_state {
+            let project = effective_project(None, self.project.as_deref());
+            let outcome = governed_checkpoint(
+                self.backend.as_ref(),
+                &project,
+                &request.checkpoint,
+                &working_state,
+            )
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            return Ok(Json(SessionCheckpointWireResponse::Governed(outcome)));
+        }
+        let Json(checkpoint) = self
+            .memory_session_checkpoint(Parameters(request.checkpoint))
+            .await?;
+        Ok(Json(SessionCheckpointWireResponse::Legacy(checkpoint)))
+    }
+
     pub async fn memory_session_checkpoint(
         &self,
         Parameters(request): Parameters<SessionCheckpointRequest>,
@@ -2917,10 +2992,15 @@ stores the committed OCF snapshot for memory.session.resume."
             &invariant_hits,
             request.last_failed_check.as_deref(),
         );
-        let session = bundle
-            .to_ocf_session(&key, Some(request.agent_id))
+        let session = qualify_legacy_checkpoint(bundle, &key, &request.agent_id)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let packet = checkpoint_resume_packet(&session)?;
+        if let Some(store) = &self.anchor_store {
+            store
+                .set_for_session(&key, anchor)
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        }
         let summary = SessionStore::new(self.backend.clone())
             .store(session)
             .await
@@ -2936,6 +3016,34 @@ stores the committed OCF snapshot for memory.session.resume."
         description = "Resume a committed cross-agent session by session_id plus optional user_id \
 and task_id. Restores the OCF snapshot without re-qualifying and never matches on agent_id."
     )]
+    async fn memory_session_resume_wire(
+        &self,
+        Parameters(request): Parameters<SessionResumeWireRequest>,
+    ) -> Result<Json<SessionResumeWireResponse>, ErrorData> {
+        if let Some(working_state) = request.working_state {
+            let key = SessionKey::new(
+                request.resume.user_id,
+                request.resume.session_id,
+                request.resume.task_id,
+            );
+            let project = effective_project(None, self.project.as_deref());
+            let response = governed_resume(self.backend.as_ref(), &project, &key, &working_state)
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+                .ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "no admitted checkpoint on the requested branch or revision",
+                        None,
+                    )
+                })?;
+            return Ok(Json(SessionResumeWireResponse::Governed(response)));
+        }
+        let Json(response) = self
+            .memory_session_resume(Parameters(request.resume))
+            .await?;
+        Ok(Json(SessionResumeWireResponse::Legacy(response)))
+    }
+
     pub async fn memory_session_resume(
         &self,
         Parameters(request): Parameters<SessionResumeRequest>,
@@ -2975,6 +3083,35 @@ match on task_id, most recent checkpoint first). The operator says 'continue the
 agent resumes the right session WITHOUT knowing the session_id. Returns the full resume packet plus \
 the matched task/session ids and any alternative matches."
     )]
+    async fn memory_session_resume_by_task_wire(
+        &self,
+        Parameters(request): Parameters<SessionResumeByTaskWireRequest>,
+    ) -> Result<Json<SessionResumeByTaskWireResponse>, ErrorData> {
+        if let Some(working_state) = request.working_state {
+            let project = effective_project(None, self.project.as_deref());
+            let response = governed_resume_by_task(
+                self.backend.as_ref(),
+                &project,
+                request.resume.user_id,
+                &request.resume.task_query,
+                &working_state,
+            )
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "no admitted checkpoint matched on the requested branch",
+                    None,
+                )
+            })?;
+            return Ok(Json(SessionResumeByTaskWireResponse::Governed(response)));
+        }
+        let Json(response) = self
+            .memory_session_resume_by_task(Parameters(request.resume))
+            .await?;
+        Ok(Json(SessionResumeByTaskWireResponse::Legacy(response)))
+    }
+
     pub async fn memory_session_resume_by_task(
         &self,
         Parameters(request): Parameters<SessionResumeByTaskRequest>,
@@ -5076,9 +5213,21 @@ pub async fn checkpoint_anchor_for_cli(
     key: &SessionKey,
     request: &SessionCheckpointRequest,
 ) -> anyhow::Result<SessionAnchor> {
-    let existing = store.get_for_session(key).await?;
-    let anchor = prepare_checkpoint_anchor(existing, key, request);
+    let anchor = prepare_checkpoint_anchor_for_cli(store, key, request).await?;
     Ok(store.set_for_session(key, anchor).await?)
+}
+
+/// Construct a checkpoint anchor without publishing anything before admission.
+pub async fn prepare_checkpoint_anchor_for_cli(
+    store: &AnchorAnchorStore,
+    key: &SessionKey,
+    request: &SessionCheckpointRequest,
+) -> anyhow::Result<SessionAnchor> {
+    Ok(prepare_checkpoint_anchor(
+        store.get_for_session(key).await?,
+        key,
+        request,
+    ))
 }
 
 /// Return session-scoped memory hits for `key` (excludes session-record tags).
