@@ -1117,12 +1117,68 @@ track_savings = false
             .contains("Different synthetic working text.")
     );
 
-    let plain = mcp.tool(
-        "memory.store",
-        json!({"content":"A legacy unbranched observation.","node_id":"plain-fixture",
-        "scope":"session","user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE"}),
-    );
+    let plain_content = "A legacy unbranched observation.";
+    let plain_arguments = json!({"content":plain_content,"node_id":"plain-fixture",
+        "scope":"session","user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE"});
+    let plain = mcp.tool("memory.store", plain_arguments.clone());
     assert_eq!(plain["structuredContent"]["node_id"], "plain-fixture");
+    let plain_id = plain["structuredContent"]["id"].as_str().unwrap();
+    let matching_concepts = fs::read_dir(root.join("bundle/concepts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter_map(|path| {
+            let text = fs::read_to_string(&path).ok()?;
+            text.contains(plain_content).then_some((path, text))
+        })
+        .collect::<Vec<_>>();
+    let [(stored_path, stored)] = matching_concepts.as_slice() else {
+        panic!("expected one visible concept for the unbranched observation");
+    };
+    assert!(stored.contains("artesian_session_qualification"));
+    let retry = cli(
+        root,
+        &[
+            "memory",
+            "store",
+            plain_content,
+            "--node-id",
+            "plain-fixture",
+            "--scope",
+            "session",
+            "--user-id",
+            "reader",
+            "--session-id",
+            "actual",
+            "--task-id",
+            "LIGHT-FIXTURE",
+            "--project",
+            "demo",
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+        ],
+    );
+    assert_eq!(
+        retry.trim(),
+        format!("stored memory id={plain_id} node_id=plain-fixture")
+    );
+    let mut fresh = Mcp::new(root, false);
+    let repeated = fresh.tool("memory.store", plain_arguments.clone());
+    assert_eq!(repeated["structuredContent"]["id"], plain_id);
+    for (field, changed) in [
+        ("content", json!("A changed observation.")),
+        ("tags", json!(["changed"])),
+    ] {
+        let mut arguments = plain_arguments.clone();
+        arguments[field] = changed;
+        let conflict = fresh.request(
+            "tools/call",
+            json!({"name":"memory.store","arguments":arguments}),
+        );
+        assert_eq!(conflict["error"]["code"], -32602, "{conflict}");
+    }
+    assert_eq!(fs::read_to_string(stored_path).unwrap(), *stored);
     let archived_stays = mcp.request("tools/call", json!({"name":"memory.session.resume","arguments":{
         "user_id":"reader","session_id":"actual","task_id":"LIGHT-FIXTURE","working_state":{"branch":"main"}
     }}));
