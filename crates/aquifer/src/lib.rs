@@ -83,9 +83,9 @@ pub use mmr::{MMR_DEFAULT_LAMBDA, MMR_MIN_CANDIDATES, mmr_diversify, mmr_diversi
 pub use pgvector::{PgVectorBackend, PgVectorStore};
 #[cfg(feature = "qdrant")]
 pub use qdrant::{
-    QdrantBackend, QdrantEndpoints, QdrantPreflightReport, QdrantVectorStore,
-    QdrantVectorStoreConfig, ReplicateReport, preflight_qdrant, replicate_collection,
-    replicate_collection_incremental,
+    QdrantBackend, QdrantCollectionPreflight, QdrantEndpoints, QdrantPreflightReport,
+    QdrantVectorStore, QdrantVectorStoreConfig, ReplicateReport, preflight_qdrant,
+    preflight_qdrant_collection, replicate_collection, replicate_collection_incremental,
 };
 pub use reconcile::{DEFAULT_RECONCILE_THRESHOLD, ReconcileConfig, ReconcileDecision, reconcile};
 #[cfg(feature = "vector")]
