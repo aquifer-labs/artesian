@@ -1,49 +1,93 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
 
-use anyhow::{Context, Result};
-use artesian_process_agent::ProcessSupervisor;
+use anyhow::Result;
 
-#[cfg(unix)]
-use nix::{
-    errno::Errno,
-    sys::signal::{Signal, kill},
-    unistd::Pid,
-};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod processes;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod releases;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use processes::{ProcessImage, Termination};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use releases::{BrewInstall, Provenance, ReleaseCatalog, RuntimeRelease};
 
 const HOMEBREW_FORMULA: &str = "aquifer-labs/tap/artesian";
 const RESTART_GRACE: Duration = Duration::from_secs(2);
 
-pub(crate) fn update(restart_stale: bool) -> Result<()> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn update(restart_stale: bool, report_only: bool) -> Result<()> {
     println!("artesian update");
 
-    let brew_outcome = run_brew_update();
-    print!("{}", render_brew_update_outcome(&brew_outcome));
+    let cache = env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    let brew = BrewInstall::detect();
+    let before =
+        (!report_only && brew.is_some()).then(|| ReleaseCatalog::read(brew.as_ref(), None));
+    // Darwin may lose the name returned by proc_pidpath when Homebrew unlinks the old
+    // executable. Keep its process-scoped main image from before the package operation.
+    let previous = if cfg!(target_os = "macos") && !report_only && brew.is_some() {
+        discover_update_mcp_processes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|process| processes::observe(process.pid, None).ok())
+            .map(|image| (image.pid, image))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
 
-    let report = collect_update_surface_report();
+    let (brew, upgrade) = if report_only {
+        println!("Report only: inspecting packages and running MCP processes.\n");
+        (brew, None)
+    } else {
+        let outcome = run_brew_update();
+        print!("{}", render_brew_update_outcome(&outcome));
+        (BrewInstall::detect(), Some(outcome))
+    };
+    let mut catalog = ReleaseCatalog::read(brew.as_ref(), cache.as_deref());
+    if let Some(before) = before {
+        catalog.remember(before);
+    }
+    catalog.recognize_self();
+    let report = collect_update_surface_report(&catalog, &previous);
     print!("{}", render_update_surface_report(&report));
 
-    let restart_targets = stale_mcp_restart_targets(&report.running_mcp.processes);
-    if restart_stale {
-        let restart_outcome = restart_stale_mcp_processes(&restart_targets);
-        print!("{}", render_restart_outcome(&restart_outcome));
-    } else if !restart_targets.is_empty() {
+    let targets = report
+        .running_mcp
+        .processes
+        .iter()
+        .filter_map(|status| status.restart.as_ref());
+    let upgrade_succeeded = matches!(upgrade, Some(BrewUpdateOutcome::UpgradeSucceeded));
+    if restart_stale && upgrade_succeeded {
+        print!("{}", render_termination_outcome(targets));
+    } else if restart_stale {
+        println!("Restart: skipped because the Homebrew upgrade did not succeed.");
+    } else if (report_only || upgrade_succeeded) && targets.count() > 0 {
         println!(
-            "Restart: run `artesian update --restart-stale` to terminate only stale artesian-mcp servers, or restart those MCP clients manually."
+            "Restart: run `artesian update --restart-stale` to request exit for verified older Homebrew stdio MCP servers."
         );
     }
 
     println!(
-        "Doctor: run `artesian doctor` after MCP clients restart to verify config/backend health."
+        "Doctor: run `artesian doctor` after MCP clients reconnect to verify config/backend health."
     );
     Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn update(_restart_stale: bool, _report_only: bool) -> Result<()> {
+    anyhow::bail!("update process verification is supported on macOS and Linux")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +167,7 @@ fn render_brew_update_outcome(outcome: &BrewUpdateOutcome) -> String {
             "Homebrew: upgrade completed.\n\n".to_string()
         }
         BrewUpdateOutcome::UpgradeNonZero => {
-            "Homebrew: `brew upgrade` returned non-zero (often means already up to date); continuing with surface detection.\n\n".to_string()
+            "Homebrew: `brew upgrade` returned non-zero; continuing with surface detection.\n\n".to_string()
         }
         BrewUpdateOutcome::UpgradeFailed(error) => {
             format!("Homebrew: upgrade failed to start/run ({error}); continuing with surface detection.\n\n")
@@ -131,7 +175,7 @@ fn render_brew_update_outcome(outcome: &BrewUpdateOutcome) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct UpdateSurfaceReport {
     binaries: Vec<InstalledBinary>,
     registrations: Vec<McpRegistrationReport>,
@@ -145,12 +189,6 @@ struct InstalledBinary {
     path: Option<PathBuf>,
     resolved_path: Option<PathBuf>,
     version: VersionProbe,
-}
-
-impl InstalledBinary {
-    fn comparison_path(&self) -> Option<PathBuf> {
-        self.resolved_path.clone().or_else(|| self.path.clone())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +211,7 @@ enum ZedExtensionStatus {
     Unknown(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct RunningMcpReport {
     processes: Vec<McpProcessStatus>,
     discovery_error: Option<String>,
@@ -191,6 +229,7 @@ pub(crate) struct RunningMcpProcess {
 enum McpBinaryState {
     Current,
     Stale,
+    Newer,
     Unknown,
 }
 
@@ -199,45 +238,31 @@ impl McpBinaryState {
         match self {
             Self::Current => "current",
             Self::Stale => "STALE",
+            Self::Newer => "newer",
             Self::Unknown => "unknown",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct McpProcessStatus {
     process: RunningMcpProcess,
     binary_state: McpBinaryState,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    runtime: Option<RuntimeRelease>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    restart: Option<ProcessImage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RestartTarget {
-    pid: u32,
-    pgid: Option<i32>,
-    mode: RestartMode,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum RestartMode {
-    ProcessGroup(i32),
-    ProcessOnly,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct RestartOutcome {
-    terminated: Vec<RestartTarget>,
-    failed: Vec<(RestartTarget, String)>,
-}
-
-fn collect_update_surface_report() -> UpdateSurfaceReport {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn collect_update_surface_report(
+    catalog: &ReleaseCatalog,
+    previous: &BTreeMap<u32, ProcessImage>,
+) -> UpdateSurfaceReport {
     let binaries = ["artesian", "artesian-mcp"]
         .into_iter()
-        .map(detect_installed_binary)
-        .collect::<Vec<_>>();
-    let current_mcp_binary = binaries
-        .iter()
-        .find(|binary| binary.name == "artesian-mcp")
-        .and_then(InstalledBinary::comparison_path);
+        .map(|name| detect_installed_binary(name, catalog))
+        .collect();
     let registrations = crate::mcp_registration_status()
         .into_iter()
         .map(|(surface, registered)| McpRegistrationReport {
@@ -246,9 +271,9 @@ fn collect_update_surface_report() -> UpdateSurfaceReport {
         })
         .collect();
     let zed_extension = detect_zed_extension();
-    let running_mcp = match discover_running_mcp_processes(false) {
+    let running_mcp = match discover_update_mcp_processes() {
         Ok(processes) => RunningMcpReport {
-            processes: classify_running_mcp_processes(processes, current_mcp_binary.as_deref()),
+            processes: classify_running_mcp_processes(processes, catalog, previous),
             discovery_error: None,
         },
         Err(error) => RunningMcpReport {
@@ -265,13 +290,17 @@ fn collect_update_surface_report() -> UpdateSurfaceReport {
     }
 }
 
-fn detect_installed_binary(name: &str) -> InstalledBinary {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn detect_installed_binary(name: &str, catalog: &ReleaseCatalog) -> InstalledBinary {
     let path = resolve_on_path(name);
     let resolved_path = path.as_deref().and_then(|path| fs::canonicalize(path).ok());
-    let version = path
-        .as_deref()
-        .map(probe_binary_version)
-        .unwrap_or(VersionProbe::NotInstalled);
+    let version = match path.as_deref() {
+        None => VersionProbe::NotInstalled,
+        Some(path) => catalog.installed_version(path).map_or_else(
+            || VersionProbe::Failed("no trusted installed release metadata".to_string()),
+            |release| VersionProbe::Found(format!("{name} {release}")),
+        ),
+    };
     InstalledBinary {
         name: name.to_string(),
         path,
@@ -400,137 +429,95 @@ fn find_artesian_dirs(root: &Path, depth: usize) -> Vec<PathBuf> {
     matches
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn classify_running_mcp_processes(
     processes: Vec<RunningMcpProcess>,
-    current_mcp_binary: Option<&Path>,
+    catalog: &ReleaseCatalog,
+    previous: &BTreeMap<u32, ProcessImage>,
 ) -> Vec<McpProcessStatus> {
-    let current_mcp_binary = current_mcp_binary.map(normalize_comparison_path);
     processes
         .into_iter()
-        .map(|process| {
-            let binary_state = match (process.exe.as_deref(), current_mcp_binary.as_ref()) {
-                (Some(exe), Some(current)) => {
-                    if normalize_comparison_path(exe) == *current {
-                        McpBinaryState::Current
-                    } else {
-                        McpBinaryState::Stale
-                    }
-                }
+        .map(|mut process| {
+            let image = processes::observe(process.pid, previous.get(&process.pid)).ok();
+            // Display the mapped image only. Never present argv as verified executable identity.
+            process.exe = image.as_ref().map(|image| image.path.clone());
+            let runtime = image
+                .as_ref()
+                .and_then(|image| catalog.running_version(image));
+            let binary_state = match (runtime, catalog.reference) {
+                (Some(runtime), Some(reference)) => match runtime.release.cmp(&reference) {
+                    std::cmp::Ordering::Less => McpBinaryState::Stale,
+                    std::cmp::Ordering::Equal => McpBinaryState::Current,
+                    std::cmp::Ordering::Greater => McpBinaryState::Newer,
+                },
                 _ => McpBinaryState::Unknown,
             };
+            // Terminate only old binaries from the installation that Homebrew updated. A
+            // separately pinned plugin cache or an unmanaged copy may relaunch at the same version.
+            let restart = image.filter(|image| {
+                image.stdio_mcp
+                    && binary_state == McpBinaryState::Stale
+                    && catalog.active_homebrew.is_some()
+                    && runtime.is_some_and(|runtime| runtime.provenance == Provenance::Homebrew)
+            });
             McpProcessStatus {
                 process,
                 binary_state,
+                runtime,
+                restart,
             }
         })
         .collect()
 }
 
-fn normalize_comparison_path(path: &Path) -> PathBuf {
-    let text = path.display().to_string();
-    let text = text.strip_suffix(" (deleted)").unwrap_or(&text);
-    let path = PathBuf::from(text);
-    fs::canonicalize(&path).unwrap_or(path)
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn render_termination_outcome<'a>(targets: impl Iterator<Item = &'a ProcessImage>) -> String {
+    use std::fmt::Write as _;
 
-fn stale_mcp_restart_targets(processes: &[McpProcessStatus]) -> Vec<RestartTarget> {
-    let stale = processes
-        .iter()
-        .filter(|process| process.binary_state == McpBinaryState::Stale)
-        .collect::<Vec<_>>();
-    let stale_group_leaders = stale
-        .iter()
-        .filter_map(|process| {
-            let pgid = process.process.pgid?;
-            (pgid > 0 && pgid as u32 == process.process.pid).then_some(pgid)
-        })
-        .collect::<BTreeSet<_>>();
-    let mut seen = BTreeSet::new();
-    let mut targets = Vec::new();
-    for process in stale {
-        let mode = match process.process.pgid {
-            Some(pgid) if stale_group_leaders.contains(&pgid) => RestartMode::ProcessGroup(pgid),
-            _ => RestartMode::ProcessOnly,
-        };
-        let dedupe_key = match mode {
-            RestartMode::ProcessGroup(pgid) => RestartTargetKey::ProcessGroup(pgid),
-            RestartMode::ProcessOnly => RestartTargetKey::Process(process.process.pid),
-        };
-        if seen.insert(dedupe_key) {
-            targets.push(RestartTarget {
-                pid: process.process.pid,
-                pgid: process.process.pgid,
-                mode,
-            });
-        }
+    let mut targets = targets.peekable();
+    if targets.peek().is_none() {
+        return "Restart: no verified older Homebrew stdio MCP processes eligible for termination.\n".to_string();
     }
-    targets
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum RestartTargetKey {
-    ProcessGroup(i32),
-    Process(u32),
-}
-
-fn restart_stale_mcp_processes(targets: &[RestartTarget]) -> RestartOutcome {
-    let mut outcome = RestartOutcome::default();
+    let mut output = String::from("Restart:\n");
     for target in targets {
-        match terminate_restart_target(target) {
-            Ok(()) => outcome.terminated.push(target.clone()),
-            Err(error) => outcome.failed.push((target.clone(), error.to_string())),
-        }
+        let pid = target.pid;
+        let _ = match processes::terminate(target, RESTART_GRACE) {
+            Ok(Termination::Exited) => writeln!(
+                output,
+                "  pid={pid} exited after SIGTERM; reconnect the client if needed"
+            ),
+            Ok(Termination::ExitUnconfirmed) => {
+                writeln!(output, "  pid={pid} received SIGTERM; exit unconfirmed")
+            }
+            Err(error) => writeln!(
+                output,
+                "  pid={pid} skipped or could not be signaled: {error}"
+            ),
+        };
     }
-    outcome
+    output
 }
 
-#[cfg(unix)]
-fn terminate_restart_target(target: &RestartTarget) -> Result<()> {
-    match target.mode {
-        RestartMode::ProcessGroup(pgid) => ProcessSupervisor::default_for_current_dir()
-            .terminate_group(pgid)
-            .with_context(|| format!("terminate process group {pgid}")),
-        RestartMode::ProcessOnly => terminate_pid(target.pid, RESTART_GRACE)
-            .with_context(|| format!("terminate process {}", target.pid)),
-    }
+#[cfg(target_os = "linux")]
+fn discover_update_mcp_processes() -> io::Result<Vec<RunningMcpProcess>> {
+    discover_running_mcp_processes(false)
 }
 
-#[cfg(not(unix))]
-fn terminate_restart_target(_target: &RestartTarget) -> Result<()> {
-    anyhow::bail!("automatic stale MCP restart is only supported on Unix")
-}
-
-#[cfg(unix)]
-fn terminate_pid(pid: u32, grace: Duration) -> io::Result<()> {
-    if !send_pid_signal(pid, Signal::SIGTERM)? {
-        return Ok(());
+#[cfg(target_os = "macos")]
+fn discover_update_mcp_processes() -> io::Result<Vec<RunningMcpProcess>> {
+    // Darwin's -c strips the directory from argv[0] without rendering the arguments.
+    // This is a candidate list. The executable and invocation are checked per process.
+    let output = Command::new("/bin/ps")
+        .args(["-c", "-axo", "pid=,pgid=,command="])
+        .env("LC_ALL", "C")
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("ps failed"));
     }
-    std::thread::sleep(grace);
-    if pid_alive(pid) {
-        let _ = send_pid_signal(pid, Signal::SIGKILL)?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn send_pid_signal(pid: u32, signal: Signal) -> io::Result<bool> {
-    match kill(Pid::from_raw(pid as i32), signal) {
-        Ok(()) => Ok(true),
-        Err(Errno::ESRCH) => Ok(false),
-        Err(Errno::EPERM) if signal == Signal::SIGKILL => Ok(false),
-        Err(error) => Err(io::Error::other(format!(
-            "signal {signal:?} to pid {pid}: {error}"
-        ))),
-    }
-}
-
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    match kill(Pid::from_raw(pid as i32), None) {
-        Ok(()) => true,
-        Err(Errno::EPERM) => true,
-        Err(_) => false,
-    }
+    Ok(parse_ps_mcp_processes(
+        &String::from_utf8_lossy(&output.stdout),
+        false,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -774,10 +761,18 @@ fn render_update_surface_report(report: &UpdateSurfaceReport) -> String {
                 exe,
                 process.binary_state.label()
             ));
-            if process.binary_state == McpBinaryState::Unknown
-                && !process.process.command.is_empty()
-            {
-                output.push_str("    command observed; executable path could not be verified\n");
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(runtime) = process.runtime {
+                output.push_str(&format!("    running version: {}\n", runtime.release));
+            }
+            if process.binary_state == McpBinaryState::Unknown {
+                output.push_str("    could not verify the running executable's release\n");
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if process.binary_state == McpBinaryState::Stale && process.restart.is_none() {
+                output.push_str(
+                    "    automatic termination unavailable for this running image or invocation\n",
+                );
             }
         }
     }
@@ -801,42 +796,10 @@ fn render_update_surface_report(report: &UpdateSurfaceReport) -> String {
     }
     if unknown_count > 0 {
         output.push_str(&format!(
-            "Note: {unknown_count} running artesian-mcp process(es) could not be matched to an executable path; restart them manually if their memory tools still report the old version.\n"
+            "Note: {unknown_count} running artesian-mcp process(es) have an unverified release; inspect or reconnect those clients manually if needed.\n"
         ));
     }
     output.push('\n');
-    output
-}
-
-fn render_restart_outcome(outcome: &RestartOutcome) -> String {
-    if outcome.terminated.is_empty() && outcome.failed.is_empty() {
-        return "Restart: no stale artesian-mcp processes needed termination.\n".to_string();
-    }
-
-    let mut output = String::from("Restart:\n");
-    for target in &outcome.terminated {
-        match target.mode {
-            RestartMode::ProcessGroup(pgid) => output.push_str(&format!(
-                "  terminated stale artesian-mcp process group pgid={} (pid={})\n",
-                pgid, target.pid
-            )),
-            RestartMode::ProcessOnly => output.push_str(&format!(
-                "  terminated stale artesian-mcp pid={} (shared/unknown process group)\n",
-                target.pid
-            )),
-        }
-    }
-    for (target, error) in &outcome.failed {
-        output.push_str(&format!(
-            "  failed to terminate stale artesian-mcp pid={} pgid={}: {}\n",
-            target.pid,
-            target
-                .pgid
-                .map(|pgid| pgid.to_string())
-                .unwrap_or_else(|| "<unknown>".to_string()),
-            error
-        ));
-    }
     output
 }
 
@@ -863,31 +826,33 @@ mod tests {
     #[test]
     fn report_marks_installed_surfaces_and_stale_processes() {
         let current = PathBuf::from("/opt/homebrew/Cellar/artesian/0.5.0/bin/artesian");
-        let processes = classify_running_mcp_processes(
-            vec![
-                RunningMcpProcess {
-                    pid: 100,
-                    pgid: Some(100),
-                    exe: Some(PathBuf::from(
-                        "/opt/homebrew/Cellar/artesian/0.4.0/bin/artesian",
-                    )),
-                    command: "artesian-mcp --config artesian.toml".to_string(),
-                },
-                RunningMcpProcess {
-                    pid: 101,
-                    pgid: Some(101),
-                    exe: Some(current.clone()),
-                    command: "artesian-mcp --config artesian.toml".to_string(),
-                },
-                RunningMcpProcess {
-                    pid: 102,
-                    pgid: Some(200),
-                    exe: None,
-                    command: "artesian-mcp --config artesian.toml".to_string(),
-                },
-            ],
-            Some(&current),
-        );
+        let processes = [
+            (
+                100,
+                100,
+                Some(PathBuf::from(
+                    "/opt/homebrew/Cellar/artesian/0.4.0/bin/artesian",
+                )),
+                McpBinaryState::Stale,
+            ),
+            (101, 101, Some(current.clone()), McpBinaryState::Current),
+            (102, 200, None, McpBinaryState::Unknown),
+        ]
+        .into_iter()
+        .map(|(pid, pgid, exe, binary_state)| McpProcessStatus {
+            process: RunningMcpProcess {
+                pid,
+                pgid: Some(pgid),
+                exe,
+                command: "artesian-mcp".to_string(),
+            },
+            binary_state,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            runtime: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            restart: None,
+        })
+        .collect();
         let report = UpdateSurfaceReport {
             binaries: vec![
                 InstalledBinary {
@@ -942,64 +907,6 @@ mod tests {
     }
 
     #[test]
-    fn restart_selection_targets_only_stale_mcp_processes() {
-        let processes = vec![
-            McpProcessStatus {
-                process: RunningMcpProcess {
-                    pid: 10,
-                    pgid: Some(10),
-                    exe: Some(PathBuf::from("/old/artesian")),
-                    command: "artesian-mcp".to_string(),
-                },
-                binary_state: McpBinaryState::Stale,
-            },
-            McpProcessStatus {
-                process: RunningMcpProcess {
-                    pid: 11,
-                    pgid: Some(10),
-                    exe: Some(PathBuf::from("/old/artesian")),
-                    command: "artesian-mcp".to_string(),
-                },
-                binary_state: McpBinaryState::Stale,
-            },
-            McpProcessStatus {
-                process: RunningMcpProcess {
-                    pid: 12,
-                    pgid: Some(12),
-                    exe: Some(PathBuf::from("/new/artesian")),
-                    command: "artesian-mcp".to_string(),
-                },
-                binary_state: McpBinaryState::Current,
-            },
-            McpProcessStatus {
-                process: RunningMcpProcess {
-                    pid: 13,
-                    pgid: None,
-                    exe: None,
-                    command: "artesian-mcp".to_string(),
-                },
-                binary_state: McpBinaryState::Unknown,
-            },
-            McpProcessStatus {
-                process: RunningMcpProcess {
-                    pid: 14,
-                    pgid: Some(99),
-                    exe: Some(PathBuf::from("/old/artesian")),
-                    command: "artesian-mcp".to_string(),
-                },
-                binary_state: McpBinaryState::Stale,
-            },
-        ];
-
-        let targets = stale_mcp_restart_targets(&processes);
-        let pids = targets.iter().map(|target| target.pid).collect::<Vec<_>>();
-
-        assert_eq!(pids, vec![10, 14]);
-        assert_eq!(targets[0].mode, RestartMode::ProcessGroup(10));
-        assert_eq!(targets[1].mode, RestartMode::ProcessOnly);
-    }
-
-    #[test]
     fn brew_absence_skips_upgrade_but_has_reportable_guidance() {
         assert_eq!(
             brew_upgrade_plan(false, false),
@@ -1013,3 +920,7 @@ mod tests {
         assert!(text.contains("inspect installed surfaces"));
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "update/tests.rs"]
+mod identity_tests;

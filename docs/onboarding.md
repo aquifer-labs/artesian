@@ -319,6 +319,16 @@ artesian update    # convenience wrapper around `brew upgrade aquifer-labs/tap/a
 artesian doctor    # verify binary, config, backend reachability, collection compat, MCP registrations
 ```
 
+Run `artesian update --report-only` to inspect installed releases and running MCP images without
+upgrading or signaling. After a successful Homebrew upgrade (including an already-up-to-date run),
+`artesian update --restart-stale` sends SIGTERM to same-user stdio MCP servers whose
+mapped executables can be verified as older releases from the Homebrew installation. Current or
+newer releases, separate plugin runtimes, and unverified processes are left alone. An already
+deleted image may stay unverified if it was unavailable for inspection before the upgrade.
+SIGTERM may interrupt in-flight work. The command reports whether exit was observed. Reconnect
+in the MCP client if needed and check
+that its command uses the active installation, especially if it names a specific Homebrew keg.
+
 `artesian doctor` prints the exact fix for anything that drifted (e.g. `artesian memory rebuild` or
 `artesian migrate` if an embedding model ever changes) and exits non-zero on a critical problem, so
 it is safe to run in scripts after an upgrade.
