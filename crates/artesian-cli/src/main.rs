@@ -5961,22 +5961,104 @@ fn write_codex_mcp(config_path: &Path, command: &str) -> Result<()> {
 }
 
 fn write_zed_mcp(config_path: &Path, command: &str) -> Result<()> {
-    let path = zed_settings_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut root = read_json_object(&path)?;
-    let server = json!({
-        "command": {
-            "path": command,
-            "args": mcp_args(config_path),
-            "env": {
-                "ARTESIAN_MCP_TOOL_HINT": MCP_TOOL_HINT
-            }
+    use jsonc_parser::{cst::CstRootNode, json};
+    use std::io::Write;
+
+    let settings = zed_settings_path()?;
+    // Managed dotfiles can link to the real settings file. Keep the link intact.
+    let target = match settings.canonicalize() {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !settings.is_symlink() => {
+            settings
         }
-    });
-    ensure_object(&mut root, "context_servers")?.insert(MCP_SERVER_NAME.to_string(), server);
-    write_json(&path, &root)
+        Err(error) => return Err(error).with_context(|| format!("resolve {}", settings.display())),
+    };
+    let original = match fs::read_to_string(&target) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
+        Err(error) => return Err(error).with_context(|| format!("read {}", target.display())),
+    };
+    let document = CstRootNode::parse(&original, &Default::default())
+        .with_context(|| format!("parse {}", target.display()))?;
+    let root = if document.value().is_none() {
+        document.object_value_or_set()
+    } else {
+        document
+            .object_value()
+            .with_context(|| format!("Zed settings must be an object: {}", target.display()))?
+    };
+    let servers = root
+        .get("context_servers")
+        .unwrap_or_else(|| root.append("context_servers", json!({})))
+        .object_value()
+        .context("Zed context_servers must be an object")?;
+    let server = servers
+        .get(MCP_SERVER_NAME)
+        .unwrap_or_else(|| servers.append(MCP_SERVER_NAME, json!({})))
+        .object_value()
+        .context("Zed Artesian MCP registration must be an object")?;
+    if server.get("url").is_some() {
+        println!("mcp: Zed: leaving the existing remote {MCP_SERVER_NAME} registration in place");
+        return Ok(());
+    }
+    let environment = if let Some(environment) = server.get("env") {
+        environment
+    } else {
+        let legacy = server
+            .object_value("command")
+            .and_then(|command| command.object_value("env"));
+        let fields = legacy
+            .map(|environment| {
+                jsonc_parser::parse_to_serde_value::<std::collections::BTreeMap<String, String>>(
+                    &environment.to_string(),
+                    &Default::default(),
+                )
+            })
+            .transpose()
+            .context("parse legacy Zed MCP environment")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key, value.into()))
+            .collect::<Vec<_>>();
+        server.append("env", fields.into())
+    }
+    .object_value()
+    .context("Zed Artesian MCP env must be an object")?;
+    set_zed_property(&server, "command", command);
+    set_zed_property(&server, "args", mcp_args(config_path));
+    set_zed_property(&environment, "ARTESIAN_MCP_TOOL_HINT", MCP_TOOL_HINT);
+    let updated = document.to_string();
+    if updated != original {
+        let parent = target
+            .parent()
+            .context("Zed settings must have a parent directory")?;
+        fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        if let Ok(metadata) = fs::metadata(&target) {
+            let permissions = metadata.permissions();
+            anyhow::ensure!(
+                !permissions.readonly(),
+                "Zed settings are read-only: {}",
+                target.display()
+            );
+            temporary.as_file().set_permissions(permissions)?;
+        }
+        temporary.write_all(updated.as_bytes())?;
+        temporary.persist(target)?;
+    }
+    Ok(())
+}
+
+fn set_zed_property(
+    object: &jsonc_parser::cst::CstObject,
+    name: &str,
+    value: impl Into<jsonc_parser::cst::CstInputValue>,
+) {
+    if let Some(property) = object.get(name) {
+        property.set_value(value.into());
+    } else {
+        object.append(name, value.into());
+    }
 }
 
 fn read_json_object(path: &Path) -> Result<Value> {
@@ -6023,16 +6105,16 @@ pub(crate) fn home_dir() -> Result<PathBuf> {
 
 fn zed_settings_path() -> Result<PathBuf> {
     let home = home_dir()?;
-    let app_support = home
-        .join("Library")
-        .join("Application Support")
-        .join("Zed")
-        .join("settings.json");
-    if app_support.parent().is_some_and(|parent| parent.exists()) {
-        Ok(app_support)
-    } else {
-        Ok(home.join(".config").join("zed").join("settings.json"))
+    if cfg!(any(target_os = "linux", target_os = "freebsd"))
+        && env::var_os("ARTESIAN_HOME").is_none()
+        && let Some(config_home) = env::var_os("FLATPAK_XDG_CONFIG_HOME")
+            .or_else(|| env::var_os("XDG_CONFIG_HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    {
+        return Ok(config_home.join("zed/settings.json"));
     }
+    Ok(home.join(".config/zed/settings.json"))
 }
 
 fn detect_agents() -> Vec<AgentBinding> {
