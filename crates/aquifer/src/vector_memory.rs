@@ -1251,6 +1251,19 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         self.store.control_journal(&self.config.collection)
     }
 
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        async {
+            let journal = self.control_journal();
+            if journal.is_some() {
+                self.ensure_ready().await?;
+            }
+            Ok(journal)
+        }
+        .boxed()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
             // When a reranker is attached, fuse a larger candidate pool and rerank it down to

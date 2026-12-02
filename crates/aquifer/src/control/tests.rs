@@ -520,9 +520,20 @@ async fn sqlite_control_is_isolated_across_connections_and_collections() {
 async fn live_qdrant_control_arbitrates_across_clients() {
     use crate::{
         Distance, Filter, MemoryId, MemoryRecord, MemoryTier, QdrantVectorStore,
-        QdrantVectorStoreConfig, VectorCollection, VectorCollectionAdmin, VectorPoint,
-        VectorSearch, VectorSearchSource, okf_exchange::export_qdrant_okf,
+        QdrantVectorStoreConfig, TextEmbedder, VectorCollection, VectorCollectionAdmin,
+        VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchSource,
+        okf_exchange::export_qdrant_okf,
     };
+    struct FixtureEmbedder;
+    impl TextEmbedder for FixtureEmbedder {
+        fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+
+        fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+    }
     let mut config = QdrantVectorStoreConfig::new(std::env::var("QDRANT_URL").unwrap());
     config.rest_url = std::env::var("QDRANT_REST_URL").ok();
     config.api_key = std::env::var("QDRANT_API_KEY").ok();
@@ -533,6 +544,35 @@ async fn live_qdrant_control_arbitrates_across_clients() {
         std::process::id(),
         chrono::Utc::now().timestamp_micros()
     );
+    let untouched = format!("{collection}_first_write");
+    let mut memory_config = VectorMemoryConfig::new(&untouched);
+    memory_config.dimensions = 3;
+    memory_config.embedding_model = "synthetic-control-fixture".into();
+    let backend =
+        VectorMemoryBackend::with_embedder(&one, memory_config, Arc::new(FixtureEmbedder)).unwrap();
+    let journal = backend.control_journal().unwrap();
+    let mut start = key(ControlKind::SessionWorkingState);
+    start.owner.scope = Some(crate::MemoryScope::Session);
+    let selection = HeadSelection {
+        kind: ControlKind::SessionWorkingState,
+        project: "example",
+        scope: crate::MemoryScope::Session,
+        users: HeadUsers::Exact(Some("owner")),
+    };
+    assert!(journal.head(&start).await.unwrap().is_none());
+    assert!(journal.list_heads(selection).await.unwrap().is_empty());
+    assert!(!one.client().collection_exists(&untouched).await.unwrap());
+    let writable = backend.control_journal_for_write().await.unwrap().unwrap();
+    assert!(matches!(
+        writable
+            .commit(&start, request("first", None))
+            .await
+            .unwrap(),
+        ControlOutcome::Committed(_),
+    ));
+    assert_eq!(journal.list_heads(selection).await.unwrap().len(), 1);
+    one.delete_collection(&untouched).await.unwrap();
+
     one.ensure_collection(VectorCollection {
         name: collection.clone(),
         dimensions: 3,
