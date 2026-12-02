@@ -16,11 +16,12 @@ pub(crate) use codec::{is_manual_concept, rehome_revision, revision_digest};
 
 use crate::{
     MemoryBackend, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryState,
-    Relation, RetractReport, SearchHit, StoreMemory, annotate_session_distances,
+    Relation, RetractReport, SearchHit, SessionListFilter, StoreMemory, annotate_session_distances,
     decay::{DecayConfig, retrieval_strength},
     files::{matches_node_filter, matches_tags, matches_tenancy, query_terms, score_record},
     graph::{by_entity_node_ids, normalize_relations, records_by_node_ids},
     identity::stable_memory_id,
+    session::matches_checkpoint_record,
 };
 use cap_std::fs::Dir;
 use chrono::Utc;
@@ -422,6 +423,25 @@ impl MemoryBackend for OkfBackend {
         let key = key.to_owned();
         self.blocking(move |this| Ok(find_node(&this.read()?, &key)?.map(|(_, r)| r.clone())))
             .boxed()
+    }
+
+    fn visit_session_records<'a>(
+        &'a self,
+        filter: SessionListFilter,
+        visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            let query = filter.records_query();
+            let catalog = self.blocking(|this| this.read()).await?;
+            for record in catalog
+                .into_values()
+                .filter(|record| matches_checkpoint_record(record, &query))
+            {
+                visit(record)?;
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {

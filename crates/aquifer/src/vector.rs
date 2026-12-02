@@ -327,6 +327,34 @@ pub trait VectorStore: Send + Sync {
         point_id: &str,
     ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>>;
 
+    /// Visit all payloads matching the filter without ranking or retrieving vectors.
+    /// Visit synchronously without reentering the store, which may hold a read lock.
+    /// Stores with bounded search pages must page through every match.
+    fn visit_payloads<'a>(
+        &'a self,
+        collection: &str,
+        filter: Filter,
+        visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        let hits = self.search(
+            collection,
+            VectorSearch {
+                vector: None,
+                text: None,
+                filter,
+                limit: usize::MAX,
+                source: VectorSearchSource::Keyword,
+            },
+        );
+        async move {
+            for hit in hits.await? {
+                visit(hit.point)?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn distinct_payload_values(
         &self,
         _collection: &str,
@@ -401,6 +429,15 @@ impl<T: VectorStore + ?Sized> VectorStore for &T {
         point_id: &str,
     ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
         (**self).get(collection, point_id)
+    }
+
+    fn visit_payloads<'a>(
+        &'a self,
+        collection: &str,
+        filter: Filter,
+        visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        (**self).visit_payloads(collection, filter, visit)
     }
 
     fn distinct_payload_values(

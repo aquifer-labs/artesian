@@ -4532,52 +4532,43 @@ async fn session(command: SessionCommand) -> Result<()> {
             backend,
         } => {
             let backend = open_backend_for_command(&config, root, backend)?;
-            let all_summaries = SessionStore::new(backend.clone())
-                .list(SessionListFilter {
-                    user_id,
-                    ..SessionListFilter::default()
-                })
-                .await?;
-            let query_lower = task_query.to_lowercase();
-            let mut matches: Vec<_> = all_summaries
-                .iter()
-                .filter(|summary| summary.key.task_id.to_lowercase().contains(&query_lower))
-                .collect();
-            if matches.is_empty() {
+            let Some(matched) = SessionStore::new(backend)
+                .load_by_task(&task_query, user_id)
+                .await?
+            else {
                 bail!("no session matched task query {:?}", task_query);
-            }
-            // Sort by recency descending — most recently updated first.
-            matches.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
-            let best = matches[0];
-            if matches.len() > 1 {
-                let alternatives: Vec<_> = matches[1..]
+            };
+            if !matched.alternatives.is_empty() {
+                let alternatives: Vec<_> = matched
+                    .alternatives
                     .iter()
-                    .map(|summary| {
+                    .map(|(key, updated_at)| {
                         format!(
                             "  {} / {} (updated {})",
-                            summary.key.session_id,
-                            summary.key.task_id,
-                            summary.updated_at.format("%Y-%m-%dT%H:%M:%SZ")
+                            key.session_id,
+                            key.task_id,
+                            updated_at.format("%Y-%m-%dT%H:%M:%SZ")
                         )
                     })
                     .collect();
                 eprintln!(
                     "note: {} session(s) matched {:?}; resuming most recent ({} / {}). Alternatives:\n{}",
-                    matches.len(),
+                    matched.alternatives.len() + 1,
                     task_query,
-                    best.key.session_id,
-                    best.key.task_id,
+                    matched.session.key.session_id,
+                    matched.session.key.task_id,
                     alternatives.join("\n")
                 );
             }
-            let store = SessionStore::new(backend);
-            let Some(session) = store.load(&best.key).await? else {
-                bail!(
-                    "session {} not found (listed but load failed)",
-                    best.key.session_id
-                );
-            };
-            let packet = WorkingContextBundle::resume_packet_from_session(&session)?;
+            let packet = WorkingContextBundle::resume_packet_from_session(&matched.session)
+                .with_context(|| {
+                    format!(
+                        "restore checkpoint for user_id={} session_id={} task_id={}",
+                        matched.session.key.user_id,
+                        matched.session.key.session_id,
+                        matched.session.key.task_id
+                    )
+                })?;
             println!("{}", serde_json::to_string_pretty(&packet)?);
         }
     }

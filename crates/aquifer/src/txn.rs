@@ -233,6 +233,14 @@ impl<B: MemoryBackend> MemoryBackend for TransactionalMemory<B> {
         self.inner.get_node(node_id)
     }
 
+    fn visit_session_records<'a>(
+        &'a self,
+        filter: crate::SessionListFilter,
+        visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        self.inner.visit_session_records(filter, visit)
+    }
+
     fn neighbors(
         &self,
         node_id: &str,

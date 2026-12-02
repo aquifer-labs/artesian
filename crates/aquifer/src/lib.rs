@@ -96,7 +96,7 @@ pub use semantic_cache::EmbedderVectorizer;
 pub use semantic_cache::{CachingMemoryBackend, QueryVectorizer, SemanticCache, cosine_similarity};
 pub use session::{
     DEFAULT_SESSION_COMPONENT, SESSION_RECORD_SOURCE, SESSION_RECORD_TAG, Session, SessionKey,
-    SessionListFilter, SessionStore, SessionSummary,
+    SessionListFilter, SessionStore, SessionSummary, SessionTaskMatch,
 };
 #[cfg(feature = "sqlite-vec")]
 pub use sqlite_vec::{SqliteVecBackend, SqliteVecVectorStore, SqliteVecVectorStoreConfig};

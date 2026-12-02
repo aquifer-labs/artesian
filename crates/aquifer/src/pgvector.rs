@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use futures_util::{FutureExt, future::BoxFuture};
+use futures_util::{FutureExt, TryStreamExt, future::BoxFuture, pin_mut};
 use pgvector::Vector;
 use serde_json::Value;
 use tokio_postgres::{Client, NoTls, types::ToSql};
@@ -265,6 +265,39 @@ impl VectorStore for PgVectorStore {
                 .await
                 .map_err(|e| MemoryError::Database(e.to_string()))?;
             row.map(|r| row_to_point(&r)).transpose()
+        }
+        .boxed()
+    }
+
+    fn visit_payloads<'a>(
+        &'a self,
+        collection: &str,
+        filter: Filter,
+        visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        let (records, _) = collection_names(collection);
+        async move {
+            let sql = format!(
+                "SELECT id, payload FROM {records} {where_clause}",
+                where_clause = filter_where_clause(&filter),
+            );
+            let rows = self
+                .client
+                .query_raw(&sql, std::iter::empty::<&(dyn ToSql + Sync)>())
+                .await
+                .map_err(|error| MemoryError::Database(error.to_string()))?;
+            pin_mut!(rows);
+            while let Some(row) = rows
+                .try_next()
+                .await
+                .map_err(|error| MemoryError::Database(error.to_string()))?
+            {
+                let point = row_to_point(&row)?;
+                if payload_matches_filter(&point.payload, &filter) {
+                    visit(point)?;
+                }
+            }
+            Ok(())
         }
         .boxed()
     }

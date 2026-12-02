@@ -187,7 +187,7 @@ impl QdrantVectorStore {
         .await
     }
 
-    async fn keyword_page_limit(&self, collection: &str) -> MemoryResult<Option<u32>> {
+    async fn collection_query_limit(&self, collection: &str) -> MemoryResult<Option<u32>> {
         let collection = collection.to_string();
         let response = retry_transient(
             &self.config.url,
@@ -205,6 +205,37 @@ impl QdrantVectorStore {
             .and_then(|config| config.strict_mode_config)
             .filter(|strict| strict.enabled == Some(true))
             .and_then(|strict| strict.max_query_limit))
+    }
+
+    async fn bounded_scroll_page(
+        &self,
+        collection: &str,
+        builder: ScrollPointsBuilder,
+        mut requested: u32,
+        page_size: &mut u32,
+    ) -> MemoryResult<ScrollResponse> {
+        loop {
+            match self.scroll_page(builder.clone().limit(requested)).await {
+                Ok(page) => return Ok(page),
+                Err(error)
+                    if matches!(&error, QdrantError::ResponseError { status }
+                        if status.message().contains("Limit exceeded")
+                            && status.message().contains("for \"limit\"")) =>
+                {
+                    let Some(server_limit) = self
+                        .collection_query_limit(collection)
+                        .await?
+                        .filter(|max| *max > 0 && *max < requested)
+                    else {
+                        return Err(qdrant_error(error));
+                    };
+                    // Retry the same cursor with the server's allowed page size.
+                    *page_size = server_limit;
+                    requested = server_limit;
+                }
+                Err(error) => return Err(qdrant_error(error)),
+            }
+        }
     }
 
     async fn search_keyword(
@@ -236,30 +267,13 @@ impl QdrantVectorStore {
             } else {
                 page_size
             };
-            let mut page_builder = builder.clone().limit(requested);
+            let mut page_builder = builder.clone();
             if let Some(cursor) = &cursor {
                 page_builder = page_builder.offset(cursor.clone());
             }
-            let page = match self.scroll_page(page_builder).await {
-                Ok(page) => page,
-                Err(error)
-                    if matches!(&error, QdrantError::ResponseError { status }
-                        if status.message().contains("Limit exceeded")
-                            && status.message().contains("for \"limit\"")) =>
-                {
-                    let Some(server_limit) = self
-                        .keyword_page_limit(collection)
-                        .await?
-                        .filter(|max| *max > 0 && *max < requested)
-                    else {
-                        return Err(qdrant_error(error));
-                    };
-                    // Retry the same cursor with the server's allowed page size.
-                    page_size = server_limit;
-                    continue;
-                }
-                Err(error) => return Err(qdrant_error(error)),
-            };
+            let page = self
+                .bounded_scroll_page(collection, page_builder, requested, &mut page_size)
+                .await?;
             let next = page.next_page_offset;
             if next.as_ref().is_some_and(|next| {
                 page.result.is_empty() || !scroll_cursor_advances(cursor.as_ref(), next)
@@ -795,6 +809,57 @@ impl VectorStore for QdrantVectorStore {
                 .next()
                 .map(retrieved_point_to_point)
                 .transpose()
+        }
+        .boxed()
+    }
+
+    fn visit_payloads<'a>(
+        &'a self,
+        collection: &str,
+        filter: MemoryFilter,
+        visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        let collection = collection.to_owned();
+        async move {
+            let mut builder = ScrollPointsBuilder::new(&collection)
+                .with_payload(true)
+                .with_vectors(false);
+            let mut indexed = filter.clone();
+            // Existing collections need no new payload indexes for checkpoint lookup.
+            indexed.must.retain(|condition| {
+                !matches!(condition, FilterCondition::Eq { field, .. } if field == "source" || field == "tags")
+            });
+            if let Some(native) = qdrant_keyword_filter(&indexed) {
+                builder = builder.filter(native);
+            }
+            let mut cursor: Option<PointId> = None;
+            let mut page_size = QDRANT_KEYWORD_PAGE_SIZE;
+            loop {
+                let mut request = builder.clone();
+                if let Some(cursor) = &cursor {
+                    request = request.offset(cursor.clone());
+                }
+                let page = self
+                    .bounded_scroll_page(&collection, request, page_size, &mut page_size)
+                    .await?;
+                let next = page.next_page_offset;
+                if next.as_ref().is_some_and(|next| {
+                    page.result.is_empty() || !scroll_cursor_advances(cursor.as_ref(), next)
+                }) {
+                    return Err(MemoryError::Backend(
+                        "Qdrant returned a non-advancing payload scroll cursor".to_string(),
+                    ));
+                }
+                for point in page.result {
+                    if let Some(point) = filtered_retrieved_point(point, &filter)? {
+                        visit(point)?;
+                    }
+                }
+                if next.is_none() {
+                    return Ok(());
+                }
+                cursor = next;
+            }
         }
         .boxed()
     }

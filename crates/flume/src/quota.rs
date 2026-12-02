@@ -13,10 +13,7 @@ use std::{
     time::SystemTime,
 };
 
-use aquifer::{
-    MemoryBackend, MemoryScope, MemoryTier, SESSION_RECORD_SOURCE, SESSION_RECORD_TAG, Session,
-    SessionAnchor, SessionKey, SessionSummary, StoreMemory,
-};
+use aquifer::{MemoryBackend, SessionAnchor, SessionKey, SessionStore};
 use chrono::{DateTime, TimeZone, Utc};
 use headgate::{SnapshotEntry, WorkingContextBundle, WorkingContextSnapshot};
 use serde::{Deserialize, Serialize};
@@ -297,7 +294,7 @@ pub async fn write_quota_continuation(
     let session = bundle.to_ocf_session(&key, Some(context.event.status.agent.clone()))?;
     let resume_packet = WorkingContextBundle::resume_packet_from_session(&session).ok();
     if let Some(backend) = backend {
-        store_session_checkpoint(backend, session).await?;
+        SessionStore::store_to(backend, session).await?;
     }
     Ok(QuotaContinuation {
         key,
@@ -936,38 +933,6 @@ fn quota_continuation_bundle(
         },
         Vec::new(),
     )
-}
-
-async fn store_session_checkpoint(
-    backend: &dyn MemoryBackend,
-    mut session: Session,
-) -> anyhow::Result<SessionSummary> {
-    session.updated_at = Utc::now();
-    let key = session.key.clone();
-    let content = serde_json::to_string(&session)?;
-    let mut metadata = BTreeMap::new();
-    metadata.insert("record_type".to_string(), SESSION_RECORD_TAG.to_string());
-    backend
-        .store(StoreMemory {
-            content,
-            tags: vec![SESSION_RECORD_TAG.to_string()],
-            metadata,
-            tier: MemoryTier::L2Scenario,
-            node_id: Some(key.node_id()),
-            created_at: Some(session.updated_at),
-            scope: Some(MemoryScope::Session),
-            agent_id: None,
-            session_id: Some(key.session_id.clone()),
-            task_id: Some(key.task_id.clone()),
-            user_id: Some(key.user_id.clone()),
-            project: None,
-            source: Some(SESSION_RECORD_SOURCE.to_string()),
-            author_id: None,
-            confidence: Some(1.0),
-            relations: Vec::new(),
-        })
-        .await?;
-    Ok(SessionSummary::from(&session))
 }
 
 fn slugify_goal(goal: &str) -> String {

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, btree_map::Entry},
-    sync::Arc,
-};
+use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,12 +8,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    MemoryBackend, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope, MemoryTier, StoreMemory,
+    MemoryBackend, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope,
+    MemoryState, MemoryTier, StoreMemory, files::matches_tenancy,
 };
 
 pub const DEFAULT_SESSION_COMPONENT: &str = "default";
 pub const SESSION_RECORD_TAG: &str = "artesian-session";
 pub const SESSION_RECORD_SOURCE: &str = "artesian-session";
+const FORMAT_KEY: &str = "session_format";
+const WHOLE_JSON: &str = "ocf-json";
 
 /// Agent-agnostic address for a resumable session.
 ///
@@ -54,12 +53,16 @@ impl SessionKey {
     }
 
     pub fn node_id(&self) -> String {
+        Self::node_id_for([&self.user_id, &self.session_id, &self.task_id])
+    }
+
+    fn node_id_for([user, session, task]: [&str; 3]) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(self.user_id.as_bytes());
+        hasher.update(user.as_bytes());
         hasher.update([0]);
-        hasher.update(self.session_id.as_bytes());
+        hasher.update(session.as_bytes());
         hasher.update([0]);
-        hasher.update(self.task_id.as_bytes());
+        hasher.update(task.as_bytes());
         format!("session:{:x}", hasher.finalize())
     }
 }
@@ -134,6 +137,27 @@ pub struct SessionListFilter {
     pub task_id: Option<String>,
 }
 
+impl SessionListFilter {
+    pub(crate) fn records_query(&self) -> MemoryQuery {
+        let mut query = MemoryQuery::new("").with_limit(usize::MAX);
+        query.tags.push(SESSION_RECORD_TAG.to_owned());
+        query.scope = Some(MemoryScope::Session);
+        query.user_id = self
+            .user_id
+            .clone()
+            .map(|value| normalize_component(Some(value)));
+        query.session_id = self
+            .session_id
+            .clone()
+            .map(|value| normalize_component(Some(value)));
+        query.task_id = self
+            .task_id
+            .clone()
+            .map(|value| normalize_component(Some(value)));
+        query
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub key: SessionKey,
@@ -155,6 +179,18 @@ impl From<&Session> for SessionSummary {
     }
 }
 
+/// The most recent matching checkpoint and the other matching session keys with their dates.
+pub struct SessionTaskMatch {
+    pub session: Session,
+    pub alternatives: Vec<(SessionKey, DateTime<Utc>)>,
+}
+
+struct Revision<T> {
+    created_at: DateTime<Utc>,
+    id: MemoryId,
+    value: T,
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     backend: Arc<dyn MemoryBackend>,
@@ -165,13 +201,23 @@ impl SessionStore {
         Self { backend }
     }
 
-    pub async fn store(&self, mut session: Session) -> MemoryResult<SessionSummary> {
+    pub async fn store(&self, session: Session) -> MemoryResult<SessionSummary> {
+        Self::store_to(self.backend.as_ref(), session).await
+    }
+
+    /// Write a complete checkpoint using an already borrowed memory backend.
+    pub async fn store_to(
+        backend: &dyn MemoryBackend,
+        mut session: Session,
+    ) -> MemoryResult<SessionSummary> {
         session.updated_at = Utc::now();
         let key = session.key.clone();
         let content = serde_json::to_string(&session)?;
-        let mut metadata = BTreeMap::new();
-        metadata.insert("record_type".to_string(), SESSION_RECORD_TAG.to_string());
-        self.backend
+        let metadata = BTreeMap::from([
+            ("record_type".to_string(), SESSION_RECORD_TAG.to_string()),
+            (FORMAT_KEY.to_string(), WHOLE_JSON.to_string()),
+        ]);
+        backend
             .store(StoreMemory {
                 content,
                 tags: vec![SESSION_RECORD_TAG.to_string()],
@@ -195,60 +241,253 @@ impl SessionStore {
     }
 
     pub async fn load(&self, key: &SessionKey) -> MemoryResult<Option<Session>> {
-        let mut sessions = self
-            .find_sessions(SessionListFilter {
+        self.latest_revisions(
+            SessionListFilter {
                 user_id: Some(key.user_id.clone()),
                 session_id: Some(key.session_id.clone()),
                 task_id: Some(key.task_id.clone()),
-            })
-            .await?;
-        if let Some(session) = sessions.drain(..).find(|candidate| candidate.key == *key) {
-            return Ok(Some(session));
-        }
-
-        let Some(record) = self.backend.get_node(&key.node_id()).await? else {
-            return Ok(None);
-        };
-        let session = session_from_record(&record)?;
-        Ok((session.key == *key).then_some(session))
+            },
+            None,
+            |_, record| record,
+        )
+        .await?
+        .remove(key)
+        .map(|revision| session_from_record(key, &revision.value))
+        .transpose()
     }
 
     pub async fn list(&self, filter: SessionListFilter) -> MemoryResult<Vec<SessionSummary>> {
-        let sessions = self.find_sessions(filter).await?;
-        Ok(sessions.iter().map(SessionSummary::from).collect())
+        self.latest_revisions(filter, None, |key, record| {
+            session_from_record(key, &record).map(|session| SessionSummary::from(&session))
+        })
+        .await?
+        .into_values()
+        .map(|revision| revision.value)
+        .collect()
     }
 
-    async fn find_sessions(&self, filter: SessionListFilter) -> MemoryResult<Vec<Session>> {
-        let mut query = MemoryQuery::new(SESSION_RECORD_TAG).with_limit(1000);
-        query.tags = vec![SESSION_RECORD_TAG.to_string()];
-        query.scope = Some(MemoryScope::Session);
-        query.user_id = normalize_filter_component(filter.user_id.clone());
-        query.session_id = normalize_filter_component(filter.session_id.clone());
-        query.task_id = normalize_filter_component(filter.task_id.clone());
-
-        let mut hits = self.backend.find(query).await?;
-        hits.sort_by_key(|hit| Reverse(hit.record.created_at));
-
-        let mut latest_by_key = BTreeMap::new();
-        for hit in hits {
-            let session = session_from_record(&hit.record)?;
-            if !matches_filter(&session.key, &filter) {
-                continue;
-            }
-            match latest_by_key.entry(session.key.clone()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(session);
-                }
-                Entry::Occupied(_) => {}
-            }
+    /// Match a substring of the task ID without regard to case, preferring the latest revision.
+    /// A missing user selector considers all users in the backend's usual project scope.
+    pub async fn load_by_task(
+        &self,
+        task_query: &str,
+        user_id: Option<String>,
+    ) -> MemoryResult<Option<SessionTaskMatch>> {
+        let task_query = task_query.to_lowercase();
+        let filter = SessionListFilter {
+            user_id,
+            ..SessionListFilter::default()
+        };
+        let query = filter.records_query();
+        let mut matches: Vec<_> = self
+            .latest_revisions(filter, Some(&task_query), |key, record| {
+                session_updated_at(key, &record).unwrap_or(record.created_at)
+            })
+            .await?
+            .into_iter()
+            .collect();
+        matches.sort_by_key(|(_, revision)| Reverse(revision.value));
+        let mut matches = matches.into_iter();
+        let Some((key, revision)) = matches.next() else {
+            return Ok(None);
+        };
+        // The finder keeps only identity and timestamps for alternative checkpoints. Recheck
+        // the selected physical record in case it changed or disappeared during the scan.
+        let matches_revision = |record: &MemoryRecord| {
+            record.id == revision.id
+                && record.created_at == revision.created_at
+                && checkpoint_key(record, &query).as_ref() == Some(&key)
+        };
+        let mut record = self
+            .backend
+            .get_node(revision.id.as_str())
+            .await?
+            .filter(matches_revision);
+        if record.is_none() {
+            // Third-party backends may only implement get_node for the logical ID.
+            self.backend
+                .visit_session_records(
+                    SessionListFilter {
+                        user_id: Some(key.user_id.clone()),
+                        session_id: Some(key.session_id.clone()),
+                        task_id: Some(key.task_id.clone()),
+                    },
+                    &mut |candidate| {
+                        if matches_revision(&candidate) {
+                            record = Some(candidate);
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
         }
+        let record = record.ok_or_else(|| {
+            checkpoint_error(&key, "the selected record changed during lookup; retry")
+        })?;
+        let session = session_from_record(&key, &record)?;
+        if session.updated_at != revision.value {
+            return Err(checkpoint_error(
+                &key,
+                "the selected record changed during lookup; retry",
+            ));
+        }
+        Ok(Some(SessionTaskMatch {
+            session,
+            alternatives: matches
+                .map(|(key, revision)| (key, revision.value))
+                .collect(),
+        }))
+    }
 
-        Ok(latest_by_key.into_values().collect())
+    async fn latest_revisions<T: Send>(
+        &self,
+        filter: SessionListFilter,
+        task_substring: Option<&str>,
+        mut project: impl FnMut(&SessionKey, MemoryRecord) -> T + Send,
+    ) -> MemoryResult<BTreeMap<SessionKey, Revision<T>>> {
+        let query = filter.records_query();
+        let mut latest: BTreeMap<SessionKey, Revision<T>> = BTreeMap::new();
+        self.backend
+            .visit_session_records(filter, &mut |record| {
+                if let Some(key) = checkpoint_key(&record, &query)
+                    && task_substring
+                        .is_none_or(|substring| key.task_id.to_lowercase().contains(substring))
+                    && latest.get(&key).is_none_or(|current| {
+                        (record.created_at, &record.id) > (current.created_at, &current.id)
+                    })
+                {
+                    let revision = Revision {
+                        created_at: record.created_at,
+                        id: record.id.clone(),
+                        value: project(&key, record),
+                    };
+                    latest.insert(key, revision);
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(latest)
     }
 }
 
-fn session_from_record(record: &MemoryRecord) -> MemoryResult<Session> {
-    serde_json::from_str(&record.content).map_err(Into::into)
+pub(crate) fn matches_checkpoint_record(record: &MemoryRecord, query: &MemoryQuery) -> bool {
+    record.state == MemoryState::Active
+        && record.scope == Some(MemoryScope::Session)
+        && record.tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
+        && record.source.as_deref() == Some(SESSION_RECORD_SOURCE)
+        && matches_tenancy(record, query)
+}
+
+fn checkpoint_key(record: &MemoryRecord, query: &MemoryQuery) -> Option<SessionKey> {
+    if !matches_checkpoint_record(record, query) {
+        return None;
+    }
+    let key = SessionKey {
+        user_id: record.user_id.clone()?,
+        session_id: record.session_id.clone()?,
+        task_id: record.task_id.clone()?,
+    };
+    let node_id = key.node_id();
+    (record.node_id == node_id || record.metadata.get("parent_node") == Some(&node_id))
+        .then_some(key)
+}
+
+fn is_whole_record(key: &SessionKey, record: &MemoryRecord) -> bool {
+    record.node_id == key.node_id()
+        && !record.metadata.contains_key("parent_node")
+        && !record.metadata.contains_key("reconstructed")
+}
+
+fn session_updated_at(key: &SessionKey, record: &MemoryRecord) -> Option<DateTime<Utc>> {
+    #[derive(Deserialize)]
+    struct Timestamp {
+        updated_at: DateTime<Utc>,
+    }
+
+    // Imported intact checkpoints can have different record and packet timestamps.
+    // Deserialize only the date for fuzzy ordering. Decode the chosen packet after selection.
+    if !is_whole_record(key, record) {
+        return None;
+    }
+    serde_json::from_str::<Timestamp>(&record.content)
+        .ok()
+        .map(|timestamp| timestamp.updated_at)
+}
+
+fn checkpoint_error(key: &SessionKey, reason: &str) -> MemoryError {
+    MemoryError::Backend(format!(
+        "checkpoint for user_id={} session_id={} task_id={} cannot be restored: {reason}",
+        key.user_id, key.session_id, key.task_id,
+    ))
+}
+
+fn session_from_record(key: &SessionKey, record: &MemoryRecord) -> MemoryResult<Session> {
+    let incompatible = |reason: &str| {
+        checkpoint_error(
+            key,
+            &format!("{reason}. Create a new checkpoint from the original session if available"),
+        )
+    };
+    if !is_whole_record(key, record) {
+        return Err(incompatible(
+            "stored as legacy search chunks without the original JSON",
+        ));
+    }
+    if record
+        .metadata
+        .get(FORMAT_KEY)
+        .is_some_and(|format| format != WHOLE_JSON)
+    {
+        return Err(incompatible("unsupported checkpoint format"));
+    }
+    let id = record.id.as_str();
+    if !record.metadata.contains_key(FORMAT_KEY)
+        && record
+            .metadata
+            .get("record_type")
+            .is_some_and(|kind| kind == SESSION_RECORD_TAG)
+        && id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && crate::identity::stable_record_id(record) != record.id
+    {
+        // Old writers assigned the ID before chunking. Even one syntactically valid
+        // JSON row could have lost separators or whitespace inside string fields.
+        return Err(incompatible(
+            "legacy content does not match the checkpoint's original ID",
+        ));
+    }
+    let session: Session = serde_json::from_str(&record.content)
+        .map_err(|error| incompatible(&format!("invalid session JSON ({error})")))?;
+    if session.key != *key {
+        return Err(incompatible(
+            "the stored session identity does not match the record",
+        ));
+    }
+    Ok(session)
+}
+
+#[cfg(feature = "vector")]
+pub(crate) fn is_whole_checkpoint(
+    metadata: &BTreeMap<String, String>,
+    scope: Option<MemoryScope>,
+    source: Option<&str>,
+    tags: &[String],
+    node_id: Option<&str>,
+    identity: [Option<&str>; 3],
+) -> bool {
+    metadata
+        .get(FORMAT_KEY)
+        .is_some_and(|format| format == WHOLE_JSON)
+        && metadata
+            .get("record_type")
+            .is_some_and(|kind| kind == SESSION_RECORD_TAG)
+        && scope == Some(MemoryScope::Session)
+        && source == Some(SESSION_RECORD_SOURCE)
+        && tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
+        && matches!(identity, [Some(user), Some(session), Some(task)]
+            if node_id == Some(SessionKey::node_id_for([user, session, task]).as_str()))
 }
 
 fn normalize_component(value: Option<String>) -> String {
@@ -256,24 +495,4 @@ fn normalize_component(value: Option<String>) -> String {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_SESSION_COMPONENT.to_string())
-}
-
-fn normalize_filter_component(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn matches_filter(key: &SessionKey, filter: &SessionListFilter) -> bool {
-    filter
-        .user_id
-        .as_ref()
-        .is_none_or(|user_id| key.user_id == normalize_component(Some(user_id.clone())))
-        && filter.session_id.as_ref().is_none_or(|session_id| {
-            key.session_id == normalize_component(Some(session_id.clone()))
-        })
-        && filter
-            .task_id
-            .as_ref()
-            .is_none_or(|task_id| key.task_id == normalize_component(Some(task_id.clone())))
 }
