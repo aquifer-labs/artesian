@@ -10,12 +10,16 @@ use crate::{
 
 mod managed;
 pub use managed::{
-    HistoryValue, ProjectionChange, history, promote, replay_promotion, revise, store_canonical,
+    HistoryValue, ProjectionChange, history, promote, replay_promotion, revise, revise_qualified,
+    store_canonical,
 };
 
 pub(crate) const GROUP: &str = "artesian_revision_group";
 pub(crate) const PHASE: &str = "artesian_revision_phase";
 pub(crate) const STAGED: &str = "staged";
+
+/// Metadata holding the server-generated admission receipt for a session memory.
+pub const SESSION_QUALIFICATION_METADATA_KEY: &str = "artesian_session_qualification";
 
 #[cfg(feature = "vector")]
 pub(crate) fn state_name(state: crate::MemoryState) -> &'static str {
