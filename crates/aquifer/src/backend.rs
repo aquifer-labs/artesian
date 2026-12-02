@@ -54,6 +54,14 @@ pub trait MemoryBackend: Send + Sync {
         None
     }
 
+    /// Open a writable control journal after normal backend initialization.
+    /// Read-only callers should use `control_journal`.
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        async { Ok(self.control_journal()) }.boxed()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>>;
 
     /// Find goal matches with lexical evidence from their text.
@@ -190,6 +198,12 @@ pub trait MemoryBackend: Send + Sync {
 impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
     fn control_journal(&self) -> Option<crate::control::ControlJournal> {
         (**self).control_journal()
+    }
+
+    fn control_journal_for_write(
+        &self,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::control::ControlJournal>>> {
+        (**self).control_journal_for_write()
     }
 
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {

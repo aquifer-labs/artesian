@@ -39,6 +39,13 @@ impl QdrantControlStorage {
         }
     }
 
+    fn missing_collection(&self, error: &QdrantError) -> bool {
+        // Qdrant distinguishes missing collections with gRPC NotFound (code 5).
+        matches!(error, QdrantError::ResponseError { status }
+            if status.code() as i32 == 5
+                && status.message().contains(&format!("Collection `{}` doesn't exist", self.collection)))
+    }
+
     async fn require_conditional_updates(&self) -> MemoryResult<()> {
         self.compatible
             .get_or_try_init(|| async {
@@ -130,6 +137,9 @@ impl ControlStorage for QdrantControlStorage {
                         filtered = false;
                         continue;
                     }
+                    Err(error) if cursor.is_none() && self.missing_collection(&error) => {
+                        return Ok(Vec::new());
+                    }
                     Err(error) => return Err(qdrant_error(error)),
                 };
                 let next = page.next_page_offset;
@@ -174,11 +184,11 @@ impl ControlStorage for QdrantControlStorage {
                     ReadConsistencyType::All as i32,
                 )),
             });
-            let result = self
-                .client
-                .get_points(request)
-                .await
-                .map_err(qdrant_error)?;
+            let result = match self.client.get_points(request).await {
+                Ok(result) => result,
+                Err(error) if self.missing_collection(&error) => return Ok(None),
+                Err(error) => return Err(qdrant_error(error)),
+            };
             let Some(point) = result.result.into_iter().next() else {
                 return Ok(None);
             };
