@@ -6,6 +6,7 @@ mod anchor;
 mod backend;
 mod backfill;
 mod chunking;
+#[cfg(feature = "vector")]
 mod compat;
 pub mod decay;
 pub mod entity;
@@ -53,9 +54,8 @@ pub use backfill::{
     parse_memory_path,
 };
 pub use chunking::{Chunk, ChunkConfig, chunk_text};
-#[allow(deprecated)]
-pub use compat::OKF_VERSION;
-pub use compat::{COMPAT_POINT_ID, CollectionCompat, HEADWATER_VERSION};
+#[cfg(feature = "vector")]
+pub use compat::{COMPAT_POINT_ID, CollectionCompat};
 pub use decay::{DecayConfig, retrieval_strength};
 pub use entity::{EntityIndex, extract_entities};
 pub use episode::EpisodeIndex;
@@ -115,15 +115,19 @@ pub use types::{
     annotate_session_distances, insert_skill_procedure_metadata, normalize_project,
     skill_procedure_from_metadata,
 };
+#[cfg(feature = "vector")]
+#[allow(deprecated)]
+pub use upgrade::migrate_okf_bundle;
 pub use upgrade::{
-    HeadwaterExportReport, HeadwaterVerifyReport, MigrationPlan, MigrationReport, SnapshotReport,
-    VectorCollectionAdmin, default_migration_collection, export_headwater_bundle,
-    migrate_headwater_bundle, migration_manifest_path, verify_headwater_bundle,
+    HeadwaterExportReport, HeadwaterVerifyReport, MigrationReport, SnapshotReport,
+    export_headwater_bundle, migration_manifest_path, verify_headwater_bundle,
+};
+#[cfg(feature = "vector")]
+pub use upgrade::{
+    MigrationPlan, VectorCollectionAdmin, default_migration_collection, migrate_headwater_bundle,
 };
 #[allow(deprecated)]
-pub use upgrade::{
-    OkfExportReport, OkfVerifyReport, export_okf_bundle, migrate_okf_bundle, verify_okf_bundle,
-};
+pub use upgrade::{OkfExportReport, OkfVerifyReport, export_okf_bundle, verify_okf_bundle};
 #[cfg(feature = "sqlite-vec")]
 pub use upgrade::{RechunkReport, rechunk_oversized_sqlite};
 #[cfg(feature = "vector")]
@@ -137,6 +141,10 @@ pub use vector_memory::{
     FastembedTextEmbedder, PINNED_FASTEMBED_DIMENSIONS, PINNED_FASTEMBED_MODEL, TextEmbedder,
     VectorMemoryBackend, VectorMemoryConfig,
 };
+pub const HEADWATER_VERSION: &str = "1";
+#[deprecated(note = "renamed to HEADWATER_VERSION")]
+pub const OKF_VERSION: &str = HEADWATER_VERSION;
+
 /// Enable cross-process inference for a binary which handles `INFERENCE_WORKER_ARG`.
 /// Library consumers use an in-process model until their entry point opts in.
 #[cfg(feature = "vector")]

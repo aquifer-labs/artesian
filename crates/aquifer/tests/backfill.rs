@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "sqlite-vec")]
 use std::sync::Arc;
 
 use aquifer::{
-    FilesBackend, MemoryBackend, MemoryQuery, MemoryResult, SqliteVecVectorStore, TextEmbedder,
-    VectorMemoryBackend, VectorMemoryConfig, backfill_directory, backfill_directory_with_project,
+    FilesBackend, MemoryBackend, MemoryQuery, backfill_directory, backfill_directory_with_project,
+};
+#[cfg(feature = "sqlite-vec")]
+use aquifer::{
+    MemoryResult, SqliteVecVectorStore, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
 };
 use artesian_test_support::TempDir;
 
@@ -23,6 +27,7 @@ async fn backfill_is_idempotent_for_files_backend() {
     assert_backfill_idempotency(&backend, &source).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn backfill_is_idempotent_for_sqlite_vec_backend() {
     let tempdir = TempDir::new("backfill-sqlite");
@@ -58,6 +63,7 @@ async fn backfill_with_project_stamps_raw_and_ocf_records_for_files_backend() {
     assert_project_stamped_backfill(&backend, &source).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn backfill_with_project_stamps_raw_and_ocf_records_for_sqlite_vec_backend() {
     let tempdir = TempDir::new("backfill-project-sqlite");
@@ -228,10 +234,13 @@ async fn backfill_chunks_markdown_by_heading() {
     );
 }
 
+#[cfg(feature = "sqlite-vec")]
 const TEST_DIMENSIONS: usize = 8;
 
+#[cfg(feature = "sqlite-vec")]
 struct TestEmbedder;
 
+#[cfg(feature = "sqlite-vec")]
 impl TextEmbedder for TestEmbedder {
     fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Ok(test_embedding(text))
@@ -242,6 +251,7 @@ impl TextEmbedder for TestEmbedder {
     }
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn test_embedding(text: &str) -> Vec<f32> {
     let mut vector = vec![0.0; TEST_DIMENSIONS];
     for token in text.split_whitespace() {

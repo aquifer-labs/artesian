@@ -49,6 +49,14 @@ vector = ["dep:fastembed", "dep:nix", "dep:socket2", "dep:block2", "dep:dispatch
 artesian-test-support.workspace = true
 
 
+[[test]]
+name = "quantization"
+required-features = ["sqlite-vec"]
+
+[[test]]
+name = "rechunk"
+required-features = ["sqlite-vec"]
+
 [lints.rust]
 unsafe_code = "allow"
 

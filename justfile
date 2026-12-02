@@ -84,4 +84,7 @@ bench-check:
 check-qdrant-only:
     cargo check --locked -p aquifer --no-default-features --features qdrant
 
-ci: fmt pr-evidence-test plugins check-qdrant-only clippy test retrieval build
+test-aquifer-no-features:
+    cargo test --locked -p aquifer --no-default-features
+
+ci: fmt pr-evidence-test plugins check-qdrant-only test-aquifer-no-features clippy test retrieval build

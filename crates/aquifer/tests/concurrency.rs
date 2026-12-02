@@ -3,9 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use aquifer::{
-    CommitLog, FilesBackend, MemoryBackend, MemoryQuery, MemoryResult, MemoryScope, MemoryTier,
-    SessionLaneLock, SqliteVecVectorStore, StoreMemory, TextEmbedder, TransactionalMemory,
-    TxnError, VectorMemoryBackend, VectorMemoryConfig,
+    CommitLog, FilesBackend, MemoryBackend, MemoryQuery, MemoryScope, MemoryTier, SessionLaneLock,
+    StoreMemory, TransactionalMemory, TxnError,
+};
+#[cfg(feature = "sqlite-vec")]
+use aquifer::{
+    MemoryResult, SqliteVecVectorStore, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
 };
 use artesian_test_support::TempDir;
 
@@ -16,6 +19,7 @@ async fn files_backend_isolates_concurrent_task_scopes() {
     assert_concurrent_scope_isolation(backend).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_backend_isolates_concurrent_task_scopes() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec should open");
@@ -56,6 +60,7 @@ async fn session_lane_lock_serializes_and_times_out() {
         .expect("lane should reacquire after release");
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_multi_writer_integrity_and_tenant_isolation() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec should open");
@@ -357,10 +362,13 @@ async fn sync_headwater_directory_makes_file_edits_retrievable() {
     assert_eq!(report.parse_failures, 0);
 }
 
+#[cfg(feature = "sqlite-vec")]
 const TEST_DIMENSIONS: usize = 8;
 
+#[cfg(feature = "sqlite-vec")]
 struct TestEmbedder;
 
+#[cfg(feature = "sqlite-vec")]
 impl TextEmbedder for TestEmbedder {
     fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Ok(test_embedding(text))
@@ -371,6 +379,7 @@ impl TextEmbedder for TestEmbedder {
     }
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn test_embedding(text: &str) -> Vec<f32> {
     let mut vector = vec![0.0; TEST_DIMENSIONS];
     for token in text.split_whitespace() {
