@@ -971,6 +971,27 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    /// Replace the current text of an exact logical memory.
+    Revise {
+        #[command(flatten)]
+        target: RevisionTargetArgs,
+        content: String,
+        /// The currently accepted generation ID.
+        #[arg(long)]
+        expected: String,
+        /// Stable operation ID for an identical retry.
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Read accepted versions of an exact logical memory.
+    History {
+        #[command(flatten)]
+        target: RevisionTargetArgs,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     Answer {
         question: String,
         #[arg(long, default_value_t = 10)]
@@ -1253,6 +1274,45 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct RevisionTargetArgs {
+    node_id: String,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long, value_enum)]
+    scope: Option<ScopeArg>,
+    #[arg(long)]
+    agent_id: Option<String>,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    task_id: Option<String>,
+    #[arg(long)]
+    user_id: Option<String>,
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    #[arg(long, default_value = ".artesian")]
+    root: PathBuf,
+    #[arg(long, value_enum)]
+    backend: Option<BackendArg>,
+}
+
+impl RevisionTargetArgs {
+    fn resolve(self) -> Result<(aquifer::revision::QualifiedNode, MemoryConfig)> {
+        let config = memory_config_for_command(&self.config, self.root, self.backend)?;
+        let node = aquifer::revision::QualifiedNode {
+            node_id: self.node_id,
+            project: Some(effective_project(self.project, &config)),
+            scope: self.scope.map(Into::into),
+            agent_id: self.agent_id,
+            session_id: self.session_id,
+            task_id: self.task_id,
+            user_id: self.user_id,
+        };
+        Ok((node, config))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -3368,30 +3428,59 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let project = effective_project(project, &memory_config);
             let backend = open_memory_backend(&memory_config)?;
-            let record = backend
-                .store(
-                    StoreMemory {
-                        content,
-                        tags,
-                        metadata: Default::default(),
-                        tier: MemoryTier::L1Atom,
-                        node_id,
-                        created_at: None,
-                        scope: scope.map(Into::into),
-                        agent_id,
-                        session_id,
-                        task_id,
-                        user_id,
-                        project: Some(project),
-                        source,
-                        author_id,
-                        confidence,
-                        relations,
-                    }
-                    .with_concept_fields(concept_type, title),
-                )
-                .await?;
+            let record = aquifer::revision::store_canonical(
+                backend.as_ref(),
+                StoreMemory {
+                    content,
+                    tags,
+                    metadata: Default::default(),
+                    tier: MemoryTier::L1Atom,
+                    node_id,
+                    created_at: None,
+                    scope: scope.map(Into::into),
+                    agent_id,
+                    session_id,
+                    task_id,
+                    user_id,
+                    project: Some(project),
+                    source,
+                    author_id,
+                    confidence,
+                    relations,
+                }
+                .with_concept_fields(concept_type, title),
+            )
+            .await?;
             println!("stored memory id={} node_id={}", record.id, record.node_id);
+        }
+        MemoryCommand::Revise {
+            target,
+            content,
+            expected,
+            request_id,
+            reason,
+        } => {
+            let (node, config) = target.resolve()?;
+            let backend = open_memory_backend(&config)?;
+            let receipt = aquifer::revision::revise(
+                backend.as_ref(),
+                aquifer::revision::RevisionIntent {
+                    node,
+                    expected_generation_id: aquifer::MemoryId::new(expected),
+                    request_id,
+                    content,
+                    reason,
+                    evidence: None,
+                },
+            )
+            .await?;
+            println!("{}", serde_json::to_string(&receipt)?);
+        }
+        MemoryCommand::History { target, limit } => {
+            let (node, config) = target.resolve()?;
+            let backend = open_memory_backend(&config)?;
+            let history = aquifer::revision::history(backend.as_ref(), &node, limit).await?;
+            println!("{}", serde_json::to_string(&history)?);
         }
         MemoryCommand::Answer {
             question,

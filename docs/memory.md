@@ -194,6 +194,31 @@ chunk ID) takes precedence. Otherwise, lookup uses the chunks' stored parent lin
 the query text empty for an indexed lookup, or supply text to rank the matching chunks and
 center the window on the most relevant passage.
 
+#### Explicit revisions
+
+For a memory with an explicit node ID, `memory.store` and `artesian memory store` accept an
+identical body and caller metadata as an idempotent retry. A session retry keeps the original
+qualification receipt. To change the text, supply the current generation ID and your own
+stable request ID. Use the same project and owner fields as the original write.
+
+```bash
+artesian memory revise workshop "Check the gauge before opening the valve" \
+  --project example --expected "$GENERATION_ID" --request-id workshop-edit-1
+artesian memory history workshop --project example
+```
+
+In the full MCP server, use `memory.revise` with `expected_generation_id` and `request_id`,
+and `memory.history` for the preceding versions. Ordinary search returns the current
+generation after a successful revision. If a revision stops before the search index catches
+up, retry with the same operation ID, scope, and replacement text. Qdrant needs version 1.17
+or later for conditional control writes.
+
+If older writes left several active records under one node, read its scoped history to
+identify the stored record you want to adopt. Pass that exact ID as the expected predecessor.
+The revision archives the other active rows in that scope and keeps them in the history
+alongside the chosen predecessor, including any retained older fragments.
+For one complete chunked generation, select the first stored ID in that chunk family.
+
 The expansion is **bounded by an adaptive budget** (`parent_context_*`). By default
 (`parent_context_auto`) the budget is the **median size of multi-chunk parent documents** observed
 on the collection, clamped to `[chunk size, parent_context_max_chars]` (8192 ≈ ~2k tokens) and
