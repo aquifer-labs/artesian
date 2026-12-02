@@ -128,7 +128,7 @@ Run a local Qdrant for development:
 ```shell
 docker compose -f deploy/qdrant/compose.yml up -d
 QDRANT_URL=http://127.0.0.1:6333 \
-  cargo test -p aquifer --features qdrant --test qdrant -- --ignored
+  cargo test -p aquifer --no-default-features --features qdrant --test qdrant -- --ignored
 ```
 
 Do not hardcode Qdrant hosts in code. On default ports, Artesian accepts one `QDRANT_URL` /

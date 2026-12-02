@@ -10,10 +10,11 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CollectionCompat, MemoryBackend, MemoryError, MemoryResult, SqliteVecVectorStore, StoreMemory,
-    TextEmbedder, VectorMemoryBackend, VectorMemoryConfig, VectorStore, backfill_directory,
-    chunking::ChunkConfig, files::parse_record,
+    CollectionCompat, MemoryError, MemoryResult, TextEmbedder, VectorMemoryBackend,
+    VectorMemoryConfig, VectorStore, backfill_directory, files::parse_record,
 };
+#[cfg(feature = "sqlite-vec")]
+use crate::{MemoryBackend, SqliteVecVectorStore, StoreMemory, chunking::ChunkConfig};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadwaterVerifyReport {
@@ -261,6 +262,7 @@ fn is_reserved_headwater_file(path: &Path) -> bool {
         .is_some_and(|name| matches!(name, "index.md" | "log.md"))
 }
 
+#[cfg(feature = "sqlite-vec")]
 /// Report returned by [`rechunk_oversized_sqlite`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RechunkReport {
@@ -272,6 +274,7 @@ pub struct RechunkReport {
     pub rechunked: usize,
 }
 
+#[cfg(feature = "sqlite-vec")]
 /// Re-chunk oversized whole-file records in a SQLite-vec collection.
 ///
 /// Scans all records in `collection`. For each record whose content exceeds
