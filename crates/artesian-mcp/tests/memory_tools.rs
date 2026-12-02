@@ -29,6 +29,83 @@ use tokio_util::sync::CancellationToken;
 type TestProgressCallback = Arc<dyn Fn(f64, Option<f64>, Option<String>) + Send + Sync>;
 
 #[tokio::test]
+async fn explicit_memory_revision_keeps_latest_recall_and_separate_history() {
+    use serde_json::json;
+    let dir = TempDir::new("memory-mcp-explicit-revision");
+    let server = MemoryServer::new(dir.path());
+    let original = json!({
+        "node_id": "fixture",
+        "project": "revision-test",
+        "user_id": "editor",
+        "content": "Original synthetic safety checklist",
+    });
+    let stored = server
+        .memory_store(Parameters(
+            serde_json::from_value(original.clone()).unwrap(),
+        ))
+        .await
+        .unwrap()
+        .0;
+    let mut implicit = original.clone();
+    implicit["content"] = json!("An unapproved replacement");
+    assert!(
+        server
+            .memory_store(Parameters(serde_json::from_value(implicit).unwrap()))
+            .await
+            .is_err()
+    );
+
+    let action = json!({
+        "node_id": "fixture",
+        "project": "revision-test",
+        "user_id": "editor",
+        "expected_generation_id": stored.id,
+        "request_id": "checklist-v2",
+        "content": "Verified synthetic safety checklist",
+    });
+    let updated = server
+        .memory_revise(Parameters(serde_json::from_value(action.clone()).unwrap()))
+        .await
+        .unwrap()
+        .0;
+    let replay = server
+        .memory_revise(Parameters(serde_json::from_value(action).unwrap()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(updated.generation_id, replay.generation_id);
+
+    let recall = server
+        .memory_find(Parameters(
+            serde_json::from_value(json!({
+                "node_id": "fixture", "project": "revision-test", "user_id": "editor", "query": "",
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(recall.hits.len(), 1);
+    assert_eq!(recall.hits[0].id, updated.generation_id);
+    let history = server
+        .memory_history(Parameters(
+            serde_json::from_value(json!({
+                "node_id": "fixture", "project": "revision-test", "user_id": "editor",
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(history.versions.len(), 2);
+    assert_eq!(
+        history.versions[0]["body"]["content"],
+        "Verified synthetic safety checklist"
+    );
+    assert_eq!(history.versions[1]["body"]["content"], original["content"]);
+}
+
+#[tokio::test]
 async fn files_context_requires_goal_evidence_for_invariants() {
     let dir = TempDir::new("files-goal-evidence");
     check_context_goal_evidence(MemoryServer::new(dir.path())).await;

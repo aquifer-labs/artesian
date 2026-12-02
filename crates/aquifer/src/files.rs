@@ -20,6 +20,9 @@ use crate::{
     goal::GoalEvidence,
     graph::{by_entity_node_ids, neighbor_node_ids, normalize_relations, records_by_node_ids},
     identity::stable_memory_id,
+    revision::{
+        GROUP, ProjectionChange, QualifiedNode, is_staged, stage_record, validate_projection,
+    },
     session::matches_checkpoint_record,
 };
 
@@ -144,14 +147,33 @@ impl FilesBackend {
         }
         let mut paths = Vec::new();
         collect_paths(&memory_dir, &mut paths)?;
+        let mut first = None;
         for path in paths {
             let text = std::fs::read_to_string(&path)?;
             let record = parse_record(&text)?;
-            if record.node_id == node_id || record.id.as_str() == node_id {
+            if is_staged(&record) {
+                continue;
+            }
+            let managed = record.metadata.contains_key(GROUP);
+            if managed && record.state != MemoryState::Active {
+                continue;
+            }
+            if (managed && record.node_id == node_id) || record.id.as_str() == node_id {
                 return Ok(Some((path, record)));
             }
+            if first.is_none() && record.node_id == node_id {
+                first = Some((path, record));
+            }
         }
-        Ok(None)
+        Ok(first)
+    }
+
+    fn find_revision_record(&self, id: &MemoryId) -> MemoryResult<Option<PathBuf>> {
+        match find_existing_record_path(&self.memory_dir(), id)? {
+            Some(path) => Ok(Some(path)),
+            None if self.root.exists() => find_existing_record_path(&self.root, id),
+            None => Ok(None),
+        }
     }
 
     fn find_scored(
@@ -169,7 +191,7 @@ impl FilesBackend {
                 .into_iter()
                 // Exclude Archived records unless --include-archived is set.
                 .filter(|record| {
-                    include_archived || record.state == MemoryState::Active
+                    !is_staged(record) && (include_archived || record.state == MemoryState::Active)
                 })
                 .filter(|record| matches_node_filter(record, query.node_id.as_deref()))
                 .filter(|record| query.matches_tags(&record.tags))
@@ -199,19 +221,11 @@ impl FilesBackend {
                 let now = Utc::now();
                 let memory_dir = self.memory_dir();
                 for hit in &hits {
-                    let mut updated = hit.record.clone();
-                    updated.access_count = updated.access_count.saturating_add(1);
-                    updated.last_access = Some(now);
                     let memory_dir = memory_dir.clone();
-                    let id = updated.id.clone();
+                    let id = hit.record.id.clone();
                     // Fire-and-forget on the Tokio executor; errors are silently dropped.
                     tokio::spawn(async move {
-                        if let Ok(text) = render_record(&updated) {
-                            // Search for the file under the date-sharded directory.
-                            if let Ok(Some(path)) = find_existing_record_path(&memory_dir, &id) {
-                                let _ = write_record_atomically(&path, text).await;
-                            }
-                        }
+                        let _ = track_record_access(&memory_dir, &id, now).await;
                     });
                 }
             }
@@ -252,6 +266,7 @@ impl MemoryBackend for FilesBackend {
             let _lane_guard = SessionLaneLock::default_rooted()
                 .acquire(&collection, memory.session_id.as_deref())
                 .await?;
+            let _guard = memory_write_lock(&self.memory_dir()).await?;
             let id = stable_memory_id(&memory);
             let existing_path = find_existing_record_path(&self.memory_dir(), &id)?;
             if let Some(path) = existing_path {
@@ -301,15 +316,99 @@ impl MemoryBackend for FilesBackend {
         .boxed()
     }
 
+    fn revision_records(
+        &self,
+        node: QualifiedNode,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async move {
+            let mut rows = Vec::new();
+            self.visit_records(&mut |record| {
+                if node.matches(&record) {
+                    rows.push(record);
+                }
+                Ok(())
+            })?;
+            Ok(rows)
+        }
+        .boxed()
+    }
+
+    fn stage_revision(
+        &self,
+        generation: MemoryId,
+        body: StoreMemory,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async move {
+            let node = QualifiedNode::from_store(&body)
+                .ok_or_else(|| MemoryError::InvalidFile("a revision requires a node".into()))?;
+            let _guard = memory_write_lock(&self.memory_dir()).await?;
+            if let Some(path) = self.find_revision_record(&generation)? {
+                let record = parse_record(&fs::read_to_string(path).await?)?;
+                validate_projection(&node, &generation, &record)?;
+                return Ok(vec![record]);
+            }
+            self.ensure_reserved_files().await?;
+            let record = stage_record(generation, body)?;
+            let date = record.created_at.format("%Y-%m-%d").to_string();
+            let path = self.record_path(&date, &record.id);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).await?;
+            }
+            write_record_atomically(&path, render_record(&record)?).await?;
+            self.append_update_log(&record).await?;
+            Ok(vec![record])
+        }
+        .boxed()
+    }
+
+    fn transition_revision(
+        &self,
+        node: QualifiedNode,
+        ids: Vec<MemoryId>,
+        change: ProjectionChange,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        async move {
+            let _guard = memory_write_lock(&self.memory_dir()).await?;
+            let mut rows = Vec::new();
+            for id in ids {
+                let path = self.find_revision_record(&id)?.ok_or_else(|| {
+                    MemoryError::InvalidFile("revision record disappeared".into())
+                })?;
+                let mut record = parse_record(&fs::read_to_string(&path).await?)?;
+                if id != record.id || !node.matches(&record) {
+                    return Err(MemoryError::InvalidFile(
+                        "revision points outside its qualified node".into(),
+                    ));
+                }
+                if change.apply(&mut record) {
+                    write_record_atomically(&path, render_record(&record)?).await?;
+                }
+                rows.push(record);
+            }
+            Ok(rows)
+        }
+        .boxed()
+    }
+
     fn get_node(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         let node_id = node_id.to_string();
         async move {
             let mut found: Option<MemoryRecord> = None;
             self.visit_records(&mut |record| {
-                if matches_node_filter(&record, Some(&node_id))
-                    && found
-                        .as_ref()
-                        .is_none_or(|current| record.created_at > current.created_at)
+                if !is_staged(&record)
+                    && matches_node_filter(&record, Some(&node_id))
+                    && found.as_ref().is_none_or(|current| {
+                        if record.id.as_str() == node_id || current.id.as_str() == node_id {
+                            return record.id.as_str() == node_id;
+                        }
+                        if record.metadata.contains_key(GROUP)
+                            || current.metadata.contains_key(GROUP)
+                        {
+                            return (record.state == MemoryState::Active, record.created_at)
+                                > (current.state == MemoryState::Active, current.created_at);
+                        }
+                        record.created_at > current.created_at
+                    })
                 {
                     found = Some(record);
                 }
@@ -340,6 +439,10 @@ impl MemoryBackend for FilesBackend {
     fn mark_used(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         let node_id = node_id.to_string();
         async move {
+            if !self.memory_dir().exists() {
+                return Ok(None);
+            }
+            let _guard = memory_write_lock(&self.memory_dir()).await?;
             let Some((path, mut record)) = self.load_record_with_path(&node_id)? else {
                 return Ok(None);
             };
@@ -353,6 +456,10 @@ impl MemoryBackend for FilesBackend {
     fn retract(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
         let node_id = node_id.to_string();
         async move {
+            if !self.memory_dir().exists() {
+                return Ok(None);
+            }
+            let guard = memory_write_lock(&self.memory_dir()).await?;
             let Some((path, mut record)) = self.load_record_with_path(&node_id)? else {
                 return Ok(None);
             };
@@ -377,6 +484,7 @@ impl MemoryBackend for FilesBackend {
                 &record.node_id,
             );
             write_record_atomically(&path, render_record(&record)?).await?;
+            drop(guard);
 
             let supersede = self
                 .store(StoreMemory {
@@ -604,6 +712,37 @@ async fn write_record_atomically(path: &Path, text: String) -> MemoryResult<()> 
         return Err(error.into());
     }
     Ok(())
+}
+
+async fn memory_write_lock(root: &Path) -> MemoryResult<std::fs::File> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&root)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".artesian-write.lock"))?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        Ok(file)
+    })
+    .await
+    .map_err(|error| MemoryError::Backend(error.to_string()))?
+}
+
+async fn track_record_access(root: &Path, id: &MemoryId, now: DateTime<Utc>) -> MemoryResult<()> {
+    let _guard = memory_write_lock(root).await?;
+    let Some(path) = find_existing_record_path(root, id)? else {
+        return Ok(());
+    };
+    let mut record = parse_record(&fs::read_to_string(&path).await?)?;
+    if record.state != MemoryState::Active || is_staged(&record) {
+        return Ok(());
+    }
+    record.access_count = record.access_count.saturating_add(1);
+    record.last_access = Some(record.last_access.map_or(now, |previous| previous.max(now)));
+    write_record_atomically(&path, render_record(&record)?).await
 }
 
 fn visit_records(
