@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod promotion;
 mod retention;
+
+pub use promotion::{SessionPromotionOutcome, SessionPromotionRequest, promote_session_entry};
 
 pub use retention::{
     SessionLifecycleAction, SessionLifecycleOutcome, SessionLifecycleRequest, SessionPhase,

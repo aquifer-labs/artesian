@@ -28,9 +28,10 @@ use artesian_core::{
 };
 use artesian_mcp::{
     QualifyResponse, SessionCheckpointRequest, SessionLifecycleAction, SessionLifecycleRequest,
-    WorkingSessionTaskRead, WorkingSessionWrite, build_session_bundle_for_cli,
-    change_session_phase, governed_checkpoint, governed_resume_by_task, open_anchor_store,
-    prepare_checkpoint_anchor_for_cli, qualify_memory_candidate, qualify_session_store,
+    SessionPromotionRequest, WorkingSessionTaskRead, WorkingSessionWrite,
+    build_session_bundle_for_cli, change_session_phase, governed_checkpoint,
+    governed_resume_by_task, open_anchor_store, prepare_checkpoint_anchor_for_cli,
+    promote_session_entry, qualify_memory_candidate, qualify_session_store,
     session_scoped_hits_for_cli,
 };
 use artesian_process_agent::{
@@ -852,6 +853,39 @@ enum SessionCommand {
         /// Configure a reversible archive deadline when closing the session.
         #[arg(long)]
         archive_after_seconds: Option<i64>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+    /// Promote one fact backed by an admitted checkpoint entry.
+    Promote {
+        #[arg(long = "user")]
+        user_id: Option<String>,
+        #[arg(long = "session")]
+        session_id: String,
+        #[arg(long = "task")]
+        task_id: Option<String>,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        expected_checkpoint_revision: String,
+        #[arg(long)]
+        entry_id: String,
+        #[arg(long)]
+        slot: String,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        content: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_generation_id: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -4810,6 +4844,43 @@ async fn session(command: SessionCommand) -> Result<()> {
             let project = effective_project(None, &memory);
             let result = change_session_phase(backend.as_ref(), &project, &key, &request).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        SessionCommand::Promote {
+            user_id,
+            session_id,
+            task_id,
+            branch,
+            expected_checkpoint_revision,
+            entry_id,
+            slot,
+            node_id,
+            content,
+            request_id,
+            expected_generation_id,
+            reason,
+            config,
+            root,
+            backend,
+        } => {
+            let memory = memory_config_for_command(&config, root, backend)?;
+            let project = effective_project(None, &memory);
+            let backend = open_memory_backend(&memory)?;
+            let request = SessionPromotionRequest {
+                user_id,
+                session_id: Some(session_id),
+                task_id,
+                branch,
+                expected_checkpoint_revision,
+                entry_id,
+                slot,
+                node_id,
+                content,
+                request_id,
+                expected_generation_id,
+                reason,
+            };
+            let outcome = promote_session_entry(backend.as_ref(), &project, &request).await?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
     }
     Ok(())

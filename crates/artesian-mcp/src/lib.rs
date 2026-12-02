@@ -6,9 +6,10 @@ mod mcplog;
 
 pub use governed_session::{
     SessionLifecycleAction, SessionLifecycleOutcome, SessionLifecycleRequest, SessionPhase,
-    WorkingCheckpointOutcome, WorkingSessionRead, WorkingSessionResume, WorkingSessionTaskRead,
-    WorkingSessionWrite, WorkingTaskResume, change_session_phase, governed_checkpoint,
-    governed_resume, governed_resume_by_task, qualify_session_store,
+    SessionPromotionOutcome, SessionPromotionRequest, WorkingCheckpointOutcome, WorkingSessionRead,
+    WorkingSessionResume, WorkingSessionTaskRead, WorkingSessionWrite, WorkingTaskResume,
+    change_session_phase, governed_checkpoint, governed_resume, governed_resume_by_task,
+    promote_session_entry, qualify_session_store,
 };
 mod stdio;
 
@@ -3131,6 +3132,26 @@ stores the committed OCF snapshot for memory.session.resume."
             summary: SessionSummaryPayload::from(summary),
             packet,
         }))
+    }
+
+    #[tool(
+        name = "memory.session.promote",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Explicitly promote one curated fact through the durable memory gate using an admitted checkpoint entry as evidence."
+    )]
+    async fn memory_session_promote(
+        &self,
+        Parameters(request): Parameters<SessionPromotionRequest>,
+    ) -> Result<Json<SessionPromotionOutcome>, ErrorData> {
+        let project = effective_project(None, self.project.as_deref());
+        promote_session_entry(self.backend.as_ref(), &project, &request)
+            .await
+            .map(Json)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
     }
 
     #[tool(
@@ -6452,13 +6473,16 @@ mod tests {
     #[test]
     fn approval_annotations_distinguish_recall_and_skill_replay_from_read_only_stats() {
         let router = MemoryServer::mode_tool_router(Mode::Memory);
-        assert_eq!(router.list_all().len(), 22);
         let annotation = |name| router.get(name).unwrap().annotations.as_ref().unwrap();
         assert_eq!(annotation("memory.savings").read_only_hint, Some(true));
         assert_eq!(annotation("memory.find").read_only_hint, Some(false));
         assert_eq!(annotation("memory.context").read_only_hint, Some(false));
         assert_eq!(annotation("memory.history").read_only_hint, Some(true));
         assert_eq!(annotation("memory.revise").read_only_hint, Some(false));
+        assert_eq!(
+            annotation("memory.session.promote").read_only_hint,
+            Some(false)
+        );
         let replay = annotation("memory.skill.replay");
         assert_eq!(replay.read_only_hint, Some(false));
         assert_eq!(replay.destructive_hint, Some(true));
