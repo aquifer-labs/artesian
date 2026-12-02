@@ -12,6 +12,57 @@ use aquifer::{FilesBackend, SessionKey, SessionStore};
 use artesian_test_support::TempDir;
 use headgate::{LifecycleEntry, SnapshotEntry, WorkingContextBundle, WorkingContextSnapshot};
 
+#[test]
+fn cli_explicit_revise_requires_expected_generation_and_keeps_history_separate() {
+    let temp = TempDir::new("memory-cli-explicit-revision");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_artesian"))
+            .current_dir(temp.path())
+            .env("HOME", temp.path())
+            .env("ARTESIAN_HOME", temp.path())
+            .args(["memory"])
+            .args(args)
+            .args(["--project", "revision-test", "--backend", "files"])
+            .output()
+            .unwrap()
+    };
+    let original = run(&["store", "First synthetic checklist", "--node-id", "fixture"]);
+    assert!(original.status.success(), "{}", stderr(&original));
+    let text = stdout(&original);
+    let generation = text
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("id="))
+        .unwrap();
+    let implicit = run(&["store", "Implicit conflicting text", "--node-id", "fixture"]);
+    assert!(!implicit.status.success());
+    assert!(stderr(&implicit).contains("explicitly revise"));
+
+    let change = run(&[
+        "revise",
+        "fixture",
+        "Revised synthetic checklist",
+        "--expected",
+        generation,
+        "--request-id",
+        "revise-checklist",
+    ]);
+    assert!(change.status.success(), "{}", stderr(&change));
+    let receipt: serde_json::Value = serde_json::from_slice(&change.stdout).unwrap();
+    assert_eq!(receipt["predecessor_id"], generation);
+    let found = run(&["find", "", "--node-id", "fixture"]);
+    assert!(found.status.success(), "{}", stderr(&found));
+    assert!(stdout(&found).contains("Revised synthetic checklist"));
+    assert!(!stdout(&found).contains("First synthetic checklist"));
+    let history = run(&["history", "fixture"]);
+    assert!(history.status.success(), "{}", stderr(&history));
+    let versions: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert_eq!(
+        versions[0]["body"]["content"],
+        "Revised synthetic checklist"
+    );
+    assert_eq!(versions[1]["body"]["content"], "First synthetic checklist");
+}
+
 struct IsolatedRegistrationEnv {
     artesian_home: PathBuf,
     real_home: PathBuf,
@@ -404,6 +455,100 @@ fn cli_init_can_skip_mcp_registrations() {
     assert!(!isolated.artesian_home.join(".codex").exists());
     assert!(!isolated.artesian_home.join(".config/zed").exists());
     assert!(!isolated.real_home.join("claude-invoked").exists());
+}
+
+#[test]
+fn cli_init_merges_native_zed_jsonc_settings() {
+    let tempdir = TempDir::new("cli-zed-settings");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-zed");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    let active = isolated.artesian_home.join(".config/zed/settings.json");
+    let legacy = isolated
+        .artesian_home
+        .join("Library/Application Support/Zed/settings.json");
+    std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let preserved_line = r#"    "other-server": { "command": "other-mcp", "args": ["--keep"] },"#;
+    std::fs::write(
+        &active,
+        format!("// Keep this comment.\n{{\n  \"context_servers\": {{\n{preserved_line}\n  }},\n  \"tab_size\": 2,\n}}\n"),
+    )
+    .unwrap();
+    let inactive = b"{\"old-data-directory\":true}\n";
+    std::fs::write(&legacy, inactive).unwrap();
+
+    let init = || {
+        let result = isolated
+            .command(binary)
+            .args(["init", "--register-mcp"])
+            .current_dir(tempdir.path())
+            .output()
+            .expect("init should run");
+        assert!(result.status.success(), "{}", stderr(&result));
+        std::fs::read_to_string(&active).unwrap()
+    };
+    let registered = init();
+    assert!(registered.contains("// Keep this comment."), "{registered}");
+    assert!(registered.contains(preserved_line), "{registered}");
+    assert_eq!(std::fs::read(&legacy).unwrap(), inactive);
+    let settings =
+        jsonc_parser::parse_to_serde_value::<serde_json::Value>(&registered, &Default::default())
+            .unwrap();
+    assert_eq!(settings["tab_size"], 2);
+    let server = &settings["context_servers"]["artesian-memory"];
+    let command = server["command"]
+        .as_str()
+        .expect("native Zed stdio command");
+    assert!(command.ends_with("artesian-mcp"), "{server}");
+    assert_eq!(server["args"][0], "--config");
+    assert!(
+        server["args"][1]
+            .as_str()
+            .unwrap()
+            .ends_with("artesian.toml")
+    );
+    assert_eq!(init(), registered, "repeating init must preserve text");
+}
+
+#[test]
+fn cli_init_keeps_custom_zed_server_settings() {
+    let tempdir = TempDir::new("cli-zed-server-settings");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-zed-server");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    let settings = isolated.artesian_home.join(".config/zed/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        r#"{
+            "context_servers": {
+                "artesian-memory": {
+                    "enabled": false,
+                    "command": {"path": "artesian-mcp", "env": {"KEEP_ME": "fixture"}},
+                },
+            },
+        }"#,
+    )
+    .unwrap();
+    let init = isolated
+        .command(binary)
+        .args(["init", "--register-mcp"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("init should run");
+    assert!(init.status.success(), "{}", stderr(&init));
+    let raw = std::fs::read_to_string(settings).unwrap();
+    let document =
+        jsonc_parser::parse_to_serde_value::<serde_json::Value>(&raw, &Default::default()).unwrap();
+    let server = &document["context_servers"]["artesian-memory"];
+    assert_eq!(server["enabled"], false);
+    assert_eq!(server["env"]["KEEP_ME"], "fixture");
+    assert!(
+        server["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("artesian-mcp")
+    );
+    assert_eq!(server["args"][0], "--config");
 }
 
 #[test]
