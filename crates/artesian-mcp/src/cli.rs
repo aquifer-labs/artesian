@@ -99,13 +99,7 @@ pub async fn run() -> anyhow::Result<()> {
     let (config, routing) = load_runtime_config(&args)?;
     let result = match args.transport {
         TransportArg::Stdio if args.plugin_memory => {
-            use rmcp::ServiceExt;
-            crate::plugin_memory_server(&config.memory)?
-                .serve(rmcp::transport::stdio())
-                .await?
-                .waiting()
-                .await?;
-            Ok(())
+            crate::stdio::serve_stdio(crate::plugin_memory_server(&config.memory)?).await
         }
         TransportArg::Http if args.plugin_memory => anyhow::bail!("--plugin-memory requires stdio"),
         TransportArg::Stdio => {
