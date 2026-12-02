@@ -454,8 +454,14 @@ pub async fn loop_recall_for_project(
     goal: &str,
     project: &str,
 ) -> String {
-    let mut query = MemoryQuery::new(goal).with_limit(LOOP_RECALL_LIMIT * 3);
+    let mut query = MemoryQuery::new(goal);
     query.project = Some(project.to_string());
+    loop_recall_for_query(backend, query).await
+}
+
+/// Recall the goal text with the supplied filters and the usual bounded recall budget.
+pub async fn loop_recall_for_query(backend: &dyn MemoryBackend, mut query: MemoryQuery) -> String {
+    query.limit = LOOP_RECALL_LIMIT * 3;
     loop_recall_query(backend, query).await.0
 }
 
@@ -493,17 +499,13 @@ async fn loop_recall_query(
 
 async fn packet_tag_section(
     backend: &dyn MemoryBackend,
-    goal: &str,
+    query: &MemoryQuery,
     tag: &str,
     limit: usize,
     title: &str,
-    project: Option<&str>,
 ) -> Option<String> {
-    let mut query = MemoryQuery::new(goal).with_limit(limit);
-    query.tags = vec![tag.to_string()];
-    if let Some(project) = project {
-        query.project = Some(project.to_string());
-    }
+    let mut query = query.clone().with_limit(limit);
+    query.tags.push(tag.to_string());
     match backend.find(query).await {
         Ok(hits) if !hits.is_empty() => {
             let lines: Vec<String> = hits
@@ -524,7 +526,7 @@ pub async fn assemble_goal_packet(
     last_check: Option<&str>,
     recall: &str,
 ) -> String {
-    assemble_goal_packet_scoped(backend, goal, last_check, recall, None).await
+    assemble_goal_packet_for_query(backend, last_check, recall, &MemoryQuery::new(goal)).await
 }
 
 /// Assemble a bounded goal packet with tagged sections constrained to a project union scope.
@@ -535,26 +537,27 @@ pub async fn assemble_goal_packet_with_project(
     recall: &str,
     project: &str,
 ) -> String {
-    assemble_goal_packet_scoped(backend, goal, last_check, recall, Some(project)).await
+    let mut query = MemoryQuery::new(goal);
+    query.project = Some(project.to_owned());
+    assemble_goal_packet_for_query(backend, last_check, recall, &query).await
 }
 
-async fn assemble_goal_packet_scoped(
+/// Assemble tagged goal sections with the same filters as the supplied goal query.
+pub async fn assemble_goal_packet_for_query(
     backend: Option<&dyn MemoryBackend>,
-    goal: &str,
     last_check: Option<&str>,
     recall: &str,
-    project: Option<&str>,
+    query: &MemoryQuery,
 ) -> String {
-    let mut sections = vec![format!("# Goal\n{goal}")];
+    let mut sections = vec![format!("# Goal\n{}", query.text)];
 
     if let Some(backend) = backend {
         if let Some(section) = packet_tag_section(
             backend,
-            goal,
+            query,
             LOOP_INVARIANT_TAG,
             LOOP_GOAL_INVARIANT_LIMIT,
             "Invariants (must hold)",
-            project,
         )
         .await
         {
@@ -562,11 +565,10 @@ async fn assemble_goal_packet_scoped(
         }
         if let Some(section) = packet_tag_section(
             backend,
-            goal,
+            query,
             LOOP_SKILL_TAG,
             LOOP_GOAL_SKILL_LIMIT,
             "Known approach (verified)",
-            project,
         )
         .await
         {
@@ -574,11 +576,10 @@ async fn assemble_goal_packet_scoped(
         }
         if let Some(section) = packet_tag_section(
             backend,
-            goal,
+            query,
             LOOP_SPEC_TAG,
             LOOP_GOAL_SKILL_LIMIT,
             "Sharper specs (verified)",
-            project,
         )
         .await
         {

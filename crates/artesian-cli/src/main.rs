@@ -38,7 +38,7 @@ use artesian_process_agent::{
 use clap::{Parser, Subcommand, ValueEnum};
 use flume::loop_core::{
     LOOP_SKILL_TAG, LoopCommandFuture, LoopCommands, LoopRunOptions,
-    assemble_goal_packet_with_project, loop_recall_for_project, loop_run_id, loop_run_log_dir,
+    assemble_goal_packet_for_query, loop_recall_for_query, loop_run_id, loop_run_log_dir,
     loop_stop_file, run_loop_core, stable_content_hash,
 };
 use flume::quota::{QuotaLoopConfig, QuotaStatusKind, read_local_quota};
@@ -889,6 +889,16 @@ impl From<TaskKindArg> for TaskKind {
     }
 }
 
+#[derive(Debug, clap::Args)]
+struct MemoryTagArgs {
+    /// Require every listed exact tag. Repeat for more tags.
+    #[arg(long = "tags-all", value_name = "TAG")]
+    all: Vec<String>,
+    /// Require at least one of these exact tags. Repeat for more alternatives.
+    #[arg(long = "tags-any", value_name = "TAG")]
+    any: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
     /// Reconcile one Qdrant project into a private OKF staging directory.
@@ -978,6 +988,8 @@ enum MemoryCommand {
     },
     Find {
         query: String,
+        #[command(flatten)]
+        tags: MemoryTagArgs,
         #[arg(long, default_value_t = 10)]
         limit: usize,
         #[arg(long)]
@@ -1039,6 +1051,8 @@ enum MemoryCommand {
     },
     Context {
         query: String,
+        #[command(flatten)]
+        tags: MemoryTagArgs,
         #[arg(long, default_value_t = 10)]
         limit: usize,
         #[arg(long, default_value_t = 4000)]
@@ -3392,6 +3406,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         }
         MemoryCommand::Find {
             query,
+            tags,
             limit,
             node_id,
             scope,
@@ -3420,7 +3435,9 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             } else {
                 limit
             };
-            let mut memory_query = MemoryQuery::new(query).with_limit(fetch_limit);
+            let mut memory_query = MemoryQuery::new(query)
+                .with_limit(fetch_limit)
+                .with_tags(tags.all, tags.any);
             memory_query.node_id = node_id;
             memory_query.scope = scope.map(Into::into);
             memory_query.agent_id = agent_id;
@@ -3512,6 +3529,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         }
         MemoryCommand::Context {
             query,
+            tags,
             limit,
             index_chars,
             goal,
@@ -3529,16 +3547,20 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             };
             let backend = open_memory_backend(&memory_config)?;
             let project = effective_project(project, &memory_config);
+            let mut memory_query = MemoryQuery::new(query)
+                .with_limit(limit)
+                .with_tags(tags.all, tags.any);
+            apply_project_scope(&mut memory_query, &project);
             // `--goal` returns the bounded goal packet (goal + invariants + relevant memory);
             // otherwise the flat index + hit list.
             if let Some(goal) = goal {
-                let recall = loop_recall_for_project(backend.as_ref(), &goal, &project).await;
-                let packet = assemble_goal_packet_with_project(
+                memory_query.text = goal;
+                let recall = loop_recall_for_query(backend.as_ref(), memory_query.clone()).await;
+                let packet = assemble_goal_packet_for_query(
                     Some(backend.as_ref()),
-                    &goal,
                     None,
                     &recall,
-                    &project,
+                    &memory_query,
                 )
                 .await;
                 println!("# scope_applied");
@@ -3553,8 +3575,6 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 println!("{packet}");
                 return Ok(());
             }
-            let mut memory_query = MemoryQuery::new(query).with_limit(limit);
-            apply_project_scope(&mut memory_query, &project);
             let expansion_filter = expand.then(|| memory_query.clone());
             let mut hits = backend.find(memory_query).await?;
             if let Some(filter) = expansion_filter {

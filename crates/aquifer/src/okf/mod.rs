@@ -22,7 +22,7 @@ use crate::{
     MemoryBackend, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryState,
     Relation, RetractReport, SearchHit, SessionListFilter, StoreMemory, annotate_session_distances,
     decay::{DecayConfig, retrieval_strength},
-    files::{matches_node_filter, matches_tags, matches_tenancy, query_terms, score_record},
+    files::{matches_node_filter, matches_tenancy, query_terms, score_record},
     goal::GoalEvidence,
     graph::{by_entity_node_ids, normalize_relations, records_by_node_ids},
     identity::stable_memory_id,
@@ -388,7 +388,7 @@ impl OkfBackend {
                 .filter(|r| query.include_archived || r.state == MemoryState::Active)
                 .filter(|r| {
                     matches_node_filter(r, query.node_id.as_deref())
-                        && matches_tags(r, &query.tags)
+                        && query.matches_tags(&r.tags)
                         && matches_tenancy(r, &query)
                 })
                 .filter_map(|r| score(r.clone()))
@@ -433,7 +433,7 @@ impl MemoryBackend for OkfBackend {
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         let terms = query_terms(&query.text);
         // Ordinary tagged recall can browse records without text overlap.
-        let keep_zero = !query.tags.is_empty();
+        let keep_zero = query.has_tag_filter();
         self.find_scored(query, move |record| score_record(record, &terms, keep_zero))
     }
 

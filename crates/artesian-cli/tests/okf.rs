@@ -371,6 +371,61 @@ fn plugin_mcp_writes_native_okf_and_reloads_manual_edits() {
 
 #[test]
 #[cfg(unix)]
+fn mcp_advertises_session_packet_fields_and_optional_useful_count() {
+    use serde_json::{Value, json};
+
+    fn definition<'a>(root: &'a Value, property: &'a Value) -> &'a Value {
+        if let Some(reference) = property["$ref"].as_str() {
+            root.pointer(reference.strip_prefix('#').unwrap()).unwrap()
+        } else {
+            property
+        }
+    }
+
+    let temp = TempDir::new("mcp-output-schema");
+    let mut mcp = Mcp::new(temp.path(), false);
+    let listing = mcp.call("tools/list", json!({}));
+    let tools = listing["tools"].as_array().unwrap();
+    let output_schema =
+        |name| &tools.iter().find(|tool| tool["name"] == name).unwrap()["outputSchema"];
+    for name in [
+        "memory.session.checkpoint",
+        "memory.session.resume",
+        "memory.session.resume_by_task",
+    ] {
+        let root = output_schema(name);
+        let packet = definition(root, &root["properties"]["packet"]);
+        assert_eq!(packet["type"], "object", "{name}: {packet}");
+        let properties = &packet["properties"];
+        assert_eq!(properties["restored_working_state"]["type"], "string");
+        assert_eq!(properties["invariants"]["type"], "array");
+        let snapshot = definition(root, &properties["snapshot"]);
+        assert_eq!(snapshot["properties"]["budget_tokens"]["type"], "integer");
+        let entry = definition(root, &snapshot["properties"]["entries"]["items"]);
+        assert_eq!(entry["properties"]["committed_at"]["format"], "date-time");
+    }
+
+    let find = output_schema("memory.find");
+    let hit = definition(find, &find["properties"]["hits"]["items"]);
+    assert_eq!(hit["properties"]["useful_count"]["type"], "integer");
+    assert!(
+        !hit["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("useful_count"))
+    );
+    mcp.tool(
+        "memory.store",
+        json!({"node_id":"fixture-count", "content":"Fixture output schema", "project":"demo"}),
+    );
+    let result = mcp.tool("memory.find", json!({"query":"fixture", "project":"demo"}));
+    let first = &result["structuredContent"]["hits"][0];
+    assert_eq!(first["node_id"], "fixture-count");
+    assert!(first.get("useful_count").is_none());
+}
+
+#[test]
+#[cfg(unix)]
 fn native_okf_checkpoint_round_trips_across_mcp_processes() {
     use serde_json::json;
     let temp = TempDir::new("okf-session");
