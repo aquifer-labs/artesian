@@ -27,8 +27,9 @@ use artesian_core::{
     Agent, AgentBinding, ArtesianConfig, MemoryBackendKind, MemoryConfig, Mode, Role, SpawnRequest,
 };
 use artesian_mcp::{
-    QualifyResponse, SessionCheckpointRequest, WorkingSessionTaskRead, WorkingSessionWrite,
-    build_session_bundle_for_cli, governed_checkpoint, governed_resume_by_task, open_anchor_store,
+    QualifyResponse, SessionCheckpointRequest, SessionLifecycleAction, SessionLifecycleRequest,
+    WorkingSessionTaskRead, WorkingSessionWrite, build_session_bundle_for_cli,
+    change_session_phase, governed_checkpoint, governed_resume_by_task, open_anchor_store,
     prepare_checkpoint_anchor_for_cli, qualify_memory_candidate, qualify_session_store,
     session_scoped_hits_for_cli,
 };
@@ -832,6 +833,39 @@ enum SessionCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    /// Close, archive or restore the exact accepted revision of a working session.
+    Lifecycle {
+        #[arg(value_enum)]
+        action: SessionLifecycleArg,
+        #[arg(long = "user")]
+        user_id: Option<String>,
+        #[arg(long = "session")]
+        session_id: String,
+        #[arg(long = "task")]
+        task_id: Option<String>,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_revision: String,
+        /// Configure a reversible archive deadline when closing the session.
+        #[arg(long)]
+        archive_after_seconds: Option<i64>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SessionLifecycleArg {
+    Close,
+    Archive,
+    Restore,
 }
 
 #[derive(Debug, Subcommand)]
@@ -4655,6 +4689,38 @@ async fn session(command: SessionCommand) -> Result<()> {
                     )
                 })?;
             println!("{}", serde_json::to_string_pretty(&packet)?);
+        }
+        SessionCommand::Lifecycle {
+            action,
+            user_id,
+            session_id,
+            task_id,
+            branch,
+            request_id,
+            expected_revision,
+            archive_after_seconds,
+            config,
+            root,
+            backend,
+        } => {
+            let memory = memory_config_for_command(&config, root, backend)?;
+            let backend = open_memory_backend(&memory)?;
+            let key = SessionKey::new(user_id, Some(session_id), task_id);
+            let action = match action {
+                SessionLifecycleArg::Close => SessionLifecycleAction::Close,
+                SessionLifecycleArg::Archive => SessionLifecycleAction::Archive,
+                SessionLifecycleArg::Restore => SessionLifecycleAction::Restore,
+            };
+            let request = SessionLifecycleRequest {
+                action,
+                branch: &branch,
+                request_id: &request_id,
+                expected_revision: &expected_revision,
+                archive_after_seconds,
+            };
+            let project = effective_project(None, &memory);
+            let result = change_session_phase(backend.as_ref(), &project, &key, &request).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
     Ok(())

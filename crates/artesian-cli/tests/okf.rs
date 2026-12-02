@@ -669,6 +669,69 @@ track_savings = false
     assert_eq!(loser["status"], "rejected");
     assert_eq!(loser["qualification"]["reason_code"], "stale_version");
     assert_eq!(exact(None)["packet"], winner["packet"]);
+
+    let lifecycle = |action: &str, request_id: &str, expected: &str, delay: Option<&str>| {
+        let mut args = vec![
+            "session",
+            "lifecycle",
+            action,
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+            "--session",
+            "governed",
+            "--task",
+            "SYNTH-TASK",
+            "--user",
+            "reader",
+            "--branch",
+            "review",
+            "--request-id",
+            request_id,
+            "--expected-revision",
+            expected,
+        ];
+        if let Some(delay) = delay {
+            args.extend(["--archive-after-seconds", delay]);
+        }
+        serde_json::from_str::<Value>(&cli(root, &args)).unwrap()
+    };
+    let winner_revision = winner["revision"].as_str().unwrap();
+    let closed = lifecycle("close", "close", winner_revision, Some("0"));
+    assert_eq!(closed["phase"]["state"], "closed");
+    assert_eq!(closed["checkpoint_revision"], winner_revision);
+    assert_eq!(exact(None)["packet"], winner["packet"]);
+    let closed_revision = closed["revision"].as_str().unwrap();
+    let too_late = create(
+        "closed-write",
+        "another synthetic text",
+        Some(closed_revision),
+    );
+    assert_eq!(too_late["qualification"]["reason_code"], "session_closed");
+    let archived = lifecycle("archive", "archive", closed_revision, None);
+    assert_eq!(archived["phase"]["state"], "archived");
+    let mut fresh = Mcp::new(root, false);
+    let missing = fresh.request(
+        "tools/call",
+        json!({"name":"memory.session.resume_by_task", "arguments":{"task_query":"synth-task",
+            "user_id":"reader", "working_state":{"branch":"review"}}}),
+    );
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    assert_eq!(exact(Some(winner_revision))["packet"], winner["packet"]);
+    assert_eq!(
+        lifecycle("close", "close", winner_revision, Some("0")),
+        closed
+    );
+    let restored = lifecycle(
+        "restore",
+        "restore",
+        archived["revision"].as_str().unwrap(),
+        None,
+    );
+    assert_eq!(restored["phase"]["state"], "open");
+    assert_eq!(restored["checkpoint_revision"], winner_revision);
+    assert_eq!(exact(None)["packet"], winner["packet"]);
 }
 
 #[tokio::test]

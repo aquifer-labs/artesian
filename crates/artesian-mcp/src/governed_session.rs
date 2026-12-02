@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod retention;
+
+pub use retention::{
+    SessionLifecycleAction, SessionLifecycleOutcome, SessionLifecycleRequest, SessionPhase,
+    change_session_phase,
+};
+
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
@@ -55,6 +62,13 @@ struct Checkpoint {
 }
 
 #[derive(Serialize, Deserialize)]
+enum PreparedCheckpoint {
+    Admitted(Checkpoint),
+    Rejected(Rejection),
+    Transition(retention::Transition),
+}
+
+#[derive(Serialize, Deserialize)]
 struct Rejection {
     current_revision: Option<GenerationId>,
     qualification: SessionQualifyReceipt,
@@ -94,6 +108,13 @@ fn journal(backend: &dyn MemoryBackend) -> Result<ControlJournal> {
         .context("governed session state is unavailable on this backend")
 }
 
+async fn journal_for_write(backend: &dyn MemoryBackend) -> Result<ControlJournal> {
+    backend
+        .control_journal_for_write()
+        .await?
+        .context("governed session state is unavailable on this backend")
+}
+
 fn rejected(rejection: Rejection) -> Result<WorkingCheckpointOutcome> {
     Ok(WorkingCheckpointOutcome::Rejected {
         current_revision: rejection.current_revision.map(|id| id.as_str().to_owned()),
@@ -101,21 +122,64 @@ fn rejected(rejection: Rejection) -> Result<WorkingCheckpointOutcome> {
     })
 }
 
+async fn prepared_generation(
+    journal: &ControlJournal,
+    key: &ControlKey,
+    generation: &ControlGeneration,
+) -> Result<PreparedCheckpoint> {
+    Ok(serde_json::from_str(
+        &journal.read_prepared(key, &generation.request).await?,
+    )?)
+}
+
+fn verify_checkpoint(
+    key: &ControlKey,
+    recorded_at: Option<chrono::DateTime<Utc>>,
+    checkpoint: Checkpoint,
+) -> Result<Checkpoint> {
+    if key.owner.user_id.as_deref() != Some(&checkpoint.session.key.user_id)
+        || key.owner.session_id.as_deref() != Some(&checkpoint.session.key.session_id)
+        || key.owner.task_id.as_deref() != Some(&checkpoint.session.key.task_id)
+        || recorded_at != Some(checkpoint.session.updated_at)
+    {
+        bail!("accepted checkpoint does not match the stored revision");
+    }
+    Ok(checkpoint)
+}
+
 async fn read_checkpoint(
     journal: &ControlJournal,
     key: &ControlKey,
     generation: &ControlGeneration,
 ) -> Result<Checkpoint> {
-    let checkpoint: Checkpoint =
-        serde_json::from_str(&journal.read_prepared(key, &generation.request).await?)?;
-    if key.owner.user_id.as_deref() != Some(&checkpoint.session.key.user_id)
-        || key.owner.session_id.as_deref() != Some(&checkpoint.session.key.session_id)
-        || key.owner.task_id.as_deref() != Some(&checkpoint.session.key.task_id)
-        || generation.request.recorded_at != Some(checkpoint.session.updated_at)
-    {
-        bail!("accepted checkpoint does not match the stored revision");
+    match prepared_generation(journal, key, generation).await? {
+        PreparedCheckpoint::Admitted(checkpoint) => {
+            verify_checkpoint(key, generation.request.recorded_at, checkpoint)
+        }
+        PreparedCheckpoint::Transition(transition)
+            if transition.phase != SessionPhase::Archived =>
+        {
+            if generation.request.recorded_at != Some(transition.checkpoint_at) {
+                bail!("invalid checkpoint lifecycle timestamp");
+            }
+            let origin = journal
+                .accepted_generation(key, &transition.checkpoint)
+                .await?
+                .context("session lifecycle origin is not an accepted checkpoint")?;
+            let PreparedCheckpoint::Admitted(checkpoint) =
+                prepared_generation(journal, key, &origin).await?
+            else {
+                bail!("session lifecycle origin does not contain a checkpoint");
+            };
+            verify_checkpoint(key, generation.request.recorded_at, checkpoint)
+        }
+        PreparedCheckpoint::Transition(_) => {
+            bail!("archived session must be restored or read by a prior revision")
+        }
+        PreparedCheckpoint::Rejected(_) => {
+            bail!("accepted checkpoint points to a rejected proposal")
+        }
     }
-    Ok(checkpoint)
 }
 
 async fn admitted(
@@ -173,10 +237,22 @@ pub async fn governed_checkpoint(
     rejection_key.kind = ControlKind::SessionWorkingRejection;
     let journal = journal(backend)?;
     let request_id = write.request_id.as_str();
-    let fingerprint = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(request, write))?)
+    // The qualified key already includes the normalized owner and branch. Use the same
+    // resolved arguments for CLI and MCP, including the default recall limit.
+    let intent = (
+        "session-checkpoint-v1",
+        &write.expected_revision,
+        write.max_tokens,
+        &request.agent_id,
+        &request.current_task,
+        &request.next_step,
+        &request.plan_pointer,
+        &request.last_decisions,
+        &request.goal,
+        &request.last_failed_check,
+        request.limit.unwrap_or(8),
     );
+    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&intent)?));
     if let Some(generation) = journal
         .accepted_request(&key, request_id, &fingerprint)
         .await?
@@ -194,142 +270,106 @@ pub async fn governed_checkpoint(
         .as_deref()
         .map(parse_revision)
         .transpose()?;
-    let current = journal.head(&key).await?;
-    let decided_at = Utc::now();
+    let required = BTreeSet::new();
     let policy = SessionAdmission {
         operation_ref: request_id,
         actor: &request.agent_id,
         branch: &write.branch,
         expected_revision: write.expected_revision.as_deref(),
         max_tokens: write.max_tokens,
-        required_entries: &BTreeSet::new(),
-        decided_at,
+        required_entries: &required,
+        decided_at: Utc::now(),
     };
-    let current_revision = current.as_ref().map(|value| &value.id);
-    if current_revision != expected.as_ref() {
-        if let Some(generation) = journal
-            .accepted_request(&key, request_id, &fingerprint)
-            .await?
-        {
-            return admitted(&journal, &key, generation).await;
-        }
-        return remember_rejection(
-            &journal,
-            &rejection_key,
-            request_id,
-            &fingerprint,
-            Rejection {
-                current_revision: current_revision.cloned(),
-                qualification: policy.stale_revision(),
-            },
-        )
-        .await;
-    }
-    let (reference, recorded_at) = if let Some((reference, body)) = journal
+    let (reference, proposal) = if let Some((reference, body)) = journal
         .prepared_for_request(&key, request_id, &fingerprint)
         .await?
     {
-        (
-            reference,
-            serde_json::from_str::<Checkpoint>(&body)?
-                .session
-                .updated_at,
-        )
+        (reference, serde_json::from_str(&body)?)
     } else {
-        let previous_anchor = if let Some(generation) = &current {
-            Some(read_checkpoint(&journal, &key, generation).await?.anchor)
-        } else {
-            None
-        };
-        let anchor = prepare_checkpoint_anchor(previous_anchor, &session_key, request);
-        let query = request
-            .goal
-            .clone()
-            .unwrap_or_else(|| format!("{} {}", anchor.current_task, anchor.next_step));
-        let mut session_query = MemoryQuery::new(&query)
-            .with_project(project)
-            .with_limit(request.limit.unwrap_or(8));
-        session_query.user_id = Some(session_key.user_id.clone());
-        session_query.session_id = Some(session_key.session_id.clone());
-        session_query.task_id = Some(session_key.task_id.clone());
-        session_query.scope = Some(MemoryScope::Session);
-        let mut invariant_query = MemoryQuery::new(&query)
-            .with_project(project)
-            .with_limit(crate::GOAL_INVARIANT_LIMIT);
-        invariant_query.user_id = Some(session_key.user_id.clone());
-        invariant_query.tags.push(INVARIANT_TAG.to_string());
-        let session_hits: Vec<_> = backend
-            .find(session_query)
-            .await?
-            .into_iter()
-            .filter(|hit| {
-                hit.record.project.as_deref().unwrap_or(SHARED_PROJECT) == project
-                    && !hit.record.tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
+        let current = journal.head(&key).await?;
+        let current_revision = current.as_ref().map(|value| &value.id);
+        let proposal = if current_revision != expected.as_ref() {
+            PreparedCheckpoint::Rejected(Rejection {
+                current_revision: current_revision.cloned(),
+                qualification: policy.stale_revision(),
             })
-            .collect();
-        let invariant_hits: Vec<_> = backend
-            .find_goal_invariants(invariant_query)
-            .await?
-            .into_iter()
-            .filter(|hit| hit.record.project.as_deref().unwrap_or(SHARED_PROJECT) == project)
-            .collect();
-        let mut bundle = build_session_bundle(
-            Some(&anchor),
-            &session_hits,
-            &invariant_hits,
-            request.last_failed_check.as_deref(),
-        );
-        bundle.manifest.created_at = decided_at;
-        let required = bundle
-            .snapshot
-            .entries
-            .iter()
-            .filter(|entry| entry.id.starts_with("anchor-"))
-            .map(|entry| entry.id.clone())
-            .collect();
-        let proposal_policy = SessionAdmission {
-            required_entries: &required,
-            ..policy
-        };
-        let proposal = match assess_session(
-            bundle,
-            &session_key,
-            Some(request.agent_id.clone()),
-            &proposal_policy,
-        )? {
-            SessionAssessment::Admitted(session) => Checkpoint { anchor, session },
-            SessionAssessment::Rejected(qualification) => {
-                return remember_rejection(
-                    &journal,
-                    &rejection_key,
-                    request_id,
-                    &fingerprint,
-                    Rejection {
+        } else {
+            let previous = if let Some(generation) = &current {
+                Some(prepared_generation(&journal, &key, generation).await?)
+            } else {
+                None
+            };
+            match previous {
+                Some(PreparedCheckpoint::Transition(ref transition))
+                    if transition.phase != SessionPhase::Open =>
+                {
+                    PreparedCheckpoint::Rejected(Rejection {
                         current_revision: current_revision.cloned(),
-                        qualification,
-                    },
-                )
-                .await;
+                        qualification: policy.session_closed(),
+                    })
+                }
+                previous => {
+                    let previous_anchor = match previous {
+                        Some(PreparedCheckpoint::Admitted(checkpoint)) => Some(
+                            verify_checkpoint(
+                                &key,
+                                current
+                                    .as_ref()
+                                    .and_then(|revision| revision.request.recorded_at),
+                                checkpoint,
+                            )?
+                            .anchor,
+                        ),
+                        Some(PreparedCheckpoint::Transition(_)) => Some(
+                            read_checkpoint(
+                                &journal,
+                                &key,
+                                current
+                                    .as_ref()
+                                    .expect("only a current generation can contain a transition"),
+                            )
+                            .await?
+                            .anchor,
+                        ),
+                        Some(PreparedCheckpoint::Rejected(_)) => {
+                            bail!("accepted revision points to a rejected proposal")
+                        }
+                        None => None,
+                    };
+                    assess_checkpoint(
+                        backend,
+                        project,
+                        &session_key,
+                        request,
+                        previous_anchor,
+                        &policy,
+                        current_revision.cloned(),
+                    )
+                    .await?
+                }
             }
         };
-        let prepared = serde_json::to_string(&proposal)?;
-        match journal
-            .prepare_once(&key, request_id, &fingerprint, &prepared)
+        let text = serde_json::to_string(&proposal)?;
+        match journal_for_write(backend)
+            .await?
+            .prepare_once(&key, request_id, &fingerprint, &text)
             .await
         {
-            Ok(reference) => (reference, proposal.session.updated_at),
+            Ok(reference) => (reference, proposal),
             Err(error) => match journal
                 .prepared_for_request(&key, request_id, &fingerprint)
                 .await?
             {
-                Some((reference, body)) => (
-                    reference,
-                    serde_json::from_str::<Checkpoint>(&body)?
-                        .session
-                        .updated_at,
-                ),
+                Some((reference, body)) => (reference, serde_json::from_str(&body)?),
                 None => return Err(error.into()),
             },
+        }
+    };
+    let checkpoint = match proposal {
+        PreparedCheckpoint::Admitted(checkpoint) => checkpoint,
+        PreparedCheckpoint::Rejected(rejection) => return rejected(rejection),
+        PreparedCheckpoint::Transition(_) => {
+            bail!("checkpoint operation resolves to a lifecycle transition")
         }
     };
     match journal
@@ -340,7 +380,7 @@ pub async fn governed_checkpoint(
                 request_id: request_id.to_owned(),
                 fingerprint: fingerprint.clone(),
                 value_ref: reference.as_str().to_owned(),
-                recorded_at: Some(recorded_at),
+                recorded_at: Some(checkpoint.session.updated_at),
             },
         )
         .await?
@@ -349,7 +389,7 @@ pub async fn governed_checkpoint(
             admitted(&journal, &key, generation).await
         }
         ControlOutcome::Conflict { current } => {
-            // Qualification cannot publish the proposal after another writer advanced the branch.
+            // A prepared proposal cannot publish after another writer advanced the branch.
             remember_rejection(
                 &journal,
                 &rejection_key,
@@ -363,6 +403,83 @@ pub async fn governed_checkpoint(
             .await
         }
     }
+}
+
+async fn assess_checkpoint(
+    backend: &dyn MemoryBackend,
+    project: &str,
+    session_key: &SessionKey,
+    request: &SessionCheckpointRequest,
+    previous_anchor: Option<SessionAnchor>,
+    policy: &SessionAdmission<'_>,
+    current_revision: Option<GenerationId>,
+) -> Result<PreparedCheckpoint> {
+    let anchor = prepare_checkpoint_anchor(previous_anchor, session_key, request);
+    let query = request
+        .goal
+        .clone()
+        .unwrap_or_else(|| format!("{} {}", anchor.current_task, anchor.next_step));
+    let mut session_query = MemoryQuery::new(&query)
+        .with_project(project)
+        .with_limit(request.limit.unwrap_or(8));
+    session_query.user_id = Some(session_key.user_id.clone());
+    session_query.session_id = Some(session_key.session_id.clone());
+    session_query.task_id = Some(session_key.task_id.clone());
+    session_query.scope = Some(MemoryScope::Session);
+    let mut invariant_query = MemoryQuery::new(&query)
+        .with_project(project)
+        .with_limit(crate::GOAL_INVARIANT_LIMIT);
+    invariant_query.user_id = Some(session_key.user_id.clone());
+    invariant_query.tags.push(INVARIANT_TAG.to_string());
+    let session_hits: Vec<_> = backend
+        .find(session_query)
+        .await?
+        .into_iter()
+        .filter(|hit| {
+            hit.record.project.as_deref().unwrap_or(SHARED_PROJECT) == project
+                && !hit.record.tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
+        })
+        .collect();
+    let invariant_hits: Vec<_> = backend
+        .find_goal_invariants(invariant_query)
+        .await?
+        .into_iter()
+        .filter(|hit| hit.record.project.as_deref().unwrap_or(SHARED_PROJECT) == project)
+        .collect();
+    let mut bundle = build_session_bundle(
+        Some(&anchor),
+        &session_hits,
+        &invariant_hits,
+        request.last_failed_check.as_deref(),
+    );
+    bundle.manifest.created_at = policy.decided_at;
+    let required = bundle
+        .snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.id.starts_with("anchor-"))
+        .map(|entry| entry.id.clone())
+        .collect();
+    let proposal_policy = SessionAdmission {
+        required_entries: &required,
+        ..*policy
+    };
+    Ok(
+        match assess_session(
+            bundle,
+            session_key,
+            Some(request.agent_id.clone()),
+            &proposal_policy,
+        )? {
+            SessionAssessment::Admitted(session) => {
+                PreparedCheckpoint::Admitted(Checkpoint { anchor, session })
+            }
+            SessionAssessment::Rejected(qualification) => PreparedCheckpoint::Rejected(Rejection {
+                current_revision,
+                qualification,
+            }),
+        },
+    )
 }
 
 /// Qualify lighter session-scoped writes without changing their ordinary `memory.find` shape.
@@ -454,7 +571,8 @@ pub async fn governed_resume(
         }
         None => journal.head(&key).await?,
     };
-    let Some(generation) = generation else {
+    let Some(generation) = generation.filter(|revision| revision.request.recorded_at.is_some())
+    else {
         return Ok(None);
     };
     let checkpoint = read_checkpoint(&journal, &key, &generation).await?;

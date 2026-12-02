@@ -97,6 +97,11 @@ impl SessionAdmission<'_> {
         self.receipt(ReasonCode::StaleVersion, None, None)
     }
 
+    /// Record a proposal that cannot advance a closed or archived session.
+    pub fn session_closed(&self) -> SessionQualifyReceipt {
+        self.receipt(ReasonCode::Other("session_closed".to_owned()), None, None)
+    }
+
     /// Qualify a single lightweight entry before writing it to a session working set.
     pub fn assess_working_entry(&self, entry: &SnapshotEntry) -> SessionQualifyReceipt {
         let reason = entry_rejection(entry).unwrap_or_else(|| {

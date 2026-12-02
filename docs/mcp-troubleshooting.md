@@ -180,7 +180,7 @@ that branch. Omit the expected revision when creating a branch. An optional `max
 explicit admission limit. A rejected operation returns its qualification reason and the
 observed current revision. A retry of an accepted operation returns that same revision and
 packet even after another write advances the head. Reuse an ID only for the same operation.
-Conditional writes with Qdrant require 1.18 or later.
+Conditional writes with Qdrant require 1.17 or later.
 
 Set `working_state: {"branch":"review"}` on either resume tool to read the accepted branch
 head. Exact `memory.session.resume` also accepts `revision` in that object to restore an earlier
@@ -190,3 +190,10 @@ project and selected owner. If omitted, the owner is `default`.
 The CLI accepts `artesian session checkpoint --request-id ... --branch ...` with optional
 `--expected-revision` and `--max-tokens`. Use `artesian session resume <task-query> --branch ...`
 for the latest accepted branch match. These calls use the project in the selected config.
+
+For a governed branch, `artesian session lifecycle close` accepts its exact current revision and
+an operator request ID. Add `--archive-after-seconds` on close to make the branch eligible for the
+explicit `archive` action after that delay. A closed branch without that option stays retained.
+Archiving removes the head from ordinary resume while keeping its accepted revisions available by
+exact revision. `artesian session lifecycle restore` makes the same accepted packet current again.
+These actions never delete checkpoint content, and legacy checkpoints keep their existing retention.
