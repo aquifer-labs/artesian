@@ -659,6 +659,39 @@ impl VectorStore for QdrantVectorStore {
         async move { self.write_points(&collection, points, true, true).await }.boxed()
     }
 
+    fn record_revision_usefulness(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let collection = collection.to_owned();
+        let id = id.to_owned();
+        async move {
+            let Some(point) = self.get(&collection, &id).await? else {
+                return Ok(());
+            };
+            let count = point.payload["useful_count"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or_default();
+            let payload =
+                Payload::try_from(serde_json::json!({"useful_count": count.saturating_add(1)}))
+                    .map_err(|error| MemoryError::InvalidFile(error.to_string()))?;
+            self.client
+                .set_payload(
+                    SetPayloadPointsBuilder::new(&collection, payload)
+                        .points_selector(PointsIdsList {
+                            ids: vec![qdrant_point_id(&id).into()],
+                        })
+                        .wait(true),
+                )
+                .await
+                .map_err(qdrant_error)?;
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn compare_revision_state(
         &self,
         collection: &str,

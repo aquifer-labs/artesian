@@ -28,7 +28,7 @@ use crate::{
     },
     identity::stable_memory_id,
     revision::{
-        ProjectionChange, QualifiedNode, is_staged, projection_point_id, stage_record,
+        GROUP, ProjectionChange, QualifiedNode, is_staged, projection_point_id, stage_record,
         validate_projection,
     },
     rrf::fuse_channels,
@@ -938,14 +938,16 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
 
         let max_overlap = ChunkConfig::default().overlap_chars;
 
-        // Group hits by parent (chunks) or by node_id (whole records), preserving
-        // first-seen rank order.
-        let mut order: Vec<String> = Vec::new();
-        let mut groups: std::collections::HashMap<String, SmallToBigGroup> =
+        // Keep physical revisions separate even when they share a logical parent.
+        let mut order = Vec::new();
+        let mut groups: std::collections::HashMap<_, SmallToBigGroup> =
             std::collections::HashMap::new();
         for hit in hits {
             let parent = hit.record.metadata.get("parent_node").cloned();
-            let key = parent.clone().unwrap_or_else(|| hit.record.node_id.clone());
+            let key = (
+                parent.clone().unwrap_or_else(|| hit.record.node_id.clone()),
+                hit.record.metadata.get(GROUP).cloned(),
+            );
             let idx = chunk_index_of(&hit.record);
             match groups.get_mut(&key) {
                 Some(group) => {
@@ -1001,9 +1003,17 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 .get("chunk_count")
                 .and_then(|value| value.parse::<usize>().ok())
                 .map_or(256, |count| count + 1);
-            let siblings = self
-                .fetch_siblings(&parent_node, cap, scoped_recall_filter(query))
-                .await?;
+            let generation = group.record.metadata.get(GROUP);
+            let mut filter = scoped_recall_filter(query);
+            if let Some(generation) = generation {
+                filter.must_eq(format!("metadata.{GROUP}"), generation);
+            }
+            let siblings: Vec<_> = self
+                .fetch_siblings(&parent_node, cap, filter)
+                .await?
+                .into_iter()
+                .filter(|record| record.metadata.get(GROUP) == generation)
+                .collect();
             if siblings.is_empty() {
                 out.push(SearchHit {
                     score: group.score,
@@ -1302,6 +1312,16 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 .ok_or_else(|| MemoryError::InvalidFile("a revision requires a node".into()))?;
             let chunks = storage_chunks(&body);
             let count = chunks.len();
+            if count > 1 {
+                self.store
+                    .ensure_payload_index(
+                        collection,
+                        PayloadIndex {
+                            field: format!("metadata.{GROUP}"),
+                        },
+                    )
+                    .await?;
+            }
             let mut base = stage_record(generation.clone(), body)?;
             if self.config.relation_extraction {
                 base.relations = normalize_relations(
@@ -1805,6 +1825,21 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             let points = self.points_for_node_or_parent(&node_id).await?;
             if points.is_empty() {
                 return Ok(None);
+            }
+            if self.control_journal().is_some() {
+                let mut last = None;
+                for point in points {
+                    self.store
+                        .record_revision_usefulness(&self.config.collection, &point.id)
+                        .await?;
+                    last = self
+                        .store
+                        .get(&self.config.collection, &point.id)
+                        .await?
+                        .map(point_to_record)
+                        .transpose()?;
+                }
+                return Ok(last);
             }
             let mut updated = self
                 .rewrite_record_points(points, |record| {

@@ -92,6 +92,15 @@ jobs:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
           QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
         run: cargo test -p artesian-mcp --all-features --test memory_tools live_qdrant_context_requires_goal_evidence_for_invariants -- --ignored --exact
+      - name: Verify live Qdrant explicit memory revisions
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant_minimum.ports[6334] }}
+          QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant_minimum.ports[6333] }}
+        run: cargo test -p aquifer --all-features --lib revision::managed::tests::live_qdrant_explicit_revisions_preserve_latest_and_history -- --ignored --exact
+      - name: Verify live pgvector explicit memory revisions
+        env:
+          PGVECTOR_URL: postgres://postgres:pgvector-ci@127.0.0.1:${{ job.services.pgvector.ports[5432] }}/postgres
+        run: cargo test -p aquifer --all-features --lib revision::managed::tests::live_pgvector_explicit_revisions_preserve_latest_and_history -- --ignored --exact
   update-identity:
     name: Update process identity (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

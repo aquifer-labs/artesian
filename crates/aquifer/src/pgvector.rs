@@ -210,6 +210,54 @@ impl VectorStore for PgVectorStore {
         self.write_points(collection, points, true)
     }
 
+    fn record_revision_usefulness(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let (records, _) = collection_names(collection);
+        let id = id.to_owned();
+        async move {
+            self.client
+                .execute(
+                    &format!(
+                "UPDATE {records} SET payload = payload || jsonb_build_object('useful_count',
+                    LEAST(4294967295, COALESCE((payload->>'useful_count')::bigint, 0) + 1))
+                 WHERE id = $1"
+            ),
+                    &[&id],
+                )
+                .await
+                .map_err(|error| MemoryError::Database(error.to_string()))?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn record_access<'a>(
+        &'a self,
+        collection: &'a str,
+        hits: &'a [crate::SearchHit],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            let (records, _) = collection_names(collection);
+            let timestamp = at.to_rfc3339();
+            let sql = format!(
+                "UPDATE {records} SET payload = payload || jsonb_build_object(
+                    'access_count', LEAST(4294967295, COALESCE((payload->>'access_count')::bigint, 0) + 1),
+                    'last_access', CASE WHEN ((payload->>'last_access')::timestamptz) > ($2::text)::timestamptz
+                        THEN payload->>'last_access' ELSE $2 END)
+                 WHERE id = $1"
+            );
+            for hit in hits {
+                self.client.execute(&sql, &[&hit.record.id.as_str(), &timestamp]).await
+                    .map_err(|error| MemoryError::Database(error.to_string()))?;
+            }
+            Ok(())
+        }.boxed()
+    }
+
     fn compare_revision_state(
         &self,
         collection: &str,

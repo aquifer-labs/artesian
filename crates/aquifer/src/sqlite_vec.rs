@@ -88,13 +88,13 @@ impl SqliteVecVectorStore {
 
 impl VectorStore for SqliteVecVectorStore {
     fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
-        let tables = Tables::new(collection);
+        let name = sanitize_collection(collection).map(|name| format!("{name}_records"));
         async move {
             let connection = self.lock()?;
             connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1 AND type = 'table')",
-                    params![tables?.records],
+                    params![name?],
                     |row| row.get(0),
                 )
                 .map_err(sqlite_error)
@@ -219,6 +219,57 @@ impl VectorStore for SqliteVecVectorStore {
         points: Vec<VectorPoint>,
     ) -> BoxFuture<'_, MemoryResult<()>> {
         self.write_points(collection, points, true)
+    }
+
+    fn record_revision_usefulness(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        let tables = Tables::new(collection);
+        let id = id.to_owned();
+        async move {
+            let connection = self.lock()?;
+            let records = tables?.records;
+            connection
+                .execute(
+                    &format!(
+                        "UPDATE {records} SET payload = json_set(payload, '$.useful_count',
+                    MIN(4294967295, COALESCE(json_extract(payload, '$.useful_count'), 0) + 1))
+                 WHERE id = ?1"
+                    ),
+                    params![id],
+                )
+                .map_err(sqlite_error)?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn record_access<'a>(
+        &'a self,
+        collection: &'a str,
+        hits: &'a [crate::SearchHit],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            let records = Tables::new(collection)?.records;
+            let timestamp = at.to_rfc3339();
+            let mut connection = self.lock()?;
+            let transaction = connection.transaction().map_err(sqlite_error)?;
+            let sql = format!(
+                "UPDATE {records} SET payload = json_set(payload,
+                   '$.access_count', MIN(4294967295, COALESCE(json_extract(payload, '$.access_count'), 0) + 1),
+                   '$.last_access', CASE WHEN julianday(json_extract(payload, '$.last_access')) > julianday(?2)
+                       THEN json_extract(payload, '$.last_access') ELSE ?2 END)
+                 WHERE id = ?1"
+            );
+            for hit in hits {
+                transaction.execute(&sql, params![hit.record.id.as_str(), timestamp]).map_err(sqlite_error)?;
+            }
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(())
+        }.boxed()
     }
 
     fn compare_revision_state(

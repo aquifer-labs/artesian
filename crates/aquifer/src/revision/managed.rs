@@ -478,6 +478,36 @@ mod tests {
     use crate::{FilesBackend, MemoryQuery, OkfBackend};
     use artesian_test_support::TempDir;
 
+    #[cfg(feature = "vector")]
+    struct FixtureEmbedder;
+
+    #[cfg(feature = "vector")]
+    impl crate::TextEmbedder for FixtureEmbedder {
+        fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+
+        fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+    }
+
+    #[cfg(feature = "vector")]
+    fn configured<V: crate::VectorStore>(
+        store: V,
+        collection: &str,
+    ) -> crate::VectorMemoryBackend<V> {
+        let mut config = crate::VectorMemoryConfig::new(collection);
+        config.dimensions = 3;
+        config.embedding_model = "synthetic-explicit-revision".into();
+        crate::VectorMemoryBackend::with_embedder(
+            store,
+            config,
+            std::sync::Arc::new(FixtureEmbedder),
+        )
+        .unwrap()
+    }
+
     fn write(content: &str, project: &str) -> StoreMemory {
         let mut memory = StoreMemory::atom(content);
         memory.node_id = Some("fixture-procedure".into());
@@ -626,5 +656,118 @@ mod tests {
         contract(&FilesBackend::new(files.path())).await;
         let okf = TempDir::new("governed-revision-okf");
         contract(&OkfBackend::new(okf.path())).await;
+    }
+
+    #[cfg(feature = "sqlite-vec")]
+    #[tokio::test]
+    async fn sqlite_preserves_exact_revision_history_and_head() {
+        let tmp = TempDir::new("governed-revision-sqlite");
+        let store = crate::SqliteVecVectorStore::open(crate::SqliteVecVectorStoreConfig::new(
+            tmp.join("synthetic.sqlite3"),
+        ))
+        .unwrap();
+        let backend = configured(store, "fixture");
+        let initial = write("previously absent", "synthetic-project");
+        assert!(
+            super::history(&backend, &QualifiedNode::from_store(&initial).unwrap(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        contract(&backend).await;
+    }
+
+    #[cfg(feature = "qdrant")]
+    #[tokio::test]
+    #[ignore = "requires QDRANT_URL pointing to a disposable server"]
+    async fn live_qdrant_explicit_revisions_preserve_latest_and_history() {
+        use crate::VectorCollectionAdmin;
+        let mut config = crate::QdrantVectorStoreConfig::new(std::env::var("QDRANT_URL").unwrap());
+        config.rest_url = std::env::var("QDRANT_REST_URL").ok();
+        config.api_key = std::env::var("QDRANT_API_KEY").ok();
+        let store = crate::QdrantVectorStore::connect(config).unwrap();
+        let collection = format!(
+            "artesian_revision_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let backend = configured(&store, &collection);
+        let initial = write("previously absent", "synthetic-project");
+        assert!(
+            super::history(&backend, &QualifiedNode::from_store(&initial).unwrap(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!store.client().collection_exists(&collection).await.unwrap());
+        contract(&backend).await;
+
+        let mut first_body =
+            StoreMemory::atom("Fixture paragraph alpha stays stable.\n\n".repeat(300));
+        first_body.node_id = Some("long-revision".into());
+        first_body.project = Some("synthetic-project".into());
+        let source = store_canonical(&backend, first_body.clone()).await.unwrap();
+        let node = QualifiedNode::from_store(&first_body).unwrap();
+        let before = backend.revision_records(node.clone()).await.unwrap();
+        assert!(before.len() > 1);
+        let mut after_body = first_body.content;
+        after_body.push_str("Latest terminal sentence beta.\n");
+        let updated = revise(
+            &backend,
+            RevisionIntent {
+                node: node.clone(),
+                expected_generation_id: source.id.clone(),
+                request_id: "long-checkpoint".into(),
+                content: after_body.clone(),
+                reason: None,
+                evidence: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rows = backend.revision_records(node.clone()).await.unwrap();
+        let active: Vec<_> = rows
+            .iter()
+            .filter(|row| row.state == MemoryState::Active)
+            .collect();
+        assert!(active.len() > 1);
+        assert!(
+            active
+                .iter()
+                .all(|row| row.metadata[GROUP] == updated.generation_id.as_str())
+        );
+        assert!(
+            before
+                .iter()
+                .all(|old| !active.iter().any(|row| row.id == old.id))
+        );
+        assert!(
+            matches!(super::history(&backend, &node, 10).await.unwrap().first(),
+            Some(HistoryValue::Revision { body, .. }) if body.content == after_body)
+        );
+        store.delete_collection(&collection).await.unwrap();
+    }
+
+    #[cfg(feature = "pgvector")]
+    #[tokio::test]
+    #[ignore = "requires PGVECTOR_URL pointing to a disposable server"]
+    async fn live_pgvector_explicit_revisions_preserve_latest_and_history() {
+        let store = crate::PgVectorStore::connect(&std::env::var("PGVECTOR_URL").unwrap())
+            .await
+            .unwrap();
+        let collection = format!(
+            "rev_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        );
+        let backend = configured(store, &collection);
+        let value = write("previously absent", "synthetic-project");
+        assert!(
+            super::history(&backend, &QualifiedNode::from_store(&value).unwrap(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        contract(&backend).await;
     }
 }

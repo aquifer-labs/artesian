@@ -300,6 +300,20 @@ pub trait VectorStore: Send + Sync {
         .boxed()
     }
 
+    /// Increment utility on an exact point without replacing its lifecycle.
+    fn record_revision_usefulness(
+        &self,
+        _collection: &str,
+        _id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        async {
+            Err(crate::MemoryError::Backend(
+                "revision utility tracking is unavailable".into(),
+            ))
+        }
+        .boxed()
+    }
+
     /// Upsert points without waiting for the index to finish building. Returns immediately after
     /// the server accepts the batch. Call `flush_upsert` once after all batches are sent.
     ///
@@ -471,6 +485,14 @@ impl<T: VectorStore + ?Sized> VectorStore for &T {
 
     fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
         (**self).collection_present(collection)
+    }
+
+    fn record_revision_usefulness(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).record_revision_usefulness(collection, id)
     }
 
     fn insert_revision_points(

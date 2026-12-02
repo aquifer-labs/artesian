@@ -32,6 +32,7 @@ pub(crate) fn is_staged(record: &MemoryRecord) -> bool {
             .is_some_and(|phase| phase == STAGED)
 }
 
+#[cfg(feature = "vector")]
 pub(crate) fn projection_point_id(generation: &MemoryId, index: usize) -> MemoryResult<MemoryId> {
     Ok(MemoryId::new(digest(
         "memory-revision-chunk",
