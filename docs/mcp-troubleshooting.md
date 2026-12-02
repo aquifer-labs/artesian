@@ -105,8 +105,10 @@ artesian doctor --mcp (v0.5.9)
 3 problem(s) found — see the fixes above
 ```
 
-`artesian doctor` (no flags) still runs its normal config/backend checks and prints a one-line
-hint to also run `--mcp` for the full picture; it does not duplicate the checks above.
+`artesian doctor` checks the current directory's `artesian.toml` when it exists. In a
+new directory it checks built-in defaults and any command-line overrides and labels
+that scope. Use `artesian doctor --config <path>` to check a specific registered
+backend and `artesian doctor --mcp` to inspect client registrations.
 
 ## Fix
 

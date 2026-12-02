@@ -511,8 +511,9 @@ enum Command {
     /// and MCP registrations — and print the exact fix for anything that drifted (e.g. after an
     /// upgrade). Exits non-zero if a critical problem is found.
     Doctor {
-        #[arg(long, default_value = DEFAULT_CONFIG)]
-        config: PathBuf,
+        /// Memory config to check. Defaults to artesian.toml in the current directory when present.
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long, default_value = ".artesian")]
         root: PathBuf,
         #[arg(long, value_enum)]
@@ -2128,7 +2129,7 @@ fn qdrant_api_key_fix(config: &MemoryConfig) -> String {
 /// Health check: binary, config, backend reachability, collection compatibility, and MCP
 /// registrations — printing the exact fix for anything that drifted (e.g. after an upgrade).
 async fn doctor(
-    config_path: PathBuf,
+    config_path: Option<PathBuf>,
     root: PathBuf,
     backend: Option<BackendArg>,
     mcp: bool,
@@ -2139,16 +2140,37 @@ async fn doctor(
     let mut problems = 0usize;
     println!("artesian doctor (v{})", env!("CARGO_PKG_VERSION"));
 
-    let memory_config = memory_config_for_command(&config_path, root, backend)?;
-    let source = if config_path.exists() {
-        config_path.display().to_string()
-    } else {
-        "defaults (no artesian.toml)".to_string()
+    let explicit = config_path.is_some();
+    let config_path = config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
+    let file = match load_config(&config_path) {
+        Ok(config) => Some(config),
+        Err(error)
+            if !explicit
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
     };
+    let using_defaults = file.is_none();
+    let source = if using_defaults {
+        "defaults and command-line overrides (no artesian.toml)".to_string()
+    } else {
+        config_path.display().to_string()
+    };
+    let memory_config = resolve_command_memory_config(file, root, backend)?;
     println!(
         "  config:  {source} — backend={:?}, root={}, collection={}",
         memory_config.backend, memory_config.root, memory_config.collection
     );
+
+    if using_defaults {
+        println!(
+            "  scope:  local settings only; use `artesian doctor --config <registered-config>` to check a registered MCP backend"
+        );
+    }
 
     // Qdrant reachability gives a clearer message than the generic open error.
     #[cfg(feature = "qdrant")]
@@ -2240,7 +2262,11 @@ async fn doctor(
 
     println!();
     if problems == 0 {
-        println!("✓ all checks passed");
+        if using_defaults {
+            println!("✓ checks passed for local defaults and command-line overrides");
+        } else {
+            println!("✓ all checks passed");
+        }
         Ok(())
     } else {
         bail!("{problems} problem(s) found — see the fixes above")
@@ -5528,11 +5554,19 @@ fn memory_config_for_command(
     root: PathBuf,
     backend: Option<BackendArg>,
 ) -> Result<MemoryConfig> {
-    let config = if config_path.exists() {
-        let text = fs::read_to_string(config_path)
-            .with_context(|| format!("read {}", config_path.display()))?;
-        let config = ArtesianConfig::from_toml(&text)
-            .with_context(|| format!("parse {}", config_path.display()))?;
+    let file = config_path
+        .exists()
+        .then(|| load_config(config_path))
+        .transpose()?;
+    resolve_command_memory_config(file, root, backend)
+}
+
+fn resolve_command_memory_config(
+    file: Option<ArtesianConfig>,
+    root: PathBuf,
+    backend: Option<BackendArg>,
+) -> Result<MemoryConfig> {
+    let config = if let Some(config) = file {
         if config.mode != Mode::Memory {
             bail!("memory commands require mode = memory");
         }
