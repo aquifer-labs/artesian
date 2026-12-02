@@ -192,6 +192,11 @@ generation after a successful revision. If a revision stops before the search in
 up, retry with the same operation ID, scope, and replacement text. Qdrant needs version 1.17
 or later for conditional control writes.
 
+If older writes left several active records under one node, read its scoped history to
+identify the stored record you want to adopt. Pass that exact ID as the expected predecessor.
+The revision archives the other active rows in that scope and keeps them in the history
+alongside the chosen predecessor, including any retained older fragments.
+
 The expansion is **bounded by an adaptive budget** (`parent_context_*`). By default
 (`parent_context_auto`) the budget is the **median size of multi-chunk parent documents** observed
 on the collection, clamped to `[chunk size, parent_context_max_chars]` (8192 ≈ ~2k tokens) and

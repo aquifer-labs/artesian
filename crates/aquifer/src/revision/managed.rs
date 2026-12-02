@@ -21,11 +21,12 @@ pub enum HistoryValue {
         generation_id: MemoryId,
         predecessor_id: Option<MemoryId>,
         recorded_at: Option<DateTime<Utc>>,
-        body: StoreMemory,
+        body: Box<StoreMemory>,
         reason: Option<String>,
         evidence: Option<PromotionEvidence>,
     },
     Legacy {
+        adopted_predecessor_id: Option<MemoryId>,
         records: Vec<MemoryRecord>,
     },
 }
@@ -63,14 +64,17 @@ struct RevisionValue {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Predecessor {
     Managed(MemoryId),
-    Legacy(Vec<MemoryId>),
+    Legacy {
+        chosen: MemoryId,
+        retired: Vec<MemoryId>,
+    },
 }
 
 impl Predecessor {
-    fn id(&self) -> Option<&MemoryId> {
+    fn id(&self) -> &MemoryId {
         match self {
-            Self::Managed(id) => Some(id),
-            Self::Legacy(ids) => ids.first(),
+            Self::Managed(id) => id,
+            Self::Legacy { chosen, .. } => chosen,
         }
     }
 }
@@ -167,31 +171,36 @@ async fn revise_request(
         return Ok(receipt(&intent.node, &intent.request_id, &value));
     }
     let head = journal.head(&key).await?;
-    let (mut body, before, current_id) = if let Some(head) = &head {
+    let (mut body, before, needs_adoption) = if let Some(head) = &head {
         let value = read_value(&journal, &key, head).await?;
+        if value.id != intent.expected_generation_id {
+            return Err(invalid(
+                "the expected generation is not the selected node's head",
+            ));
+        }
         let current = project(backend, &intent.node, &value).await?;
         if current.state != MemoryState::Active {
             return Err(invalid("only an active generation can be revised"));
         }
-        (value.body, Predecessor::Managed(value.id.clone()), value.id)
+        (value.body, Predecessor::Managed(value.id), false)
     } else {
-        let rows = current_legacy(backend, &intent.node).await?;
-        let first = rows
-            .first()
-            .ok_or_else(|| invalid("no active memory matches this qualified node"))?;
-        let id = first.id.clone();
+        let rows = active_legacy_records(backend, &intent.node).await?;
+        let chosen = rows
+            .iter()
+            .find(|row| row.id == intent.expected_generation_id)
+            .ok_or_else(|| {
+                invalid("the expected legacy record is not active in this qualified node")
+            })?;
         (
-            body_from_record(first),
-            Predecessor::Legacy(rows.iter().map(|record| record.id.clone()).collect()),
-            id,
+            body_from_record(chosen),
+            Predecessor::Legacy {
+                chosen: chosen.id.clone(),
+                retired: rows.iter().map(|record| record.id.clone()).collect(),
+            },
+            !is_one_legacy_generation(&rows),
         )
     };
-    if current_id != intent.expected_generation_id {
-        return Err(invalid(
-            "the expected generation is not the selected node's head",
-        ));
-    }
-    if body.content == intent.content {
+    if body.content == intent.content && !needs_adoption {
         return Err(invalid("a revision must provide different text"));
     }
     body.content.clone_from(&intent.content);
@@ -203,21 +212,20 @@ async fn revise_request(
         )
     });
     crate::okf::detach_previous_document(&mut body);
-    if let Some(parent) = before.id() {
-        body.metadata
-            .insert(crate::okf::REVISION_PARENT_ID.into(), parent.to_string());
-        body.relations.retain(|edge| {
-            !(edge.predicate == "revision_of"
-                && edge.subject == intent.node.node_id
-                && edge.source_node_id == intent.node.node_id)
-        });
-        body.relations.push(crate::Relation::new(
-            &intent.node.node_id,
-            "revision_of",
-            parent.as_str(),
-            &intent.node.node_id,
-        ));
-    }
+    let parent = before.id();
+    body.metadata
+        .insert(crate::okf::REVISION_PARENT_ID.into(), parent.to_string());
+    body.relations.retain(|edge| {
+        !(edge.predicate == "revision_of"
+            && edge.subject == intent.node.node_id
+            && edge.source_node_id == intent.node.node_id)
+    });
+    body.relations.push(crate::Relation::new(
+        &intent.node.node_id,
+        "revision_of",
+        parent.as_str(),
+        &intent.node.node_id,
+    ));
     let value = RevisionValue {
         id: MemoryId::new(digest("memory-revision-projection", &(&key, &request_id))?),
         before: Some(before),
@@ -408,9 +416,12 @@ pub async fn history(
     let key = node.control_key();
     let accepted = journal.history(&key, limit).await?;
     if accepted.is_empty() {
-        let records = current_legacy(backend, node).await?;
+        let records = active_legacy_records(backend, node).await?;
         return Ok((!records.is_empty())
-            .then_some(HistoryValue::Legacy { records })
+            .then_some(HistoryValue::Legacy {
+                adopted_predecessor_id: None,
+                records,
+            })
             .into_iter()
             .collect());
     }
@@ -418,20 +429,20 @@ pub async fn history(
     let mut legacy = None;
     for generation in accepted {
         let value = read_value(&journal, &key, &generation).await?;
-        let predecessor_id = value.before.as_ref().and_then(Predecessor::id).cloned();
-        if let Some(Predecessor::Legacy(ids)) = value.before {
-            legacy = Some(ids);
+        let predecessor_id = value.before.as_ref().map(Predecessor::id).cloned();
+        if let Some(Predecessor::Legacy { chosen, retired }) = value.before {
+            legacy = Some((chosen, retired));
         }
         values.push(HistoryValue::Revision {
             generation_id: value.id,
             predecessor_id,
             recorded_at: generation.request.recorded_at,
-            body: value.body,
+            body: Box::new(value.body),
             reason: value.reason,
             evidence: value.evidence,
         });
     }
-    if let Some(ids) = legacy
+    if let Some((chosen, ids)) = legacy
         && values.len() < limit
     {
         let records = backend
@@ -440,7 +451,10 @@ pub async fn history(
             .into_iter()
             .filter(|record| ids.contains(&record.id))
             .collect();
-        values.push(HistoryValue::Legacy { records });
+        values.push(HistoryValue::Legacy {
+            adopted_predecessor_id: Some(chosen),
+            records,
+        });
     }
     Ok(values)
 }
@@ -502,7 +516,7 @@ async fn project(
         .await?;
     if let Some(previous) = &value.before {
         let ids = match previous {
-            Predecessor::Legacy(ids) => ids.clone(),
+            Predecessor::Legacy { retired, .. } => retired.clone(),
             Predecessor::Managed(id) => backend
                 .revision_records(node.clone())
                 .await?
@@ -539,18 +553,39 @@ async fn current_legacy(
     backend: &dyn MemoryBackend,
     node: &QualifiedNode,
 ) -> MemoryResult<Vec<MemoryRecord>> {
+    let rows = active_legacy_records(backend, node).await?;
+    if !is_one_legacy_generation(&rows) {
+        return Err(invalid(
+            "active legacy memory generations are ambiguous or incomplete; read history and explicitly revise from a stored predecessor ID",
+        ));
+    }
+    Ok(rows)
+}
+
+async fn active_legacy_records(
+    backend: &dyn MemoryBackend,
+    node: &QualifiedNode,
+) -> MemoryResult<Vec<MemoryRecord>> {
     let mut rows: Vec<_> = backend
         .revision_records(node.clone())
         .await?
         .into_iter()
         .filter(|record| record.state == MemoryState::Active)
         .collect();
-    rows.sort_by_key(chunk_index);
-    if (rows.len() > 1
-        || rows
+    rows.sort_by(|a, b| {
+        chunk_index(a)
+            .cmp(&chunk_index(b))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(rows)
+}
+
+fn is_one_legacy_generation(rows: &[MemoryRecord]) -> bool {
+    (rows.len() <= 1
+        && rows
             .iter()
-            .any(|row| row.metadata.contains_key("chunk_count")))
-        && !rows.iter().enumerate().all(|(index, record)| {
+            .all(|row| !row.metadata.contains_key("chunk_count")))
+        || rows.iter().enumerate().all(|(index, record)| {
             record
                 .metadata
                 .get("chunk_count")
@@ -563,12 +598,6 @@ async fn current_legacy(
                     .and_then(|value| value.parse::<usize>().ok())
                     == Some(index + 1)
         })
-    {
-        return Err(invalid(
-            "active legacy memory generations are ambiguous or incomplete for this qualified node",
-        ));
-    }
-    Ok(rows)
 }
 
 fn chunk_index(record: &MemoryRecord) -> usize {
@@ -610,7 +639,7 @@ fn receipt(node: &QualifiedNode, request_id: &str, value: &RevisionValue) -> Rev
     RevisionReceipt {
         request_id: request_id.into(),
         generation_id: value.id.clone(),
-        predecessor_id: value.before.as_ref().and_then(Predecessor::id).cloned(),
+        predecessor_id: value.before.as_ref().map(Predecessor::id).cloned(),
         node: node.clone(),
     }
 }
@@ -805,6 +834,69 @@ mod tests {
         contract(&FilesBackend::new(files.path())).await;
         let okf = TempDir::new("governed-revision-okf");
         contract(&OkfBackend::new(okf.path())).await;
+    }
+
+    #[tokio::test]
+    async fn explicit_legacy_adoption_archives_siblings_and_preserves_the_chosen_predecessor() {
+        let root = TempDir::new("governed-adopt-legacy");
+        let backend = FilesBackend::new(root.path());
+        let a = write("First older version", "synthetic-project");
+        let b = write("Second older version", "synthetic-project");
+        let outside = backend
+            .store(write("Another owner stays active", "outside"))
+            .await
+            .unwrap();
+        let node = QualifiedNode::from_store(&a).unwrap();
+        let first = backend.store(a.clone()).await.unwrap();
+        let second = backend.store(b.clone()).await.unwrap();
+        assert!(store_canonical(&backend, a.clone()).await.is_err());
+        let initial_history = history(&backend, &node, 10).await.unwrap();
+        assert!(
+            matches!(initial_history.as_slice(), [HistoryValue::Legacy { adopted_predecessor_id: None, records }] if records.len() == 2)
+        );
+        let propose =
+            |predecessor: &MemoryId, body: &StoreMemory, request_id: &str| RevisionIntent {
+                node: node.clone(),
+                expected_generation_id: predecessor.clone(),
+                request_id: request_id.into(),
+                content: body.content.clone(),
+                reason: None,
+                evidence: None,
+            };
+        assert!(
+            revise(&backend, propose(&outside.id, &a, "foreign"))
+                .await
+                .is_err()
+        );
+        let (one, two) = tokio::join!(
+            revise(&backend, propose(&first.id, &a, "choose-first")),
+            revise(&backend, propose(&second.id, &b, "choose-second")),
+        );
+        assert_ne!(one.is_ok(), two.is_ok());
+        let accepted = one.or(two).unwrap();
+        assert_ne!(accepted.generation_id, first.id);
+        assert_ne!(accepted.generation_id, second.id);
+        let history = history(&backend, &node, 10).await.unwrap();
+        assert!(matches!(history.as_slice(), [HistoryValue::Revision { .. },
+            HistoryValue::Legacy { adopted_predecessor_id, records }]
+            if adopted_predecessor_id == &accepted.predecessor_id
+                && records.len() == 2 && records.iter().all(|row| row.state == MemoryState::Archived)));
+        let mut query = MemoryQuery::new("").with_limit(10);
+        query.node_id = Some(node.node_id.clone());
+        query.user_id.clone_from(&node.user_id);
+        query.project.clone_from(&node.project);
+        let hits = backend.find(query).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.id, accepted.generation_id);
+        assert_eq!(
+            backend
+                .get_node(outside.id.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            MemoryState::Active
+        );
     }
 
     #[tokio::test]
