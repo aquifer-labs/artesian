@@ -87,6 +87,7 @@ async fn pending_delivery_resumes_after_file_installation_and_preserves_a_human_
             .reconcile(
                 "fixture",
                 selected,
+                BTreeMap::new(),
                 DeliveryReport::default(),
                 async |item| Ok(available[&item.id].clone()),
             )
@@ -198,6 +199,7 @@ fn causal_order_uses_predecessors_before_dates() {
             (parent.id.clone(), Some(summary(&parent))),
             (unrelated.id.clone(), Some(summary(&unrelated))),
         ]),
+        std::iter::empty(),
     )
     .unwrap();
     assert_eq!(retained, 1);
@@ -220,6 +222,7 @@ fn causal_order_uses_predecessors_before_dates() {
         retain_archived_predecessors(
             &mut BTreeMap::from([(child.id.clone(), summary(&child))]),
             BTreeMap::from([(parent.id.clone(), None)]),
+            std::iter::empty(),
         )
         .unwrap_err()
         .contains("duplicate archived revision predecessor")
@@ -400,14 +403,19 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
     old.node_id = Some("checklist".into());
     old.project = Some("archives-fixture".into());
     let mut old = backend.store(old).await.unwrap();
-    assert_eq!(archive(false).await.unwrap().delivered, 1);
+    let mut alternative = StoreMemory::atom("Second active checklist left by an older writer.");
+    alternative.node_id = Some("checklist".into());
+    alternative.project = Some("archives-fixture".into());
+    let mut alternative = backend.store(alternative).await.unwrap();
+    assert_eq!(archive(false).await.unwrap().delivered, 2);
 
     let mut excluded = StoreMemory::atom("Unrelated archived fixture.");
     excluded.project = Some("archives-fixture".into());
     let mut excluded = backend.store(excluded).await.unwrap();
     old.state = MemoryState::Archived;
+    alternative.state = MemoryState::Archived;
     excluded.state = MemoryState::Archived;
-    let rows = [&old, &excluded]
+    let rows = [&old, &alternative, &excluded]
         .into_iter()
         .map(|record| crate::VectorPoint {
             id: record.id.to_string(),
@@ -426,7 +434,7 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
     let new = backend.store(new).await.unwrap();
     let archive_stage = OkfBackend::new(&archive_target);
     let before = archive(true).await.unwrap();
-    assert_eq!((before.pending, before.delivered), (2, 0), "{before:?}");
+    assert_eq!((before.pending, before.delivered), (3, 0), "{before:?}");
     assert_eq!(
         archive_stage
             .get_node(old.id.as_str())
@@ -444,7 +452,7 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
             .is_none()
     );
     let updated = archive(false).await.unwrap();
-    assert_eq!((updated.pending, updated.delivered), (0, 2), "{updated:?}");
+    assert_eq!((updated.pending, updated.delivered), (0, 3), "{updated:?}");
     assert_eq!(updated.skipped["lifecycle"], 1);
     assert!(updated.conflicting.is_empty());
     assert_eq!(
@@ -475,6 +483,7 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
     let journal_dir = open_private(&archive_journal, false).unwrap().unwrap();
     let receipts = read_receipts(&journal_dir).unwrap();
     assert_eq!(receipts[&old.id].state, MemoryState::Archived);
+    assert_eq!(receipts[&alternative.id].state, MemoryState::Archived);
     assert_eq!(receipts[&new.id].state, MemoryState::Active);
     assert_eq!(archive(true).await.unwrap().pending, 0);
     store.delete_collection(&collection).await.unwrap();

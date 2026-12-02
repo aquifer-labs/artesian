@@ -245,7 +245,7 @@ pub async fn deliver_qdrant_okf(
     state_dir: &std::path::Path,
     dry_run: bool,
 ) -> MemoryResult<DeliveryReport> {
-    use crate::okf::delivery::{DeliveryTarget, SourceRecord, retain_archived_predecessors};
+    use crate::okf::delivery::{DeliveryTarget, SourceRecord, resolve_archives};
 
     validate_selection(collection, Some(project))?;
     let destination = destination.to_path_buf();
@@ -257,7 +257,6 @@ pub async fn deliver_qdrant_okf(
     .map_err(|error| MemoryError::Backend(error.to_string()))??;
     let mut records = BTreeMap::new();
     let mut archived = BTreeMap::new();
-    let mut archived_count = 0;
     let mut report = DeliveryReport::default();
     scan(
         store,
@@ -299,7 +298,7 @@ pub async fn deliver_qdrant_okf(
             } else {
                 let summary = SourceRecord::new(address, &record)?;
                 if record.state == MemoryState::Archived {
-                    archived_count += 1;
+                    *report.skipped.entry("lifecycle").or_default() += 1;
                     archived
                         .entry(record.id.clone())
                         .and_modify(|candidate| *candidate = None)
@@ -314,13 +313,6 @@ pub async fn deliver_qdrant_okf(
         },
     )
     .await?;
-    match retain_archived_predecessors(&mut records, archived) {
-        Ok(retained) if archived_count > retained => {
-            *report.skipped.entry("lifecycle").or_default() += archived_count - retained;
-        }
-        Ok(_) => (),
-        Err(conflict) => report.conflicting.push(conflict),
-    }
     let source = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(
@@ -332,7 +324,7 @@ pub async fn deliver_qdrant_okf(
     match target {
         Ok(target) => {
             target
-                .reconcile(&source, records, report, async |summary| {
+                .reconcile(&source, records, archived, report, async |summary| {
                     let response = store
                         .client()
                         .get_points(
@@ -353,7 +345,7 @@ pub async fn deliver_qdrant_okf(
                 .await
         }
         Err(message) => {
-            report.pending = records.len();
+            resolve_archives(&mut records, archived, std::iter::empty(), &mut report);
             report.unavailable = Some(message);
             Ok(report)
         }

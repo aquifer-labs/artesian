@@ -91,8 +91,9 @@ journals one changed document at a time, within the usual OKF document limit.
 The worker stages active and explicitly retracted, complete, shareable concepts. It skips raw
 notes, private scopes, retrieval chunks and separate retraction audit records. The report counts
 skipped retrieval fragments by parent. It delivers retained revisions in predecessor order,
-including archived predecessors of eligible revisions. The private directory retains each
-selected record's lifecycle state. Changes
+including archived predecessors of eligible revisions. An earlier managed record still carries
+its archived state when a correction chose a different predecessor. The private directory
+retains each selected record's lifecycle state. Changes
 to retrieval counters do not trigger delivery. The worker reconciles the history still retained
 in the collection. Source records that have disappeared require investigation.
 

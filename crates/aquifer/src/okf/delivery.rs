@@ -50,14 +50,18 @@ pub(crate) struct SourceRecord {
     state: MemoryState,
 }
 
-/// Keep only archived versions needed to resolve a current record's retained ancestry.
-pub(crate) fn retain_archived_predecessors(
+pub(crate) type ArchivedRecords = BTreeMap<MemoryId, Option<SourceRecord>>;
+
+/// Keep archives already under management and those needed for retained ancestry.
+fn retain_archived_predecessors<'a>(
     records: &mut BTreeMap<MemoryId, SourceRecord>,
-    mut archived: BTreeMap<MemoryId, Option<SourceRecord>>,
+    mut archived: ArchivedRecords,
+    known: impl IntoIterator<Item = &'a MemoryId>,
 ) -> Result<usize, String> {
     let mut required: Vec<_> = records
         .values()
         .filter_map(|record| record.predecessor.as_deref().map(MemoryId::new))
+        .chain(known.into_iter().cloned())
         .collect();
     let mut retained = 0;
     while let Some(id) = required.pop() {
@@ -76,6 +80,27 @@ pub(crate) fn retain_archived_predecessors(
         retained += 1;
     }
     Ok(retained)
+}
+
+pub(crate) fn resolve_archives<'a>(
+    records: &mut BTreeMap<MemoryId, SourceRecord>,
+    archived: ArchivedRecords,
+    known: impl IntoIterator<Item = &'a MemoryId>,
+    report: &mut DeliveryReport,
+) {
+    match retain_archived_predecessors(records, archived, known) {
+        Ok(retained) if retained > 0 => {
+            if let Some(count) = report.skipped.get_mut("lifecycle") {
+                *count -= retained;
+                if *count == 0 {
+                    report.skipped.remove("lifecycle");
+                }
+            }
+        }
+        Ok(_) => (),
+        Err(conflict) => report.conflicting.push(conflict),
+    }
+    report.pending = records.len();
 }
 
 impl SourceRecord {
@@ -189,7 +214,8 @@ impl DeliveryTarget {
     pub(crate) async fn reconcile(
         self,
         source: &str,
-        records: BTreeMap<MemoryId, SourceRecord>,
+        mut records: BTreeMap<MemoryId, SourceRecord>,
+        archived: ArchivedRecords,
         mut report: DeliveryReport,
         mut load: impl AsyncFnMut(&SourceRecord) -> MemoryResult<MemoryRecord>,
     ) -> MemoryResult<DeliveryReport> {
@@ -199,9 +225,10 @@ impl DeliveryTarget {
         }
         let mut receipts = BTreeMap::new();
         let mut pending = None;
+        let mut work = None;
         if let Some(private) = self.private.as_ref() {
             receipts = read_receipts(private)?;
-            let work = read_json::<Pending>(private, Path::new(PENDING), PENDING_LIMIT)?;
+            work = read_json::<Pending>(private, Path::new(PENDING), PENDING_LIMIT)?;
             if let Some(profile) = read_json::<Profile>(private, Path::new(PROFILE), RECEIPT_LIMIT)?
             {
                 if profile.version != 1
@@ -229,34 +256,45 @@ impl DeliveryTarget {
                     None,
                 )?;
             }
-            if let Some(work) = work {
-                let recoverable = records.get(&work.receipt.id).is_some_and(|source| {
-                    source.content == work.receipt.content && source.path == work.receipt.path
-                });
-                if !recoverable {
+        }
+        resolve_archives(
+            &mut records,
+            archived,
+            receipts
+                .keys()
+                .chain(work.as_ref().map(|pending| &pending.receipt.id)),
+            &mut report,
+        );
+        if !report.conflicting.is_empty() {
+            return Ok(report);
+        }
+        if let (Some(private), Some(work)) = (self.private.as_ref(), work) {
+            let recoverable = records.get(&work.receipt.id).is_some_and(|source| {
+                source.content == work.receipt.content && source.path == work.receipt.path
+            });
+            if !recoverable {
+                report.conflicting.push(format!(
+                    "{}: pending source record disappeared or changed",
+                    work.receipt.id
+                ));
+                pending = Some(work.receipt);
+            } else if receipts.get(&work.receipt.id) == Some(&work.receipt) {
+                if !read(&self.target, work.path()).is_ok_and(|text| {
+                    text.as_deref().map(disk::revision) == Some(work.receipt.file)
+                }) {
                     report.conflicting.push(format!(
-                        "{}: pending source record disappeared or changed",
-                        work.receipt.id
+                        "{}: managed file changed after delivery",
+                        work.path().display()
                     ));
                     pending = Some(work.receipt);
-                } else if receipts.get(&work.receipt.id) == Some(&work.receipt) {
-                    if !read(&self.target, work.path()).is_ok_and(|text| {
-                        text.as_deref().map(disk::revision) == Some(work.receipt.file)
-                    }) {
-                        report.conflicting.push(format!(
-                            "{}: managed file changed after delivery",
-                            work.path().display()
-                        ));
-                        pending = Some(work.receipt);
-                    } else if !self.dry_run {
-                        clear_pending(private)?;
-                    }
-                } else if apply_pending(&self.target, &work, &mut report, self.dry_run)? {
-                    finish(private, &work.receipt)?;
-                    receipts.insert(work.receipt.id.clone(), work.receipt);
-                } else {
-                    pending = Some(work.receipt);
+                } else if !self.dry_run {
+                    clear_pending(private)?;
                 }
+            } else if apply_pending(&self.target, &work, &mut report, self.dry_run)? {
+                finish(private, &work.receipt)?;
+                receipts.insert(work.receipt.id.clone(), work.receipt);
+            } else {
+                pending = Some(work.receipt);
             }
         }
         let ordered = match causal(&records) {
