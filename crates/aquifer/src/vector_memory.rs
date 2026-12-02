@@ -21,6 +21,7 @@ use crate::{
     compat::decode_compat_payload,
     entity::EntityIndex,
     episode::EpisodeIndex,
+    files::matches_tenancy,
     goal::GoalEvidence,
     graph::{
         GRAPH_SCAN_LIMIT, by_entity_node_ids, extract_entity_relations, neighbor_node_ids,
@@ -719,6 +720,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         &self,
         hits: Vec<SearchHit>,
         window: usize,
+        tag_query: Option<&MemoryQuery>,
     ) -> MemoryResult<Vec<SearchHit>> {
         let mut result = hits;
         let mut seen: std::collections::BTreeSet<String> =
@@ -741,7 +743,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             if seen.contains(&mate_id) {
                 continue;
             }
-            if let Some(record) = self.get_node(&mate_id).await? {
+            if let Some(record) = self.get_node(&mate_id).await?
+                && tag_query.is_none_or(|query| tagged_hit_is_eligible(query, &record))
+            {
                 seen.insert(mate_id);
                 result.push(SearchHit {
                     score: 0.01,
@@ -1299,7 +1303,27 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         .entity_index
                         .lock()
                         .map_err(|e| MemoryError::Database(e.to_string()))?;
-                    let entity_hits = guard.entity_hits(&pool_query.text, pool_limit);
+                    let entity_hits = if query.has_tag_filter() {
+                        // The entity index retains records from earlier writes. Use the filtered
+                        // store results as authority for tags, scope and lifecycle of this recall.
+                        let eligible: std::collections::HashMap<_, _> = channels
+                            .iter()
+                            .flatten()
+                            .map(|hit| (hit.record.id.as_str(), &hit.record))
+                            .collect();
+                        guard
+                            .entity_hits_matching(&pool_query.text, pool_limit, |record| {
+                                eligible.contains_key(record.id.as_str())
+                            })
+                            .into_iter()
+                            .filter_map(|mut hit| {
+                                hit.record = (*eligible.get(hit.record.id.as_str())?).clone();
+                                Some(hit)
+                            })
+                            .collect()
+                    } else {
+                        guard.entity_hits(&pool_query.text, pool_limit)
+                    };
                     if !entity_hits.is_empty() {
                         channels.push(entity_hits);
                     }
@@ -1321,7 +1345,11 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
 
                 if self.config.episode_context_window > 0 {
                     hits = self
-                        .expand_episode_context(hits, self.config.episode_context_window)
+                        .expand_episode_context(
+                            hits,
+                            self.config.episode_context_window,
+                            query.has_tag_filter().then_some(&query),
+                        )
                         .await?;
                     hits.truncate(pool_limit);
                 }
@@ -2122,8 +2150,17 @@ impl From<MemoryPayload> for MemoryRecord {
     }
 }
 
+fn tagged_hit_is_eligible(query: &MemoryQuery, record: &MemoryRecord) -> bool {
+    query.matches_tags(&record.tags)
+        && matches_tenancy(record, query)
+        && (query.include_archived || record.state == MemoryState::Active)
+}
+
 fn filter_from_query(query: &MemoryQuery) -> Filter {
     let mut filter = recall_filter(query);
+    if query.has_tag_filter() {
+        exclude_inactive(query, &mut filter);
+    }
     if let Some(node_id) = &query.node_id {
         filter.must_eq("node_id", node_id);
     }
@@ -2175,6 +2212,17 @@ fn recall_filter(query: &MemoryQuery) -> Filter {
     // `must_eq` on the keyword-indexed `tags` array means "array contains the tag".
     for tag in &query.tags {
         filter.must_eq("tags", tag);
+    }
+    if !query.tags_any.is_empty() {
+        filter.must.push(FilterCondition::In {
+            field: "tags".to_owned(),
+            values: query
+                .tags_any
+                .iter()
+                .cloned()
+                .map(FilterValue::String)
+                .collect(),
+        });
     }
     filter.add_project_union(query.effective_project());
     filter
