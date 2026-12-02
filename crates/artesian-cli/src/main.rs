@@ -149,8 +149,12 @@ enum Command {
         qdrant_api_key_file: Option<String>,
         #[arg(long)]
         non_interactive: bool,
+        /// Register the MCP server with supported clients (default).
         #[arg(long, default_value_t = true)]
         register_mcp: bool,
+        /// Configure Artesian without writing MCP client registrations.
+        #[arg(long, conflicts_with = "register_mcp")]
+        no_register_mcp: bool,
     },
     Spawn {
         role: String,
@@ -1445,6 +1449,7 @@ async fn main() -> Result<()> {
             qdrant_api_key_file,
             non_interactive,
             register_mcp,
+            no_register_mcp,
         } => {
             let explicit_project = project.is_some();
             let project = project_or_shared(project);
@@ -1463,7 +1468,7 @@ async fn main() -> Result<()> {
                     qdrant_rest_url,
                     qdrant_api_key_env,
                     qdrant_api_key_file,
-                    register_mcp,
+                    register_mcp: register_mcp && !no_register_mcp,
                 },
                 non_interactive,
             )
