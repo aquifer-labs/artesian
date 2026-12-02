@@ -27,11 +27,10 @@ pub(crate) fn state_name(state: crate::MemoryState) -> &'static str {
 }
 
 pub(crate) fn is_staged(record: &MemoryRecord) -> bool {
-    record.state == crate::MemoryState::Archived
-        && record
-            .metadata
-            .get(PHASE)
-            .is_some_and(|phase| phase == STAGED)
+    record
+        .metadata
+        .get(PHASE)
+        .is_some_and(|phase| phase == STAGED)
 }
 
 #[cfg(feature = "vector")]

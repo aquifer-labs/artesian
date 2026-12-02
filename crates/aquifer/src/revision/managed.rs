@@ -42,7 +42,9 @@ impl ProjectionChange {
     pub(crate) fn apply(self, record: &mut MemoryRecord) -> bool {
         let staged = is_staged(record);
         let next = match self {
-            Self::Activate if staged => MemoryState::Active,
+            Self::Activate if staged && record.state == MemoryState::Archived => {
+                MemoryState::Active
+            }
             Self::Retire if staged || record.state == MemoryState::Active => MemoryState::Archived,
             _ => return false,
         };
@@ -103,6 +105,11 @@ pub async fn store_canonical(
             if value.body.content != memory.content {
                 return Err(revision_required(&value.id));
             }
+            if initial_write_fingerprint(&value.body)? != initial_write_fingerprint(&memory)? {
+                return Err(invalid(
+                    "this generation already exists with different metadata",
+                ));
+            }
             return project(backend, &node, &value).await;
         }
         let legacy = current_legacy(backend, &node).await?;
@@ -115,7 +122,7 @@ pub async fn store_canonical(
         }
         let id = stable_memory_id(&memory);
         let request_id = format!("initial:{id}");
-        let fingerprint = digest("initial-write", &id)?;
+        let fingerprint = initial_write_fingerprint(&memory)?;
         let mut body = memory.clone();
         body.created_at.get_or_insert_with(Utc::now);
         let value = RevisionValue {
@@ -142,6 +149,25 @@ pub async fn store_canonical(
             return project(backend, &node, &value).await;
         }
     }
+}
+
+fn initial_write_fingerprint(memory: &StoreMemory) -> MemoryResult<String> {
+    let mut body = memory.clone();
+    body.created_at = None;
+    // The admission receipt records this attempt's server-generated operation and time.
+    // An identical ordinary store must keep the original receipt.
+    if body.scope == Some(crate::MemoryScope::Session) {
+        body.metadata.remove("artesian_session_qualification");
+    }
+    if let Some(parent) = body.metadata.remove(crate::okf::REVISION_PARENT_ID) {
+        body.relations.retain(|edge| {
+            !(edge.predicate == "revision_of"
+                && body.node_id.as_deref() == Some(edge.subject.as_str())
+                && body.node_id.as_deref() == Some(edge.source_node_id.as_str())
+                && edge.object == parent)
+        });
+    }
+    digest("initial-write", &body)
 }
 
 /// Accept an explicit edit only when its exact predecessor is still current.
@@ -759,6 +785,13 @@ mod tests {
             hits[0].record.metadata[crate::okf::REVISION_PARENT_ID],
             first.id.as_str()
         );
+        assert_eq!(
+            store_canonical(backend, write(&intent.content, "synthetic-project"))
+                .await
+                .unwrap()
+                .id,
+            accepted.generation_id
+        );
         assert!(store_canonical(backend, initial).await.is_err());
         assert_eq!(
             backend
@@ -834,6 +867,34 @@ mod tests {
         contract(&FilesBackend::new(files.path())).await;
         let okf = TempDir::new("governed-revision-okf");
         contract(&OkfBackend::new(okf.path())).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_session_retry_keeps_first_qualification_and_checks_caller_metadata() {
+        let files = TempDir::new("ordinary-session-qualification");
+        let backend = FilesBackend::new(files.path());
+        let mut original = write("Qualified fixture fact.", "synthetic-session");
+        original.scope = Some(crate::MemoryScope::Session);
+        original.session_id = Some("fixture-session".into());
+        original.tags = vec!["original-tag".into()];
+        original.metadata.insert(
+            "artesian_session_qualification".into(),
+            "original server receipt".into(),
+        );
+        let stored = store_canonical(&backend, original.clone()).await.unwrap();
+        let mut retry = original;
+        retry.metadata.insert(
+            "artesian_session_qualification".into(),
+            "new server receipt".into(),
+        );
+        let repeated = store_canonical(&backend, retry.clone()).await.unwrap();
+        assert_eq!(stored.id, repeated.id);
+        assert_eq!(
+            repeated.metadata["artesian_session_qualification"],
+            "original server receipt"
+        );
+        retry.tags.push("changed-tag".into());
+        assert!(store_canonical(&backend, retry).await.is_err());
     }
 
     #[tokio::test]
@@ -1042,7 +1103,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires QDRANT_URL pointing to a disposable server"]
     async fn live_qdrant_explicit_revisions_preserve_latest_and_history() {
-        use crate::VectorCollectionAdmin;
+        use crate::{VectorCollectionAdmin, VectorStore};
         let mut config = crate::QdrantVectorStoreConfig::new(std::env::var("QDRANT_URL").unwrap());
         config.rest_url = std::env::var("QDRANT_REST_URL").ok();
         config.api_key = std::env::var("QDRANT_API_KEY").ok();
@@ -1087,6 +1148,7 @@ mod tests {
         .await
         .unwrap();
         let rows = backend.revision_records(node.clone()).await.unwrap();
+        assert!(rows.iter().all(|row| !row.metadata.contains_key(PHASE)));
         let active: Vec<_> = rows
             .iter()
             .filter(|row| row.state == MemoryState::Active)
@@ -1105,6 +1167,42 @@ mod tests {
         assert!(
             matches!(super::history(&backend, &node, 10).await.unwrap().first(),
             Some(HistoryValue::Revision { body, .. }) if body.content == after_body)
+        );
+
+        let mut pending = StoreMemory::atom("Staged text must stay unavailable.");
+        pending.node_id = Some(node.node_id.clone());
+        pending.project = node.project.clone();
+        let generation = MemoryId::new("unaccepted-synthetic-stage");
+        backend
+            .stage_revision(generation.clone(), pending)
+            .await
+            .unwrap();
+        let mut staged = store
+            .get(&collection, generation.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        staged.vector = vec![1.0, 0.0, 0.0];
+        staged.payload["state"] = serde_json::json!("active");
+        store.upsert(&collection, vec![staged]).await.unwrap();
+        assert!(
+            backend
+                .get_node(generation.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let current = backend.get_node(&node.node_id).await.unwrap().unwrap();
+        assert_eq!(current.metadata[GROUP], updated.generation_id.as_str());
+        assert!(!current.content.contains("Staged text"));
+        let mut query = MemoryQuery::new("").with_limit(10);
+        query.node_id = Some(node.node_id.clone());
+        query.project = node.project.clone();
+        let hits = backend.find(query).await.unwrap();
+        assert!(!hits.is_empty());
+        assert!(
+            hits.iter()
+                .all(|hit| hit.record.metadata[GROUP] == updated.generation_id.as_str())
         );
         store.delete_collection(&collection).await.unwrap();
     }
