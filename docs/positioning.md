@@ -126,7 +126,7 @@ Against TencentDB Agent Memory specifically, the key differences:
 | On-disk format | bespoke markdown/JSONL layout | **headwater files** — vendor-neutral, portable markdown, aligned where useful with Google's [Open Knowledge Format (OKF)](https://github.com/GoogleCloudPlatform/knowledge-catalog) |
 | Concurrency | single-user, local-first | **multi-project + multi-user + parallel** (collection-per-project + payload tenancy) — see [concurrency.md](concurrency.md) |
 | Cross-tool memory | within its host framework | **neutral shared store both Claude Code and Codex read** (their native memories are siloed) |
-| Upgrades | — | **upgrade-survivable**: headwater files = source of truth, Qdrant = rebuildable index, `migrate` + version metadata ([upgrades.md](upgrades.md)) |
+| Upgrades | — | Compatibility metadata, Qdrant snapshots, and explicit migration from headwater files ([upgrades.md](upgrades.md)) |
 | Orchestration safety | n/a (not an orchestrator) | **verifiers-as-trust-boundary, judge-sole-committer, task DAG, worker workspace isolation** |
 
 What Artesian reuses from TencentDB (with credit): the L0–L3 tiering, hybrid+RRF retrieval, the

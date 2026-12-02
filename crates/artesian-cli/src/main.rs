@@ -92,6 +92,7 @@ mod artesiand;
 mod import;
 mod mcp_doctor;
 mod okf;
+mod rebuild;
 mod runs;
 mod runtime;
 mod update;
@@ -1103,13 +1104,14 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
-    /// Rebuild the searchable projection from the headwater source of truth: re-index every headwater markdown
-    /// file under `--from` into the backend (transactional, idempotent). The durable md files are
-    /// the append-only source; the vector store is a derived projection you can rebuild any time.
+    /// Add records from headwater files to the configured backend. Existing records stay in place.
     Rebuild {
         /// headwater source directory to re-index (defaults to the configured memory root).
         #[arg(long)]
         from: Option<PathBuf>,
+        /// Compare the headwater projection with the configured live Qdrant collection without writing.
+        #[arg(long)]
+        check_coverage: bool,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -3664,21 +3666,14 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         } => distill(text, file, reference_date, store, config, root, backend).await?,
         MemoryCommand::Rebuild {
             from,
+            check_coverage,
             config,
             root,
             backend,
         } => {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let source = from.unwrap_or_else(|| PathBuf::from(&memory_config.root));
-            let backend = open_memory_backend(&memory_config)?;
-            let report = aquifer::sync_headwater_directory(&source, backend.as_ref()).await?;
-            println!(
-                "rebuilt projection from {}: files_scanned={} records_indexed={} parse_failures={}",
-                source.display(),
-                report.files_scanned,
-                report.records_indexed,
-                report.parse_failures
-            );
+            rebuild::run(&memory_config, &source, check_coverage).await?;
         }
         MemoryCommand::Commit {
             query,

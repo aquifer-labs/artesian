@@ -4,11 +4,17 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
+use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{MemoryError, MemoryResult, MemoryScope};
+
+mod discovery;
+mod prepared;
+pub use discovery::{HeadSelection, HeadUsers};
+pub use prepared::PreparedValueRef;
 
 pub(crate) const MAX_CONTROL_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_STORED_CONTROL_BYTES: usize = MAX_CONTROL_BYTES + 65;
@@ -21,6 +27,7 @@ pub(crate) const CONTROL_ID_PREFIX: &str = "artesian-control-v1:";
 pub enum ControlKind {
     MemoryRevision,
     SessionWorkingState,
+    SessionWorkingRejection,
 }
 
 /// Ownership is matched exactly. An omitted key is distinct from a populated key.
@@ -47,6 +54,13 @@ pub struct ControlKey {
 pub struct GenerationId(String);
 
 impl GenerationId {
+    /// Validate an expected generation supplied by a caller.
+    pub fn parse(id: impl Into<String>) -> MemoryResult<Self> {
+        let id = Self(id.into());
+        id.validate()?;
+        Ok(id)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -59,6 +73,9 @@ pub struct ControlRequest {
     pub request_id: String,
     pub fingerprint: String,
     pub value_ref: String,
+    /// Optional timestamp frozen with the prepared domain value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<DateTime<Utc>>,
 }
 
 /// A durable accepted receipt. Its predecessor and request binding cannot change.
@@ -111,6 +128,11 @@ pub(crate) trait ControlStorage: Send + Sync {
     fn confirm_durable(&self) -> BoxFuture<'_, MemoryResult<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn list_head_addresses<'a>(
+        &'a self,
+        namespace: &'a str,
+    ) -> BoxFuture<'a, MemoryResult<Vec<String>>>;
 }
 
 struct CheckedStorage<S>(S);
@@ -138,6 +160,13 @@ impl<S: ControlStorage> ControlStorage for CheckedStorage<S> {
     fn confirm_durable(&self) -> BoxFuture<'_, MemoryResult<()>> {
         self.0.confirm_durable()
     }
+
+    fn list_head_addresses<'a>(
+        &'a self,
+        namespace: &'a str,
+    ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+        self.0.list_head_addresses(namespace)
+    }
 }
 
 /// Control state belongs to a configured storage backend and its collection/root.
@@ -161,12 +190,90 @@ impl ControlJournal {
     /// Read the accepted head and its durable receipt, without creating state.
     pub async fn head(&self, key: &ControlKey) -> MemoryResult<Option<ControlGeneration>> {
         let address = key.head_address()?;
-        let Some(id) = self.read_head(&address).await? else {
+        let Some(id) = self.read_head(key, &address).await? else {
             return Ok(None);
         };
         let generation = self.generation(key, &id).await?;
         self.storage.confirm_durable().await?;
         Ok(Some(generation))
+    }
+
+    /// Resolve a retry before producing a new value or reading live domain state.
+    /// A staged candidate outside the accepted ancestry cannot yield a receipt.
+    pub async fn accepted_request(
+        &self,
+        key: &ControlKey,
+        request_id: &str,
+        fingerprint: &str,
+    ) -> MemoryResult<Option<ControlGeneration>> {
+        let address = key.head_address()?;
+        if request_id.trim().is_empty() || fingerprint.trim().is_empty() {
+            return Err(invalid(
+                "control lookup requires a request ID and fingerprint",
+            ));
+        }
+        let id = key.generation_id(request_id)?;
+        let Some(receipt) = self.read_generation(key, &id).await? else {
+            return Ok(None);
+        };
+        if receipt.request.fingerprint != fingerprint {
+            return Err(invalid(
+                "control request ID was reused with a different intent",
+            ));
+        }
+        let current = self.read_head(key, &address).await?;
+        if self.accepted(key, current, &receipt).await? {
+            self.storage.confirm_durable().await?;
+            Ok(Some(receipt))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Resolve an exact historical generation only when it is on the accepted chain.
+    pub async fn accepted_generation(
+        &self,
+        key: &ControlKey,
+        id: &GenerationId,
+    ) -> MemoryResult<Option<ControlGeneration>> {
+        let address = key.head_address()?;
+        let Some(receipt) = self.read_generation(key, id).await? else {
+            return Ok(None);
+        };
+        let current = self.read_head(key, &address).await?;
+        if self.accepted(key, current, &receipt).await? {
+            self.storage.confirm_durable().await?;
+            Ok(Some(receipt))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Return accepted generations in newest-first order.
+    pub async fn history(
+        &self,
+        key: &ControlKey,
+        limit: usize,
+    ) -> MemoryResult<Vec<ControlGeneration>> {
+        let address = key.head_address()?;
+        let mut history = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut cursor = self.read_head(key, &address).await?;
+        while let Some(id) = cursor.take() {
+            if history.len() == limit {
+                break;
+            }
+            if !seen.insert(id.clone()) {
+                return Err(invalid("control generation history contains a cycle"));
+            }
+            let receipt = self.generation(key, &id).await?;
+            cursor = receipt.request.expected.clone();
+            history.push(receipt);
+        }
+        if !history.is_empty() {
+            self.storage.confirm_durable().await?;
+        }
+        Ok(history)
     }
 
     /// Insert the immutable candidate and promote it from its expected head.
@@ -193,7 +300,7 @@ impl ControlJournal {
                 "control request ID was reused with a different intent",
             ));
         }
-        let before = self.read_head(&head_address).await?;
+        let before = self.read_head(key, &head_address).await?;
         if self.accepted(key, before.clone(), &desired).await? {
             if staged.is_none() && self.generation(key, &id).await? != desired {
                 return Err(invalid(
@@ -207,29 +314,24 @@ impl ControlJournal {
             return Ok(ControlOutcome::Conflict { current: before });
         }
         if staged.is_none() {
-            let ack = self.storage.compare_exchange(&address, None, &text).await?;
-            let observed = self.storage.read(&address).await?;
-            match observed.as_deref() {
-                Some(value) if value == text => (),
-                Some(_) => {
-                    return Err(invalid(
-                        "control request ID was reused with a different intent",
-                    ));
-                }
-                None => {
-                    ack.resolve()?;
-                    return Err(invalid("immutable control generation was not observed"));
-                }
-            }
+            self.insert_once(
+                &address,
+                &text,
+                "control request ID was reused with a different intent",
+            )
+            .await?;
         }
 
-        let expected = before.as_ref().map(checked_json).transpose()?;
-        let replacement = checked_json(&id)?;
+        let expected = before
+            .as_ref()
+            .map(|before| discovery::head_bytes(key, before))
+            .transpose()?;
+        let replacement = discovery::head_bytes(key, &id)?;
         let ack = self
             .storage
             .compare_exchange(&head_address, expected.as_deref(), &replacement)
             .await?;
-        let after = self.read_head(&head_address).await?;
+        let after = self.read_head(key, &head_address).await?;
         if self.accepted(key, after.clone(), &desired).await? {
             return Ok(ControlOutcome::Committed(desired));
         }
@@ -240,13 +342,36 @@ impl ControlJournal {
         Ok(ControlOutcome::Conflict { current: after })
     }
 
-    async fn read_head(&self, address: &str) -> MemoryResult<Option<GenerationId>> {
-        self.storage
-            .read(address)
-            .await?
-            .as_deref()
-            .map(parse)
-            .transpose()
+    async fn insert_once(
+        &self,
+        address: &str,
+        value: &str,
+        conflict: &'static str,
+    ) -> MemoryResult<()> {
+        let ack = self.storage.compare_exchange(address, None, value).await?;
+        match self.storage.read(address).await?.as_deref() {
+            Some(existing) if existing == value => Ok(()),
+            Some(_) => Err(invalid(conflict)),
+            None => {
+                ack.resolve()?;
+                Err(invalid("immutable control value was not observed"))
+            }
+        }
+    }
+
+    async fn read_head(
+        &self,
+        key: &ControlKey,
+        address: &str,
+    ) -> MemoryResult<Option<GenerationId>> {
+        let Some(text) = self.storage.read(address).await? else {
+            return Ok(None);
+        };
+        let head = discovery::read_head_pointer(address, &text)?;
+        if head.key != *key {
+            return Err(invalid("control head belongs to another qualified key"));
+        }
+        Ok(Some(head.generation))
     }
 
     async fn generation(
@@ -254,12 +379,20 @@ impl ControlJournal {
         key: &ControlKey,
         id: &GenerationId,
     ) -> MemoryResult<ControlGeneration> {
-        let address = key.generation_address(id)?;
-        let text = self
-            .storage
-            .read(&address)
+        self.read_generation(key, id)
             .await?
-            .ok_or_else(|| invalid("accepted control generation is missing"))?;
+            .ok_or_else(|| invalid("accepted control generation is missing"))
+    }
+
+    async fn read_generation(
+        &self,
+        key: &ControlKey,
+        id: &GenerationId,
+    ) -> MemoryResult<Option<ControlGeneration>> {
+        let address = key.generation_address(id)?;
+        let Some(text) = self.storage.read(&address).await? else {
+            return Ok(None);
+        };
         let found: ControlGeneration = parse(&text)?;
         if found.id != *id || key.generation_id(&found.request.request_id)? != *id {
             return Err(invalid(
@@ -267,7 +400,7 @@ impl ControlJournal {
             ));
         }
         found.request.validate()?;
-        Ok(found)
+        Ok(Some(found))
     }
 
     async fn accepted(
@@ -326,11 +459,21 @@ impl GenerationId {
 }
 
 impl ControlKey {
-    fn head_address(&self) -> MemoryResult<String> {
+    fn validate(&self) -> MemoryResult<()> {
         if self.logical_key.trim().is_empty() {
             return Err(invalid("control update requires a logical key"));
         }
-        Ok(format!("{CONTROL_ID_PREFIX}{}", digest("head", self)?))
+        Ok(())
+    }
+
+    fn head_address(&self) -> MemoryResult<String> {
+        self.validate()?;
+        let namespace =
+            discovery::head_namespace(self.kind, self.owner.project.as_deref(), self.owner.scope)?;
+        Ok(format!(
+            "{CONTROL_ID_PREFIX}{namespace}-{}",
+            digest("head", self)?,
+        ))
     }
 
     fn generation_id(&self, request_id: &str) -> MemoryResult<GenerationId> {
@@ -362,6 +505,24 @@ fn checked_json(value: &impl Serialize) -> MemoryResult<String> {
         return Err(invalid("control document exceeds its size limit"));
     }
     Ok(text)
+}
+
+pub(crate) fn address_suffix(address: &str) -> Option<&str> {
+    let suffix = address.strip_prefix(CONTROL_ID_PREFIX)?;
+    let hex64 = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if hex64(suffix)
+        || suffix
+            .split_once('-')
+            .is_some_and(|(a, b)| hex64(a) && hex64(b))
+    {
+        Some(suffix)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn checksum(value: &str) -> String {
