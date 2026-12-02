@@ -2196,13 +2196,8 @@ async fn doctor_qdrant(config: &MemoryConfig) -> usize {
         ),
         Err(error) => {
             problems += 1;
-            if let Some(diagnostic) = qdrant_backend_diagnostic(config, &error.to_string()) {
-                println!("  qdrant:  ERROR — {}", diagnostic.summary);
-                println!("           fix: {}", diagnostic.fix);
-            } else {
-                println!("  qdrant:  UNREACHABLE — {error}");
-                println!("           fix: check the URL + API key env, and that the server is up");
-            }
+            println!("  qdrant:  ERROR — {error}");
+            println!("           settings: qdrant_url (gRPC), qdrant_rest_url (REST)");
         }
     }
     let collection_exists = match probe.collection_exists {
@@ -2210,7 +2205,7 @@ async fn doctor_qdrant(config: &MemoryConfig) -> usize {
         Err(error) => {
             println!("  qdrant access:  ERROR — {error}");
             println!(
-                "           fix: verify that the configured key permits reading this collection"
+                "           fix: check reachability and read permissions for this gRPC collection"
             );
             return problems + 1;
         }

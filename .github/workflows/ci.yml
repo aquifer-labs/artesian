@@ -83,6 +83,11 @@ jobs:
           QDRANT_API_KEY: doctor-fixture-admin
           QDRANT_READ_ONLY_API_KEY: doctor-fixture-read-only
         run: cargo test --locked -p aquifer --all-features --test qdrant live_qdrant_doctor_checks_access_without_writes -- --ignored --exact
+      - name: Verify doctor distinguishes Qdrant REST status from connection failure
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant_roles.ports[6334] }}
+          QDRANT_API_KEY: doctor-fixture-admin
+        run: cargo test --locked -p artesian-cli --all-features --test cli live_qdrant_doctor_reports_rest_failure_separately -- --ignored --exact
       - name: Verify live Qdrant session checkpoint restoration
         env:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
