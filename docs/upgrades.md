@@ -19,6 +19,12 @@ Each vector collection stores Artesian compatibility metadata:
 `VectorMemoryBackend` refuses reads and writes when the collection metadata does not match the
 configured model or dimension. This prevents silent vector mixing. A mismatch means: migrate first.
 
+Older collections can store `okf_version` in their `__artesian_compat` metadata point. Artesian
+reports the collection name when it reads the old key and accepts it as an alias for
+`headwater_version`. When both keys are present, `headwater_version` takes precedence. Existing
+metadata remains readable without changing `artesian.toml`. New compatibility points use
+`headwater_version`.
+
 ## Safe Migration Procedure
 
 1. Verify the headwater bundle:

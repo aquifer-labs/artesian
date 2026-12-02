@@ -18,6 +18,7 @@ use crate::{
     VectorSearch, VectorSearchHit, VectorSearchSource, VectorStore, annotate_session_distances,
     backend::BulkStoreReport,
     chunking::{Chunk, ChunkConfig, chunk_text},
+    compat::decode_compat_payload,
     entity::EntityIndex,
     episode::EpisodeIndex,
     goal::GoalEvidence,
@@ -560,7 +561,8 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             .get(&self.config.collection, COMPAT_POINT_ID)
             .await?
         {
-            let payload: CompatPayload = serde_json::from_value(point.payload)?;
+            let payload: CompatPayload =
+                decode_compat_payload(&self.config.collection, point.payload)?;
             payload.compat.validate_compatible(&expected)?;
             return Ok(());
         }

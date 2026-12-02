@@ -859,6 +859,95 @@ fn cli_runs_watch_renders_fixture_turns_and_summary() {
     );
 }
 
+#[tokio::test]
+async fn cli_names_legacy_compatibility_point() {
+    use aquifer::{
+        COMPAT_POINT_ID, CollectionCompat, SqliteVecVectorStore, SqliteVecVectorStoreConfig,
+        VectorCollection, VectorPoint, VectorStore,
+    };
+
+    let tempdir = TempDir::new("cli-compat-warning");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "compat-warning");
+    let store = SqliteVecVectorStore::open(SqliteVecVectorStoreConfig::new(
+        tempdir.join(".artesian").join("memory.sqlite3"),
+    ))
+    .unwrap();
+    let compat = CollectionCompat::current();
+    let mut modern = serde_json::to_value(&compat).unwrap();
+    modern["id"] = COMPAT_POINT_ID.into();
+    modern["node_id"] = COMPAT_POINT_ID.into();
+    modern["kind"] = "artesian.compat".into();
+    let mut legacy = modern.clone();
+    let legacy_fields = legacy.as_object_mut().unwrap();
+    let version = legacy_fields.remove("headwater_version").unwrap();
+    legacy_fields.insert("okf_version".to_owned(), version.clone());
+    let mut both = legacy.clone();
+    both["headwater_version"] = version;
+    both["okf_version"] = "0.0.0".into();
+    assert_eq!(
+        serde_json::from_value::<CollectionCompat>(both.clone()).unwrap(),
+        compat
+    );
+
+    for (collection, payload, warns) in [
+        ("fixture-legacy", legacy, true),
+        ("fixture-current", modern, false),
+        ("fixture-both", both, true),
+    ] {
+        store
+            .ensure_collection(VectorCollection {
+                name: collection.to_owned(),
+                dimensions: compat.dimensions,
+                distance: compat.distance,
+                quantization: Default::default(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert(
+                collection,
+                vec![VectorPoint {
+                    id: COMPAT_POINT_ID.to_owned(),
+                    vector: vec![0.0; compat.dimensions],
+                    payload: payload.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        std::fs::write(
+            tempdir.join("artesian.toml"),
+            format!(
+                "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"sqlite-vec\"\nroot = \".artesian\"\ncollection = \"{collection}\"\ntrack_savings = false\n"
+            ),
+        )
+        .unwrap();
+        let output = isolated
+            .command(env!("CARGO_BIN_EXE_artesian"))
+            .args(["memory", "find", "", "--node-id", "node:fixture"])
+            .current_dir(tempdir.path())
+            .output()
+            .unwrap();
+        let errors = stderr(&output);
+        assert!(output.status.success(), "{errors}");
+        if warns {
+            assert!(
+                errors.contains(&format!("stored metadata for collection {collection:?}")),
+                "{errors}"
+            );
+            assert!(errors.contains(COMPAT_POINT_ID), "{errors}");
+            assert!(errors.contains("headwater_version"), "{errors}");
+        } else {
+            assert!(!errors.contains("okf_version"), "{errors}");
+        }
+        let stored = store
+            .get(collection, COMPAT_POINT_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.payload, payload);
+    }
+}
+
 fn stdout(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
