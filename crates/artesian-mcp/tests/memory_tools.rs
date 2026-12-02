@@ -2807,7 +2807,7 @@ async fn memory_learn_and_skills_list() {
 }
 
 #[tokio::test]
-async fn memory_skill_replay_dry_run_and_execute() {
+async fn memory_skill_replay_previews_and_refuses_execution_by_default() {
     let tempdir = TempDir::new("mcp-skill-replay");
     let mut config = artesian_core::ArtesianConfig::memory_files(
         tempdir.path().display().to_string(),
@@ -2862,20 +2862,14 @@ async fn memory_skill_replay_dry_run_and_execute() {
     assert_eq!(dry_run.steps[0].guard_status, "not-run");
     assert_eq!(dry_run.steps[0].run_status, "not-run");
 
-    let executed = server
+    let Err(error) = server
         .memory_skill_replay(Parameters(SkillReplayRequest {
             title: "ReplaySkill".to_string(),
             execute: Some(true),
         }))
         .await
-        .expect("execute replay should succeed")
-        .0;
-    assert_eq!(executed.status, "success");
-    assert!(!executed.fallback);
-    assert_eq!(executed.steps[0].guard_status, "passed");
-    assert_eq!(executed.steps[0].run_status, "passed");
-    assert_eq!(
-        executed.steps[0].run_output.as_deref(),
-        Some("mcp-replayed")
-    );
+    else {
+        panic!("MCP execution is disabled by default");
+    };
+    assert!(error.message.contains("execute=false to preview"));
 }

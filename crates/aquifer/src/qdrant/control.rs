@@ -60,10 +60,10 @@ impl QdrantControlStorage {
                     .next()
                     .and_then(|part| part.parse::<u32>().ok())
                     .zip(numbers.next().and_then(|part| part.parse::<u32>().ok()))
-                    .is_some_and(|number| number >= (1, 18));
+                    .is_some_and(|number| number >= (1, 17));
                 if !supported {
                     return Err(MemoryError::Backend(format!(
-                        "durable control writes require Qdrant 1.18 or newer, found {version}"
+                        "durable control writes require Qdrant 1.17 or newer, found {version}"
                     )));
                 }
                 Ok(())
