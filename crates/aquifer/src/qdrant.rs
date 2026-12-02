@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Once, OnceLock};
 use std::time::Duration;
 
 use futures_util::{FutureExt, future::BoxFuture};
 use qdrant_client::{
-    Payload, Qdrant,
+    Payload, Qdrant, QdrantError,
     qdrant::{
         Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeletePointsBuilder,
         FieldType, Filter, GetPointsBuilder, HnswConfigDiffBuilder, PointId, PointStruct,
         PointsIdsList, QuantizationType, QueryPointsBuilder, RetrievedPoint,
-        ScalarQuantizationBuilder, ScoredPoint, ScrollPointsBuilder, UpsertPointsBuilder, Value,
-        VectorParamsBuilder, VectorsOutput,
+        ScalarQuantizationBuilder, ScoredPoint, ScrollPointsBuilder, ScrollResponse,
+        UpsertPointsBuilder, Value, VectorParamsBuilder, VectorsOutput, point_id::PointIdOptions,
     },
 };
 use serde_json::Value as JsonValue;
@@ -24,7 +25,7 @@ use crate::{
     PayloadIndex, RangeFilter, SnapshotReport, VectorCollection, VectorCollectionAdmin,
     VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorQuantization, VectorSearch,
     VectorSearchHit, VectorSearchSource, VectorStore, VectorStoreCapabilities,
-    vector::payload_matches_filter,
+    vector::{is_safe_field_path, payload_matches_filter},
 };
 
 pub type QdrantBackend = VectorMemoryBackend<QdrantVectorStore>;
@@ -38,6 +39,7 @@ const QDRANT_HNSW_EF_CONSTRUCT: u64 = 100;
 /// Scalar-quantization clipping quantile: drop the extreme 1% of the value distribution before
 /// the int8 mapping so outliers do not compress the useful range.
 const QDRANT_QUANT_QUANTILE: f32 = 0.99;
+const QDRANT_KEYWORD_PAGE_SIZE: u32 = 128;
 
 #[derive(Debug, Clone)]
 pub struct QdrantVectorStoreConfig {
@@ -168,6 +170,149 @@ impl QdrantVectorStore {
                 build_qdrant_client(url, self.config.api_key.as_deref()).ok()
             })
             .as_ref()
+    }
+
+    async fn scroll_page(
+        &self,
+        builder: ScrollPointsBuilder,
+    ) -> Result<ScrollResponse, QdrantError> {
+        retry_transient(
+            &self.config.url,
+            || self.client.scroll(builder.clone()),
+            self.fallback_client().map(|client| {
+                let builder = builder.clone();
+                move || client.scroll(builder)
+            }),
+        )
+        .await
+    }
+
+    async fn keyword_page_limit(&self, collection: &str) -> MemoryResult<Option<u32>> {
+        let collection = collection.to_string();
+        let response = retry_transient(
+            &self.config.url,
+            || self.client.collection_info(collection.clone()),
+            self.fallback_client().map(|client| {
+                let collection = collection.clone();
+                move || client.collection_info(collection)
+            }),
+        )
+        .await
+        .map_err(qdrant_error)?;
+        Ok(response
+            .result
+            .and_then(|info| info.config)
+            .and_then(|config| config.strict_mode_config)
+            .filter(|strict| strict.enabled == Some(true))
+            .and_then(|strict| strict.max_query_limit))
+    }
+
+    async fn search_keyword(
+        &self,
+        collection: &str,
+        filter: &MemoryFilter,
+        text: &str,
+        limit: usize,
+    ) -> MemoryResult<Vec<VectorSearchHit>> {
+        let text = text.to_lowercase();
+        let terms: Vec<_> = text.split_whitespace().collect();
+        let mut builder = ScrollPointsBuilder::new(collection)
+            .with_payload(true)
+            .with_vectors(false);
+        if let Some(native_filter) = qdrant_keyword_filter(filter) {
+            builder = builder.filter(native_filter);
+        }
+
+        let mut page_size = QDRANT_KEYWORD_PAGE_SIZE;
+        let mut cursor: Option<PointId> = None;
+        let mut visited = 0u64;
+        // Best-first by hit count, then by Qdrant's default point-ID traversal order.
+        let mut top: BTreeMap<(Reverse<usize>, u64), VectorPoint> = BTreeMap::new();
+        'pages: loop {
+            // Keep the initial read small for a small top-k. A continuation uses the
+            // full bounded page size unless the server has a lower limit.
+            let requested = if cursor.is_none() {
+                page_size.min(scroll_candidate_limit(limit))
+            } else {
+                page_size
+            };
+            let mut page_builder = builder.clone().limit(requested);
+            if let Some(cursor) = &cursor {
+                page_builder = page_builder.offset(cursor.clone());
+            }
+            let page = match self.scroll_page(page_builder).await {
+                Ok(page) => page,
+                Err(error)
+                    if matches!(&error, QdrantError::ResponseError { status }
+                        if status.message().contains("Limit exceeded")
+                            && status.message().contains("for \"limit\"")) =>
+                {
+                    let Some(server_limit) = self
+                        .keyword_page_limit(collection)
+                        .await?
+                        .filter(|max| *max > 0 && *max < requested)
+                    else {
+                        return Err(qdrant_error(error));
+                    };
+                    // Retry the same cursor with the server's allowed page size.
+                    page_size = server_limit;
+                    continue;
+                }
+                Err(error) => return Err(qdrant_error(error)),
+            };
+            let next = page.next_page_offset;
+            if next.as_ref().is_some_and(|next| {
+                page.result.is_empty() || !scroll_cursor_advances(cursor.as_ref(), next)
+            }) {
+                return Err(MemoryError::Backend(
+                    "Qdrant returned a non-advancing keyword scroll cursor".to_string(),
+                ));
+            }
+
+            for point in page.result {
+                visited += 1;
+                let Some(content) = point.payload.get("content").and_then(Value::as_str) else {
+                    continue;
+                };
+                let content = content.to_lowercase();
+                let score = terms.iter().filter(|term| content.contains(**term)).count();
+                if score == 0
+                    || (top.len() == limit
+                        && top
+                            .last_key_value()
+                            .is_some_and(|((Reverse(worst), _), _)| score <= *worst))
+                {
+                    continue;
+                }
+                let Some(point) = filtered_retrieved_point(point, filter)? else {
+                    continue;
+                };
+                top.insert((Reverse(score), visited), point);
+                if top.len() > limit {
+                    top.pop_last();
+                }
+                // A later point can at most tie these scores and loses the point-ID tiebreak.
+                if top.len() == limit
+                    && top
+                        .last_key_value()
+                        .is_some_and(|((Reverse(worst), _), _)| *worst == terms.len())
+                {
+                    break 'pages;
+                }
+            }
+
+            if next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(top
+            .into_iter()
+            .map(|((Reverse(score), _), point)| VectorSearchHit {
+                point,
+                score: score as f32,
+            })
+            .collect())
     }
 
     pub fn memory_backend(
@@ -589,35 +734,33 @@ impl VectorStore for QdrantVectorStore {
                 }
                 VectorSearchSource::Vector => Ok(Vec::new()),
                 VectorSearchSource::Keyword | VectorSearchSource::Hybrid => {
-                    let text = search.text.unwrap_or_default();
+                    if search.limit == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let text = search.text.as_deref().unwrap_or_default().trim();
+                    if !text.is_empty() {
+                        return self
+                            .search_keyword(&collection, &search.filter, text, search.limit)
+                            .await;
+                    }
+                    // Blank filter-only retrieval remains one bounded page in point-ID order.
                     let builder = scroll_builder(&collection, &search.filter)
-                        .limit((search.limit.max(1) * 10) as u32)
+                        .limit(scroll_candidate_limit(search.limit))
                         .with_payload(true);
-                    let response = retry_transient(
-                        &self.config.url,
-                        || self.client.scroll(builder.clone()),
-                        self.fallback_client().map(|client| {
-                            let builder = builder.clone();
-                            move || client.scroll(builder)
-                        }),
-                    )
-                    .await
-                    .map_err(qdrant_error)?;
-                    let mut hits = response
+                    self.scroll_page(builder)
+                        .await
+                        .map_err(qdrant_error)?
                         .result
                         .into_iter()
                         .filter_map(|point| {
-                            retrieved_point_to_hit(point, &search.filter, &text).transpose()
+                            filtered_retrieved_point(point, &search.filter)
+                                .map(|point| {
+                                    point.map(|point| VectorSearchHit { point, score: 1.0 })
+                                })
+                                .transpose()
                         })
-                        .collect::<MemoryResult<Vec<_>>>()?;
-                    hits.sort_by(|left, right| {
-                        right
-                            .score
-                            .partial_cmp(&left.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    hits.truncate(search.limit);
-                    Ok(hits)
+                        .take(search.limit)
+                        .collect()
                 }
             }
         }
@@ -706,6 +849,10 @@ impl VectorStore for QdrantVectorStore {
             supports_server_side_hybrid: false,
             supports_sparse: false,
         }
+    }
+
+    fn uses_payload_keyword_scan(&self) -> bool {
+        true
     }
 }
 
@@ -1075,6 +1222,26 @@ pub(crate) fn qdrant_distance(distance: Distance) -> qdrant_client::qdrant::Dist
     }
 }
 
+fn scroll_candidate_limit(limit: usize) -> u32 {
+    u32::try_from(limit.saturating_mul(10)).unwrap_or(u32::MAX)
+}
+
+fn scroll_cursor_advances(current: Option<&PointId>, next: &PointId) -> bool {
+    use PointIdOptions::{Num, Uuid};
+
+    // Qdrant sorts numeric IDs before UUIDs and returns canonical UUIDs on the wire.
+    // Forward the original cursor unchanged when requesting the next page.
+    match (
+        current.and_then(|id| id.point_id_options.as_ref()),
+        next.point_id_options.as_ref(),
+    ) {
+        (_, None) | (Some(Uuid(_)), Some(Num(_))) => false,
+        (None, Some(_)) | (Some(Num(_)), Some(Uuid(_))) => true,
+        (Some(Num(current)), Some(Num(next))) => current < next,
+        (Some(Uuid(current)), Some(Uuid(next))) => current < next,
+    }
+}
+
 fn scroll_builder(collection: &str, filter: &MemoryFilter) -> ScrollPointsBuilder {
     let mut builder = ScrollPointsBuilder::new(collection);
     if let Some(filter) = qdrant_filter(filter) {
@@ -1098,6 +1265,59 @@ fn qdrant_filter(filter: &MemoryFilter) -> Option<Filter> {
             .collect(),
         min_should: None,
     })
+}
+
+fn qdrant_keyword_filter(filter: &MemoryFilter) -> Option<Filter> {
+    if filter.is_empty() {
+        return None;
+    }
+    // Push only a superset of the eligible points. For a disjunction, dropping one
+    // unrepresentable arm would narrow the results before the Rust filter can see them.
+    Some(Filter {
+        must: filter
+            .must
+            .iter()
+            .filter_map(qdrant_keyword_condition)
+            .collect(),
+        should: filter
+            .should
+            .iter()
+            .map(qdrant_keyword_condition)
+            .collect::<Option<_>>()
+            .unwrap_or_default(),
+        must_not: filter
+            .must_not
+            .iter()
+            .filter_map(|condition| match condition {
+                // Only exact native exclusions are safe. The old schema needs no state index.
+                FilterCondition::Eq { field, .. } if field == "node_id" => {
+                    qdrant_keyword_condition(condition)
+                }
+                _ => None,
+            })
+            .collect(),
+        min_should: None,
+    })
+}
+
+fn qdrant_keyword_condition(condition: &FilterCondition) -> Option<Condition> {
+    let field = match condition {
+        FilterCondition::In { values, .. }
+            if values
+                .iter()
+                .any(|value| !matches!(value, FilterValue::String(_))) =>
+        {
+            return None;
+        }
+        FilterCondition::Eq { field, .. }
+        | FilterCondition::In { field, .. }
+        | FilterCondition::Exists { field } => field,
+        FilterCondition::Range(range) => &range.field,
+    };
+    if !is_safe_field_path(field) || field.split('.').any(str::is_empty) {
+        return None;
+    }
+    qdrant_condition(condition)
 }
 
 fn qdrant_condition(condition: &FilterCondition) -> Option<Condition> {
@@ -1172,36 +1392,12 @@ fn scored_point_to_hit(
     }))
 }
 
-fn retrieved_point_to_hit(
+fn filtered_retrieved_point(
     point: RetrievedPoint,
     filter: &MemoryFilter,
-    text: &str,
-) -> MemoryResult<Option<VectorSearchHit>> {
-    let vector_point = retrieved_point_to_point(point)?;
-    if !payload_matches_filter(&vector_point.payload, filter) {
-        return Ok(None);
-    }
-    let content = vector_point
-        .payload
-        .get("content")
-        .and_then(JsonValue::as_str)
-        .unwrap_or_default();
-    // Filter-only retrieval (empty query text — e.g. small-to-big sibling lookups or
-    // node_id drill-down) keeps every point the filter already selected; we only drop on
-    // a genuine keyword miss. Without this, an empty query scored 0 and dropped all
-    // filter-matched rows, silently breaking sibling/parent retrieval on Qdrant.
-    let score = if text.trim().is_empty() {
-        1.0
-    } else {
-        keyword_score(content, text)
-    };
-    if score == 0.0 {
-        return Ok(None);
-    }
-    Ok(Some(VectorSearchHit {
-        point: vector_point,
-        score,
-    }))
+) -> MemoryResult<Option<VectorPoint>> {
+    let point = retrieved_point_to_point(point)?;
+    Ok(payload_matches_filter(&point.payload, filter).then_some(point))
 }
 
 fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<VectorPoint> {
@@ -1251,17 +1447,6 @@ fn strip_score(mut point: VectorPoint) -> VectorPoint {
         map.remove("_score");
     }
     point
-}
-
-fn keyword_score(content: &str, query: &str) -> f32 {
-    if query.trim().is_empty() {
-        return 1.0;
-    }
-    let content = content.to_ascii_lowercase();
-    query
-        .split_whitespace()
-        .filter(|term| content.contains(&term.to_ascii_lowercase()))
-        .count() as f32
 }
 
 pub(crate) fn qdrant_point_id(memory_id: &str) -> String {

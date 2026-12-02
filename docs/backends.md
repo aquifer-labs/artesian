@@ -122,8 +122,14 @@ Hybrid behavior:
 
 - `supports_server_side_hybrid = false` today because Artesian does not yet configure a sparse
   vector channel.
-- Artesian runs vector search through Qdrant and keyword fallback over Qdrant payload scroll, then
-  fuses with RRF.
+- Artesian ranks Qdrant payloads by how many whitespace-separated query terms occur as substrings
+  in `content`, after Unicode lowercasing. It follows the filtered point cursor in bounded pages
+  and retains the best candidates, with equal keyword scores ordered by point ID. It can stop
+  when enough matches contain every query term. Other queries can read all eligible payloads.
+- Keyword and vector ranks are fused independently. At equal fused scores for a text query, a
+  keyword match ranks ahead of a vector-only hit. Keyword lookup works with existing payloads
+  and content indexes without a backfill. Each scroll page reads the collection as it exists at
+  that time.
 - Future sparse support can flip capabilities without changing `MemoryBackend` callers.
 
 Run a local Qdrant for development:

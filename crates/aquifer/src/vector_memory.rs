@@ -25,7 +25,7 @@ use crate::{
         normalize_relations, records_by_node_ids,
     },
     identity::stable_memory_id,
-    reciprocal_rank_fusion,
+    rrf::fuse_channels,
     temporal::{apply_knowledge_supersession, apply_recency_decay},
 };
 
@@ -605,8 +605,11 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
     async fn keyword_hits(
         &self,
         query: &MemoryQuery,
-        filter: Filter,
+        mut filter: Filter,
     ) -> MemoryResult<Vec<SearchHit>> {
+        if self.store.uses_payload_keyword_scan() && !query.text.trim().is_empty() {
+            exclude_inactive(query, &mut filter);
+        }
         let hits = self
             .store
             .search(
@@ -621,6 +624,19 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             )
             .await?;
         vector_hits_to_memory_hits(hits, SearchSource::Keyword, query.include_archived)
+    }
+
+    fn fuse_hits(
+        &self,
+        channels: &[Vec<SearchHit>],
+        options: RrfOptions,
+        keyword_text: &str,
+    ) -> Vec<SearchHit> {
+        fuse_channels(
+            channels,
+            options,
+            !keyword_text.trim().is_empty() && self.store.uses_payload_keyword_scan(),
+        )
     }
 
     async fn filter_hits(
@@ -659,12 +675,13 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 continue;
             }
             if !query.text.trim().is_empty() {
-                let ranked = reciprocal_rank_fusion(
+                let ranked = self.fuse_hits(
                     &[
                         self.keyword_hits(query, filter.clone()).await?,
                         self.vector_hits(query, filter).await?,
                     ],
                     options,
+                    &query.text,
                 );
                 if !ranked.is_empty() {
                     return Ok(ranked);
@@ -672,7 +689,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             }
             let hits =
                 vector_hits_to_memory_hits(hits, SearchSource::Keyword, query.include_archived)?;
-            return Ok(reciprocal_rank_fusion(&[hits], options));
+            return Ok(self.fuse_hits(&[hits], options, ""));
         }
         Ok(Vec::new())
     }
@@ -1232,7 +1249,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     }
                 }
 
-                let mut hits = reciprocal_rank_fusion(&channels, options);
+                let mut hits = self.fuse_hits(&channels, options, &pool_query.text);
 
                 if self.config.temporal_decay_lambda > 0.0 {
                     hits = apply_recency_decay(hits, self.config.temporal_decay_lambda);
@@ -1488,10 +1505,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             let vector_hits = self
                 .vector_hits(&vector_query, filter_from_query(&vector_query))
                 .await?;
-            Ok(reciprocal_rank_fusion(
-                &[keyword_hits, vector_hits],
-                options,
-            ))
+            Ok(self.fuse_hits(&[keyword_hits, vector_hits], options, &keyword_query.text))
         }
         .boxed()
     }
@@ -1996,15 +2010,22 @@ fn filter_from_query(query: &MemoryQuery) -> Filter {
 
 fn scoped_recall_filter(query: &MemoryQuery) -> Filter {
     let mut filter = recall_filter(query);
+    exclude_inactive(query, &mut filter);
+    filter
+}
+
+fn exclude_inactive(query: &MemoryQuery, filter: &mut Filter) {
     if !query.include_archived {
-        filter.must_not.push(FilterCondition::In {
+        let condition = FilterCondition::In {
             field: "state".to_string(),
             values: ["archived", "retracted"]
                 .map(|state| FilterValue::String(state.to_string()))
                 .into(),
-        });
+        };
+        if !filter.must_not.contains(&condition) {
+            filter.must_not.push(condition);
+        }
     }
-    filter
 }
 
 fn recall_filter(query: &MemoryQuery) -> Filter {
