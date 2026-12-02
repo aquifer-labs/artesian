@@ -127,6 +127,13 @@ pub async fn migrate_headwater_bundle<A: VectorCollectionAdmin>(
     rebuild_config.collection = plan.new_collection.clone();
     let backend = VectorMemoryBackend::with_embedder(admin, rebuild_config, embedder)?;
     let stats = backfill_directory(&backend, &plan.headwater_root).await?;
+    if stats.scanned == 0 {
+        return Err(MemoryError::InvalidFile(format!(
+            "headwater source {} contains no supported memory files. Qdrant alias {} was not switched.",
+            plan.headwater_root.display(),
+            plan.alias
+        )));
+    }
     if let Some(first) = stats.failed.first() {
         return Err(MemoryError::Backend(format!(
             "headwater backfill to {} failed for {} inputs. The first failed input was {} ({}). Backfill stopped before switching Qdrant alias {}.",
