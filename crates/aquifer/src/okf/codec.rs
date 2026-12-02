@@ -29,7 +29,7 @@ pub(crate) use revision::{rehome_revision, revision_digest};
 mod tests;
 
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_HEADER_BYTES: usize = 256 * 1024;
+pub(super) const MAX_HEADER_BYTES: usize = 256 * 1024;
 const EXT: &str = "x-artesian-record";
 const SCHEMA: &str = "artesian.memory/1";
 const SOURCE: &str = "artesian.okf.original.v1";

@@ -94,6 +94,60 @@ The report maps the original storage ID to the new revision ID. The new record's
 
 `artesian headwater` and its historical CLI alias `artesian okf` operate on the older Headwater format. Use the `memory export-okf`, `memory import-okf` and `backend = "okf"` entry points for the published OKF specification.
 
+## Publish approved concepts to a team repository
+
+Use a private native OKF bundle or a private archival OKF snapshot as the source. Keep the
+approval manifest and publication state outside both bundles. Create the destination directory
+before running a preview. The publisher reads the selected source and writes only the approved
+title, type, Markdown, evidence links and relationships to other approved pages.
+
+For each exact storage ID to review, record the digest from the private source:
+
+```sh
+artesian memory publication-source "$record_id" --project release-team --source ./private-okf
+```
+
+Enter each approval in the private TOML manifest. `path` is the permanent public identity. Changing
+the title or approving a later source revision can keep the same path.
+
+```toml
+project = "release-team"
+withdraw = []
+
+[[concepts]]
+source_id = "the-exact-storage-id"
+source_digest = "the-digest-returned-by-publication-source"
+path = "runbooks/release-check.md"
+type = "Runbook"
+title = "Check a release"
+body = "Verify the checksums in the release manifest."
+sources = [{ resource = "https://example.com/release-policy", title = "Release policy" }]
+related = []
+```
+
+For each publication, keep the full approved set and put intentionally withdrawn paths in `withdraw`.
+The publisher removes its generated links to withdrawn pages and updates its section of `index.md`.
+This profile publishes narrative concepts with Markdown links and images. An Attested Computation
+needs its runtime metadata and belongs in the archival exchange.
+Use `related` for relationships the publisher manages. A changed or unavailable source requires a
+fresh review before publication. Source confidence, tags and verification events do not confer
+publication approval. Read the finished Markdown before sharing it with the intended audience.
+
+```sh
+artesian memory publish-okf ./team-handbook --source ./private-okf \
+  --manifest ./approvals.toml --state-dir ./private-publication-state --dry-run
+artesian memory publish-okf ./team-handbook --source ./private-okf \
+  --manifest ./approvals.toml --state-dir ./private-publication-state
+```
+
+The preview reports the exact relative file changes without writing either bundle or the state.
+The publisher preserves unowned files and prose outside its index section. An edit within a managed
+page or index section reports a conflict before applying. Review the edit and reconcile it with the
+previous published bytes before running a new approved plan. If an apply is interrupted, keep the
+private state and rerun the same manifest against the same source. The journal resumes files still
+at their prior revision and recognizes completed writes. Changes outside the expected revisions
+require review. Use the team repository's normal review and delivery process for the resulting diff.
+
 ## Reproduce the live exchange test
 
 With a disposable Qdrant 1.17+ on non-default loopback ports and the E5 model cached, set `ARTESIAN_OKF_TEST_GRPC_URL`, `ARTESIAN_OKF_TEST_REST_URL` and `ARTESIAN_OKF_TEST_KEY` for that instance. The test creates temporary collections, checks project selection across a page boundary and exercises concurrent inserts, conflicts and revisions.

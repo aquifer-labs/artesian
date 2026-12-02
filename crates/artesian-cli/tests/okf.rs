@@ -20,6 +20,70 @@ fn cli(cwd: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn cli_previews_and_publishes_an_approved_okf_projection() {
+    let temp = TempDir::new("approved-okf-cli");
+    let dir = temp.path();
+    fs::create_dir(dir.join("handbook")).unwrap();
+    let stored = cli(
+        dir,
+        &[
+            "memory",
+            "store",
+            "Private preparatory notes for checking a release.",
+            "--backend",
+            "okf",
+            "--root",
+            "source",
+            "--project",
+            "release-team",
+        ],
+    );
+    let id = stored
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("id="))
+        .unwrap();
+    let digest = cli(
+        dir,
+        &[
+            "memory",
+            "publication-source",
+            id,
+            "--source",
+            "source",
+            "--project",
+            "release-team",
+        ],
+    );
+    let manifest = format!(
+        "project = 'release-team'\n[[concepts]]\nsource_id = '{id}'\nsource_digest = '{}'\n\
+         path = 'check-release.md'\ntype = 'Runbook'\ntitle = 'Check a release'\n\
+         body = 'Read the published checksums.'\nsources = [{{ resource = 'https://example.com/releases' }}]\n",
+        digest.trim(),
+    );
+    fs::write(dir.join("approvals.toml"), manifest).unwrap();
+    let args = [
+        "memory",
+        "publish-okf",
+        "handbook",
+        "--source",
+        "source",
+        "--manifest",
+        "approvals.toml",
+        "--state-dir",
+        "publish-state",
+    ];
+    let preview = cli(dir, &[args.as_slice(), &["--dry-run"]].concat());
+    assert!(preview.contains("\"action\": \"create\""));
+    assert!(!dir.join("publish-state").exists());
+    assert!(fs::read_dir(dir.join("handbook")).unwrap().next().is_none());
+    assert_eq!(cli(dir, &args), preview);
+    let page = fs::read_to_string(dir.join("handbook/check-release.md")).unwrap();
+    assert!(page.contains("Read the published checksums."));
+    assert!(!page.contains(id) && !page.contains("Private preparatory notes"));
+    assert!(cli(dir, &args).contains("\"action\": \"unchanged\""));
+}
+
+#[test]
 fn cli_stores_typed_and_linked_concepts_and_reads_handwritten_edits() {
     let tmp = TempDir::new("okf-cli");
     let dir = tmp.path();
