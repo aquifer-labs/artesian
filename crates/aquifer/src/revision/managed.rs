@@ -596,7 +596,7 @@ async fn active_legacy_records(
         .revision_records(node.clone())
         .await?
         .into_iter()
-        .filter(|record| record.state == MemoryState::Active)
+        .filter(|record| record.state == MemoryState::Active && !is_staged(record))
         .collect();
     rows.sort_by(|a, b| {
         chunk_index(a)
@@ -1203,6 +1203,27 @@ mod tests {
         assert!(
             hits.iter()
                 .all(|hit| hit.record.metadata[GROUP] == updated.generation_id.as_str())
+        );
+        let unattached = write("Unaccepted legacy shadow.", "fresh-project");
+        let unattached_node = QualifiedNode::from_store(&unattached).unwrap();
+        let unattached_id = MemoryId::new("unaccepted-fresh-shadow");
+        backend
+            .stage_revision(unattached_id.clone(), unattached)
+            .await
+            .unwrap();
+        let mut shadow = store
+            .get(&collection, unattached_id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        shadow.vector = vec![1.0, 0.0, 0.0];
+        shadow.payload["state"] = serde_json::json!("active");
+        store.upsert(&collection, vec![shadow]).await.unwrap();
+        assert!(
+            super::history(&backend, &unattached_node, 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
         store.delete_collection(&collection).await.unwrap();
     }
