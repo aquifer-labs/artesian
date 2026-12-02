@@ -18,7 +18,11 @@ use aquifer::control::{
     ControlGeneration, ControlJournal, ControlKey, ControlKind, ControlOutcome, ControlOwner,
     ControlRequest, GenerationId,
 };
-use aquifer::{MemoryBackend, MemoryQuery, MemoryScope, Session, SessionAnchor, SessionKey};
+use aquifer::revision::{RevisionIntent, RevisionReceipt, SESSION_QUALIFICATION_METADATA_KEY};
+use aquifer::{
+    MemoryBackend, MemoryError, MemoryQuery, MemoryResult, MemoryScope, Session, SessionAnchor,
+    SessionKey,
+};
 use chrono::Utc;
 use headgate::{
     SessionAdmission, SessionAssessment, SessionQualifyReceipt, WorkingContextBundle,
@@ -579,28 +583,62 @@ pub fn qualify_session_store(mut memory: aquifer::StoreMemory) -> Result<aquifer
         memory.task_id.clone(),
     );
     let actor = memory.agent_id.as_deref().or(memory.author_id.as_deref());
+    let receipt = session_entry_receipt(&entry, &operation, actor.unwrap_or(&key.user_id), None)?;
+    memory.content = entry.content;
+    memory
+        .metadata
+        .insert(SESSION_QUALIFICATION_METADATA_KEY.into(), receipt);
+    Ok(memory)
+}
+
+/// Apply the same working entry admission when an explicit revision changes session text.
+/// The revision journal retains the first receipt for an exact retry.
+pub async fn revise_memory(
+    backend: &dyn MemoryBackend,
+    intent: RevisionIntent,
+) -> MemoryResult<RevisionReceipt> {
+    if intent.node.scope != Some(MemoryScope::Session) {
+        return aquifer::revision::revise(backend, intent).await;
+    }
+    aquifer::revision::revise_qualified(backend, intent, |intent| {
+        let content_id = format!("{:x}", Sha256::digest(intent.content.as_bytes()));
+        let mut entry = headgate::SnapshotEntry::now(content_id, "fact", &intent.content, 1.0);
+        entry.unit_ref = Some(intent.node.node_id.clone());
+        let user = SessionKey::new(intent.node.user_id.clone(), None, None).user_id;
+        let actor = intent.node.agent_id.as_deref().unwrap_or(&user);
+        session_entry_receipt(
+            &entry,
+            &intent.request_id,
+            actor,
+            Some(intent.expected_generation_id.as_str()),
+        )
+    })
+    .await
+}
+
+fn session_entry_receipt(
+    entry: &headgate::SnapshotEntry,
+    operation_ref: &str,
+    actor: &str,
+    expected_revision: Option<&str>,
+) -> MemoryResult<String> {
     let policy = SessionAdmission {
-        operation_ref: &operation,
-        actor: actor.unwrap_or(&key.user_id),
+        operation_ref,
+        actor,
         branch: "main",
-        expected_revision: None,
+        expected_revision,
         max_tokens: None,
         required_entries: &BTreeSet::new(),
-        decided_at,
+        decided_at: entry.committed_at,
     };
-    let receipt = policy.assess_working_entry(&entry);
+    let receipt = policy.assess_working_entry(entry);
     if !receipt.outcome.admitted {
-        bail!(
+        return Err(MemoryError::InvalidFile(format!(
             "session state rejected: {}",
             receipt.outcome.reason_code.as_str()
-        );
+        )));
     }
-    memory.content = entry.content;
-    memory.metadata.insert(
-        "artesian_session_qualification".to_owned(),
-        serde_json::to_string(&receipt)?,
-    );
-    Ok(memory)
+    Ok(serde_json::to_string(&receipt)?)
 }
 
 /// Select an accepted checkpoint from one exact working-state branch.

@@ -1209,3 +1209,92 @@ track_savings = false
         revision
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn session_revision_qualifies_replacement_and_replays_original_proof() {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    let temp = TempDir::new("session-revision-admission");
+    let root = temp.path();
+    let scope = json!({"node_id":"fixture-state","scope":"session","user_id":"reader",
+        "session_id":"fixture","task_id":"REVISION-FIXTURE"});
+    let mut mcp = Mcp::new(root, false);
+    let original = "An initial synthetic session entry.";
+    let mut body = scope.clone();
+    body["content"] = json!(original);
+    let stored = mcp.tool("memory.store", body);
+    let first = stored["structuredContent"]["id"].as_str().unwrap();
+    let history = |mcp: &mut Mcp| {
+        mcp.tool("memory.history", scope.clone())["structuredContent"]["versions"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let qualification = |version: &Value| {
+        let key = aquifer::revision::SESSION_QUALIFICATION_METADATA_KEY;
+        serde_json::from_str::<Value>(version["body"]["metadata"][key].as_str().unwrap()).unwrap()
+    };
+    let initial_history = history(&mut mcp);
+    assert_eq!(qualification(&initial_history[0])["admitted"], true);
+    let replacement = "A corrected synthetic entry: café.\r\nСохранить  пробел.";
+    let mut intent = scope.clone();
+    intent["expected_generation_id"] = json!(first);
+    intent["request_id"] = json!("replace-state");
+    intent["content"] = json!(replacement);
+    let revised = mcp.tool("memory.revise", intent.clone())["structuredContent"].clone();
+    let after = history(&mut mcp);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0]["body"]["content"], replacement);
+    assert_eq!(after[1]["body"]["content"], original);
+    assert_eq!(qualification(&after[1]), qualification(&initial_history[0]));
+    let proof = qualification(&after[0]);
+    assert_eq!(proof["admitted"], true);
+    assert_eq!(proof["reason_code"], "qualified");
+    assert_eq!(proof["expected_revision"], first);
+    assert_eq!(proof["operation_ref"], "replace-state");
+    assert_eq!(
+        proof["entry_id"],
+        format!("{:x}", Sha256::digest(replacement.as_bytes()))
+    );
+
+    let retry = cli(
+        root,
+        &[
+            "memory",
+            "revise",
+            "fixture-state",
+            replacement,
+            "--scope",
+            "session",
+            "--user-id",
+            "reader",
+            "--session-id",
+            "fixture",
+            "--task-id",
+            "REVISION-FIXTURE",
+            "--expected",
+            first,
+            "--request-id",
+            "replace-state",
+            "--project",
+            "demo",
+            "--backend",
+            "okf",
+            "--root",
+            "bundle",
+        ],
+    );
+    assert_eq!(serde_json::from_str::<Value>(&retry).unwrap(), revised);
+    drop(mcp);
+    let mut fresh = Mcp::new(root, false);
+    assert_eq!(history(&mut fresh), after);
+    intent["content"] = json!("A different intent with the reused operation ID.");
+    let conflict = fresh.request(
+        "tools/call",
+        json!({"name":"memory.revise","arguments":intent}),
+    );
+    assert_eq!(conflict["error"]["code"], -32602, "{conflict}");
+    assert_eq!(history(&mut fresh), after);
+}

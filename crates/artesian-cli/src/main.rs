@@ -31,7 +31,7 @@ use artesian_mcp::{
     SessionPromotionRequest, WorkingSessionEntry, WorkingSessionTaskRead, WorkingSessionWrite,
     build_session_bundle_for_cli, change_session_phase, governed_checkpoint,
     governed_resume_by_task, open_anchor_store, prepare_checkpoint_anchor_for_cli,
-    promote_session_entry, qualify_memory_candidate, qualify_session_store,
+    promote_session_entry, qualify_memory_candidate, qualify_session_store, revise_memory,
     session_scoped_hits_for_cli,
 };
 use artesian_process_agent::{
@@ -3457,7 +3457,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         } => {
             let (node, config) = target.resolve()?;
             let backend = open_memory_backend(&config)?;
-            let receipt = aquifer::revision::revise(
+            let receipt = revise_memory(
                 backend.as_ref(),
                 aquifer::revision::RevisionIntent {
                     node,

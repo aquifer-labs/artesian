@@ -197,7 +197,9 @@ directly without a recall pass. The accepted entry is the new branch packet and 
 stay available by revision. An explicit budget must fit that entry. A new direct proposal to a
 closed or archived branch receives `session_closed`. Plain `memory.store` with `scope: "session"`
 continues to qualify individual records in the unbranched legacy scope. It cannot change or
-reopen a governed branch.
+reopen a governed branch. An explicit revision of an individual session record qualifies its
+replacement text. An exact retry retains the first receipt, and the previous receipt stays
+available in revision history.
 
 For a governed branch, `artesian session lifecycle close` accepts its exact current revision and
 an operator request ID. Add `--archive-after-seconds` on close to hide the branch from ordinary

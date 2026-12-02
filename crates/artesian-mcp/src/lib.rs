@@ -10,6 +10,7 @@ pub use governed_session::{
     WorkingSessionEntry, WorkingSessionRead, WorkingSessionResume, WorkingSessionTaskRead,
     WorkingSessionWrite, WorkingTaskResume, change_session_phase, governed_checkpoint,
     governed_resume, governed_resume_by_task, promote_session_entry, qualify_session_store,
+    revise_memory,
 };
 mod stdio;
 
@@ -2942,7 +2943,7 @@ impl MemoryServer {
         Parameters(request): Parameters<ReviseMemoryRequest>,
     ) -> Result<Json<ReviseMemoryResponse>, ErrorData> {
         let node = request.node.resolve(self.project.as_deref());
-        let receipt = aquifer::revision::revise(
+        let receipt = revise_memory(
             self.backend.as_ref(),
             aquifer::revision::RevisionIntent {
                 node,
