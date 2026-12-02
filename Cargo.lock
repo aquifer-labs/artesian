@@ -1431,6 +1431,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "reqwest",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",
