@@ -129,103 +129,383 @@ track_savings = false
     assert!(!ctx.contains("otherprojectsecret"));
 }
 
+#[cfg(unix)]
+struct Mcp {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    output: std::io::BufReader<std::process::ChildStdout>,
+    next_id: u32,
+}
+
+#[cfg(unix)]
+impl Mcp {
+    fn new(root: &Path, plugin: bool) -> Self {
+        use std::{io::BufReader, os::unix::fs::symlink, process::Stdio};
+
+        let executable = root.join("artesian-mcp");
+        if !executable.exists() {
+            symlink(env!("CARGO_BIN_EXE_artesian"), &executable).unwrap();
+        }
+        let mut command = Command::new(executable);
+        if plugin {
+            command.arg("--plugin-memory");
+        }
+        let mut child = command
+            .current_dir(root)
+            .env("ARTESIAN_STATS_DIR", root.join("stats"))
+            .env("ARTESIAN_MCP_LOG", root.join("mcp.log"))
+            .args(["--backend", "okf", "--root", "bundle", "--project", "demo"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut server = Self {
+            child,
+            input,
+            output,
+            next_id: 1,
+        };
+        server.call(
+            "initialize",
+            serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"okf-test","version":"1"}}),
+        );
+        server.send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        server
+    }
+
+    fn send(&mut self, msg: serde_json::Value) {
+        use std::io::Write;
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{msg}").unwrap();
+        input.flush().unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use serde_json::{Value, json};
+        use std::io::BufRead;
+
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                self.output.read_line(&mut line).unwrap(),
+                0,
+                "premature MCP EOF"
+            );
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == id {
+                return reply;
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let reply = self.request(method, params);
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        reply["result"].clone()
+    }
+
+    fn tool(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        self.call(
+            "tools/call",
+            serde_json::json!({ "name": name, "arguments": arguments }),
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let status = self.child.wait();
+        if !std::thread::panicking() {
+            assert!(status.unwrap().success());
+        }
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn plugin_mcp_writes_native_okf_and_reloads_manual_edits() {
-    use serde_json::{Value, json};
-    use std::{
-        io::{BufRead, BufReader, Write},
-        os::unix::fs::symlink,
-        process::Stdio,
-    };
+    use serde_json::json;
+
     let temp = TempDir::new("okf-mcp");
     let root = temp.path();
-    let mcp = temp.join("artesian-mcp");
-    symlink(env!("CARGO_BIN_EXE_artesian"), &mcp).unwrap();
-    let mut child = Command::new(mcp)
-        .current_dir(root)
-        .env("ARTESIAN_STATS_DIR", root.join("stats"))
-        .env("ARTESIAN_MCP_LOG", root.join("mcp.log"))
-        .args([
-            "--plugin-memory",
-            "--backend",
-            "okf",
-            "--root",
-            "bundle",
-            "--project",
-            "demo",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+    let mut mcp = Mcp::new(root, true);
+    let list = mcp.call("tools/list", json!({}));
+    let store = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "memory.store")
         .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    {
-        let mut rpc = |id: Option<u32>, method: &str, params: Value| -> Value {
-            let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
-            if let Some(id) = id {
-                msg["id"] = Value::from(id);
-            }
-            writeln!(input, "{msg}").unwrap();
-            input.flush().unwrap();
-            let Some(id) = id else { return Value::Null };
-            loop {
-                let mut line = String::new();
-                assert_ne!(output.read_line(&mut line).unwrap(), 0, "premature MCP EOF");
-                let r: Value = serde_json::from_str(&line).unwrap();
-                if r["id"] == id {
-                    assert!(r.get("error").is_none(), "{r}");
-                    assert_ne!(r["result"]["isError"], true, "{r}");
-                    return r["result"].clone();
-                }
-            }
-        };
-        rpc(
-            Some(1),
-            "initialize",
-            json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"okf-test","version":"1"}}),
+    assert!(
+        store["inputSchema"]["properties"]
+            .get("concept_type")
+            .is_some()
+    );
+    mcp.tool(
+        "memory.store",
+        json!({"node_id":"emerald-test","concept_type":"Decision","title":"Review","content":"Emerald test assertion","project":"demo"}),
+    );
+    let concepts = root.join("bundle/concepts");
+    let path = fs::read_dir(concepts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let doc = fs::read_to_string(&path).unwrap();
+    assert!(doc.contains("type: Decision"));
+    fs::write(
+        &path,
+        doc.replace("Emerald test assertion", "Corrected emerald assertion"),
+    )
+    .unwrap();
+    let found = mcp.tool("memory.find", json!({"query":"emerald","project":"demo"}));
+    assert!(found.to_string().contains("Corrected emerald assertion"));
+    assert!(found.to_string().contains("unverified"));
+}
+
+#[test]
+#[cfg(unix)]
+fn native_okf_checkpoint_round_trips_across_mcp_processes() {
+    use serde_json::json;
+    let temp = TempDir::new("okf-session");
+    let key = json!({"user_id":"default","session_id":"handoff","task_id":"OKF-CHECKPOINT"});
+    let first = {
+        let mut mcp = Mcp::new(temp.path(), false);
+        mcp.tool(
+            "memory.session.checkpoint",
+            json!({
+                "agent_id":"producer",
+                "session_id":"handoff",
+                "task_id":"OKF-CHECKPOINT",
+                "current_task":"Check the synthetic handoff.",
+                "next_step":"Resume in a fresh MCP process.",
+                "plan_pointer":"Review steps A and B.",
+                "last_decisions":["Preserve the exact checkpoint."]
+            }),
+        )["structuredContent"]["packet"]
+            .clone()
+    };
+    assert_eq!(first["goal"], "Check the synthetic handoff.");
+    let current_anchor_paths = || {
+        fs::read_dir(temp.join("bundle/.artesian-okf-anchors"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>()
+    };
+    let anchor_paths = current_anchor_paths();
+    assert_eq!(anchor_paths.len(), 1);
+    let check = |mcp: &mut Mcp, packet: &serde_json::Value| {
+        let exact = mcp.tool("memory.session.resume", key.clone());
+        assert_eq!(&exact["structuredContent"]["packet"], packet);
+        let by_task = mcp.tool(
+            "memory.session.resume_by_task",
+            json!({
+                "task_query":"okf-checkpoint","user_id":"default"
+            }),
         );
-        rpc(None, "notifications/initialized", json!({}));
-        let list = rpc(Some(2), "tools/list", json!({}));
-        let store = list["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "memory.store")
-            .unwrap();
-        assert!(
-            store["inputSchema"]["properties"]
-                .get("concept_type")
-                .is_some()
-        );
-        rpc(
-            Some(3),
-            "tools/call",
-            json!({"name":"memory.store","arguments":{"node_id":"emerald-test","concept_type":"Decision","title":"Review","content":"Emerald test assertion","project":"demo"}}),
-        );
-        let concepts = root.join("bundle/concepts");
-        let p = fs::read_dir(concepts)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let doc = fs::read_to_string(&p).unwrap();
-        assert!(doc.contains("type: Decision"));
-        fs::write(
-            &p,
-            doc.replace("Emerald test assertion", "Corrected emerald assertion"),
-        )
+        assert_eq!(&by_task["structuredContent"]["packet"], packet);
+    };
+    let second = {
+        let mut mcp = Mcp::new(temp.path(), false);
+        check(&mut mcp, &first);
+        mcp.tool(
+            "memory.session.checkpoint",
+            json!({
+                "agent_id":"second producer",
+                "session_id":"handoff",
+                "task_id":"OKF-CHECKPOINT",
+                "next_step":"Continue with the second checkpoint."
+            }),
+        )["structuredContent"]["packet"]
+            .clone()
+    };
+    assert_eq!(second["goal"], first["goal"]);
+    let state = second["restored_working_state"].as_str().unwrap();
+    assert!(state.contains("Review steps A and B."));
+    assert!(state.contains("Preserve the exact checkpoint."));
+    let mut mcp = Mcp::new(temp.path(), false);
+    check(&mut mcp, &second);
+    assert_eq!(current_anchor_paths(), anchor_paths);
+    let anchor: serde_json::Value =
+        serde_json::from_slice(&fs::read(&anchor_paths[0]).unwrap()).unwrap();
+    assert_eq!(anchor["next_step"], "Continue with the second checkpoint.");
+    assert!(!temp.join("bundle/log.md").exists());
+    assert!(!temp.join("bundle/memory/log.md").exists());
+}
+
+#[cfg(unix)]
+async fn put_legacy_anchor(log: &Path, session: &str, task: &str, goal: &str) {
+    use aquifer::{AnchorAnchorStore, SessionAnchor, SessionKey};
+    let key = SessionKey::new(None, Some(session.into()), Some(task.into()));
+    let mut anchor = SessionAnchor::new(goal, "Follow the old plan.");
+    anchor.plan_pointer = Some("Retain the sample ``` and <!-- /artesian:anchor --> text.".into());
+    AnchorAnchorStore::from_log_path(log)
+        .set_for_session(&key, anchor)
+        .await
         .unwrap();
-        let found = rpc(
-            Some(4),
-            "tools/call",
-            json!({"name":"memory.find","arguments":{"query":"emerald","project":"demo"}}),
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_okf_checkpoints_preserve_human_logs() {
+    use serde_json::json;
+    let temp = TempDir::new("okf-human-logs");
+    let root_log = temp.join("bundle/log.md");
+    let nested_log = temp.join("bundle/memory/log.md");
+    fs::create_dir_all(nested_log.parent().unwrap()).unwrap();
+    fs::write(
+        &root_log,
+        "# Team log\n\n## 2026-01-02\n\n* Reviewed the plan.\n",
+    )
+    .unwrap();
+    fs::write(
+        &nested_log,
+        "# Notes\n\n## 2026-01-03\n\n* Sample marker.\n\n```text\n<!-- artesian:anchor -->\n```\n",
+    )
+    .unwrap();
+    put_legacy_anchor(&root_log, "handoff", "OKF-OLD-TASK", "Keep the old goal.").await;
+    let before_root = fs::read(&root_log).unwrap();
+    let before_nested = fs::read(&nested_log).unwrap();
+
+    let mut mcp = Mcp::new(temp.path(), false);
+    let checkpoint = mcp.tool(
+        "memory.session.checkpoint",
+        json!({
+            "agent_id":"new producer", "session_id":"handoff","task_id":"OKF-OLD-TASK"
+        }),
+    );
+    let packet = &checkpoint["structuredContent"]["packet"];
+    assert_eq!(packet["goal"], "Keep the old goal.");
+    assert!(
+        packet["restored_working_state"]
+            .as_str()
+            .unwrap()
+            .contains("<!-- /artesian:anchor -->")
+    );
+    assert_eq!(fs::read(&root_log).unwrap(), before_root);
+    assert_eq!(fs::read(&nested_log).unwrap(), before_nested);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_okf_archives_generated_legacy_logs_and_retries() {
+    use serde_json::json;
+    let temp = TempDir::new("okf-generated-logs");
+    let root_log = temp.join("bundle/log.md");
+    let nested_log = temp.join("bundle/memory/log.md");
+    put_legacy_anchor(&root_log, "root", "OKF-ROOT", "Recover the root anchor.").await;
+    put_legacy_anchor(
+        &nested_log,
+        "nested",
+        "OKF-NESTED",
+        "Recover the nested anchor.",
+    )
+    .await;
+    let originals = [&root_log, &nested_log].map(|path| fs::read(path).unwrap());
+
+    // A separate invalid user file still blocks the native concept write. The
+    // runtime archive and anchor remain available for the next process to retry.
+    let mixed = temp.join("bundle/section/log.md");
+    fs::create_dir_all(mixed.parent().unwrap()).unwrap();
+    let mixed_text = "---\ntype: note\n---\n\nUser content to preserve.\n";
+    fs::write(&mixed, mixed_text).unwrap();
+    let args = json!({"agent_id":"producer","session_id":"root","task_id":"OKF-ROOT"});
+    let error = Mcp::new(temp.path(), false).request(
+        "tools/call",
+        json!({
+            "name":"memory.session.checkpoint", "arguments":args
+        }),
+    );
+    assert_eq!(error["error"]["code"], -32603, "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("section/log.md"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&mixed).unwrap(), mixed_text);
+    fs::remove_file(mixed).unwrap();
+
+    let mut mcp = Mcp::new(temp.path(), false);
+    for (session, task, expected) in [
+        ("root", "OKF-ROOT", "Recover the root anchor."),
+        ("nested", "OKF-NESTED", "Recover the nested anchor."),
+    ] {
+        let result = mcp.tool(
+            "memory.session.checkpoint",
+            json!({
+                "agent_id":"producer","session_id":session,"task_id":task
+            }),
         );
-        assert!(found.to_string().contains("Corrected emerald assertion"));
-        assert!(found.to_string().contains("unverified"));
+        assert_eq!(result["structuredContent"]["packet"]["goal"], expected);
     }
-    drop(input);
-    assert!(child.wait().unwrap().success());
+    let archives: Vec<_> = fs::read_dir(temp.join("bundle"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".artesian-okf-legacy-")
+        })
+        .map(|path| fs::read(path.join("log.md")).unwrap())
+        .collect();
+    assert_eq!(archives.len(), 2);
+    assert!(originals.iter().all(|bytes| archives.contains(bytes)));
+    assert!(!root_log.exists());
+    assert!(!nested_log.exists());
+
+    let mut edited = originals[0].clone();
+    edited.extend_from_slice(b"\nHuman prose in the old log.\n");
+    fs::write(&root_log, &edited).unwrap();
+    let error = mcp.request(
+        "tools/call",
+        json!({
+            "name":"memory.session.checkpoint",
+            "arguments":{"agent_id":"producer","session_id":"root","task_id":"OKF-ROOT"}
+        }),
+    );
+    assert_eq!(error["error"]["code"], -32603, "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Preserve a copy"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&root_log).unwrap(), edited);
+}
+
+#[test]
+#[cfg(unix)]
+fn native_okf_checkpoint_keeps_case_distinct_concept() {
+    use serde_json::json;
+    let temp = TempDir::new("okf-case-log");
+    fs::create_dir(temp.join("bundle")).unwrap();
+    let concept = temp.join("bundle/Log.md");
+    let text = "---\ntype: Decision\n---\n\nA case-distinct concept.\n";
+    fs::write(&concept, text).unwrap();
+    let mut mcp = Mcp::new(temp.path(), false);
+    mcp.tool(
+        "memory.session.checkpoint",
+        json!({
+            "agent_id":"producer","session_id":"handoff","task_id":"OKF-CASE"
+        }),
+    );
+    let recall = mcp.tool("memory.find", json!({"query":"case-distinct"}));
+    assert!(
+        recall.to_string().contains("A case-distinct concept."),
+        "{recall}"
+    );
+    assert_eq!(fs::read_to_string(&concept).unwrap(), text);
 }

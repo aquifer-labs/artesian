@@ -92,7 +92,7 @@ fn metadata(dir: &Dir, path: &Path) -> MemoryResult<Option<cap_std::fs::Metadata
     }
 }
 
-fn read_utf8(file: impl Read, path: &Path, limit: usize) -> MemoryResult<String> {
+pub(super) fn read_utf8(file: impl Read, path: &Path, limit: usize) -> MemoryResult<String> {
     let mut bytes = Vec::new();
     file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
@@ -105,7 +105,7 @@ fn read_utf8(file: impl Read, path: &Path, limit: usize) -> MemoryResult<String>
     String::from_utf8(bytes).map_err(|_| invalid(format!("{} is not UTF-8", path.display())))
 }
 
-fn open_regular(dir: &Dir, path: &Path) -> MemoryResult<File> {
+pub(super) fn open_regular(dir: &Dir, path: &Path) -> MemoryResult<File> {
     if !dir.symlink_metadata(path)?.is_file() {
         return Err(invalid(format!(
             "expected regular file at {}",

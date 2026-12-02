@@ -4,6 +4,7 @@
 //! File-backed reads see manual changes directly. Ordinary exchange never replaces
 //! a divergent concept; application mutations require the record just read.
 
+pub(crate) mod anchors;
 mod codec;
 mod disk;
 mod links;

@@ -28,7 +28,8 @@ use artesian_core::{
 };
 use artesian_mcp::{
     QualifyResponse, SessionCheckpointRequest, build_session_bundle_for_cli,
-    checkpoint_anchor_for_cli, qualify_memory_candidate, session_scoped_hits_for_cli,
+    checkpoint_anchor_for_cli, open_anchor_store, qualify_memory_candidate,
+    session_scoped_hits_for_cli,
 };
 use artesian_process_agent::{
     ProcessAgent, ProcessAgentConfig, ProcessSupervisor, fallback_agent_catalog,
@@ -1783,7 +1784,6 @@ struct LoopCliOptions {
 }
 
 async fn run_loop(options: LoopCliOptions) -> Result<()> {
-    let anchor_store = AnchorAnchorStore::new(&options.root);
     // Use the project's configured memory backend when present; otherwise a local files backend
     // under the loop root. Recall/commit degrade to a no-op if the backend cannot be opened.
     // No-config fallback: a files backend rooted at `--root`, the same memory root the other
@@ -1793,6 +1793,11 @@ async fn run_loop(options: LoopCliOptions) -> Result<()> {
         .unwrap_or_else(|_| {
             ArtesianConfig::memory_files(options.root.display().to_string(), Vec::new()).memory
         });
+    let anchor_store = if memory_config.backend == MemoryBackendKind::Okf {
+        open_anchor_store(&memory_config)
+    } else {
+        AnchorAnchorStore::new(&options.root)
+    };
     let backend = match open_memory_backend(&memory_config) {
         Ok(backend) => Some(backend),
         Err(error) => {
@@ -4165,7 +4170,7 @@ async fn claude_session_start(
         return Ok(());
     }
 
-    let anchor_store = AnchorAnchorStore::new(&memory.root);
+    let anchor_store = open_anchor_store(&memory);
     if let Some(recovered) = recover_after_compaction(&anchor_store, backend.as_ref(), 5).await? {
         let bundle = hook_recovery_bundle(&recovered.anchor, &recovered.hits);
         let session = bundle.to_ocf_session(&key, Some("artesian".to_string()))?;
@@ -4185,7 +4190,7 @@ async fn claude_pre_compact(
     let memory = memory_config_for_command(&config, root.clone(), backend)?;
     let backend_handle = open_memory_backend(&memory)?;
     let key = SessionKey::new(None, input.session_id.clone(), None);
-    let anchor_store = AnchorAnchorStore::new(&memory.root);
+    let anchor_store = open_anchor_store(&memory);
     let anchor = anchor_store
         .get_for_session(&key)
         .await?
@@ -4493,7 +4498,7 @@ async fn session(command: SessionCommand) -> Result<()> {
         } => {
             let memory = memory_config_for_command(&config, root, backend)?;
             let backend = open_memory_backend(&memory)?;
-            let anchor_store = AnchorAnchorStore::new(&memory.root);
+            let anchor_store = open_anchor_store(&memory);
             let key = SessionKey::new(user_id, session_id, task_id);
             let request = SessionCheckpointRequest {
                 agent_id,
@@ -4621,7 +4626,7 @@ async fn anchor(command: AnchorCommand) -> Result<()> {
     match command {
         AnchorCommand::Get { config, root } => {
             let memory = memory_config_for_command(&config, root, None)?;
-            let store = AnchorAnchorStore::new(&memory.root);
+            let store = open_anchor_store(&memory);
             println!("{}", serde_json::to_string_pretty(&store.get().await?)?);
         }
         AnchorCommand::Set {
@@ -4633,7 +4638,7 @@ async fn anchor(command: AnchorCommand) -> Result<()> {
             root,
         } => {
             let memory = memory_config_for_command(&config, root, None)?;
-            let store = AnchorAnchorStore::new(&memory.root);
+            let store = open_anchor_store(&memory);
             let mut anchor = SessionAnchor::new(current_task, next_step);
             anchor.plan_pointer = plan_pointer;
             anchor.last_decisions = last_decisions;
@@ -4647,7 +4652,7 @@ async fn anchor(command: AnchorCommand) -> Result<()> {
             backend,
         } => {
             let memory = memory_config_for_command(&config, root, backend)?;
-            let anchor_store = AnchorAnchorStore::new(&memory.root);
+            let anchor_store = open_anchor_store(&memory);
             let backend = open_memory_backend(&memory)?;
             let recovered =
                 recover_after_compaction(&anchor_store, backend.as_ref(), limit).await?;
