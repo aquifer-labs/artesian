@@ -149,8 +149,12 @@ enum Command {
         qdrant_api_key_file: Option<String>,
         #[arg(long)]
         non_interactive: bool,
+        /// Register the MCP server with supported clients (default).
         #[arg(long, default_value_t = true)]
         register_mcp: bool,
+        /// Configure Artesian without writing MCP client registrations.
+        #[arg(long, conflicts_with = "register_mcp")]
+        no_register_mcp: bool,
     },
     Spawn {
         role: String,
@@ -892,6 +896,19 @@ enum MemoryCommand {
         #[command(flatten)]
         args: okf::DeliveryArgs,
     },
+    /// Preview or reconcile an explicitly approved public OKF projection.
+    PublishOkf {
+        #[command(flatten)]
+        args: okf::PublishArgs,
+    },
+    /// Print the approval digest of one exact record in a private OKF source.
+    PublicationSource {
+        id: String,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        project: String,
+    },
     /// Export portable concepts from Qdrant to an OKF 0.3 bundle.
     ExportOkf {
         #[command(flatten)]
@@ -1437,6 +1454,7 @@ async fn main() -> Result<()> {
             qdrant_api_key_file,
             non_interactive,
             register_mcp,
+            no_register_mcp,
         } => {
             let explicit_project = project.is_some();
             let project = project_or_shared(project);
@@ -1455,7 +1473,7 @@ async fn main() -> Result<()> {
                     qdrant_rest_url,
                     qdrant_api_key_env,
                     qdrant_api_key_file,
-                    register_mcp,
+                    register_mcp: register_mcp && !no_register_mcp,
                 },
                 non_interactive,
             )
@@ -2131,6 +2149,97 @@ fn qdrant_api_key_fix(config: &MemoryConfig) -> String {
     }
 }
 
+#[cfg(feature = "qdrant")]
+async fn doctor_qdrant(config: &MemoryConfig) -> usize {
+    let qdrant = match runtime::qdrant_config_from(config) {
+        Ok(config) => config,
+        Err(error) => {
+            println!("  qdrant:  misconfigured — {error}");
+            return 1;
+        }
+    };
+    let probe = match aquifer::preflight_qdrant_collection(qdrant.clone(), &config.collection).await
+    {
+        Ok(probe) => probe,
+        Err(error) => {
+            println!("  qdrant:  ERROR — {error}");
+            return 1;
+        }
+    };
+    let mut problems = 0;
+    match probe.endpoints {
+        Ok(report) => println!(
+            "  qdrant:  reachable (gRPC {}, REST {})",
+            report.grpc_url, report.rest_status
+        ),
+        Err(error) => {
+            problems += 1;
+            if let Some(diagnostic) = qdrant_backend_diagnostic(config, &error.to_string()) {
+                println!("  qdrant:  ERROR — {}", diagnostic.summary);
+                println!("           fix: {}", diagnostic.fix);
+            } else {
+                println!("  qdrant:  UNREACHABLE — {error}");
+                println!("           fix: check the URL + API key env, and that the server is up");
+            }
+        }
+    }
+    let collection_exists = match probe.collection_exists {
+        Ok(exists) => exists,
+        Err(error) => {
+            println!("  qdrant access:  ERROR — {error}");
+            println!(
+                "           fix: verify that the configured key permits reading this collection"
+            );
+            return problems + 1;
+        }
+    };
+    if collection_exists {
+        println!("  qdrant access:  collection check permitted (gRPC)");
+    } else {
+        println!("  qdrant access:  collection check permitted (gRPC); collection is absent");
+    }
+    let memory = runtime::probe_qdrant_memory(config, qdrant, collection_exists).await;
+    if matches!(memory, Ok((true, false))) {
+        println!(
+            "  embedding:  stored metadata is absent; the collection's embedding model could not be verified"
+        );
+    }
+    problems + report_memory_probe(config, memory.map(|(has_entries, _)| has_entries))
+}
+
+fn report_memory_probe(config: &MemoryConfig, probe: aquifer::MemoryResult<bool>) -> usize {
+    match probe {
+        Ok(has_entries) => {
+            println!(
+                "  memory:  responsive ({})",
+                if has_entries {
+                    "has entries"
+                } else {
+                    "reachable"
+                }
+            );
+            0
+        }
+        Err(error) => {
+            if error.is_inference_worker_deadline() {
+                println!("  memory:  ERROR — local inference worker timed out — {error}");
+                println!(
+                    "           fix: wait for the local model to load or finish its request, then rerun the same doctor command"
+                );
+            } else if let Some(diagnostic) = qdrant_backend_diagnostic(config, &error.to_string()) {
+                println!("  memory:  ERROR — {}", diagnostic.summary);
+                println!("           fix: {}", diagnostic.fix);
+            } else {
+                println!("  memory:  ERROR — {error}");
+                println!(
+                    "           fix: `artesian memory rebuild` (or `artesian migrate` if the embedding model changed)"
+                );
+            }
+            1
+        }
+    }
+}
+
 /// Health check: binary, config, backend reachability, collection compatibility, and MCP
 /// registrations — printing the exact fix for anything that drifted (e.g. after an upgrade).
 async fn doctor(
@@ -2142,7 +2251,6 @@ async fn doctor(
     if mcp {
         return mcp_doctor::run(&env::current_dir()?).await;
     }
-    let mut problems = 0usize;
     println!("artesian doctor (v{})", env!("CARGO_PKG_VERSION"));
 
     let explicit = config_path.is_some();
@@ -2177,82 +2285,30 @@ async fn doctor(
         );
     }
 
-    // Qdrant reachability gives a clearer message than the generic open error.
-    #[cfg(feature = "qdrant")]
-    if memory_config.backend == MemoryBackendKind::Qdrant {
-        match runtime::qdrant_config_from(&memory_config) {
-            Ok(qdrant_config) => match aquifer::preflight_qdrant(qdrant_config).await {
-                Ok(report) => println!(
-                    "  qdrant:  reachable (gRPC {}, REST {})",
-                    report.grpc_url, report.rest_status
-                ),
-                Err(error) => {
-                    problems += 1;
-                    if let Some(diagnostic) =
-                        qdrant_backend_diagnostic(&memory_config, &error.to_string())
-                    {
-                        println!("  qdrant:  ERROR — {}", diagnostic.summary);
-                        println!("           fix: {}", diagnostic.fix);
-                    } else {
-                        println!("  qdrant:  UNREACHABLE — {error}");
-                        println!(
-                            "           fix: check the URL + API key env, and that the server is up"
-                        );
-                    }
-                }
-            },
-            Err(error) => {
-                problems += 1;
-                println!("  qdrant:  misconfigured — {error}");
-            }
-        }
-    }
-
-    // Opening + probing the backend exercises the collection-compatibility check.
-    match open_memory_backend(&memory_config) {
-        Ok(backend) => match backend
-            .find(MemoryQuery::new("artesian doctor probe").with_limit(1))
-            .await
-        {
-            Ok(hits) => println!(
-                "  memory:  responsive ({})",
-                if hits.is_empty() {
-                    "reachable"
-                } else {
-                    "has entries"
-                }
+    let problems = match memory_config.backend {
+        #[cfg(feature = "qdrant")]
+        MemoryBackendKind::Qdrant => doctor_qdrant(&memory_config).await,
+        _ => match open_memory_backend(&memory_config) {
+            Ok(backend) => report_memory_probe(
+                &memory_config,
+                backend
+                    .find(MemoryQuery::new("artesian doctor probe").with_limit(1))
+                    .await
+                    .map(|hits| !hits.is_empty()),
             ),
             Err(error) => {
-                problems += 1;
-                if error.is_inference_worker_deadline() {
-                    println!("  memory:  ERROR — local inference worker timed out — {error}");
-                    println!(
-                        "           fix: wait for the local model to load or finish its request, then rerun the same doctor command"
-                    );
-                } else if let Some(diagnostic) =
+                if let Some(diagnostic) =
                     qdrant_backend_diagnostic(&memory_config, &error.to_string())
                 {
-                    println!("  memory:  ERROR — {}", diagnostic.summary);
+                    println!("  backend: ERROR opening — {}", diagnostic.summary);
                     println!("           fix: {}", diagnostic.fix);
                 } else {
-                    println!("  memory:  ERROR — {error}");
-                    println!(
-                        "           fix: `artesian memory rebuild` (or `artesian migrate` if the embedding model changed)"
-                    );
+                    println!("  backend: ERROR opening — {error}");
                 }
+                1
             }
         },
-        Err(error) => {
-            problems += 1;
-            if let Some(diagnostic) = qdrant_backend_diagnostic(&memory_config, &error.to_string())
-            {
-                println!("  backend: ERROR opening — {}", diagnostic.summary);
-                println!("           fix: {}", diagnostic.fix);
-            } else {
-                println!("  backend: ERROR opening — {error}");
-            }
-        }
-    }
+    };
 
     let registrations = mcp_registration_status();
     let registered: Vec<&str> = registrations
@@ -3252,6 +3308,17 @@ fn parse_relation(json: &str) -> Result<aquifer::Relation, String> {
 async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
     match command {
         MemoryCommand::DeliverOkf { args } => okf::deliver(args).await?,
+        MemoryCommand::PublishOkf { args } => okf::publish(args)?,
+        MemoryCommand::PublicationSource {
+            id,
+            source,
+            project,
+        } => {
+            println!(
+                "{}",
+                aquifer::okf_publication::source_digest(&source, &project, &id)?
+            );
+        }
         MemoryCommand::ExportOkf {
             args,
             include_history,

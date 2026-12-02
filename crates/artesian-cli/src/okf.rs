@@ -80,6 +80,50 @@ pub(super) async fn deliver(_args: DeliveryArgs) -> anyhow::Result<()> {
     anyhow::bail!("OKF delivery requires building artesian-cli with the qdrant feature")
 }
 
+#[derive(Debug, Args)]
+pub(super) struct PublishArgs {
+    /// Existing team OKF directory to update.
+    destination: PathBuf,
+    /// Existing private native or archival OKF source.
+    #[arg(long)]
+    source: PathBuf,
+    /// Private TOML file containing the explicit approvals.
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Publication state directory outside both bundles.
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Report selected paths, file changes and conflicts without writing.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+pub(super) fn publish(args: PublishArgs) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let destination = args.destination.canonicalize()?;
+    let manifest = args.manifest.canonicalize()?;
+    ensure!(
+        !manifest.starts_with(&destination),
+        "keep the approval manifest outside the publication destination"
+    );
+    let approved = toml::from_str(&std::fs::read_to_string(manifest)?)
+        .context("invalid publication approval manifest")?;
+    let report = aquifer::okf_publication::publish(
+        &args.source,
+        &args.destination,
+        &args.state_dir,
+        &approved,
+        args.dry_run,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    ensure!(
+        report.conflicts.is_empty(),
+        "publication has {} conflicting paths",
+        report.conflicts.len()
+    );
+    Ok(())
+}
+
 /// Exchange one Qdrant partition with an OKF directory.
 #[derive(Debug, Args)]
 pub(super) struct ExchangeArgs {

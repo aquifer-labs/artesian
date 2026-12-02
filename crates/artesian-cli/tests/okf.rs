@@ -20,6 +20,70 @@ fn cli(cwd: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn cli_previews_and_publishes_an_approved_okf_projection() {
+    let temp = TempDir::new("approved-okf-cli");
+    let dir = temp.path();
+    fs::create_dir(dir.join("handbook")).unwrap();
+    let stored = cli(
+        dir,
+        &[
+            "memory",
+            "store",
+            "Private preparatory notes for checking a release.",
+            "--backend",
+            "okf",
+            "--root",
+            "source",
+            "--project",
+            "release-team",
+        ],
+    );
+    let id = stored
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("id="))
+        .unwrap();
+    let digest = cli(
+        dir,
+        &[
+            "memory",
+            "publication-source",
+            id,
+            "--source",
+            "source",
+            "--project",
+            "release-team",
+        ],
+    );
+    let manifest = format!(
+        "project = 'release-team'\n[[concepts]]\nsource_id = '{id}'\nsource_digest = '{}'\n\
+         path = 'check-release.md'\ntype = 'Runbook'\ntitle = 'Check a release'\n\
+         body = 'Read the published checksums.'\nsources = [{{ resource = 'https://example.com/releases' }}]\n",
+        digest.trim(),
+    );
+    fs::write(dir.join("approvals.toml"), manifest).unwrap();
+    let args = [
+        "memory",
+        "publish-okf",
+        "handbook",
+        "--source",
+        "source",
+        "--manifest",
+        "approvals.toml",
+        "--state-dir",
+        "publish-state",
+    ];
+    let preview = cli(dir, &[args.as_slice(), &["--dry-run"]].concat());
+    assert!(preview.contains("\"action\": \"create\""));
+    assert!(!dir.join("publish-state").exists());
+    assert!(fs::read_dir(dir.join("handbook")).unwrap().next().is_none());
+    assert_eq!(cli(dir, &args), preview);
+    let page = fs::read_to_string(dir.join("handbook/check-release.md")).unwrap();
+    assert!(page.contains("Read the published checksums."));
+    assert!(!page.contains(id) && !page.contains("Private preparatory notes"));
+    assert!(cli(dir, &args).contains("\"action\": \"unchanged\""));
+}
+
+#[test]
 fn cli_stores_typed_and_linked_concepts_and_reads_handwritten_edits() {
     let tmp = TempDir::new("okf-cli");
     let dir = tmp.path();
@@ -541,4 +605,200 @@ fn native_okf_checkpoint_keeps_case_distinct_concept() {
         "{recall}"
     );
     assert_eq!(fs::read_to_string(&concept).unwrap(), text);
+}
+
+#[cfg(feature = "qdrant")]
+#[tokio::test]
+#[ignore = "requires QDRANT_URL pointing to a disposable server"]
+async fn live_qdrant_delivery_can_feed_approved_publication() {
+    use aquifer::{
+        MemoryBackend, MemoryResult, QdrantVectorStore, QdrantVectorStoreConfig, StoreMemory,
+        TextEmbedder, VectorCollectionAdmin, VectorMemoryBackend, VectorMemoryConfig,
+    };
+    use std::sync::Arc;
+
+    struct Embedder;
+    impl TextEmbedder for Embedder {
+        fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0])
+        }
+        fn embed_passage(&self, text: &str) -> MemoryResult<Vec<f32>> {
+            self.embed_query(text)
+        }
+    }
+
+    let tmp = TempDir::new("delivery-approved-publication");
+    let root = tmp.path();
+    fs::create_dir(root.join("stage")).unwrap();
+    fs::create_dir(root.join("handbook")).unwrap();
+    fs::write(
+        root.join("handbook/editor.md"),
+        "An unrelated editorial note.\n",
+    )
+    .unwrap();
+    let mut qdrant = QdrantVectorStoreConfig::new(std::env::var("QDRANT_URL").unwrap());
+    qdrant.rest_url = std::env::var("QDRANT_REST_URL").ok();
+    let collection = format!(
+        "artesian_publication_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    );
+    fs::write(
+        root.join("artesian.toml"),
+        format!(
+            r#"
+mode = "memory"
+agents = []
+[memory]
+backend = "qdrant"
+root = "unused"
+project = "fixture-team"
+collection = "{collection}"
+qdrant_url = "{}"
+qdrant_rest_url = "{}"
+"#,
+            qdrant.url,
+            qdrant.rest_url.as_deref().unwrap()
+        ),
+    )
+    .unwrap();
+    let store = QdrantVectorStore::connect(qdrant).unwrap();
+    let backend = VectorMemoryBackend::with_embedder(
+        &store,
+        VectorMemoryConfig {
+            dimensions: 3,
+            embedding_model: "publication-fixture".into(),
+            ..VectorMemoryConfig::new(&collection)
+        },
+        Arc::new(Embedder),
+    )
+    .unwrap();
+    let deliver = [
+        "memory",
+        "deliver-okf",
+        "stage",
+        "--state-dir",
+        "delivery-receipts",
+        "--project",
+        "fixture-team",
+    ];
+    let publish = [
+        "memory",
+        "publish-okf",
+        "handbook",
+        "--source",
+        "stage",
+        "--state-dir",
+        "publication-receipts",
+        "--manifest",
+        "approved.toml",
+    ];
+    let digest = |id| {
+        cli(
+            root,
+            &[
+                "memory",
+                "publication-source",
+                id,
+                "--source",
+                "stage",
+                "--project",
+                "fixture-team",
+            ],
+        )
+    };
+    let approve = |id, source_digest: &str, body| {
+        fs::write(
+            root.join("approved.toml"),
+            format!(
+                r#"
+project = "fixture-team"
+[[concepts]]
+source_id = {id:?}
+source_digest = {:?}
+path = "runbooks/release.md"
+type = "Runbook"
+title = "Release checks"
+body = {body:?}
+sources = [{{ resource = "https://example.com/release-policy" }}]
+"#,
+                source_digest.trim()
+            ),
+        )
+        .unwrap();
+    };
+    let mut original = StoreMemory::atom("Private short fixture source.");
+    original.project = Some("fixture-team".into());
+    original.node_id = Some("release-fixture".into());
+    let original = backend.store(original).await.unwrap();
+    cli(root, &deliver);
+    approve(
+        original.id.as_str(),
+        &digest(original.id.as_str()),
+        "Check the published release manifest.",
+    );
+    cli(root, &publish);
+    let page = root.join("handbook/runbooks/release.md");
+    assert!(
+        fs::read_to_string(&page)
+            .unwrap()
+            .contains("Check the published release manifest.")
+    );
+
+    let mut revised =
+        StoreMemory::atom("Private multi-paragraph source.\n\nSecond synthetic paragraph.");
+    revised.project = original.project.clone();
+    revised.node_id = Some(original.node_id.clone());
+    revised.metadata.insert(
+        "artesian.okf.revision_parent_id".into(),
+        original.id.to_string(),
+    );
+    let revised = backend.store(revised).await.unwrap();
+    cli(root, &deliver);
+    approve(
+        revised.id.as_str(),
+        &digest(revised.id.as_str()),
+        "Check the manifest.\n\nThen record the result.",
+    );
+    cli(root, &publish);
+    let published = fs::read_to_string(&page).unwrap();
+    assert!(published.contains("Check the manifest.\n\nThen record the result."));
+    assert!(
+        !published.contains(revised.id.as_str()) && !published.contains("Private multi-paragraph")
+    );
+
+    backend.retract(revised.id.as_str()).await.unwrap().unwrap();
+    cli(root, &deliver);
+    let rejected = Command::new(env!("CARGO_BIN_EXE_artesian"))
+        .current_dir(root)
+        .args([
+            "memory",
+            "publication-source",
+            revised.id.as_str(),
+            "--source",
+            "stage",
+            "--project",
+            "fixture-team",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(fs::read_to_string(&page).unwrap(), published);
+    fs::write(
+        root.join("approved.toml"),
+        "project = \"fixture-team\"\nwithdraw = [\"runbooks/release.md\"]\n",
+    )
+    .unwrap();
+    cli(root, &publish);
+    assert!(!page.exists());
+    assert!(
+        !fs::read_to_string(root.join("handbook/index.md"))
+            .unwrap()
+            .contains("runbooks/release.md")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("handbook/editor.md")).unwrap(),
+        "An unrelated editorial note.\n"
+    );
+    store.delete_collection(&collection).await.unwrap();
 }

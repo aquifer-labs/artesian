@@ -373,6 +373,40 @@ fn cli_init_project_writes_config_and_routing_snippets_idempotently() {
 }
 
 #[test]
+fn cli_init_can_skip_mcp_registrations() {
+    let tempdir = TempDir::new("cli-init-no-mcp");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-no-mcp");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    let claude_config = isolated.artesian_home.join(".claude.json");
+    let existing = b"{\"mcpServers\":{\"existing\":{\"command\":\"fixture\"}}}\n";
+    std::fs::write(&claude_config, existing).unwrap();
+
+    let conflict = isolated
+        .command(binary)
+        .args(["init", "--register-mcp", "--no-register-mcp"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("init should run");
+    assert_eq!(conflict.status.code(), Some(2), "{}", stderr(&conflict));
+    assert!(!tempdir.join("artesian.toml").exists());
+    assert_eq!(std::fs::read(&claude_config).unwrap(), existing);
+
+    let init = isolated
+        .command(binary)
+        .args(["init", "--no-register-mcp"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("init should run");
+    assert!(init.status.success(), "{}", stderr(&init));
+    assert!(tempdir.join("artesian.toml").is_file());
+    assert_eq!(std::fs::read(&claude_config).unwrap(), existing);
+    assert!(!tempdir.join(".mcp.json").exists());
+    assert!(!isolated.artesian_home.join(".codex").exists());
+    assert!(!isolated.artesian_home.join(".config/zed").exists());
+    assert!(!isolated.real_home.join("claude-invoked").exists());
+}
+
+#[test]
 fn cli_init_defaults_project_to_shared() {
     let tempdir = TempDir::new("cli-init-shared-routing");
     let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-shared");
@@ -1142,6 +1176,29 @@ fn cli_learn_and_skills_list() {
         list_usage_out.contains("usage="),
         "--by-usage output should show usage= field: {list_usage_out}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_skill_execution_startup_flag_is_limited_to_full_stdio() {
+    let temporary = TempDir::new("mcp-skill-startup-policy");
+    let mcp = temporary.join("artesian-mcp");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_artesian"), &mcp).unwrap();
+    for (mode, expected) in [
+        (&["--transport", "http"][..], "requires stdio"),
+        (&["--plugin-memory"][..], "cannot be used with"),
+    ] {
+        let output = Command::new(&mcp)
+            .args(["--allow-skill-execution", "--config", "absent.toml"])
+            .args(mode)
+            .current_dir(temporary.path())
+            .env("HOME", temporary.path())
+            .env("ARTESIAN_HOME", temporary.path())
+            .output()
+            .expect("MCP launch check should run");
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(expected), "{}", stderr(&output));
+    }
 }
 
 #[test]

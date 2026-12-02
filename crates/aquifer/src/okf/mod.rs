@@ -10,6 +10,7 @@ mod codec;
 pub(crate) mod delivery;
 mod disk;
 mod links;
+pub mod publication;
 /// Exact predecessor retained alongside a revision's logical `revision_of` relation.
 pub(crate) const REVISION_PARENT_ID: &str = "artesian.okf.revision_parent_id";
 pub(crate) use codec::same_okf_record;
