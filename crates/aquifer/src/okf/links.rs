@@ -19,7 +19,7 @@ const PATH_CHARS: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'/');
 
 /// Resolve an OKF URI reference against known concept paths only. Never fetch the target.
-fn local_target(source: &Path, reference: &str) -> Option<PathBuf> {
+pub(super) fn local_target(source: &Path, reference: &str) -> Option<PathBuf> {
     let path = reference.split(['#', '?']).next()?;
     if path.is_empty() || path.starts_with("//") || path.split('/').next()?.contains(':') {
         return None;

@@ -149,8 +149,12 @@ enum Command {
         qdrant_api_key_file: Option<String>,
         #[arg(long)]
         non_interactive: bool,
+        /// Register the MCP server with supported clients (default).
         #[arg(long, default_value_t = true)]
         register_mcp: bool,
+        /// Configure Artesian without writing MCP client registrations.
+        #[arg(long, conflicts_with = "register_mcp")]
+        no_register_mcp: bool,
     },
     Spawn {
         role: String,
@@ -887,6 +891,19 @@ impl From<TaskKindArg> for TaskKind {
 
 #[derive(Debug, Subcommand)]
 enum MemoryCommand {
+    /// Preview or reconcile an explicitly approved public OKF projection.
+    PublishOkf {
+        #[command(flatten)]
+        args: okf::PublishArgs,
+    },
+    /// Print the approval digest of one exact record in a private OKF source.
+    PublicationSource {
+        id: String,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        project: String,
+    },
     /// Export portable concepts from Qdrant to an OKF 0.3 bundle.
     ExportOkf {
         #[command(flatten)]
@@ -1432,6 +1449,7 @@ async fn main() -> Result<()> {
             qdrant_api_key_file,
             non_interactive,
             register_mcp,
+            no_register_mcp,
         } => {
             let explicit_project = project.is_some();
             let project = project_or_shared(project);
@@ -1450,7 +1468,7 @@ async fn main() -> Result<()> {
                     qdrant_rest_url,
                     qdrant_api_key_env,
                     qdrant_api_key_file,
-                    register_mcp,
+                    register_mcp: register_mcp && !no_register_mcp,
                 },
                 non_interactive,
             )
@@ -3284,6 +3302,17 @@ fn parse_relation(json: &str) -> Result<aquifer::Relation, String> {
 
 async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
     match command {
+        MemoryCommand::PublishOkf { args } => okf::publish(args)?,
+        MemoryCommand::PublicationSource {
+            id,
+            source,
+            project,
+        } => {
+            println!(
+                "{}",
+                aquifer::okf_publication::source_digest(&source, &project, &id)?
+            );
+        }
         MemoryCommand::ExportOkf {
             args,
             include_history,
