@@ -475,6 +475,71 @@ fn doctor_reports_an_inference_worker_startup_deadline() {
 }
 
 #[test]
+fn doctor_reports_which_config_it_checked() {
+    let tempdir = TempDir::new("doctor-config");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "doctor");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    let codex = isolated.artesian_home.join(".codex");
+    std::fs::create_dir(&codex).unwrap();
+    std::fs::write(
+        codex.join("config.toml"),
+        r#"[mcp_servers.artesian-memory]
+command = "artesian-mcp"
+args = ["--config", "registered-qdrant.toml"]
+"#,
+    )
+    .unwrap();
+    let doctor = |args: &[&str]| {
+        isolated
+            .command(binary)
+            .arg("doctor")
+            .args(args)
+            .current_dir(tempdir.path())
+            .output()
+            .expect("doctor should run")
+    };
+
+    let defaults = doctor(&[]);
+    assert!(defaults.status.success(), "{}", stderr(&defaults));
+    let baseline = stdout(&defaults);
+    assert!(baseline.contains("backend=Files"), "{baseline}");
+    assert!(baseline.contains("registered for Codex"), "{baseline}");
+    assert!(baseline.contains("local settings only"), "{baseline}");
+    assert!(
+        baseline.contains("`artesian doctor --config <registered-config>`"),
+        "{baseline}"
+    );
+    assert!(!baseline.contains("all checks passed"), "{baseline}");
+
+    std::fs::write(
+        tempdir.join("artesian.toml"),
+        r#"mode = "memory"
+agents = []
+[memory]
+backend = "files"
+root = "doctor-configured-root"
+collection = "doctor-configured-collection"
+"#,
+    )
+    .unwrap();
+    for options in [vec![], vec!["--config", "artesian.toml"]] {
+        let configured = doctor(&options);
+        assert!(configured.status.success(), "{}", stderr(&configured));
+        let report = stdout(&configured);
+        assert!(report.contains("root=doctor-configured-root"), "{report}");
+        assert!(report.contains("all checks passed"), "{report}");
+        assert!(!report.contains("local settings only"), "{report}");
+    }
+    let missing = doctor(&["--config", "absent.toml"]);
+    assert!(!missing.status.success(), "{}", stdout(&missing));
+    assert!(
+        stderr(&missing).contains("read absent.toml"),
+        "{}",
+        stderr(&missing)
+    );
+}
+
+#[test]
 fn cli_backfill_reports_bad_markdown_and_imports_tasks() {
     let tempdir = TempDir::new("cli-import");
     let binary = env!("CARGO_BIN_EXE_artesian");
