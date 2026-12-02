@@ -145,24 +145,26 @@ pub async fn revise(
     backend: &dyn MemoryBackend,
     intent: RevisionIntent,
 ) -> MemoryResult<RevisionReceipt> {
-    let key = intent.node.control_key();
     let request_id = format!("revision:{}", intent.request_id);
     let fingerprint = intent.fingerprint()?;
+    revise_request(backend, intent, request_id, fingerprint).await
+}
+
+async fn revise_request(
+    backend: &dyn MemoryBackend,
+    intent: RevisionIntent,
+    request_id: String,
+    fingerprint: String,
+) -> MemoryResult<RevisionReceipt> {
+    let key = intent.node.control_key();
     let journal = writable_journal(backend).await?;
     if let Some(accepted) = journal
         .accepted_request(&key, &request_id, &fingerprint)
         .await?
     {
         let value = read_value(&journal, &key, &accepted).await?;
-        if let Some(current) = journal.head(&key).await? {
-            project(
-                backend,
-                &intent.node,
-                &read_value(&journal, &key, &current).await?,
-            )
-            .await?;
-        }
-        return Ok(receipt(&intent, &value));
+        project_latest(backend, &journal, &intent.node, &key).await?;
+        return Ok(receipt(&intent.node, &intent.request_id, &value));
     }
     let head = journal.head(&key).await?;
     let (mut body, before, current_id) = if let Some(head) = &head {
@@ -242,7 +244,154 @@ pub async fn revise(
         ));
     }
     project(backend, &intent.node, &value).await?;
-    Ok(receipt(&intent, &value))
+    Ok(receipt(&intent.node, &intent.request_id, &value))
+}
+
+/// Recover a previously accepted promotion using its exact frozen body and evidence.
+/// A caller can use an accepted historical source to resolve retries before checking
+/// whether that source is still current for a new promotion.
+pub async fn replay_promotion(
+    backend: &dyn MemoryBackend,
+    body: &StoreMemory,
+    request_id: &str,
+    expected_generation_id: Option<&MemoryId>,
+    evidence: &PromotionEvidence,
+) -> MemoryResult<Option<RevisionReceipt>> {
+    let (node, fingerprint) =
+        promotion_binding(body, request_id, expected_generation_id, evidence)?;
+    let key = node.control_key();
+    let journal = required_journal(backend)?;
+    let operation = format!("promotion:{request_id}");
+    let Some(accepted) = journal
+        .accepted_request(&key, &operation, &fingerprint)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let value = read_value(&journal, &key, &accepted).await?;
+    project_latest(backend, &journal, &node, &key).await?;
+    Ok(Some(receipt(&node, request_id, &value)))
+}
+
+/// Promote a fact whose evidence was already verified by the governing caller.
+/// An absent expected generation permits creation. An explicit expected
+/// generation permits revision of exactly that current destination.
+pub async fn promote(
+    backend: &dyn MemoryBackend,
+    mut body: StoreMemory,
+    request_id: &str,
+    expected_generation_id: Option<MemoryId>,
+    evidence: PromotionEvidence,
+) -> MemoryResult<RevisionReceipt> {
+    let (node, fingerprint) = promotion_binding(
+        &body,
+        request_id,
+        expected_generation_id.as_ref(),
+        &evidence,
+    )?;
+    let operation = format!("promotion:{request_id}");
+    if let Some(expected_generation_id) = expected_generation_id {
+        return revise_request(
+            backend,
+            RevisionIntent {
+                node,
+                expected_generation_id,
+                request_id: request_id.into(),
+                content: body.content,
+                reason: Some("promoted from accepted working state".into()),
+                evidence: Some(evidence),
+            },
+            operation,
+            fingerprint,
+        )
+        .await;
+    }
+    let journal = writable_journal(backend).await?;
+    let key = node.control_key();
+    if let Some(accepted) = journal
+        .accepted_request(&key, &operation, &fingerprint)
+        .await?
+    {
+        let value = read_value(&journal, &key, &accepted).await?;
+        project_latest(backend, &journal, &node, &key).await?;
+        return Ok(receipt(&node, request_id, &value));
+    }
+    if journal.head(&key).await?.is_some() || !current_legacy(backend, &node).await?.is_empty() {
+        return Err(invalid(
+            "the promotion destination already has a current memory",
+        ));
+    }
+    body.created_at = Some(Utc::now());
+    let value = RevisionValue {
+        id: MemoryId::new(digest("memory-promotion-create", &(&key, &operation))?),
+        before: None,
+        body,
+        reason: Some("promoted from accepted working state".into()),
+        evidence: Some(evidence),
+    };
+    let (reference, value) = prepare(&journal, &key, &operation, &fingerprint, &value).await?;
+    let result = journal
+        .commit(
+            &key,
+            ControlRequest {
+                expected: None,
+                request_id: operation,
+                fingerprint,
+                value_ref: reference,
+                recorded_at: value.body.created_at,
+            },
+        )
+        .await?;
+    if matches!(result, ControlOutcome::Conflict { .. }) {
+        return Err(invalid(
+            "the promotion destination acquired another current memory",
+        ));
+    }
+    project(backend, &node, &value).await?;
+    Ok(receipt(&node, request_id, &value))
+}
+
+fn promotion_binding(
+    body: &StoreMemory,
+    request_id: &str,
+    expected: Option<&MemoryId>,
+    evidence: &PromotionEvidence,
+) -> MemoryResult<(QualifiedNode, String)> {
+    let node = QualifiedNode::from_store(body)
+        .ok_or_else(|| invalid("a promotion requires an exact destination node"))?;
+    if request_id.trim().is_empty()
+        || body.content.trim().is_empty()
+        || expected.is_some_and(|id| id.as_str().trim().is_empty())
+    {
+        return Err(invalid(
+            "a promotion requires a request ID and destination text",
+        ));
+    }
+    evidence.validate()?;
+    body.validate_confidence()?;
+    let mut frozen = body.clone();
+    frozen.created_at = None;
+    Ok((
+        node,
+        digest(
+            "memory-promotion-intent",
+            &(request_id, expected, evidence, frozen),
+        )?,
+    ))
+}
+
+async fn project_latest(
+    backend: &dyn MemoryBackend,
+    journal: &ControlJournal,
+    node: &QualifiedNode,
+    key: &ControlKey,
+) -> MemoryResult<()> {
+    let current = journal
+        .head(key)
+        .await?
+        .ok_or_else(|| invalid("the accepted revision has no current head"))?;
+    project(backend, node, &read_value(journal, key, &current).await?).await?;
+    Ok(())
 }
 
 /// Return accepted history for exactly the selected logical node, newest first.
@@ -457,12 +606,12 @@ fn body_from_record(record: &MemoryRecord) -> StoreMemory {
     }
 }
 
-fn receipt(intent: &RevisionIntent, value: &RevisionValue) -> RevisionReceipt {
+fn receipt(node: &QualifiedNode, request_id: &str, value: &RevisionValue) -> RevisionReceipt {
     RevisionReceipt {
-        request_id: intent.request_id.clone(),
+        request_id: request_id.into(),
         generation_id: value.id.clone(),
         predecessor_id: value.before.as_ref().and_then(Predecessor::id).cloned(),
-        node: intent.node.clone(),
+        node: node.clone(),
     }
 }
 
@@ -656,6 +805,126 @@ mod tests {
         contract(&FilesBackend::new(files.path())).await;
         let okf = TempDir::new("governed-revision-okf");
         contract(&OkfBackend::new(okf.path())).await;
+    }
+
+    #[tokio::test]
+    async fn governed_promotion_replays_after_source_progress_and_binds_the_original_intent() {
+        let root = TempDir::new("governed-promotion-replay");
+        let backend = FilesBackend::new(root.path());
+        let journal = backend.control_journal().unwrap();
+        let source_key = ControlKey {
+            kind: crate::control::ControlKind::SessionWorkingState,
+            owner: crate::control::ControlOwner {
+                project: Some("synthetic-project".into()),
+                scope: Some(crate::MemoryScope::Session),
+                ..Default::default()
+            },
+            logical_key: "fixture-checkpoint".into(),
+        };
+        let source_write = |request: &str, expected| ControlRequest {
+            expected,
+            request_id: request.into(),
+            fingerprint: format!("digest-{request}"),
+            value_ref: format!("fixture-{request}"),
+            recorded_at: None,
+        };
+        let ControlOutcome::Committed(source) = journal
+            .commit(&source_key, source_write("source-a", None))
+            .await
+            .unwrap()
+        else {
+            panic!("fixture source did not commit");
+        };
+        let evidence = PromotionEvidence {
+            checkpoint_id: source_key.logical_key.clone(),
+            checkpoint_revision: source.id.as_str().into(),
+            qualification_receipt: "fixture-admission-a".into(),
+        };
+        let body = write("First admitted fixture fact.", "synthetic-project");
+        assert!(
+            replay_promotion(&backend, &body, "promotion-a", None, &evidence)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let first = promote(
+            &backend,
+            body.clone(),
+            "promotion-a",
+            None,
+            evidence.clone(),
+        )
+        .await
+        .unwrap();
+
+        let ControlOutcome::Committed(advanced) = journal
+            .commit(&source_key, source_write("source-b", Some(source.id)))
+            .await
+            .unwrap()
+        else {
+            panic!("fixture source did not advance")
+        };
+        assert_ne!(advanced.id.as_str(), evidence.checkpoint_revision);
+        assert_eq!(
+            replay_promotion(&backend, &body, "promotion-a", None, &evidence)
+                .await
+                .unwrap(),
+            Some(first.clone())
+        );
+        let mut changed = body.clone();
+        changed.tags.push("changed-intent".into());
+        assert!(
+            replay_promotion(&backend, &changed, "promotion-a", None, &evidence)
+                .await
+                .is_err()
+        );
+        changed.content = "Different destination text.".into();
+        assert!(
+            promote(
+                &backend,
+                changed.clone(),
+                "promotion-a",
+                None,
+                evidence.clone()
+            )
+            .await
+            .is_err()
+        );
+        let next_evidence = PromotionEvidence {
+            checkpoint_revision: advanced.id.as_str().into(),
+            qualification_receipt: "fixture-admission-b".into(),
+            ..evidence.clone()
+        };
+        assert!(
+            replay_promotion(&backend, &body, "promotion-a", None, &next_evidence)
+                .await
+                .is_err()
+        );
+        let latest = promote(
+            &backend,
+            changed,
+            "promotion-b",
+            Some(first.generation_id.clone()),
+            next_evidence,
+        )
+        .await
+        .unwrap();
+        assert_eq!(latest.predecessor_id, Some(first.generation_id.clone()));
+        assert_eq!(
+            replay_promotion(&backend, &body, "promotion-a", None, &evidence)
+                .await
+                .unwrap(),
+            Some(first)
+        );
+        assert_eq!(
+            backend
+                .get_node("fixture-procedure")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            latest.generation_id
+        );
     }
 
     #[cfg(feature = "sqlite-vec")]

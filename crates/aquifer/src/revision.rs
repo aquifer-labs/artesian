@@ -9,7 +9,9 @@ use crate::{
 };
 
 mod managed;
-pub use managed::{HistoryValue, ProjectionChange, history, revise, store_canonical};
+pub use managed::{
+    HistoryValue, ProjectionChange, history, promote, replay_promotion, revise, store_canonical,
+};
 
 pub(crate) const GROUP: &str = "artesian_revision_group";
 pub(crate) const PHASE: &str = "artesian_revision_phase";
@@ -128,6 +130,23 @@ pub struct PromotionEvidence {
     pub qualification_receipt: String,
 }
 
+impl PromotionEvidence {
+    fn validate(&self) -> MemoryResult<()> {
+        if [
+            &self.checkpoint_id,
+            &self.checkpoint_revision,
+            &self.qualification_receipt,
+        ]
+        .into_iter()
+        .any(|value| value.trim().is_empty())
+        {
+            return Err(invalid(
+                "promotion requires an accepted checkpoint and qualification receipt",
+            ));
+        }
+        Ok(())
+    }
+}
 /// A conditional revision of an existing long-term memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionIntent {
@@ -164,18 +183,8 @@ impl RevisionIntent {
                 "revision requires an expected generation and replacement text",
             ));
         }
-        if let Some(evidence) = &self.evidence
-            && [
-                &evidence.checkpoint_id,
-                &evidence.checkpoint_revision,
-                &evidence.qualification_receipt,
-            ]
-            .iter()
-            .any(|value| value.trim().is_empty())
-        {
-            return Err(invalid(
-                "promotion requires an accepted checkpoint and qualification receipt",
-            ));
+        if let Some(evidence) = &self.evidence {
+            evidence.validate()?;
         }
         digest("revision-intent", self)
     }
