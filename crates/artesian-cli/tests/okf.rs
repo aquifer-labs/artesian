@@ -602,6 +602,18 @@ track_savings = false
     let first_revision = first["revision"].as_str().unwrap();
     assert!(!root.join("bundle/.artesian-okf-anchors").exists());
 
+    let mut conflicting = Mcp::new(root, false);
+    let reply = conflicting.request(
+        "tools/call",
+        json!({"name":"memory.session.checkpoint","arguments":{
+            "agent_id":"producer","user_id":"reader","session_id":"governed","task_id":"SYNTH-TASK",
+            "current_task":"Different synthetic intent", "working_state":{"branch":"review","request_id":"request-a"}
+        }}),
+    );
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    assert!(reply.to_string().contains("different intent"), "{reply}");
+    drop(conflicting);
+
     let exact = |revision: Option<&str>| {
         let mut mcp = Mcp::new(root, false);
         mcp.tool(

@@ -1744,6 +1744,22 @@ fn object_wire_schema(schema: &mut schemars::Schema) {
     );
 }
 
+fn checkpoint_write_error(error: anyhow::Error) -> ErrorData {
+    let message = error.to_string();
+    let request_conflict = matches!(
+        error.downcast_ref::<aquifer::MemoryError>(),
+        Some(aquifer::MemoryError::InvalidFile(reason)) if matches!(reason.as_str(),
+            "control request ID was reused with a different intent"
+            | "accepted control request was reused with a different intent"
+            | "control request ID was reused with a different prepared value")
+    );
+    if request_conflict {
+        ErrorData::invalid_params(message, None)
+    } else {
+        ErrorData::internal_error(message, None)
+    }
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = object_wire_schema)]
@@ -3082,7 +3098,7 @@ stores the committed OCF snapshot for memory.session.resume."
                 &working_state,
             )
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(checkpoint_write_error)?;
             return Ok(Json(SessionCheckpointWireResponse::Governed(outcome)));
         }
         let Json(checkpoint) = self
@@ -3151,7 +3167,7 @@ stores the committed OCF snapshot for memory.session.resume."
         promote_session_entry(self.backend.as_ref(), &project, &request)
             .await
             .map(Json)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+            .map_err(governed_session::promotion_rpc_error)
     }
 
     #[tool(

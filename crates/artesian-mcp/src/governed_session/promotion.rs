@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use aquifer::revision::{self, PromotionEvidence, RevisionReceipt};
 use aquifer::{MemoryBackend, MemoryId, SessionKey, StoreMemory};
 use headgate::{ReasonCode, SessionQualifyReceipt, WorkingContextBundle};
@@ -42,6 +42,27 @@ pub struct SessionPromotionOutcome {
     pub qualification_receipt: String,
 }
 
+#[derive(Debug)]
+struct InvalidPromotion(&'static str);
+
+impl std::fmt::Display for InvalidPromotion {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidPromotion {}
+
+pub(crate) fn promotion_rpc_error(error: anyhow::Error) -> rmcp::ErrorData {
+    match error.downcast::<aquifer::MemoryError>() {
+        Ok(error) => crate::revision_error(error),
+        Err(error) if error.is::<InvalidPromotion>() => {
+            rmcp::ErrorData::invalid_params(error.to_string(), None)
+        }
+        Err(error) => rmcp::ErrorData::internal_error(error.to_string(), None),
+    }
+}
+
 fn evidence_id(domain: &str, value: &impl Serialize) -> Result<String> {
     let preimage = serde_json::to_vec(&(domain, value))?;
     Ok(format!("{:x}", Sha256::digest(preimage)))
@@ -77,9 +98,10 @@ pub async fn promote_session_entry(
     .into_iter()
     .any(|field| field.trim().is_empty())
     {
-        bail!(
-            "promotion requires a request ID, branch, entry, slot, durable node and curated text"
-        );
+        return Err(InvalidPromotion(
+            "promotion requires a request ID, branch, entry, slot, durable node and curated text",
+        )
+        .into());
     }
     let session_key = SessionKey::new(
         request.user_id.clone(),
@@ -88,15 +110,21 @@ pub async fn promote_session_entry(
     );
     let key = control_key(project, &session_key, &request.branch);
     let journal = journal(backend)?;
-    let expected = parse_revision(&request.expected_checkpoint_revision)?;
+    let expected = parse_revision(&request.expected_checkpoint_revision)
+        .map_err(|_| InvalidPromotion("invalid source checkpoint revision"))?;
     let source = journal
         .accepted_generation(&key, &expected)
         .await?
-        .context("no admitted checkpoint at the selected revision")?;
+        .ok_or(InvalidPromotion(
+            "no admitted checkpoint at the selected revision",
+        ))?;
     let PreparedCheckpoint::Admitted(checkpoint) =
         prepared_generation(&journal, &key, &source).await?
     else {
-        bail!("promotion source revision does not contain an admitted checkpoint");
+        return Err(InvalidPromotion(
+            "promotion source revision does not contain an admitted checkpoint",
+        )
+        .into());
     };
     let checkpoint = verify_checkpoint(&key, source.request.recorded_at, checkpoint)?;
     let bundle = WorkingContextBundle::from_ocf_session(&checkpoint.session)?;
@@ -109,7 +137,9 @@ pub async fn promote_session_entry(
                 && entry.slot == request.slot
                 && !entry.content.trim().is_empty()
         })
-        .context("the selected checkpoint entry contains no admitted text")?;
+        .ok_or(InvalidPromotion(
+            "the selected checkpoint entry contains no admitted text",
+        ))?;
     let unit_ref = entry.unit_ref.as_ref().unwrap_or(&entry.id);
     let receipt_value = checkpoint
         .session
@@ -123,7 +153,9 @@ pub async fn promote_session_entry(
                     == Some(unit_ref.as_str())
                 && value.get("admitted").and_then(serde_json::Value::as_bool) == Some(true)
         })
-        .context("no accepted qualification receipt for the selected checkpoint entry")?;
+        .ok_or(InvalidPromotion(
+            "no accepted qualification receipt for the selected checkpoint entry",
+        ))?;
     let qualification: SessionQualifyReceipt = serde_json::from_value(receipt_value.clone())?;
     if qualification.branch != request.branch
         || qualification.outcome.reason_code != ReasonCode::Qualified
@@ -159,19 +191,21 @@ pub async fn promote_session_entry(
     {
         return Ok(outcome(receipt, &evidence));
     }
-    let current = journal
-        .head(&key)
-        .await?
-        .context("no admitted checkpoint on the selected branch")?;
-    let current_checkpoint = match prepared_generation(&journal, &key, &current).await? {
-        PreparedCheckpoint::Admitted(_) => current.id,
-        PreparedCheckpoint::Transition(change) => change.checkpoint,
-        PreparedCheckpoint::Rejected(_) => bail!("the accepted branch head contains no checkpoint"),
-    };
-    if current_checkpoint != expected {
-        bail!(
-            "the source checkpoint is stale; select the latest admitted checkpoint for a new promotion"
-        );
+    let current = journal.head(&key).await?.ok_or(InvalidPromotion(
+        "no admitted checkpoint on the selected branch",
+    ))?;
+    if current.id != expected {
+        // A lifecycle change can preserve the same checkpoint while advancing the branch head.
+        let current_checkpoint = match prepared_generation(&journal, &key, &current).await? {
+            PreparedCheckpoint::Admitted(_) => current.id,
+            PreparedCheckpoint::Transition(change) => change.checkpoint,
+            PreparedCheckpoint::Rejected(_) => {
+                bail!("the accepted branch head contains no checkpoint")
+            }
+        };
+        if current_checkpoint != expected {
+            return Err(InvalidPromotion("the source checkpoint is stale; select the latest admitted checkpoint for a new promotion").into());
+        }
     }
     let receipt = revision::promote(
         backend,

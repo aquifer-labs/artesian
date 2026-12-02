@@ -3,6 +3,7 @@
 mod promotion;
 mod retention;
 
+pub(crate) use promotion::promotion_rpc_error;
 pub use promotion::{SessionPromotionOutcome, SessionPromotionRequest, promote_session_entry};
 
 pub use retention::{
