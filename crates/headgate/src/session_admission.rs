@@ -109,15 +109,24 @@ pub fn assess_session(
         return admission.reject(ReasonCode::Other("invalid_session_schema".to_owned()));
     }
 
-    let mut ids = BTreeMap::new();
+    let mut entries_by_slot = BTreeMap::new();
+    let mut required_ids = BTreeSet::new();
+    let mut required_tokens = 0;
     let mut duplicates = Vec::with_capacity(bundle.snapshot.entries.len());
     for entry in &bundle.snapshot.entries {
         if entry.id.is_empty() || !entry.score.is_finite() {
             return admission.reject(ReasonCode::Other("invalid_session_entry".to_owned()));
         }
-        let duplicate = match ids.get(entry.id.as_str()) {
+        // Checkpoint recall can select one memory as both an invariant and a session fact.
+        // Each declared slot is part of the addressed snapshot entry.
+        let address = (entry.id.as_str(), entry.slot.as_str());
+        let duplicate = match entries_by_slot.get(&address) {
             None => {
-                ids.insert(entry.id.as_str(), entry);
+                entries_by_slot.insert(address, entry);
+                if admission.required_entries.contains(&entry.id) {
+                    required_ids.insert(entry.id.as_str());
+                    required_tokens += entry.tokens;
+                }
                 false
             }
             Some(earlier) if same_entry(earlier, entry) => true,
@@ -127,18 +136,9 @@ pub fn assess_session(
         };
         duplicates.push(duplicate);
     }
-    if !admission
-        .required_entries
-        .iter()
-        .all(|id| ids.contains_key(id.as_str()))
-    {
+    if required_ids.len() != admission.required_entries.len() {
         return admission.reject(ReasonCode::Other("missing_required_entry".to_owned()));
     }
-    let required_tokens: usize = admission
-        .required_entries
-        .iter()
-        .map(|id| ids[id.as_str()].tokens)
-        .sum();
     if admission
         .max_tokens
         .is_some_and(|budget| required_tokens > budget)
@@ -190,8 +190,7 @@ pub fn assess_session(
 }
 
 fn same_entry(left: &SnapshotEntry, right: &SnapshotEntry) -> bool {
-    left.slot == right.slot
-        && left.content == right.content
+    left.content == right.content
         && left.tokens == right.tokens
         && left.resolution == right.resolution
         && left.unit_ref == right.unit_ref
@@ -314,6 +313,37 @@ mod tests {
             receipt.expected_revision.as_deref(),
             Some("fixture-previous-head")
         );
+    }
+
+    #[test]
+    fn one_source_can_fill_two_declared_roles_and_both_count_toward_budget() {
+        let required = BTreeSet::from(["shared-entry".to_owned()]);
+        let mut policy = admission(&required);
+        let fact = entry("shared-entry", "preserve this synthetic evidence", 5);
+        let constraint = SnapshotEntry {
+            slot: "constraint".into(),
+            ..fact.clone()
+        };
+        let mut proposed = bundle(vec![constraint, fact]);
+        proposed.snapshot.schema.push("constraint".into());
+        let key = SessionKey::default_session();
+        policy.max_tokens = Some(10);
+        let SessionAssessment::Admitted(session) =
+            assess_session(proposed.clone(), &key, None, &policy).unwrap()
+        else {
+            panic!("expected both roles to survive admission");
+        };
+        assert_eq!(session.snapshot["entries"][0]["slot"], "constraint");
+        assert_eq!(session.snapshot["entries"][1]["slot"], "task-state");
+        assert_eq!(session.snapshot["token_count"], 10);
+
+        policy.max_tokens = Some(9);
+        let SessionAssessment::Rejected(receipt) =
+            assess_session(proposed, &key, None, &policy).unwrap()
+        else {
+            panic!("the budget must account for both accepted roles");
+        };
+        assert_eq!(receipt.outcome.reason_code, ReasonCode::BudgetSaturated);
     }
 
     #[test]
