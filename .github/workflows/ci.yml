@@ -93,6 +93,11 @@ jobs:
           QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
           QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
         run: cargo test -p artesian-mcp --all-features --test memory_tools live_qdrant_context_requires_goal_evidence_for_invariants -- --ignored --exact
+      - name: Verify live Qdrant tag filtering
+        env:
+          QDRANT_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6334] }}
+          QDRANT_REST_URL: http://127.0.0.1:${{ job.services.qdrant.ports[6333] }}
+        run: cargo test -p aquifer --all-features --test qdrant live_qdrant_filters_any_and_all_tags_before_ranking -- --ignored --exact
   update-identity:
     name: Update process identity (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

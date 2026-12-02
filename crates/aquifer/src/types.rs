@@ -342,7 +342,11 @@ pub struct RetractReport {
 pub struct MemoryQuery {
     pub text: String,
     pub limit: usize,
+    /// Require every listed tag, with exact case-sensitive matching.
     pub tags: Vec<String>,
+    /// If this list has entries, require at least one of these exact tags as well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags_any: Vec<String>,
     pub node_id: Option<String>,
     #[serde(default)]
     pub scope: Option<MemoryScope>,
@@ -367,6 +371,7 @@ impl MemoryQuery {
             text: text.into(),
             limit: 10,
             tags: Vec::new(),
+            tags_any: Vec::new(),
             node_id: None,
             scope: None,
             agent_id: None,
@@ -386,6 +391,22 @@ impl MemoryQuery {
     pub fn with_project(mut self, project: impl Into<String>) -> Self {
         self.project = normalize_project(project.into());
         self
+    }
+
+    /// Add required tags and set the optional alternative tag list.
+    pub fn with_tags(mut self, tags_all: Vec<String>, tags_any: Vec<String>) -> Self {
+        self.tags.extend(tags_all);
+        self.tags_any = tags_any;
+        self
+    }
+
+    pub(crate) fn has_tag_filter(&self) -> bool {
+        !self.tags.is_empty() || !self.tags_any.is_empty()
+    }
+
+    pub(crate) fn matches_tags(&self, tags: &[String]) -> bool {
+        self.tags.iter().all(|tag| tags.contains(tag))
+            && (self.tags_any.is_empty() || self.tags_any.iter().any(|tag| tags.contains(tag)))
     }
 
     pub fn effective_project(&self) -> &str {

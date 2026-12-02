@@ -18,6 +18,8 @@ llm = ["dep:reqwest", "dep:tokio"]
 # byte-level compression layer under the ACC control plane.
 # Default build does not depend on headroom; behavior is unchanged when this is off.
 headroom = []
+# Derive MCP wire schemas without adding a schema dependency to Headgate alone.
+schema = ["dep:schemars"]
 
 [dependencies]
 aquifer = { path = "../aquifer" }
@@ -25,6 +27,7 @@ artesian-core = { path = "../artesian-core" }
 chrono.workspace = true
 fs2 = "0.4.3"
 futures-util.workspace = true
+schemars = { workspace = true, features = ["chrono04"], optional = true }
 serde.workspace = true
 thiserror.workspace = true
 tiktoken-rs.workspace = true
