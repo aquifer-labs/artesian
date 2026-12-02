@@ -437,6 +437,43 @@ fn cli_init_sqlite_vec_ensures_project_payload_index() {
     isolated.assert_registration_isolated(tempdir.path());
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_reports_an_inference_worker_startup_deadline() {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let tempdir = TempDir::new("d");
+    let runtime = tempdir.join("i");
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    // A worker still owns the runtime but has not opened its socket.
+    let owner = fs::File::create(runtime.join("owner.lock")).unwrap();
+    let _owner = Flock::lock(owner, FlockArg::LockExclusiveNonblock).unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_artesian"))
+        .args(["doctor", "--backend", "sqlite-vec"])
+        .current_dir(tempdir.path())
+        .env("HOME", tempdir.path())
+        .env("ARTESIAN_HOME", tempdir.path())
+        .env("ARTESIAN_INFERENCE_RUNTIME_DIR", &runtime)
+        .output()
+        .expect("doctor should run");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(!result.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("inference socket deadline exceeded"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("local inference worker timed out"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("rerun the same doctor command"), "{stdout}");
+    assert!(!stdout.contains("memory rebuild"), "{stdout}");
+    assert!(!runtime.join("v1.sock").exists());
+}
+
 #[test]
 fn cli_backfill_reports_bad_markdown_and_imports_tasks() {
     let tempdir = TempDir::new("cli-import");

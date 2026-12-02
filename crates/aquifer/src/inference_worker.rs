@@ -35,7 +35,7 @@ use socket2::{Domain, SockAddr, Socket, Type};
 
 use crate::{
     FastembedReranker, FastembedTextEmbedder, MemoryError, MemoryResult,
-    PINNED_FASTEMBED_DIMENSIONS, Reranker, SearchHit, TextEmbedder,
+    PINNED_FASTEMBED_DIMENSIONS, Reranker, SearchHit, TextEmbedder, types::InferenceWorkerDeadline,
 };
 
 /// Internal executable entry point used by both the multicall binary and standalone MCP.
@@ -412,7 +412,7 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
-        .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "inference socket deadline exceeded"))
+        .ok_or_else(|| io::Error::new(ErrorKind::TimedOut, InferenceWorkerDeadline))
 }
 
 fn wait_ready(stream: &UnixStream, flags: PollFlags, deadline: Instant) -> io::Result<()> {
@@ -755,6 +755,7 @@ mod tests {
         let start = Instant::now();
         let err = connect_or_start(dir, timeout, || panic!("spawn while owner held")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(MemoryError::from(err).is_inference_worker_deadline());
         assert!(start.elapsed() >= timeout);
         assert!(start.elapsed() < Duration::from_secs(2));
 

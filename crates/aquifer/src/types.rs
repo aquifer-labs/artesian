@@ -71,6 +71,17 @@ pub enum MemoryError {
     LaneLockTimeout { lane: String, timeout_millis: u128 },
 }
 
+#[derive(Debug, Error)]
+#[error("inference socket deadline exceeded")]
+pub(crate) struct InferenceWorkerDeadline;
+
+impl MemoryError {
+    /// Whether a local inference worker ran out of time while opening or using its socket.
+    pub fn is_inference_worker_deadline(&self) -> bool {
+        matches!(self, Self::Io(error) if error.get_ref().is_some_and(|source| source.is::<InferenceWorkerDeadline>()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MemoryId(String);
 
