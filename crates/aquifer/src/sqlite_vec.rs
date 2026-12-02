@@ -379,18 +379,44 @@ struct SqliteControlStorage {
     collection: String,
 }
 
+impl SqliteControlStorage {
+    fn exists(connection: &Connection) -> MemoryResult<bool> {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = '_artesian_control_v1' AND type = 'table')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sqlite_error)
+    }
+}
+
 impl crate::control::ControlStorage for SqliteControlStorage {
+    fn list_head_addresses<'a>(
+        &'a self,
+        namespace: &'a str,
+    ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+        async move {
+            let connection = self.store.lock()?;
+            if !Self::exists(&connection)? {
+                return Ok(Vec::new());
+            }
+            let prefix = format!("{}{namespace}-%", crate::control::CONTROL_ID_PREFIX);
+            let mut query = connection
+                .prepare("SELECT address FROM _artesian_control_v1 WHERE collection = ?1 AND address LIKE ?2")
+                .map_err(sqlite_error)?;
+            query
+                .query_map(params![self.collection, prefix], |row| row.get(0))
+                .map_err(sqlite_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sqlite_error)
+        }.boxed()
+    }
+
     fn read<'a>(&'a self, address: &'a str) -> BoxFuture<'a, MemoryResult<Option<String>>> {
         async move {
             let connection = self.store.lock()?;
-            let present = connection
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = '_artesian_control_v1' AND type = 'table')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sqlite_error)?;
-            if !present {
+            if !Self::exists(&connection)? {
                 return Ok(None);
             }
             connection
@@ -401,7 +427,8 @@ impl crate::control::ControlStorage for SqliteControlStorage {
                 )
                 .optional()
                 .map_err(sqlite_error)
-        }.boxed()
+        }
+        .boxed()
     }
 
     fn compare_exchange<'a>(

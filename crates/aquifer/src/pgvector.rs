@@ -356,6 +356,23 @@ struct PgControlStorage {
 }
 
 impl crate::control::ControlStorage for PgControlStorage {
+    fn list_head_addresses<'a>(
+        &'a self,
+        namespace: &'a str,
+    ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+        async move {
+            let prefix = format!("{}{namespace}-%", crate::control::CONTROL_ID_PREFIX);
+            match self.client.query(
+                "SELECT address FROM _artesian_control_v1 WHERE collection = $1 AND address LIKE $2",
+                &[&self.collection, &prefix],
+            ).await {
+                Ok(rows) => Ok(rows.into_iter().map(|row| row.get(0)).collect()),
+                Err(error) if error.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(Vec::new()),
+                Err(error) => Err(MemoryError::Database(error.to_string())),
+            }
+        }.boxed()
+    }
+
     fn read<'a>(&'a self, address: &'a str) -> BoxFuture<'a, MemoryResult<Option<String>>> {
         async move {
             match self
