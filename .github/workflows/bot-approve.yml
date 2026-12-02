@@ -29,14 +29,47 @@ jobs:
                   fi
 
                   PR_JSON=$(gh pr view "$PR_NUMBER" \
-                    --repo "${{ github.repository }}" \
+                    --repo "$GITHUB_REPOSITORY" \
                     --json state,baseRefName,author,reviewDecision,headRefOid \
-                    --jq '.')
+                    --jq '.') || {
+                    echo "::error::Failed to read GitHub pull request #${PR_NUMBER}."
+                    exit 1
+                  }
 
                   PR_HEAD_SHA=$(echo "$PR_JSON" | jq -r '.headRefOid')
-                  BASE_SHA=$(gh api repos/${{ github.repository }}/git/ref/heads/main --jq '.object.sha')
-                  COMPARE_JSON=$(gh api repos/${{ github.repository }}/compare/${BASE_SHA}...${PR_HEAD_SHA} --jq '.')
-                  BEHIND_BY=$(echo "$COMPARE_JSON" | jq -r '.behind_by // 0')
+                  BASE_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha') || {
+                    echo "::error::Failed to read GitHub ref heads/main."
+                    exit 1
+                  }
+
+                  COMPARE_ERRORS=$(mktemp)
+                  trap 'rm -f -- "$COMPARE_ERRORS"' EXIT
+                  compare_behind_by() {
+                    local endpoint="$1" delay response diagnostic protocol code
+                    for delay in 1 2 0; do
+                      if response=$(gh api --include "$endpoint" --jq '.behind_by' 2>"$COMPARE_ERRORS"); then
+                        cat "$COMPARE_ERRORS" >&2
+                        response=${response//$'\r'/}
+                        response=${response#*$'\n\n'}
+                        if [[ "$response" =~ ^[0-9]+$ ]]; then
+                          printf '%s\n' "$response"
+                          return 0
+                        fi
+                        echo "::error::GitHub compare $endpoint returned an invalid behind_by count." >&2
+                        return 1
+                      fi
+                      diagnostic=$(<"$COMPARE_ERRORS")
+                      read -r protocol code _ <<< "${response//$'\r'/}"
+                      if [ "$delay" -eq 0 ] || [[ "$protocol" != HTTP/* || "$code" != 404 ]]; then
+                        printf '::error::GitHub compare %s failed.\n%s\n' "$endpoint" "$diagnostic" >&2
+                        return 1
+                      fi
+                      echo "GitHub compare $endpoint returned HTTP 404. Retrying in ${delay}s." >&2
+                      sleep "$delay"
+                    done
+                  }
+
+                  BEHIND_BY=$(compare_behind_by "repos/${GITHUB_REPOSITORY}/compare/${BASE_SHA}...${PR_HEAD_SHA}")
 
                   IS_BEHIND=false
                   if [ "${BEHIND_BY}" -gt 0 ]; then
