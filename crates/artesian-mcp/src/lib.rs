@@ -596,7 +596,7 @@ pub struct FindHit {
     pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
-    #[serde(skip_serializing_if = "is_zero_u32")]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub useful_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_distance: Option<usize>,
@@ -1679,17 +1679,20 @@ pub struct SessionResumeByTaskRequest {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionCheckpointResponse {
     pub summary: SessionSummaryPayload,
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionResumeResponse {
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SessionResumeByTaskResponse {
     /// The full resume packet (same shape as memory.session.resume).
+    #[schemars(with = "headgate::ResumePacket")]
     pub packet: serde_json::Value,
     /// The matched session's task_id.
     pub matched_task_id: String,
