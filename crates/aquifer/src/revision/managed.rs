@@ -21,7 +21,7 @@ pub enum HistoryValue {
         generation_id: MemoryId,
         predecessor_id: Option<MemoryId>,
         recorded_at: Option<DateTime<Utc>>,
-        body: StoreMemory,
+        body: Box<StoreMemory>,
         reason: Option<String>,
         evidence: Option<PromotionEvidence>,
     },
@@ -426,7 +426,7 @@ pub async fn history(
             generation_id: value.id,
             predecessor_id,
             recorded_at: generation.request.recorded_at,
-            body: value.body,
+            body: Box::new(value.body),
             reason: value.reason,
             evidence: value.evidence,
         });
