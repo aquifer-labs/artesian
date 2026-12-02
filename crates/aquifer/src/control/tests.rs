@@ -35,6 +35,7 @@ fn request(id: &str, expected: Option<GenerationId>) -> ControlRequest {
         fingerprint: format!("digest-{id}"),
         value_ref: format!("snapshot-{id}"),
         recorded_at: None,
+        visible_until: None,
     }
 }
 
@@ -171,6 +172,7 @@ async fn prepared_contract(one: &ControlJournal, two: &ControlJournal) {
         fingerprint: "intent-a".into(),
         value_ref: reference.as_str().into(),
         recorded_at: Some(chrono::DateTime::from_timestamp(1_730_000_000, 0).unwrap()),
+        visible_until: None,
     };
     let other = ControlKey {
         owner: ControlOwner {

@@ -165,3 +165,58 @@ Existing checkpoints whose original session JSON is intact remain readable. Olde
 or Qdrant checkpoints may have lost punctuation or spacing during chunking, even when stored
 in a single record. The restore error identifies the affected key. From the producer session, run
 `memory.session.checkpoint` again with that key if the original handoff state is still available.
+
+### Checkpoint admission and branches
+
+New checkpoints include OCF qualification decisions. Existing callers can keep sending the
+same requests. A checkpoint keeps the established packet shape and size behavior. Ordinary
+`memory.store` requests with `scope: "session"` qualify the working entry before storing it and
+retain the accepted decision with the record. An anchor is a draft used to prepare a checkpoint.
+It can also help a host recover a working view after compaction.
+
+For conditional writes and retry recovery, set `working_state` on `memory.session.checkpoint`.
+Use a unique `request_id`, a `branch`, and the last accepted `expected_revision` when advancing
+that branch. Omit the expected revision when creating a branch. An optional `max_tokens` is an
+explicit admission limit. A rejected operation returns its qualification reason and the
+observed current revision. A retry of an accepted operation returns that same revision and
+packet even after another write advances the head. Reuse an ID only for the same operation.
+Conditional writes with Qdrant require 1.17 or later.
+
+Set `working_state: {"branch":"review"}` on either resume tool to read the accepted branch
+head. Exact `memory.session.resume` also accepts `revision` in that object to restore an earlier
+accepted packet. Task search in this mode compares accepted timestamps within the configured
+project and selected owner. If omitted, the owner is `default`.
+
+The CLI accepts `artesian session checkpoint --request-id ... --branch ...` with optional
+`--expected-revision` and `--max-tokens`. Use `artesian session resume <task-query> --branch ...`
+for the latest accepted branch match. These calls use the project in the selected config.
+
+For lightweight working state, give `working_state.entry` an `id` and `content`, or pass
+`--entry-id` and `--entry-content` to the CLI checkpoint. This qualifies one submitted fact
+directly without a recall pass. The accepted entry is the new branch packet and earlier packets
+stay available by revision. An explicit budget must fit that entry. A new direct proposal to a
+closed or archived branch receives `session_closed`. Plain `memory.store` with `scope: "session"`
+continues to qualify individual records in the unbranched legacy scope. It cannot change or
+reopen a governed branch. An explicit revision of an individual session record qualifies its
+replacement text. An exact retry retains the first receipt, and the previous receipt stays
+available in revision history.
+
+For a governed branch, `artesian session lifecycle close` accepts its exact current revision and
+an operator request ID. Add `--archive-after-seconds` on close to hide the branch from ordinary
+exact and task-based resume when the delay elapses. No background job or write during resume is
+needed. Accepted revisions and their content remain available by exact revision. A closed branch
+without an explicit delay remains available. `artesian session lifecycle restore` makes the same
+accepted packet current again using the closed or explicitly archived head. An operator can also
+record an explicit `archive` transition after the deadline. Closure, archive and restore preserve
+checkpoint bytes, and legacy checkpoints keep their existing retention.
+
+Use `memory.session.promote` or `artesian session promote` to put one curated fact in durable
+project memory. Supply the branch's accepted checkpoint revision and the entry ID and slot from
+its packet. Artesian verifies that the entry was admitted and records the qualification reference
+with the durable write. A new promotion needs the branch's current admitted checkpoint, including
+the retained checkpoint of a closed or archived branch. A retry resolves the same saved receipt
+when the source has advanced and the request, content and evidence still match.
+
+Set the durable node ID and a stable request ID. Leave the expected destination generation absent
+to create a new node. Give the exact current destination generation to replace an existing node.
+The source checkpoint revision and the destination generation track separate records.

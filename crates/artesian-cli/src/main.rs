@@ -27,8 +27,11 @@ use artesian_core::{
     Agent, AgentBinding, ArtesianConfig, MemoryBackendKind, MemoryConfig, Mode, Role, SpawnRequest,
 };
 use artesian_mcp::{
-    QualifyResponse, SessionCheckpointRequest, build_session_bundle_for_cli,
-    checkpoint_anchor_for_cli, open_anchor_store, qualify_memory_candidate,
+    QualifyResponse, SessionCheckpointRequest, SessionLifecycleAction, SessionLifecycleRequest,
+    SessionPromotionRequest, WorkingSessionEntry, WorkingSessionTaskRead, WorkingSessionWrite,
+    build_session_bundle_for_cli, change_session_phase, governed_checkpoint,
+    governed_resume_by_task, open_anchor_store, prepare_checkpoint_anchor_for_cli,
+    promote_session_entry, qualify_memory_candidate, qualify_session_store, revise_memory,
     session_scoped_hits_for_cli,
 };
 use artesian_process_agent::{
@@ -50,7 +53,7 @@ use flume::{
 use headgate::{
     Headgate, HeadgateConfig, LifecycleEntry, MemoryRecallStore, RecallStore, SnapshotEntry,
     WorkingContextBundle, WorkingContextSnapshot, count_tokens, load_savings_rollup,
-    record_savings,
+    qualify_legacy_checkpoint, record_savings,
 };
 use headrace::{
     ClaimRequest, CommandVerifier, FilesTaskStore, NewTask, TaskKind, TaskStore, VectorTaskStore,
@@ -802,6 +805,21 @@ enum SessionCommand {
         plan_pointer: Option<String>,
         #[arg(long)]
         last_failed_check: Option<String>,
+        /// Stable operation ID for a governed checkpoint. Reuse it for retries.
+        #[arg(long)]
+        request_id: Option<String>,
+        /// Branch name. Defaults to main for a governed checkpoint.
+        #[arg(long, requires = "request_id")]
+        branch: Option<String>,
+        #[arg(long, requires = "request_id")]
+        expected_revision: Option<String>,
+        #[arg(long, requires = "request_id")]
+        max_tokens: Option<usize>,
+        /// Submit one complete working-state entry instead of recalling a handoff packet.
+        #[arg(long, requires_all = ["request_id", "entry_content"])]
+        entry_id: Option<String>,
+        #[arg(long, requires = "entry_id")]
+        entry_content: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -816,6 +834,9 @@ enum SessionCommand {
         task_query: String,
         #[arg(long = "user")]
         user_id: Option<String>,
+        /// Select the latest accepted working-state revision on this branch.
+        #[arg(long)]
+        branch: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -823,6 +844,72 @@ enum SessionCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    /// Close, archive or restore the exact accepted revision of a working session.
+    Lifecycle {
+        #[arg(value_enum)]
+        action: SessionLifecycleArg,
+        #[arg(long = "user")]
+        user_id: Option<String>,
+        #[arg(long = "session")]
+        session_id: String,
+        #[arg(long = "task")]
+        task_id: Option<String>,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_revision: String,
+        /// Configure a reversible archive deadline when closing the session.
+        #[arg(long)]
+        archive_after_seconds: Option<i64>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+    /// Promote one fact backed by an admitted checkpoint entry.
+    Promote {
+        #[arg(long = "user")]
+        user_id: Option<String>,
+        #[arg(long = "session")]
+        session_id: String,
+        #[arg(long = "task")]
+        task_id: Option<String>,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        expected_checkpoint_revision: String,
+        #[arg(long)]
+        entry_id: String,
+        #[arg(long)]
+        slot: String,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        content: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        expected_generation_id: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SessionLifecycleArg {
+    Close,
+    Archive,
+    Restore,
 }
 
 #[derive(Debug, Subcommand)]
@@ -3428,8 +3515,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let project = effective_project(project, &memory_config);
             let backend = open_memory_backend(&memory_config)?;
-            let record = aquifer::revision::store_canonical(
-                backend.as_ref(),
+            let memory = qualify_session_store(
                 StoreMemory {
                     content,
                     tags,
@@ -3449,8 +3535,8 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                     relations,
                 }
                 .with_concept_fields(concept_type, title),
-            )
-            .await?;
+            )?;
+            let record = aquifer::revision::store_canonical(backend.as_ref(), memory).await?;
             println!("stored memory id={} node_id={}", record.id, record.node_id);
         }
         MemoryCommand::Revise {
@@ -3462,7 +3548,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         } => {
             let (node, config) = target.resolve()?;
             let backend = open_memory_backend(&config)?;
-            let receipt = aquifer::revision::revise(
+            let receipt = revise_memory(
                 backend.as_ref(),
                 aquifer::revision::RevisionIntent {
                     node,
@@ -4438,7 +4524,7 @@ async fn claude_pre_compact(
         .await
         .unwrap_or_default();
     let bundle = hook_recovery_bundle(&anchor, &hits);
-    let session = bundle.to_ocf_session(&key, Some("claude-code".to_string()))?;
+    let session = qualify_legacy_checkpoint(bundle, &key, "claude-code")?;
     let packet = WorkingContextBundle::resume_packet_from_session(&session)?;
     let summary = SessionStore::new(backend_handle).store(session).await?;
 
@@ -4723,6 +4809,12 @@ async fn session(command: SessionCommand) -> Result<()> {
             last_decisions,
             plan_pointer,
             last_failed_check,
+            request_id,
+            branch,
+            expected_revision,
+            max_tokens,
+            entry_id,
+            entry_content,
             config,
             root,
             backend,
@@ -4748,7 +4840,23 @@ async fn session(command: SessionCommand) -> Result<()> {
                 last_failed_check,
                 limit: None,
             };
-            let anchor = checkpoint_anchor_for_cli(&anchor_store, &key, &request).await?;
+            if let Some(request_id) = request_id {
+                let working = WorkingSessionWrite {
+                    request_id,
+                    branch: branch.unwrap_or_else(|| "main".to_owned()),
+                    expected_revision,
+                    max_tokens,
+                    entry: entry_id
+                        .zip(entry_content)
+                        .map(|(id, content)| WorkingSessionEntry { id, content }),
+                };
+                let project = effective_project(None, &memory);
+                let outcome =
+                    governed_checkpoint(backend.as_ref(), &project, &request, &working).await?;
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                return Ok(());
+            }
+            let anchor = prepare_checkpoint_anchor_for_cli(&anchor_store, &key, &request).await?;
             let session_hits = session_scoped_hits_for_cli(backend.as_ref(), &key, 8).await?;
             let bundle = build_session_bundle_for_cli(
                 Some(&anchor),
@@ -4756,18 +4864,37 @@ async fn session(command: SessionCommand) -> Result<()> {
                 &[],
                 request.last_failed_check.as_deref(),
             );
-            let session = bundle.to_ocf_session(&key, Some(request.agent_id.clone()))?;
+            let session = qualify_legacy_checkpoint(bundle, &key, &request.agent_id)?;
+            anchor_store.set_for_session(&key, anchor).await?;
             let summary = SessionStore::new(backend).store(session).await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
         SessionCommand::Resume {
             task_query,
             user_id,
+            branch,
             config,
             root,
             backend,
         } => {
-            let backend = open_backend_for_command(&config, root, backend)?;
+            let memory = memory_config_for_command(&config, root, backend)?;
+            let backend = open_memory_backend(&memory)?;
+            if let Some(branch) = branch {
+                let project = effective_project(None, &memory);
+                let Some(matched) = governed_resume_by_task(
+                    backend.as_ref(),
+                    &project,
+                    user_id,
+                    &task_query,
+                    &WorkingSessionTaskRead { branch },
+                )
+                .await?
+                else {
+                    bail!("no admitted checkpoint matched on the requested branch");
+                };
+                println!("{}", serde_json::to_string_pretty(&matched)?);
+                return Ok(());
+            }
             let Some(matched) = SessionStore::new(backend)
                 .load_by_task(&task_query, user_id)
                 .await?
@@ -4806,6 +4933,75 @@ async fn session(command: SessionCommand) -> Result<()> {
                     )
                 })?;
             println!("{}", serde_json::to_string_pretty(&packet)?);
+        }
+        SessionCommand::Lifecycle {
+            action,
+            user_id,
+            session_id,
+            task_id,
+            branch,
+            request_id,
+            expected_revision,
+            archive_after_seconds,
+            config,
+            root,
+            backend,
+        } => {
+            let memory = memory_config_for_command(&config, root, backend)?;
+            let backend = open_memory_backend(&memory)?;
+            let key = SessionKey::new(user_id, Some(session_id), task_id);
+            let action = match action {
+                SessionLifecycleArg::Close => SessionLifecycleAction::Close,
+                SessionLifecycleArg::Archive => SessionLifecycleAction::Archive,
+                SessionLifecycleArg::Restore => SessionLifecycleAction::Restore,
+            };
+            let request = SessionLifecycleRequest {
+                action,
+                branch: &branch,
+                request_id: &request_id,
+                expected_revision: &expected_revision,
+                archive_after_seconds,
+            };
+            let project = effective_project(None, &memory);
+            let result = change_session_phase(backend.as_ref(), &project, &key, &request).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        SessionCommand::Promote {
+            user_id,
+            session_id,
+            task_id,
+            branch,
+            expected_checkpoint_revision,
+            entry_id,
+            slot,
+            node_id,
+            content,
+            request_id,
+            expected_generation_id,
+            reason,
+            config,
+            root,
+            backend,
+        } => {
+            let memory = memory_config_for_command(&config, root, backend)?;
+            let project = effective_project(None, &memory);
+            let backend = open_memory_backend(&memory)?;
+            let request = SessionPromotionRequest {
+                user_id,
+                session_id: Some(session_id),
+                task_id,
+                branch,
+                expected_checkpoint_revision,
+                entry_id,
+                slot,
+                node_id,
+                content,
+                request_id,
+                expected_generation_id,
+                reason,
+            };
+            let outcome = promote_session_entry(backend.as_ref(), &project, &request).await?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
     }
     Ok(())
