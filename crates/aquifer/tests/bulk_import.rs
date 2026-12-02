@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tests for batched bulk import (`MemoryBackend::bulk_store`) and incremental replication.
-//! All tests use the in-memory SQLite-vec backend — no external Qdrant required.
+//! SQLite tests use the in-memory backend.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
+#[cfg(feature = "sqlite-vec")]
+use std::sync::Arc;
 
+use aquifer::{MemoryBackend, MemoryTier, StoreMemory};
+#[cfg(feature = "sqlite-vec")]
 use aquifer::{
-    MemoryBackend, MemoryResult, MemoryTier, SqliteVecVectorStore, StoreMemory, TextEmbedder,
-    VectorMemoryBackend, VectorMemoryConfig,
+    MemoryResult, SqliteVecVectorStore, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
 };
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "sqlite-vec")]
 const TEST_DIMS: usize = 8;
 
+#[cfg(feature = "sqlite-vec")]
 struct ConstantEmbedder;
 
+#[cfg(feature = "sqlite-vec")]
 impl TextEmbedder for ConstantEmbedder {
     fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Ok(test_vec(text))
@@ -25,6 +31,7 @@ impl TextEmbedder for ConstantEmbedder {
     }
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn test_vec(text: &str) -> Vec<f32> {
     let mut v = vec![0.0f32; TEST_DIMS];
     for token in text.split_whitespace() {
@@ -43,6 +50,7 @@ fn test_vec(text: &str) -> Vec<f32> {
     v
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn make_backend(collection: &str) -> VectorMemoryBackend<SqliteVecVectorStore> {
     let store = SqliteVecVectorStore::in_memory().expect("in-memory sqlite-vec");
     VectorMemoryBackend::with_embedder(
@@ -81,6 +89,7 @@ fn atom(content: &str) -> StoreMemory {
 // ── Task 1: batched import ────────────────────────────────────────────────────
 
 /// `bulk_store` stores all supplied memories and reports correct counts.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn bulk_store_stores_all_memories_and_reports_correct_counts() {
     let backend = make_backend("bulk-counts");
@@ -98,6 +107,7 @@ async fn bulk_store_stores_all_memories_and_reports_correct_counts() {
 /// Re-importing the same content is idempotent: the second `bulk_store` call upserts the same
 /// content-hash IDs (the underlying store silently overwrites) and reports stored=N again.
 /// Critically, a subsequent `find` still returns the content — correctness is preserved.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn bulk_store_is_idempotent_second_import_adds_zero_new_points() {
     let backend = make_backend("bulk-idempotent");
@@ -131,6 +141,7 @@ async fn bulk_store_is_idempotent_second_import_adds_zero_new_points() {
 }
 
 /// `bulk_store` with an empty slice returns a zeroed report without panicking.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn bulk_store_empty_slice_is_a_noop() {
     let backend = make_backend("bulk-empty");
@@ -142,6 +153,7 @@ async fn bulk_store_empty_slice_is_a_noop() {
 
 /// Batching respects the batch_size: with a batch_size of 1, every chunk is sent in its own
 /// call but the final result is still correct.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn bulk_store_batch_size_one_stores_all_chunks_correctly() {
     let backend = make_backend("bulk-batch1");
@@ -175,6 +187,7 @@ async fn bulk_store_default_impl_files_backend_stores_all() {
 
 /// Simulates the incremental-replication "only upsert missing points" contract using two
 /// in-memory backends: populate `source`, then bulk_store only the delta into `target`.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn incremental_logic_only_upserts_delta_points() {
     let source = make_backend("incr-source");
@@ -202,6 +215,7 @@ async fn incremental_logic_only_upserts_delta_points() {
 /// With `--prune` semantics: removing a memory from source means `bulk_store` of the updated
 /// set into target replaces the full set (upsert idempotency keeps existing points intact
 /// and the remove is handled at the diff layer, which we verify here by count).
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn incremental_logic_full_resync_produces_exact_target_count() {
     let source = make_backend("incr-prune-src");

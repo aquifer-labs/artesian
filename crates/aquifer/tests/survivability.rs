@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "vector")]
 use std::{
     collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex},
 };
 
+#[cfg(feature = "vector")]
 use aquifer::{
-    Distance, MemoryBackend, MemoryError, MemoryResult, MigrationPlan, SnapshotReport,
-    SqliteVecVectorStore, TextEmbedder, VectorCollection, VectorCollectionAdmin,
-    VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchHit,
-    VectorStore, VectorStoreCapabilities, migrate_headwater_bundle, verify_headwater_bundle,
+    Distance, MemoryResult, MigrationPlan, SnapshotReport, TextEmbedder, VectorCollection,
+    VectorCollectionAdmin, VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch,
+    VectorSearchHit, VectorStore, VectorStoreCapabilities, migrate_headwater_bundle,
 };
+#[cfg(feature = "sqlite-vec")]
+use aquifer::{MemoryBackend, MemoryError, SqliteVecVectorStore};
+use aquifer::{export_headwater_bundle, verify_headwater_bundle};
 use artesian_test_support::TempDir;
+#[cfg(feature = "vector")]
 use futures_util::{FutureExt, future::BoxFuture};
 
 #[tokio::test]
@@ -54,8 +59,18 @@ headwater readers tolerate unknown scalar keys.
 
     assert_eq!(report.files, 2);
     assert_eq!(report.records, 2);
+
+    let exported = TempDir::new("headwater-export");
+    let export =
+        export_headwater_bundle(tempdir.path(), exported.path()).expect("bundle should export");
+    assert_eq!(export.copied_files, 2);
+    assert_eq!(
+        verify_headwater_bundle(exported.path()).expect("exported bundle should verify"),
+        report,
+    );
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn embedding_model_mismatch_refuses_collection_access() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec should open");
@@ -94,6 +109,7 @@ async fn embedding_model_mismatch_refuses_collection_access() {
     assert!(matches!(error, MemoryError::CompatMismatch { .. }));
 }
 
+#[cfg(feature = "vector")]
 #[tokio::test]
 async fn migration_rebuilds_new_collection_and_alias_swaps_idempotently() {
     let tempdir = TempDir::new("migration");
@@ -142,10 +158,13 @@ Re-embedded memory is rebuilt from headwater.
     assert_eq!(second.skipped_duplicates, 1);
 }
 
+#[cfg(feature = "vector")]
 const TEST_DIMENSIONS: usize = 3;
 
+#[cfg(feature = "vector")]
 struct TestEmbedder;
 
+#[cfg(feature = "vector")]
 impl TextEmbedder for TestEmbedder {
     fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Ok(test_vector(text))
@@ -156,22 +175,26 @@ impl TextEmbedder for TestEmbedder {
     }
 }
 
+#[cfg(feature = "vector")]
 fn test_vector(text: &str) -> Vec<f32> {
     let length = text.len() as f32;
     vec![length, length.rem_euclid(7.0), 1.0]
 }
 
+#[cfg(feature = "vector")]
 #[derive(Default)]
 struct MockAdminStore {
     state: Arc<Mutex<MockState>>,
 }
 
+#[cfg(feature = "vector")]
 #[derive(Default)]
 struct MockState {
     collections: BTreeMap<String, BTreeMap<String, VectorPoint>>,
     aliases: BTreeMap<String, String>,
 }
 
+#[cfg(feature = "vector")]
 impl MockAdminStore {
     fn insert_alias(&self, alias: &str, collection: &str) {
         let mut state = self.state.lock().expect("state lock should not poison");
@@ -199,6 +222,7 @@ impl MockAdminStore {
     }
 }
 
+#[cfg(feature = "vector")]
 impl VectorStore for MockAdminStore {
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
         async move {
@@ -284,6 +308,7 @@ impl VectorStore for MockAdminStore {
     }
 }
 
+#[cfg(feature = "vector")]
 impl VectorCollectionAdmin for MockAdminStore {
     fn active_collection(&self, alias: &str) -> BoxFuture<'_, MemoryResult<Option<String>>> {
         let alias = alias.to_string();

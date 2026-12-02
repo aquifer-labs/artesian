@@ -2,10 +2,12 @@
 
 //! Tests for import-time deterministic relation extraction (`relation_extraction = true`).
 //!
-//! All tests use the in-memory SQLite-vec backend — no external Qdrant, no live LLM.
+//! Relation-extraction tests use the in-memory SQLite-vec backend.
 
+#[cfg(feature = "sqlite-vec")]
 use std::sync::Arc;
 
+#[cfg(feature = "sqlite-vec")]
 use aquifer::{
     MemoryBackend, MemoryQuery, MemoryResult, MemoryTier, SqliteVecVectorStore, StoreMemory,
     TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
@@ -13,10 +15,13 @@ use aquifer::{
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "sqlite-vec")]
 const TEST_DIMS: usize = 8;
 
+#[cfg(feature = "sqlite-vec")]
 struct TestEmbedder;
 
+#[cfg(feature = "sqlite-vec")]
 impl TextEmbedder for TestEmbedder {
     fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Ok(test_vec(text))
@@ -26,6 +31,7 @@ impl TextEmbedder for TestEmbedder {
     }
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn test_vec(text: &str) -> Vec<f32> {
     let mut v = vec![0.0f32; TEST_DIMS];
     for token in text.split_whitespace() {
@@ -45,6 +51,7 @@ fn test_vec(text: &str) -> Vec<f32> {
 }
 
 /// Build a backend with `relation_extraction` set to the given value.
+#[cfg(feature = "sqlite-vec")]
 fn make_backend(
     collection: &str,
     relation_extraction: bool,
@@ -63,6 +70,7 @@ fn make_backend(
     .expect("backend should construct")
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn atom_with_tags(content: &str, tags: Vec<&str>) -> StoreMemory {
     StoreMemory {
         content: content.to_string(),
@@ -84,6 +92,7 @@ fn atom_with_tags(content: &str, tags: Vec<&str>) -> StoreMemory {
     }
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn atom(content: &str) -> StoreMemory {
     atom_with_tags(content, Vec::new())
 }
@@ -92,6 +101,7 @@ fn atom(content: &str) -> StoreMemory {
 
 /// With `relation_extraction = true`, storing a memory with a camelCase entity in its content
 /// should produce `mentions` relations visible on retrieval, so `by_entity` returns the record.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn import_with_relation_extraction_makes_by_entity_return_links() {
     let backend = make_backend("link-by-entity", true);
@@ -123,6 +133,7 @@ async fn import_with_relation_extraction_makes_by_entity_return_links() {
 
 /// With `relation_extraction = true`, two records that share an entity should be reachable from
 /// each other via `neighbors` (1-hop through the shared relation).
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn import_with_relation_extraction_makes_neighbors_return_linked_records() {
     let backend = make_backend("link-neighbors", true);
@@ -159,6 +170,7 @@ async fn import_with_relation_extraction_makes_neighbors_return_linked_records()
 
 /// With `relation_extraction = false` (`--no-link`), no deterministic relations are extracted,
 /// so `by_entity` returns nothing for entities that were only in the content (not explicit relations).
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn import_without_relation_extraction_by_entity_returns_empty() {
     let backend = make_backend("no-link-by-entity", false);
@@ -181,6 +193,7 @@ async fn import_without_relation_extraction_by_entity_returns_empty() {
 
 /// Re-importing identical content is idempotent even with relation extraction enabled.
 /// The second import must not create duplicate records or spurious relation entries.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn import_with_relation_extraction_is_idempotent() {
     let backend = make_backend("link-idempotent", true);
@@ -219,6 +232,7 @@ async fn import_with_relation_extraction_is_idempotent() {
 }
 
 /// Bulk import (`bulk_store`) with `relation_extraction = true` also produces linked records.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn bulk_import_with_relation_extraction_links_entities() {
     let backend = make_backend("bulk-link", true);

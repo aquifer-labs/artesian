@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "vector")]
 use std::sync::Mutex;
 
 #[cfg(feature = "vector")]
 use fastembed::{RerankInitOptions, RerankerModel, TextRerank};
 
-use crate::{MemoryError, MemoryResult, SearchHit};
+#[cfg(feature = "vector")]
+use crate::MemoryError;
+use crate::{MemoryResult, SearchHit};
 
 pub trait Reranker: Send + Sync {
     fn rerank(

@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
+#[cfg(feature = "vector")]
+use std::sync::Arc;
 
 use chrono::Utc;
+#[cfg(feature = "vector")]
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "vector")]
 use crate::{
-    CollectionCompat, MemoryError, MemoryResult, TextEmbedder, VectorMemoryBackend,
-    VectorMemoryConfig, VectorStore, backfill_directory, files::parse_record,
+    CollectionCompat, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig, VectorStore,
+    backfill_directory,
 };
 #[cfg(feature = "sqlite-vec")]
 use crate::{MemoryBackend, SqliteVecVectorStore, StoreMemory, chunking::ChunkConfig};
+use crate::{MemoryError, MemoryResult, files::parse_record};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadwaterVerifyReport {
@@ -34,6 +36,7 @@ pub struct HeadwaterExportReport {
 #[deprecated(note = "renamed to HeadwaterExportReport")]
 pub type OkfExportReport = HeadwaterExportReport;
 
+#[cfg(feature = "vector")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MigrationPlan {
     #[serde(alias = "okf_root")]
@@ -64,6 +67,7 @@ pub struct SnapshotReport {
     pub checksum: Option<String>,
 }
 
+#[cfg(feature = "vector")]
 pub trait VectorCollectionAdmin: VectorStore {
     fn active_collection(&self, alias: &str) -> BoxFuture<'_, MemoryResult<Option<String>>>;
 
@@ -85,6 +89,7 @@ pub trait VectorCollectionAdmin: VectorStore {
     fn delete_collection(&self, collection: &str) -> BoxFuture<'_, MemoryResult<()>>;
 }
 
+#[cfg(feature = "vector")]
 impl<T: VectorCollectionAdmin + ?Sized> VectorCollectionAdmin for &T {
     fn active_collection(&self, alias: &str) -> BoxFuture<'_, MemoryResult<Option<String>>> {
         (**self).active_collection(alias)
@@ -112,6 +117,7 @@ impl<T: VectorCollectionAdmin + ?Sized> VectorCollectionAdmin for &T {
     }
 }
 
+#[cfg(feature = "vector")]
 pub async fn migrate_headwater_bundle<A: VectorCollectionAdmin>(
     admin: &A,
     plan: MigrationPlan,
@@ -136,6 +142,7 @@ pub async fn migrate_headwater_bundle<A: VectorCollectionAdmin>(
     })
 }
 
+#[cfg(feature = "vector")]
 #[deprecated(note = "renamed to migrate_headwater_bundle")]
 pub async fn migrate_okf_bundle<A: VectorCollectionAdmin>(
     admin: &A,
@@ -145,6 +152,7 @@ pub async fn migrate_okf_bundle<A: VectorCollectionAdmin>(
     migrate_headwater_bundle(admin, plan, embedder).await
 }
 
+#[cfg(feature = "vector")]
 pub fn default_migration_collection(alias: &str, compat: &CollectionCompat) -> String {
     let model = compat
         .embedding_model

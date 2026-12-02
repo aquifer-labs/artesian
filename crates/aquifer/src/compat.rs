@@ -5,13 +5,10 @@ use std::sync::Once;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Distance, MemoryError, MemoryResult, PINNED_FASTEMBED_DIMENSIONS, PINNED_FASTEMBED_MODEL,
-    VectorMemoryConfig,
+    Distance, HEADWATER_VERSION, MemoryError, MemoryResult, PINNED_FASTEMBED_DIMENSIONS,
+    PINNED_FASTEMBED_MODEL, VectorMemoryConfig,
 };
 
-pub const HEADWATER_VERSION: &str = "1";
-#[deprecated(note = "renamed to HEADWATER_VERSION")]
-pub const OKF_VERSION: &str = HEADWATER_VERSION;
 pub const COMPAT_POINT_ID: &str = "__artesian_compat";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

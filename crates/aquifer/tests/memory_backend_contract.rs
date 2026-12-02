@@ -8,8 +8,12 @@ use std::{
 use aquifer::{
     DEFAULT_GRAPH_HOPS, FilesBackend, MemoryBackend, MemoryId, MemoryQuery, MemoryRecord,
     MemoryResult, MemoryScope, MemoryState, MemoryTier, Relation, RrfOptions, SearchHit,
-    SqliteVecVectorStore, StoreMemory, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
-    VectorStore, expand_hits_with_neighbors,
+    StoreMemory,
+};
+#[cfg(feature = "sqlite-vec")]
+use aquifer::{
+    SqliteVecVectorStore, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig, VectorStore,
+    expand_hits_with_neighbors,
 };
 use artesian_test_support::TempDir;
 use futures_util::{FutureExt, future::BoxFuture};
@@ -131,6 +135,7 @@ async fn files_backend_satisfies_memory_contract() {
     assert_backend_contract(&FilesBackend::new(tempdir.path())).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_backend_satisfies_memory_contract() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -223,6 +228,7 @@ async fn files_backend_returns_relation_neighbors() {
     assert_entity_relation_graph(&FilesBackend::new(tempdir.path())).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_backend_returns_relation_neighbors() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -239,6 +245,7 @@ async fn sqlite_vec_backend_returns_relation_neighbors() {
     assert_entity_relation_graph(&backend).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn relation_expansion_is_opt_in() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -347,6 +354,7 @@ async fn files_backend_tag_filter_always_injects() {
     assert_tag_filter_always_injects(&FilesBackend::new(tempdir.path())).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_backend_tag_filter_always_injects() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -369,6 +377,7 @@ async fn files_backend_round_trips_source_and_confidence() {
     assert_provenance_round_trip(&FilesBackend::new(tempdir.path())).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_backend_round_trips_source_and_confidence() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -391,6 +400,7 @@ async fn files_backend_marks_used_and_retracts() {
     assert_mark_used_and_retract(&FilesBackend::new(tempdir.path())).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_backend_marks_used_and_retracts() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -413,6 +423,7 @@ async fn files_backend_surfaces_session_distance() {
     assert_session_distance(&FilesBackend::new(tempdir.path())).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_backend_surfaces_session_distance() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -435,6 +446,7 @@ async fn files_backend_project_union_prevents_cross_project_leaks() {
     assert_project_union_recall(&FilesBackend::new(tempdir.path())).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_vec_backend_project_union_prevents_cross_project_leaks() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -692,6 +704,7 @@ async fn default_graph_methods_are_empty_for_non_indexing_backends() {
     );
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn vector_collections_isolate_two_projects_on_one_store() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -902,10 +915,13 @@ async fn assert_backend_contract<B: MemoryBackend>(backend: &B) {
     assert_eq!(tenant_hits[0].record.node_id, "node:tenant-a");
 }
 
+#[cfg(feature = "sqlite-vec")]
 const TEST_DIMENSIONS: usize = 8;
 
+#[cfg(feature = "sqlite-vec")]
 struct TestEmbedder;
 
+#[cfg(feature = "sqlite-vec")]
 impl TextEmbedder for TestEmbedder {
     fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Ok(test_embedding(text))
@@ -916,6 +932,7 @@ impl TextEmbedder for TestEmbedder {
     }
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn test_embedding(text: &str) -> Vec<f32> {
     let mut vector = vec![0.0; TEST_DIMENSIONS];
     for token in text.split_whitespace() {
@@ -933,6 +950,7 @@ fn test_embedding(text: &str) -> Vec<f32> {
     vector
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn large_content_is_chunked_so_recall_stays_bounded() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -1150,6 +1168,7 @@ async fn large_content_is_chunked_so_recall_stays_bounded() {
 /// node_id, same content, no expansion). This guards the invariant that the
 /// scaling benchmark — built from small single-chunk documents — is unchanged by
 /// small-to-big / adaptive budgeting.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn single_chunk_records_are_unaffected_by_small_to_big() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");
@@ -1238,6 +1257,7 @@ async fn single_chunk_records_are_unaffected_by_small_to_big() {
 /// collection. Storing many unrelated docs first pushes the multi-chunk document's chunks
 /// to high row positions; a scan that only looked at the first rows would miss them and
 /// silently skip expansion. The indexed sibling lookup must still return the full window.
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn small_to_big_finds_siblings_beyond_the_scan_window() {
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec store should open");

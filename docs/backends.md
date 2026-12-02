@@ -57,6 +57,9 @@ separately and fuses them with the same RRF implementation.
 
 ## FilesBackend
 
+Library consumers can use Files and native OKF memory with Aquifer's default features disabled.
+The optional vector features provide embedding and vector collection APIs.
+
 `FilesBackend` stores headwater markdown records under `.artesian/memory/YYYY-MM-DD/<id>.md`. It writes
 YAML `---` frontmatter with required `type: memory`, recommended `tags`/`timestamp`, and Artesian
 extensions such as `node_id`, `tier`, and optional tenancy fields. It still reads legacy TOML
