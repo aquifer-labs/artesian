@@ -262,7 +262,7 @@ impl VectorStore for SqliteVecVectorStore {
                    '$.access_count', MIN(4294967295, COALESCE(json_extract(payload, '$.access_count'), 0) + 1),
                    '$.last_access', CASE WHEN julianday(json_extract(payload, '$.last_access')) > julianday(?2)
                        THEN json_extract(payload, '$.last_access') ELSE ?2 END)
-                 WHERE id = ?1"
+                 WHERE id = ?1 AND json_extract(payload, '$.metadata.artesian_revision_group') IS NOT NULL"
             );
             for hit in hits {
                 transaction.execute(&sql, params![hit.record.id.as_str(), timestamp]).map_err(sqlite_error)?;

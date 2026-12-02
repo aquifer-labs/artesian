@@ -248,7 +248,7 @@ impl VectorStore for PgVectorStore {
                     'access_count', LEAST(4294967295, COALESCE((payload->>'access_count')::bigint, 0) + 1),
                     'last_access', CASE WHEN ((payload->>'last_access')::timestamptz) > ($2::text)::timestamptz
                         THEN payload->>'last_access' ELSE $2 END)
-                 WHERE id = $1"
+                 WHERE id = $1 AND payload->'metadata'->>'artesian_revision_group' IS NOT NULL"
             );
             for hit in hits {
                 self.client.execute(&sql, &[&hit.record.id.as_str(), &timestamp]).await
