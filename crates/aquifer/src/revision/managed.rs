@@ -4,8 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    GROUP, PHASE, PromotionEvidence, QualifiedNode, RevisionIntent, RevisionReceipt, digest,
-    invalid, is_staged,
+    GROUP, PHASE, PromotionEvidence, QualifiedNode, RevisionIntent, RevisionReceipt,
+    SESSION_QUALIFICATION_METADATA_KEY, digest, invalid, is_staged,
 };
 use crate::{
     MemoryBackend, MemoryError, MemoryId, MemoryRecord, MemoryResult, MemoryState, StoreMemory,
@@ -165,7 +165,7 @@ fn initial_write_fingerprint(
     // The admission receipt records this attempt's server-generated operation and time.
     // An identical ordinary store must keep the original receipt.
     if body.scope == Some(crate::MemoryScope::Session) {
-        body.metadata.remove("artesian_session_qualification");
+        body.metadata.remove(SESSION_QUALIFICATION_METADATA_KEY);
     }
     if let Some(parent) = generated_parent {
         body.metadata.remove(crate::okf::REVISION_PARENT_ID);
@@ -184,9 +184,33 @@ pub async fn revise(
     backend: &dyn MemoryBackend,
     intent: RevisionIntent,
 ) -> MemoryResult<RevisionReceipt> {
+    ordinary_revision(backend, intent, None).await
+}
+
+/// Qualify new replacement text only after checking for an exact prior request.
+/// Exact replay preserves the first prepared qualification and generation.
+pub async fn revise_qualified(
+    backend: &dyn MemoryBackend,
+    intent: RevisionIntent,
+    qualify: impl FnOnce(&RevisionIntent) -> MemoryResult<String> + Send,
+) -> MemoryResult<RevisionReceipt> {
+    if intent.node.scope != Some(crate::MemoryScope::Session) {
+        return Err(invalid("a qualified revision needs a session node"));
+    }
+    ordinary_revision(backend, intent, Some(Box::new(qualify))).await
+}
+
+type SessionQualification<'a> =
+    Box<dyn FnOnce(&RevisionIntent) -> MemoryResult<String> + Send + 'a>;
+
+async fn ordinary_revision(
+    backend: &dyn MemoryBackend,
+    intent: RevisionIntent,
+    qualify: Option<SessionQualification<'_>>,
+) -> MemoryResult<RevisionReceipt> {
     let request_id = format!("revision:{}", intent.request_id);
     let fingerprint = intent.fingerprint()?;
-    revise_request(backend, intent, request_id, fingerprint).await
+    revise_request(backend, intent, request_id, fingerprint, qualify).await
 }
 
 async fn revise_request(
@@ -194,14 +218,21 @@ async fn revise_request(
     intent: RevisionIntent,
     request_id: String,
     fingerprint: String,
+    qualify: Option<SessionQualification<'_>>,
 ) -> MemoryResult<RevisionReceipt> {
     let key = intent.node.control_key();
     let journal = writable_journal(backend).await?;
+    let requires_qualification = qualify.is_some();
     if let Some(accepted) = journal
         .accepted_request(&key, &request_id, &fingerprint)
         .await?
     {
         let value = read_value(&journal, &key, &accepted).await?;
+        if requires_qualification && !has_qualification(&value) {
+            return Err(invalid(
+                "the accepted session revision is missing its qualification receipt",
+            ));
+        }
         project_latest(backend, &journal, &intent.node, &key).await?;
         return Ok(receipt(&intent.node, &intent.request_id, &value));
     }
@@ -244,6 +275,77 @@ async fn revise_request(
     if body.content == intent.content && !needs_adoption {
         return Err(invalid("a revision must provide different text"));
     }
+    let prepared = if requires_qualification {
+        journal
+            .prepared_for_request(&key, &request_id, &fingerprint)
+            .await?
+    } else {
+        None
+    };
+    let (reference, value) = if let Some((id, frozen)) = prepared {
+        (id.as_str().to_owned(), serde_json::from_str(&frozen)?)
+    } else {
+        if let Some(qualify) = qualify {
+            let qualification = qualify(&intent)?;
+            if qualification.trim().is_empty() {
+                return Err(invalid("a qualified session revision needs a receipt"));
+            }
+            body.metadata
+                .insert(SESSION_QUALIFICATION_METADATA_KEY.into(), qualification);
+        } else if body.scope == Some(crate::MemoryScope::Session)
+            && body
+                .metadata
+                .contains_key(SESSION_QUALIFICATION_METADATA_KEY)
+        {
+            return Err(invalid(
+                "the replacement session text requires a new qualification receipt",
+            ));
+        }
+        let id = MemoryId::new(digest("memory-revision-projection", &(&key, &request_id))?);
+        let value = replacement_value(id, body, before, &intent);
+        prepare(&journal, &key, &request_id, &fingerprint, &value).await?
+    };
+    if requires_qualification && !has_qualification(&value) {
+        return Err(invalid(
+            "the prepared session revision is missing its qualification receipt",
+        ));
+    }
+    let result = journal
+        .commit(
+            &key,
+            ControlRequest {
+                expected: head.map(|head| head.id),
+                request_id,
+                fingerprint,
+                value_ref: reference,
+                recorded_at: value.body.created_at,
+                visible_until: None,
+            },
+        )
+        .await?;
+    if matches!(result, ControlOutcome::Conflict { .. }) {
+        return Err(invalid(
+            "the memory acquired another revision; review the new head before revising",
+        ));
+    }
+    project(backend, &intent.node, &value).await?;
+    Ok(receipt(&intent.node, &intent.request_id, &value))
+}
+
+fn has_qualification(value: &RevisionValue) -> bool {
+    value
+        .body
+        .metadata
+        .get(SESSION_QUALIFICATION_METADATA_KEY)
+        .is_some_and(|receipt| !receipt.trim().is_empty())
+}
+
+fn replacement_value(
+    id: MemoryId,
+    mut body: StoreMemory,
+    before: Predecessor,
+    intent: &RevisionIntent,
+) -> RevisionValue {
     body.content.clone_from(&intent.content);
     body.created_at = Some(Utc::now());
     body.metadata.retain(|name, _| {
@@ -267,34 +369,13 @@ async fn revise_request(
         parent.as_str(),
         &intent.node.node_id,
     ));
-    let value = RevisionValue {
-        id: MemoryId::new(digest("memory-revision-projection", &(&key, &request_id))?),
+    RevisionValue {
+        id,
         before: Some(before),
         body,
         reason: intent.reason.clone(),
         evidence: intent.evidence.clone(),
-    };
-    let (reference, value) = prepare(&journal, &key, &request_id, &fingerprint, &value).await?;
-    let result = journal
-        .commit(
-            &key,
-            ControlRequest {
-                expected: head.map(|head| head.id),
-                request_id,
-                fingerprint,
-                value_ref: reference,
-                recorded_at: value.body.created_at,
-                visible_until: None,
-            },
-        )
-        .await?;
-    if matches!(result, ControlOutcome::Conflict { .. }) {
-        return Err(invalid(
-            "the memory acquired another revision; review the new head before revising",
-        ));
     }
-    project(backend, &intent.node, &value).await?;
-    Ok(receipt(&intent.node, &intent.request_id, &value))
 }
 
 /// Recover a previously accepted promotion using its exact frozen body and evidence.
@@ -353,6 +434,7 @@ pub async fn promote(
             },
             operation,
             fingerprint,
+            None,
         )
         .await;
     }
@@ -900,23 +982,104 @@ mod tests {
         original.session_id = Some("fixture-session".into());
         original.tags = vec!["original-tag".into()];
         original.metadata.insert(
-            "artesian_session_qualification".into(),
+            SESSION_QUALIFICATION_METADATA_KEY.into(),
             "original server receipt".into(),
         );
+        let node = QualifiedNode::from_store(&original).unwrap();
         let stored = store_canonical(&backend, original.clone()).await.unwrap();
         let mut retry = original;
         retry.metadata.insert(
-            "artesian_session_qualification".into(),
+            SESSION_QUALIFICATION_METADATA_KEY.into(),
             "new server receipt".into(),
         );
         let repeated = store_canonical(&backend, retry.clone()).await.unwrap();
         assert_eq!(stored.id, repeated.id);
         assert_eq!(
-            repeated.metadata["artesian_session_qualification"],
+            repeated.metadata[SESSION_QUALIFICATION_METADATA_KEY],
             "original server receipt"
         );
         retry.tags.push("changed-tag".into());
         assert!(store_canonical(&backend, retry).await.is_err());
+
+        let edit = RevisionIntent {
+            node: node.clone(),
+            expected_generation_id: stored.id,
+            request_id: "qualified-session-revision".into(),
+            content: "Replacement session fact, separately qualified.".into(),
+            reason: None,
+            evidence: None,
+        };
+        assert!(revise(&backend, edit.clone()).await.is_err());
+        let accepted =
+            revise_qualified(&backend, edit.clone(), |_| Ok("replacement receipt".into()))
+                .await
+                .unwrap();
+        assert_eq!(
+            revise_qualified(&backend, edit.clone(), |_| panic!(
+                "accepted retry requalified"
+            ))
+            .await
+            .unwrap(),
+            accepted
+        );
+        assert_eq!(revise(&backend, edit.clone()).await.unwrap(), accepted);
+        let versions = history(&backend, &node, 10).await.unwrap();
+        let [
+            HistoryValue::Revision { body: latest, .. },
+            HistoryValue::Revision { body: prior, .. },
+        ] = versions.as_slice()
+        else {
+            panic!("two accepted revisions expected")
+        };
+        assert_eq!(
+            latest.metadata[SESSION_QUALIFICATION_METADATA_KEY],
+            "replacement receipt"
+        );
+        assert_eq!(
+            prior.metadata[SESSION_QUALIFICATION_METADATA_KEY],
+            "original server receipt"
+        );
+
+        let prepared_edit = RevisionIntent {
+            expected_generation_id: accepted.generation_id.clone(),
+            request_id: "prepared-session-revision".into(),
+            content: "Text prepared before interruption.".into(),
+            ..edit
+        };
+        let journal = required_journal(&backend).unwrap();
+        let key = node.control_key();
+        let request = "revision:prepared-session-revision";
+        let mut prepared_body = latest.as_ref().clone();
+        prepared_body.metadata.insert(
+            SESSION_QUALIFICATION_METADATA_KEY.into(),
+            "frozen preparation receipt".into(),
+        );
+        let value = replacement_value(
+            MemoryId::new(digest("memory-revision-projection", &(&key, request)).unwrap()),
+            prepared_body,
+            Predecessor::Managed(accepted.generation_id),
+            &prepared_edit,
+        );
+        prepare(
+            &journal,
+            &key,
+            request,
+            &prepared_edit.fingerprint().unwrap(),
+            &value,
+        )
+        .await
+        .unwrap();
+        let resumed = revise_qualified(&backend, prepared_edit, |_| {
+            panic!("prepared retry requalified")
+        })
+        .await
+        .unwrap();
+        assert_eq!(resumed.generation_id, value.id);
+        let current = backend.get_node(value.id.as_str()).await.unwrap().unwrap();
+        assert_eq!(
+            current.metadata[SESSION_QUALIFICATION_METADATA_KEY],
+            "frozen preparation receipt"
+        );
     }
 
     #[tokio::test]
