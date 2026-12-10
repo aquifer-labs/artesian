@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check both packages and exercise the native hosts when installed."""
+"""Check the shared package and exercise the native hosts when installed."""
 
 import json
 import os
@@ -34,10 +34,16 @@ class MarketplaceTests(unittest.TestCase):
         native = read(PLUGIN / ".claude-plugin/plugin.json")
         self.assertEqual(portable["version"], native["version"])
         codex_server = read(PLUGIN / "mcp.json")["mcpServers"]["artesian-memory"]
+        codex_native = read(PLUGIN / ".codex-plugin/plugin.json")["mcpServers"]["artesian-memory"]
         claude_server = native["mcpServers"]["artesian-memory"]
+        (name, antigravity_server), = read(PLUGIN / "mcp_config.json")["mcpServers"].items()
+        self.assertEqual(name, "artesian-memory")
         executable = (PLUGIN / codex_server["command"]).resolve()
         self.assertEqual(executable, PLUGIN / "bin/artesian-mcp")
+        self.assertEqual((PLUGIN / codex_native["command"]).resolve(), executable)
         self.assertEqual(claude_server["command"], "${CLAUDE_PLUGIN_ROOT}/bin/artesian-mcp")
+        self.assertEqual(antigravity_server["command"], "python3")
+        self.assertEqual(antigravity_server["args"], ["${PLUGIN_ROOT}/bin/artesian-mcp"])
         self.assertTrue(os.access(executable, os.X_OK))
 
     def setUp(self):
@@ -56,12 +62,36 @@ class MarketplaceTests(unittest.TestCase):
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         }
 
-    def command(self, *args):
+    def command(self, *args, json_output=True):
         result = subprocess.run(
-            args, cwd=self.cwd, env=self.env, stdout=subprocess.PIPE,
-            encoding="utf-8", timeout=60, check=True,
+            args, cwd=self.cwd, env=self.env, capture_output=True,
+            encoding="utf-8", timeout=60,
         )
-        return json.loads(result.stdout)
+        self.assertEqual(
+            result.returncode, 0,
+            f"{args}\nstdout\n{result.stdout}\nstderr\n{result.stderr}",
+        )
+        return json.loads(result.stdout) if json_output else result.stdout
+
+    @unittest.skipUnless(shutil.which("agy"), "Antigravity CLI required")
+    def test_antigravity_validates_and_installs_the_server(self):
+        report = self.command("agy", "plugin", "validate", "--strict", "--json", str(PLUGIN))
+        self.assertEqual(report["name"], "artesian")
+        self.assertEqual(report["components"]["mcpServers"], 1)
+        self.assertFalse([
+            finding for finding in report["findings"]
+            if finding["severity"] in {"error", "warning"}
+        ])
+
+        self.command("agy", "plugin", "install", str(PLUGIN), json_output=False)
+        installed_plugins = self.command("agy", "plugin", "list", "--json")
+        plugin, = [entry for entry in installed_plugins if entry["name"] == "artesian"]
+        self.assertTrue(plugin["enabled"])
+        self.assertEqual(plugin["mcpServers"], ["artesian-memory"])
+        installed = Path(plugin["path"]).resolve()
+        self.assertTrue(installed.is_relative_to(self.cwd.resolve()))
+        self.assertEqual(read(installed / "mcp_config.json"), read(PLUGIN / "mcp_config.json"))
+        self.assertTrue(os.access(installed / "bin/artesian-mcp", os.X_OK))
 
     @unittest.skipUnless(shutil.which("codex"), "Codex CLI required")
     def test_codex_installs_and_resolves_packaged_stdio_command(self):
