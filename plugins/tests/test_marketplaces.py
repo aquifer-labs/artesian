@@ -105,7 +105,7 @@ class MarketplaceTests(unittest.TestCase):
         command = Path(transport["command"])
         self.assertEqual(command.resolve(), Path(install["installedPath"]).resolve() / "bin/artesian-mcp")
         self.assertTrue(os.access(command, os.X_OK))
-        for name in ["ARTESIAN_CONFIG", "ARTESIAN_PLUGIN_AUTO_UPDATE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]:
+        for name in ["ARTESIAN_CONFIG", "ARTESIAN_PLUGIN_TOOLSET", "ARTESIAN_PLUGIN_AUTO_UPDATE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]:
             self.assertIn(name, transport["env_vars"])
 
     @unittest.skipUnless(shutil.which("claude"), "Claude Code required")

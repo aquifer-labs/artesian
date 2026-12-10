@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "plugins/artesian/bin/artesian-mcp"
 PIN = json.loads((ROOT / "plugins/artesian/plugin.json").read_text())["version"]
 NEXT = ".".join([*PIN.split(".")[:2], str(int(PIN.split(".")[2]) + 1)])
+PREVIOUS = ".".join([*PIN.split(".")[:2], str(int(PIN.split(".")[2]) - 1)])
 TARGETS = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Linux", "x86_64"): "x86_64-unknown-linux-gnu"}
 TARGET = TARGETS.get((platform.system(), platform.machine()))
 
@@ -153,6 +154,20 @@ class PluginLauncherTests(unittest.TestCase):
         explicit.write_text("")
         self.assertEqual(self.result(self.launch(ARTESIAN_CONFIG=str(explicit)))[0][2:], ["--config", str(explicit)])
         self.result(self.launch(ARTESIAN_CONFIG="relative.toml"), success=False)
+
+    def test_manifest_pin_supersedes_older_cache_even_after_recent_check(self):
+        old = self.cache / PREVIOUS
+        old.mkdir(parents=True)
+        binary = old / "artesian"
+        binary.write_text(f'#!/bin/sh\necho "{PREVIOUS}"\n')
+        binary.chmod(0o700)
+        (old / "artesian-mcp").symlink_to("artesian")
+        (self.cache / "last-check").write_bytes(b"1")
+        self.publish()
+
+        stdout, _ = self.result(self.launch())
+        self.assertEqual(stdout[:2], [PIN, "--plugin-memory"])
+        self.assertTrue(self.requests()[0].endswith("/latest"))
 
     def test_cold_start_uses_pin_when_latest_has_an_unsupported_interface(self):
         self.publish()

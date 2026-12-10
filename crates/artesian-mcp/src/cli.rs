@@ -4,7 +4,8 @@
 
 use std::{env, fs, path::PathBuf};
 
-use artesian_core::{ArtesianConfig, MemoryBackendKind, MemoryConfig, Mode};
+use anyhow::Context;
+use artesian_core::{ArtesianConfig, MemoryBackendKind, MemoryConfig, Mode, PluginToolset};
 use clap::{Parser, ValueEnum};
 
 use crate::compat::ToolNames;
@@ -14,9 +15,12 @@ use crate::compat::ToolNames;
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Serve only memory.find and memory.store over stdio for a host plugin.
+    /// Serve the plugin toolset over stdio for a host plugin.
     #[arg(long)]
     plugin_memory: bool,
+    /// Select the toolset for --plugin-memory. Defaults to memory when unconfigured.
+    #[arg(long, value_enum, env = "ARTESIAN_PLUGIN_TOOLSET")]
+    plugin_toolset: Option<PluginToolsetArg>,
     /// Style of tool names advertised by tools/list. Auto uses underscores for Antigravity.
     #[arg(
         long,
@@ -63,6 +67,23 @@ struct Args {
 enum TransportArg {
     Stdio,
     Http,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PluginToolsetArg {
+    Minimal,
+    Memory,
+    Full,
+}
+
+impl From<PluginToolsetArg> for PluginToolset {
+    fn from(value: PluginToolsetArg) -> Self {
+        match value {
+            PluginToolsetArg::Minimal => Self::Minimal,
+            PluginToolsetArg::Memory => Self::Memory,
+            PluginToolsetArg::Full => Self::Full,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -116,7 +137,8 @@ pub async fn run() -> anyhow::Result<()> {
     let (config, routing) = load_runtime_config(&args)?;
     let result = match args.transport {
         TransportArg::Stdio if args.plugin_memory => {
-            let mut server = crate::plugin_memory_server(&config.memory)?;
+            let toolset = resolve_plugin_toolset(args.plugin_toolset, config.plugin_toolset)?;
+            let mut server = crate::plugin_server(&config, routing, toolset).await?;
             server.tool_names = args.tool_names;
             crate::stdio::serve_stdio(server).await
         }
@@ -141,6 +163,37 @@ pub async fn run() -> anyhow::Result<()> {
         }
     }
     result
+}
+
+fn resolve_plugin_toolset(
+    cli: Option<PluginToolsetArg>,
+    config: Option<PluginToolset>,
+) -> anyhow::Result<PluginToolset> {
+    if let Some(toolset) = cli.map(PluginToolset::from).or(config) {
+        return Ok(toolset);
+    }
+    let config_home = env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".config")));
+    let Some(config_home) = config_home else {
+        return Ok(PluginToolset::default());
+    };
+    let path = config_home.join("artesian/plugin-toolset");
+    let expected = || format!("expected minimal, memory, or full in {}", path.display());
+    let value = match fs::read_to_string(&path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PluginToolset::default());
+        }
+        Err(error) => return Err(error).with_context(expected),
+    };
+    match value.trim() {
+        "" => Ok(PluginToolset::default()),
+        value => PluginToolsetArg::from_str(value, false)
+            .map(PluginToolset::from)
+            .map_err(|_| anyhow::anyhow!(expected())),
+    }
 }
 
 #[cfg(feature = "http")]
@@ -176,6 +229,7 @@ fn load_runtime_config(args: &Args) -> anyhow::Result<(ArtesianConfig, flume::Ro
     Ok((
         ArtesianConfig {
             mode: Mode::Memory,
+            plugin_toolset: None,
             memory: MemoryConfig {
                 backend: args.backend.into(),
                 root: args.root.display().to_string(),

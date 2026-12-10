@@ -407,7 +407,7 @@ fn stdio_discovery_probe_falls_back_to_initialize_on_the_same_process() {
         assert!(tools.iter().any(|tool| tool["name"] == "memory.find"));
         assert!(tools.iter().any(|tool| tool["name"] == "memory.store"));
         if plugin {
-            assert_eq!(tools.len(), 2);
+            assert_eq!(tools.len(), 24);
         } else {
             assert!(tools.iter().any(|tool| tool["name"] == "memory.context"));
         }
@@ -445,6 +445,8 @@ impl Mcp {
             .current_dir(root)
             .env("ARTESIAN_STATS_DIR", root.join("stats"))
             .env("ARTESIAN_MCP_LOG", root.join("mcp.log"))
+            .env_remove("ARTESIAN_PLUGIN_TOOLSET")
+            .env("XDG_CONFIG_HOME", root.join("settings"))
             .args(["--backend", "okf", "--root", "bundle", "--project", "demo"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

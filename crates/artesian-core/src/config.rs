@@ -18,6 +18,18 @@ pub enum Mode {
     Advanced,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginToolset {
+    /// Expose only `memory.find` and `memory.store` (2 tools).
+    Minimal,
+    /// Expose all local memory tools (24 tools; plugin default).
+    #[default]
+    Memory,
+    /// Expose all memory and orchestration/team tools (44 tools).
+    Full,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum MemoryBackendKind {
@@ -478,6 +490,8 @@ pub struct AccLlmConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ArtesianConfig {
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_toolset: Option<PluginToolset>,
     pub memory: MemoryConfig,
     pub agents: Vec<AgentBinding>,
     #[serde(default)]
@@ -500,6 +514,7 @@ impl ArtesianConfig {
     pub fn memory_files(root: impl Into<String>, agents: Vec<AgentBinding>) -> Self {
         Self {
             mode: Mode::Memory,
+            plugin_toolset: None,
             memory: MemoryConfig {
                 backend: MemoryBackendKind::Files,
                 root: root.into(),
@@ -584,12 +599,37 @@ fn default_track_savings() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_qdrant_api_key_from;
+    use super::{ArtesianConfig, PluginToolset, resolve_qdrant_api_key_from};
     use std::{
         fs,
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn plugin_toolset_round_trips_in_toml_and_is_omitted_when_unset() {
+        let mut config = ArtesianConfig::memory_files("memory", Vec::new());
+        let unset = config.to_toml().unwrap();
+        assert!(!unset.contains("plugin_toolset"));
+        assert_eq!(
+            ArtesianConfig::from_toml(&unset).unwrap().plugin_toolset,
+            None
+        );
+        for (name, toolset) in [
+            ("minimal", PluginToolset::Minimal),
+            ("memory", PluginToolset::Memory),
+            ("full", PluginToolset::Full),
+        ] {
+            config.plugin_toolset = Some(toolset);
+            let serialized = config.to_toml().unwrap();
+            assert!(
+                serialized
+                    .lines()
+                    .any(|line| line == format!("plugin_toolset = \"{name}\""))
+            );
+            assert_eq!(ArtesianConfig::from_toml(&serialized).unwrap(), config);
+        }
+    }
 
     #[test]
     fn qdrant_api_key_reads_plain_file_with_tilde_and_trims_quotes() {

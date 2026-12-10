@@ -10,7 +10,7 @@
     {
       "name": "artesian",
       "source": "./plugins/artesian",
-      "description": "Search and store project memory through the local Artesian MCP server."
+      "description": "Manage project memory through the local Artesian MCP server with configurable toolsets."
     }
   ]
 }
