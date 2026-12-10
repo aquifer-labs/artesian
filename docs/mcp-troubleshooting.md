@@ -77,7 +77,8 @@ artesian doctor --mcp
 ```
 
 This inventories every registration (project `.mcp.json`, `~/.claude.json` user scope, Codex
-`~/.codex/config.toml`, Zed `context_servers`), checks each registered command's path/executable
+`~/.codex/config.toml`, Zed `context_servers`, and Antigravity `~/.gemini/config/mcp_config.json`),
+checks each registered command's path/executable
 bit (including following a wrapper script's `exec` target and flagging version-pinned Cellar
 paths), compares `--version` across every distinct registered binary against this CLI, drives a
 real stdio JSON-RPC handshake (`initialize` / `notifications/initialized` / `tools/list`) against
@@ -109,6 +110,20 @@ artesian doctor --mcp (v0.5.9)
 new directory it checks built-in defaults and any command-line overrides and labels
 that scope. Use `artesian doctor --config <path>` to check a specific registered
 backend and `artesian doctor --mcp` to inspect client registrations.
+
+## Antigravity tool names and registration
+
+Artesian reads MCP `initialize.clientInfo` to detect Antigravity and advertise
+`memory_find` and `memory_store`. Tool calls accept dotted and underscore names.
+Choose a naming style with `--tool-names auto|dotted|underscore` or
+`ARTESIAN_MCP_TOOL_NAMES`. The default is `auto`. Artesian normalizes
+`inputSchema` for every client, including local references, nullable types,
+and numeric formats.
+
+`artesian init --register-mcp` adds `artesian-memory` to
+`~/.gemini/config/mcp_config.json` when `~/.gemini/config` exists or `agy` is on
+PATH. `artesian doctor --mcp` checks that registration and probes its handshake.
+For the bundled plugin, see [Install](plugins.md#install).
 
 ## Fix
 

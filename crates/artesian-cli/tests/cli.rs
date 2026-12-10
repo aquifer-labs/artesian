@@ -458,6 +458,123 @@ fn cli_init_can_skip_mcp_registrations() {
 }
 
 #[test]
+#[cfg(unix)]
+fn cli_init_merges_antigravity_config_and_doctor_probes_it() {
+    use std::{fs, os::unix::fs::symlink};
+
+    use serde_json::{Value, json};
+
+    let tempdir = TempDir::new("cli-antigravity-config");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-antigravity");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+    let bin = tempdir.join("mcp-bin");
+    fs::create_dir(&bin).unwrap();
+    symlink(binary, bin.join("artesian-mcp")).unwrap();
+    let path = env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let command = || {
+        let mut command = isolated.command(binary);
+        command
+            .current_dir(tempdir.path())
+            .env("PATH", &path)
+            .env("ARTESIAN_MCP_LOG", tempdir.join("mcp.log"));
+        command
+    };
+    let init = || {
+        let output = command().args(["init", "--register-mcp"]).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+    };
+    let config_dir = ".gemini/config";
+    let settings = isolated
+        .artesian_home
+        .join(config_dir)
+        .join("mcp_config.json");
+    init();
+    assert!(!settings.exists());
+
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original = json!({
+        "mcpServers": {"graphify": {"command": "graphify-mcp", "args": ["--keep"]}},
+        "unrelated": {"preserved": true}
+    });
+    fs::write(&settings, original.to_string()).unwrap();
+    init();
+    let registered = fs::read(&settings).unwrap();
+    init();
+    assert_eq!(fs::read(&settings).unwrap(), registered);
+    assert!(!isolated.real_home.join(config_dir).exists());
+
+    let merged: Value = serde_json::from_slice(&registered).unwrap();
+    assert_eq!(merged["unrelated"], original["unrelated"]);
+    assert_eq!(
+        merged["mcpServers"]["graphify"],
+        original["mcpServers"]["graphify"]
+    );
+    let server = &merged["mcpServers"]["artesian-memory"];
+    assert!(
+        server["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("artesian-mcp")
+    );
+    assert_eq!(server["args"][0], "--config");
+    assert_eq!(
+        Path::new(server["args"][1].as_str().unwrap()),
+        fs::canonicalize(tempdir.join("artesian.toml")).unwrap()
+    );
+
+    // Give doctor only the Antigravity registration so its handshake cannot be deduplicated.
+    let doctor_home = tempdir.join("doctor-home");
+    let doctor_cwd = tempdir.join("doctor-cwd");
+    fs::create_dir(&doctor_cwd).unwrap();
+    fs::create_dir_all(doctor_home.join(config_dir)).unwrap();
+    fs::write(
+        doctor_home.join(config_dir).join("mcp_config.json"),
+        registered,
+    )
+    .unwrap();
+    let output = command()
+        .env("ARTESIAN_HOME", doctor_home)
+        .current_dir(doctor_cwd)
+        .args(["doctor", "--mcp"])
+        .output()
+        .unwrap();
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(report.contains("Antigravity: artesian-memory"), "{report}");
+    assert!(
+        report.contains("handshake (") && report.contains("tool(s)"),
+        "{report}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_init_detects_agy_on_path_without_an_antigravity_config_dir() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let tempdir = TempDir::new("cli-antigravity-path");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-agy");
+    let bin = tempdir.join("agy-bin");
+    fs::create_dir(&bin).unwrap();
+    symlink(env!("CARGO_BIN_EXE_artesian"), bin.join("agy")).unwrap();
+    let output = isolated
+        .command(env!("CARGO_BIN_EXE_artesian"))
+        .current_dir(tempdir.path())
+        .env("PATH", bin)
+        .args(["init", "--register-mcp"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        isolated
+            .artesian_home
+            .join(".gemini/config/mcp_config.json")
+            .is_file()
+    );
+    assert!(!isolated.real_home.join(".gemini").exists());
+}
+
+#[test]
 fn cli_init_merges_native_zed_jsonc_settings() {
     let tempdir = TempDir::new("cli-zed-settings");
     let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-zed");

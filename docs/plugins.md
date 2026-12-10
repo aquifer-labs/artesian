@@ -1,13 +1,24 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Artesian memory for Codex and Claude Code
+# Artesian memory plugins
 
-The `artesian@aquifer-labs` plugin gives a local agent two MCP tools,
-`memory.find` and `memory.store`. It runs on Apple silicon macOS and x86-64
-Linux (glibc 2.39 or later) and needs Python 3.9 or later for its standard-library release launcher.
-The same native Artesian runtime serves both hosts. [Pi installation](pi.md).
+The Artesian plugin gives Antigravity, Codex, and Claude Code two MCP tools
+for project memory. It runs on Apple silicon macOS and x86-64 Linux
+(glibc 2.39 or later) and needs Python 3.9 or later for its shared release launcher.
+[Pi installation](pi.md).
 
 ## Install
+
+Install the plugin in Antigravity with the CLI.
+
+```sh
+agy plugin install https://github.com/aquifer-labs/artesian/tree/main/plugins/artesian
+agy plugin list
+```
+
+From a local checkout, run `agy plugin install ./plugins/artesian`. In a new
+session, `/mcp` lists the plugin's `artesian-memory` server. A runtime release
+with native Antigravity support exposes `memory_find` and `memory_store`.
 
 For Codex, run:
 
@@ -26,7 +37,8 @@ claude mcp list
 ```
 
 Start a new chat. Ask the agent to store a short test fact under an explicit
-project, then find it. Codex lists the server as `artesian-memory`. Claude Code
+project, then find it. Codex lists `memory.find` and `memory.store` under
+`artesian-memory`. Claude Code
 names it `plugin:artesian:artesian-memory` and exposes the tools to its model
 with the suffixes `memory_store` and `memory_find`.
 
@@ -58,11 +70,17 @@ between local hosts. Use a user-owned cache location writable only by its owner.
 The first download needs network access. Later starts can
 continue with a cached compatible runtime when a check fails.
 
+For Antigravity, repeat the install command to refresh the plugin package,
+then open a new session. If you installed from a checkout, update the checkout
+before reinstalling.
+
 On a slow first download, the host may time out its MCP handshake. Get the
 installed launcher path from `codex mcp get artesian-memory` or
-`claude mcp get plugin:artesian:artesian-memory`. Run that executable with
-`--prepare` in a terminal, then open a fresh chat. This also requests an
-immediate update on a slow connection. Preparation allows up to 90 seconds
+`claude mcp get plugin:artesian:artesian-memory` and run it with `--prepare`.
+In Antigravity, find the Artesian plugin's `path` with `agy plugin list --json`
+and run `python3 "<path>/bin/artesian-mcp" --prepare`. Open a fresh chat
+after preparation. This also requests an immediate update on a slow connection.
+Preparation allows up to 90 seconds
 for the check and download. A routine startup with an existing runtime spends
 up to seven seconds on an update before continuing with the cached version.
 Claude Code also supports a longer startup timeout for one launch with

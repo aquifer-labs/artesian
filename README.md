@@ -66,7 +66,7 @@ MCP drop-in (Claude Code, Codex, opencode — any MCP client):
 
 `artesian init` writes the config. `artesian perf` prints live proof that memory is working.
 
-Install Artesian as a [Codex or Claude Code plugin](docs/plugins.md) or a [Pi package](docs/pi.md). These integrations expose memory search and storage through a verified local release.
+Install Artesian as a [plugin for Antigravity, Codex, or Claude Code](docs/plugins.md) or a [Pi package](docs/pi.md). These integrations expose memory search and storage through a verified local release.
 
 ## Proof
 
