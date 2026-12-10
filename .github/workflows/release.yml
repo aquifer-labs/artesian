@@ -129,8 +129,10 @@ jobs:
                                   "clientInfo": {"name": "release-smoke", "version": "1"}}, 1)
               send("notifications/initialized", {})
               tools = send("tools/list", {}, 2)["tools"]
-              if {tool["name"] for tool in tools} != {"memory.find", "memory.store"}:
-                  raise RuntimeError("Unexpected plugin tool list")
+              names = {tool["name"] for tool in tools}
+              expected = {"memory.find", "memory.store", "memory.context", "memory.revise", "memory.projects"}
+              if len(tools) != 24 or len(names) != 24 or not expected <= names:
+                  raise RuntimeError(f"Expected 24 local plugin tools, got {sorted(names)}")
               server.stdin.close()
               if server.wait(timeout=10) != 0:
                   raise RuntimeError("MCP exited with an error")
