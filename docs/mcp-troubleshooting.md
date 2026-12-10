@@ -165,6 +165,9 @@ client and backend. An execution request still needs `execute=true`. HTTP and pl
 accept the server flag. The standalone `artesian memory skill-replay` command retains its own
 explicit execution flag.
 
+The plugin's `memory` and `full` toolsets support preview-only skill replay.
+See [plugin toolset settings](plugins.md#choose-the-plugin-toolset).
+
 Use per-tool client approval for operations that can execute commands. MCP annotations are hints
 for the client. `memory.savings` is read-only. Recall may update access metadata or write local
 savings records, so the server does not advertise `memory.find` or `memory.context` as read-only.

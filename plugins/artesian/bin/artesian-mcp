@@ -116,11 +116,14 @@ def safe_entry(info, kind):
 
 def cached_runtime(root, auto):
     candidates = []
+    minimum = version_number(VERSION)
     for directory in root.iterdir():
         if not auto and directory.name != VERSION:
             continue
         try:
             number = version_number(directory.name)
+            if number < minimum:
+                continue
             alias = directory / "artesian-mcp"
             binary = directory / "artesian"
             if (safe_entry(directory.lstat(), stat.S_ISDIR)

@@ -2,8 +2,8 @@
 
 # Artesian memory plugins
 
-The Artesian plugin gives Antigravity, Codex, and Claude Code two MCP tools
-for project memory. It runs on Apple silicon macOS and x86-64 Linux
+The Artesian plugin gives Antigravity, Codex, Claude Code, and Pi 24 local MCP tools
+for project memory by default. It runs on Apple silicon macOS and x86-64 Linux
 (glibc 2.39 or later) and needs Python 3.9 or later for its shared release launcher.
 [Pi installation](pi.md).
 
@@ -58,13 +58,39 @@ for local storage and credential files. For authenticated Qdrant, configure
 Launch GUI hosts with their intended environment or use the standard config
 location. [Backend configuration](onboarding.md).
 
+## Choose the plugin toolset
+
+| Toolset | Tools |
+| --- | --- |
+| `minimal` | `memory.find` and `memory.store` (2 tools) |
+| `memory` (default) | All 24 local memory tools, including context, revision, history, and session tools |
+| `full` | All 44 tools, including agent discovery, orchestration, and team tools |
+
+The native server uses the first setting it finds in this order.
+
+1. When running the native binary directly, pass
+   `artesian-mcp --plugin-memory --plugin-toolset minimal`.
+2. Set `ARTESIAN_PLUGIN_TOOLSET=minimal` in the host's environment.
+3. Add `plugin_toolset = "minimal"` at the top level of the `artesian.toml`
+   selected by the launcher.
+4. Write one word such as `minimal` to
+   `${XDG_CONFIG_HOME:-$HOME/.config}/artesian/plugin-toolset`. This works for GUI
+   installs without an `artesian.toml`. An empty file uses the default.
+
+Use any of the three values in these settings and open a new host session.
+Plugin mode always disables skill replay execution. The configured `mode` in
+`artesian.toml` controls standalone servers. The plugin uses `plugin_toolset`.
+Cached runtimes that predate toolset selection continue to serve find and store
+until updated to a release with this feature.
+
 ## Updates
 
 The plugin has two versioned parts. The host refreshes the marketplace
 package. The launcher fetches the native runtime from stable Aquifer Labs
 GitHub releases on first use and checks for compatible updates at startup
-at most once a day once a compatible runtime is cached. It verifies the archive SHA-256
-against the GitHub release asset digest and checks the executable's version.
+at most once a day once a runtime at or above the manifest version is cached.
+It verifies the archive SHA-256 against the GitHub release asset digest and
+checks the executable's version.
 The per-user cache at `${XDG_CACHE_HOME:-$HOME/.cache}/artesian/plugin` is shared
 between local hosts. Use a user-owned cache location writable only by its owner.
 The first download needs network access. Later starts can

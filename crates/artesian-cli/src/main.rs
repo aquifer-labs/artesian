@@ -2869,6 +2869,7 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
     prefill_models_from_catalog(&mut agents);
     let config = ArtesianConfig {
         mode: artesian_core::Mode::Memory,
+        plugin_toolset: None,
         memory: MemoryConfig {
             backend: options.backend.into(),
             root: options.memory_root.display().to_string(),

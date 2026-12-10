@@ -9,8 +9,8 @@ export default function registerArtesian(pi: ExtensionAPI) {
 
   pi.registerMcpServer("artesian-memory", {
     command: fileURLToPath(new URL("../bin/artesian-mcp", import.meta.url)),
-    description: "Search and store project memory with Artesian.",
-    exposure: "hidden",
+    description: "Manage project memory with Artesian.",
+    exposure: "deferred",
     toolExposure: { "memory.find": "direct", "memory.store": "direct" },
   });
 }

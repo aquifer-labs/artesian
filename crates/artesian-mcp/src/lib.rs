@@ -38,7 +38,7 @@ use aquifer::{
 };
 use artesian_core::{
     AccConfig, Agent, AgentBinding, AgentCatalog, AgentMessage, ArtesianConfig, MemoryBackendKind,
-    MemoryConfig, Mode, Role, SpawnRequest,
+    MemoryConfig, Mode, PluginToolset, Role, SpawnRequest,
 };
 use artesian_process_agent::{
     ProcessAgent, ProcessAgentConfig, ProcessSupervisor, fallback_agent_catalog,
@@ -5443,6 +5443,15 @@ impl MemoryServer {
                 name("team.task.add"),
                 name("team.task.await"),
             )
+        } else if self.tool_router.has_route("memory.context") {
+            format!(
+                "Artesian local memory server. Use {} for search, {} for compact project recall, {} to save new records, {} to update records, and {} to list projects. {TOOL_INSTRUCTIONS}",
+                name("memory.find"),
+                name("memory.context"),
+                name("memory.store"),
+                name("memory.revise"),
+                name("memory.projects"),
+            )
         } else {
             format!(
                 "Artesian memory server exposing {} and {}. {TOOL_INSTRUCTIONS}",
@@ -5668,14 +5677,40 @@ async fn serve_artesian_stdio(
     stdio::serve_stdio(server).await
 }
 
-/// A plugin opens only the configured memory backend, even with an orchestration config.
-fn plugin_memory_server(config: &MemoryConfig) -> anyhow::Result<MemoryServer> {
-    let mut server = MemoryServer::from_config(config)?;
-    for name in server.visible_tool_names() {
-        if !matches!(name.as_str(), "memory.find" | "memory.store") {
-            server.tool_router.remove_route(&name);
+async fn plugin_server(
+    config: &ArtesianConfig,
+    routing: RoutingConfig,
+    toolset: PluginToolset,
+) -> anyhow::Result<MemoryServer> {
+    let mut server = match toolset {
+        PluginToolset::Minimal => {
+            let mut server = MemoryServer::from_config(&config.memory)?;
+            for name in server.visible_tool_names() {
+                if !matches!(name.as_str(), "memory.find" | "memory.store") {
+                    server.tool_router.remove_route(&name);
+                }
+            }
+            server
         }
-    }
+        PluginToolset::Memory => {
+            let mut memory_config = config.clone();
+            memory_config.mode = Mode::Memory;
+            memory_config.agents.clear();
+            MemoryServer::from_config(&memory_config.memory)?
+                .with_runtime_config(&memory_config)
+                .with_routing_config(routing)
+                .with_router_enabled(false)
+        }
+        PluginToolset::Full => {
+            let mut full_config = config.clone();
+            full_config.mode = Mode::Full;
+            MemoryServer::from_artesian_config(&full_config)
+                .await?
+                .with_routing_config(routing)
+                .with_router_enabled(full_config.coordination.router_enabled)
+        }
+    };
+    server.allow_skill_execution = false;
     Ok(server)
 }
 
@@ -6723,17 +6758,28 @@ mod tests {
         assert_eq!(replay.open_world_hint, Some(true));
     }
 
-    #[test]
-    fn host_plugin_registers_only_its_two_memory_routes() {
+    #[tokio::test]
+    async fn plugin_profiles_apply_runtime_settings_without_enabling_skill_execution() {
         let temp = artesian_test_support::TempDir::new("plugin-memory");
-        let mut config = memory_config(false, 0);
-        config.backend = MemoryBackendKind::Files;
-        config.root = temp.path().display().to_string();
-        let server = plugin_memory_server(&config).expect("files backend");
-        let mut names = server.visible_tool_names();
-        names.sort();
-        assert_eq!(names, ["memory.find", "memory.store"]);
-        assert!(!server.tool_router.has_route("memory.skill.replay"));
+        let mut config = ArtesianConfig::memory_files(temp.path().display().to_string(), vec![]);
+        config.coordination.router_enabled = true;
+        config.acc.budget_tokens = 3000;
+        for (toolset, router_enabled, budget_tokens) in [
+            (
+                PluginToolset::Minimal,
+                false,
+                AccConfig::default().budget_tokens,
+            ),
+            (PluginToolset::Memory, false, 3000),
+            (PluginToolset::Full, true, 3000),
+        ] {
+            let server = plugin_server(&config, RoutingConfig::default(), toolset)
+                .await
+                .unwrap();
+            assert_eq!(server.router_enabled, router_enabled);
+            assert_eq!(server.acc.budget_tokens, budget_tokens);
+            assert!(!server.allow_skill_execution);
+        }
     }
 
     #[test]
@@ -6766,14 +6812,10 @@ mod tests {
         }
 
         let temp = artesian_test_support::TempDir::new("compatible-wire-tools");
-        let mut config = memory_config(false, 0);
-        config.backend = MemoryBackendKind::Files;
-        config.root = temp.path().display().to_string();
         let servers = [
             MemoryServer::new(temp.path()).with_mode(Mode::Memory),
             MemoryServer::new(temp.path()).with_mode(Mode::Orchestrate),
             MemoryServer::new(temp.path()).with_mode(Mode::Full),
-            plugin_memory_server(&config).unwrap(),
         ];
         for server in servers {
             let mut names = HashSet::new();

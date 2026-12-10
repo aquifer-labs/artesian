@@ -36,6 +36,7 @@ async fn sigterm_to_orchestrator_kills_tracked_worker_process_group() {
     );
     let config = ArtesianConfig {
         mode: Mode::Orchestrate,
+        plugin_toolset: None,
         memory: MemoryConfig {
             backend: MemoryBackendKind::Files,
             root: memory_root.display().to_string(),
