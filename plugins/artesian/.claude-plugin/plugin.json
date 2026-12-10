@@ -1,6 +1,6 @@
 {
   "name": "artesian",
-  "version": "0.5.18",
+  "version": "0.5.19",
   "description": "Search and store project memory through the local Artesian MCP server.",
   "author": { "name": "Aquifer Labs" },
   "repository": "https://github.com/aquifer-labs/artesian",
