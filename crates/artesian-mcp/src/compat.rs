@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
+
 use clap::ValueEnum;
 use serde_json::{Map, Value};
 
@@ -28,6 +30,34 @@ pub(crate) fn sanitize_name(name: &str) -> String {
             _ => '_',
         })
         .collect()
+}
+
+pub(crate) fn rewrite_tool_references(
+    description: Cow<'static, str>,
+    aliases: &[(&str, &str)],
+) -> Cow<'static, str> {
+    // Keep dotted domains, addresses, and paths together when checking for a tool name.
+    let identifier_char =
+        |ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':' | '/' | '\\' | '@');
+    let mut rewritten = String::new();
+    let mut offset = 0;
+    let mut end = 0;
+    for part in description.split_inclusive(|ch| !identifier_char(ch)) {
+        let name = part.trim_end_matches(|ch| ch == '.' || ch == ':' || !identifier_char(ch));
+        if name.contains('.')
+            && let Some((_, alias)) = aliases.iter().find(|(key, _)| *key == name)
+        {
+            rewritten.push_str(&description[end..offset]);
+            rewritten.push_str(alias);
+            end = offset + name.len();
+        }
+        offset += part.len();
+    }
+    if end == 0 {
+        return description;
+    }
+    rewritten.push_str(&description[end..]);
+    Cow::Owned(rewritten)
 }
 
 pub(crate) fn normalize_input_schema(mut root: Map<String, Value>) -> Map<String, Value> {
@@ -158,6 +188,24 @@ fn normalize_child<'a>(value: &mut Value, definitions: &'a Value, resolving: &mu
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rewrites_whole_tool_references_and_preserves_domains_and_paths() {
+        let aliases = [
+            (
+                "memory.session.resume_by_task",
+                "memory_session_resume_by_task",
+            ),
+            ("memory.session.resume", "memory_session_resume"),
+            ("memory.find", "memory_find"),
+        ];
+        let description = "Use `memory.session.resume_by_task` and memory.find. Keep agents.md, vision.md, support.memory.find, memory.find.example, https://memory.find/a, and docs/memory.find.";
+        let rewritten = rewrite_tool_references(Cow::Borrowed(description), &aliases);
+        assert_eq!(
+            rewritten,
+            "Use `memory_session_resume_by_task` and memory_find. Keep agents.md, vision.md, support.memory.find, memory.find.example, https://memory.find/a, and docs/memory.find."
+        );
+    }
 
     #[test]
     fn normalizes_refs_and_nullability_without_changing_data_fields() {

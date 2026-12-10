@@ -44,7 +44,7 @@ use artesian_process_agent::{
     ProcessAgent, ProcessAgentConfig, ProcessSupervisor, fallback_agent_catalog,
     load_or_refresh_agent_catalog, validate_binding_model,
 };
-use compat::{ToolNames, normalize_input_schema, sanitize_name};
+use compat::{ToolNames, normalize_input_schema, rewrite_tool_references, sanitize_name};
 use flume::{
     AgentRoutingProfile, Lane, LaneBudget, LaneContract, ROUTING_TRACE_TAG, RoutingConfig,
     RoutingTier, TeamCreate, TeamGcOptions, TeamLaneAdd, TeamLaneAssignTask, TeamMessage,
@@ -5412,17 +5412,10 @@ guard stops replay."
 
 impl MemoryServer {
     fn canonical_tool_name<'a>(&self, name: &'a str) -> &'a str {
-        static ALIASES: LazyLock<HashMap<String, Cow<'static, str>>> = LazyLock::new(|| {
-            MemoryServer::tool_router()
-                .map
-                .into_keys()
-                .map(|name| (sanitize_name(&name), name))
-                .collect()
-        });
         if self.tool_router.has_route(name) {
             return name;
         }
-        ALIASES.get(name).map_or(name, Cow::as_ref)
+        TOOL_ALIASES.get(name).map_or(name, Cow::as_ref)
     }
 
     fn session_uses_underscores(&self, peer: &Peer<RoleServer>) -> bool {
@@ -5510,12 +5503,33 @@ impl ServerHandler for MemoryServer {
     }
 }
 
+static TOOL_ALIASES: LazyLock<HashMap<String, Cow<'static, str>>> = LazyLock::new(|| {
+    MemoryServer::tool_router()
+        .map
+        .into_keys()
+        .map(|name| (sanitize_name(&name), name))
+        .collect()
+});
+
 impl MemoryServer {
     fn wire_tools(&self, underscore: bool) -> Vec<Tool> {
+        static DOTTED_ALIASES: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
+            let mut aliases: Vec<_> = TOOL_ALIASES
+                .iter()
+                .filter(|(_, name)| name.contains('.'))
+                .map(|(alias, name)| (name.as_ref(), alias.as_str()))
+                .collect();
+            aliases.sort_unstable_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+            aliases
+        });
         let mut tools = self.tool_router.list_all();
         for tool in &mut tools {
             if underscore {
                 tool.name = sanitize_name(&tool.name).into();
+                tool.description = tool
+                    .description
+                    .take()
+                    .map(|description| rewrite_tool_references(description, &DOTTED_ALIASES));
             }
             let schema = Arc::make_mut(&mut tool.input_schema);
             *schema = normalize_input_schema(std::mem::take(schema));
@@ -6772,6 +6786,43 @@ mod tests {
                 assert!(schema["properties"].is_object(), "{}", tool.name);
                 assert_schema_keywords(&schema, &tool.name);
             }
+        }
+    }
+
+    #[test]
+    fn tool_descriptions_follow_the_advertised_naming_style() {
+        let temp = artesian_test_support::TempDir::new("wire-tool-descriptions");
+        let server = MemoryServer::new(temp.path()).with_mode(Mode::Full);
+        let dotted = server.wire_tools(false);
+        let underscore = server.wire_tools(true);
+
+        for tool in &underscore {
+            if let Some(description) = &tool.description {
+                for canonical in &dotted {
+                    if canonical.name.contains('.') {
+                        assert!(
+                            !description.contains(canonical.name.as_ref()),
+                            "{description}"
+                        );
+                    }
+                }
+            }
+        }
+        let kit = underscore
+            .iter()
+            .find(|tool| tool.name == "memory_kit_get")
+            .unwrap();
+        let description = kit.description.as_deref().unwrap();
+        assert!(
+            description.contains("vision.md, agents.md"),
+            "{description}"
+        );
+        for (tools, name, reference) in [
+            (dotted, "memory.context", "memory.find"),
+            (underscore, "memory_context", "memory_find"),
+        ] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            assert!(tool.description.as_deref().unwrap().contains(reference));
         }
     }
 

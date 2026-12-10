@@ -76,9 +76,11 @@ before reinstalling.
 
 On a slow first download, the host may time out its MCP handshake. Get the
 installed launcher path from `codex mcp get artesian-memory` or
-`claude mcp get plugin:artesian:artesian-memory`. Run that executable with
-`--prepare` in a terminal, then open a fresh chat. This also requests an
-immediate update on a slow connection. Preparation allows up to 90 seconds
+`claude mcp get plugin:artesian:artesian-memory` and run it with `--prepare`.
+In Antigravity, find the Artesian plugin's `path` with `agy plugin list --json`
+and run `python3 "<path>/bin/artesian-mcp" --prepare`. Open a fresh chat
+after preparation. This also requests an immediate update on a slow connection.
+Preparation allows up to 90 seconds
 for the check and download. A routine startup with an existing runtime spends
 up to seven seconds on an update before continuing with the cached version.
 Claude Code also supports a longer startup timeout for one launch with

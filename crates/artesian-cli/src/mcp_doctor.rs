@@ -132,7 +132,13 @@ fn read_claude_style_json(path: &Path) -> BTreeMap<String, RawServerEntry> {
     };
     servers
         .iter()
-        .map(|(name, entry)| (name.clone(), raw_entry_from_json(entry)))
+        .filter_map(|(name, entry)| {
+            let server = raw_entry_from_json(entry);
+            let remote = ["url", "serverUrl"]
+                .iter()
+                .any(|key| entry.get(key).is_some_and(Value::is_string));
+            (!remote || !server.command.is_empty()).then(|| (name.clone(), server))
+        })
         .collect()
 }
 
@@ -1496,6 +1502,30 @@ mod tests {
         assert_eq!(entry.args, vec!["--config", "artesian.toml"]);
         assert_eq!(entry.env.get("FOO"), Some(&"bar".to_string()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_claude_style_json_filters_url_only_servers() {
+        let dir = artesian_test_support::TempDir::new("remote-mcp-config");
+        let path = dir.path().join("mcp_config.json");
+        fs::write(
+            &path,
+            r#"{"mcpServers":{
+                "claude-remote":{"url":"https://example.test/mcp"},
+                "antigravity-remote":{"serverUrl":"https://example.test/mcp"},
+                "local":{"command":"artesian-mcp"},
+                "command-with-url":{"command":"artesian-mcp","url":"https://example.test/mcp"},
+                "broken-local":{}
+            }}"#,
+        )
+        .unwrap();
+        let entries = read_claude_style_json(&path);
+        assert_eq!(
+            entries.keys().collect::<Vec<_>>(),
+            ["broken-local", "command-with-url", "local"]
+        );
+        assert_eq!(entries["local"].command, "artesian-mcp");
+        assert_eq!(entries["command-with-url"].command, "artesian-mcp");
     }
 
     #[test]
