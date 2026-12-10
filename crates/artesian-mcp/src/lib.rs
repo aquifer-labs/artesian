@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod cli;
+mod compat;
 mod governed_session;
 mod mcplog;
 
@@ -15,11 +16,12 @@ pub use governed_session::{
 mod stdio;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     hash::{Hash, Hasher},
     path::PathBuf,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -42,6 +44,7 @@ use artesian_process_agent::{
     ProcessAgent, ProcessAgentConfig, ProcessSupervisor, fallback_agent_catalog,
     load_or_refresh_agent_catalog, validate_binding_model,
 };
+use compat::{ToolNames, normalize_input_schema, sanitize_name};
 use flume::{
     AgentRoutingProfile, Lane, LaneBudget, LaneContract, ROUTING_TRACE_TAG, RoutingConfig,
     RoutingTier, TeamCreate, TeamGcOptions, TeamLaneAdd, TeamLaneAssignTask, TeamMessage,
@@ -63,10 +66,17 @@ use rmcp::{
     ErrorData, Peer, RoleServer, ServerHandler,
     handler::server::{
         router::tool::ToolRouter,
+        tool::ToolCallContext,
         wrapper::{Json, Parameters},
     },
-    model::{Meta, ProgressNotificationParam, ProgressToken, ServerCapabilities, ServerInfo},
-    schemars, tool, tool_handler, tool_router,
+    model::{
+        CallToolRequestParams, CallToolResult, InitializeRequestParams, InitializeResult,
+        ListToolsResult, Meta, PaginatedRequestParams, ProgressNotificationParam, ProgressToken,
+        ServerCapabilities, ServerInfo, Tool,
+    },
+    schemars,
+    service::RequestContext,
+    tool, tool_router,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -77,7 +87,6 @@ use aquifer::{QdrantVectorStore, QdrantVectorStoreConfig};
 
 const TOOL_INSTRUCTIONS: &str =
     "ALWAYS search the project memory before non-trivial work; store durable, reusable learnings.";
-const MASTER_ROLE_SKILL: &str = "In orchestrate/full mode, first call agents.list to inspect reachable agents, models, and role definitions. Use memory.context for compact project recall. For multi-worker work, call team.run ONCE and do the final synthesis in the SAME turn; never spawn-then-yield and never poll in a loop, because yielding makes the MCP client think the request finished and forces a fresh full-context master turn. Use orchestrate.delegate for a single worker, or team.task.add plus team.task.await only when manually composing an existing team.";
 const INVARIANT_TAG: &str = "invariant";
 const GOAL_INVARIANT_LIMIT: usize = 8;
 const TEAM_TASK_AWAIT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -127,6 +136,7 @@ pub struct MemoryServer {
     process_defaults: ProcessDefaults,
     acc: AccConfig,
     tool_router: ToolRouter<Self>,
+    tool_names: ToolNames,
     /// Collection name passed to token-savings entries.
     collection: String,
     /// Default project partition applied when a memory tool request omits `project`.
@@ -233,6 +243,7 @@ impl MemoryServer {
             process_defaults: ProcessDefaults::default(),
             acc: AccConfig::default(),
             tool_router: Self::mode_tool_router(Mode::Memory),
+            tool_names: ToolNames::Auto,
             collection: String::new(),
             project: None,
             track_savings: true,
@@ -5399,20 +5410,117 @@ guard stops replay."
     }
 }
 
-#[tool_handler(router = self.tool_router)]
-impl ServerHandler for MemoryServer {
-    fn get_info(&self) -> ServerInfo {
+impl MemoryServer {
+    fn canonical_tool_name<'a>(&self, name: &'a str) -> &'a str {
+        static ALIASES: LazyLock<HashMap<String, Cow<'static, str>>> = LazyLock::new(|| {
+            MemoryServer::tool_router()
+                .map
+                .into_keys()
+                .map(|name| (sanitize_name(&name), name))
+                .collect()
+        });
+        if self.tool_router.has_route(name) {
+            return name;
+        }
+        ALIASES.get(name).map_or(name, Cow::as_ref)
+    }
+
+    fn session_uses_underscores(&self, peer: &Peer<RoleServer>) -> bool {
+        let client_name = peer
+            .peer_info()
+            .map_or("", |info| info.client_info.name.as_str());
+        self.tool_names.use_underscores(client_name)
+    }
+
+    fn server_info(&self, underscore: bool) -> ServerInfo {
+        let name = |canonical: &'static str| {
+            if underscore {
+                Cow::Owned(sanitize_name(canonical))
+            } else {
+                Cow::Borrowed(canonical)
+            }
+        };
         let instructions = if matches!(self.mode, Mode::Orchestrate | Mode::Full) {
             format!(
-                "Artesian memory and orchestration server. {TOOL_INSTRUCTIONS} {MASTER_ROLE_SKILL}"
+                "Artesian memory and orchestration server. {TOOL_INSTRUCTIONS} In orchestrate/full mode, first call {} to inspect reachable agents, models, and role definitions. Use {} for compact project recall. For multi-worker work, call {} ONCE and do the final synthesis in the SAME turn; never spawn-then-yield and never poll in a loop, because yielding makes the MCP client think the request finished and forces a fresh full-context master turn. Use {} for a single worker, or {} plus {} only when manually composing an existing team.",
+                name("agents.list"),
+                name("memory.context"),
+                name("team.run"),
+                name("orchestrate.delegate"),
+                name("team.task.add"),
+                name("team.task.await"),
             )
         } else {
             format!(
-                "Artesian memory server exposing memory.find and memory.store. {TOOL_INSTRUCTIONS}"
+                "Artesian memory server exposing {} and {}. {TOOL_INSTRUCTIONS}",
+                name("memory.find"),
+                name("memory.store"),
             )
         };
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(instructions)
+    }
+}
+
+impl ServerHandler for MemoryServer {
+    fn get_info(&self) -> ServerInfo {
+        self.server_info(self.tool_names.use_underscores(""))
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        if context.peer.peer_info().is_none() {
+            context.peer.set_peer_info(request);
+        }
+        Ok(self.server_info(self.session_uses_underscores(&context.peer)))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult {
+            tools: self.wire_tools(self.session_uses_underscores(&context.peer)),
+            ..Default::default()
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router
+            .get(self.canonical_tool_name(name))
+            .cloned()
+    }
+
+    async fn call_tool(
+        &self,
+        mut request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let canonical = self.canonical_tool_name(&request.name);
+        if canonical != request.name {
+            request.name = canonical.to_owned().into();
+        }
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
+    }
+}
+
+impl MemoryServer {
+    fn wire_tools(&self, underscore: bool) -> Vec<Tool> {
+        let mut tools = self.tool_router.list_all();
+        for tool in &mut tools {
+            if underscore {
+                tool.name = sanitize_name(&tool.name).into();
+            }
+            let schema = Arc::make_mut(&mut tool.input_schema);
+            *schema = normalize_input_schema(std::mem::take(schema));
+        }
+        tools
     }
 }
 
@@ -5527,13 +5635,14 @@ pub async fn run_stdio_with_artesian_config_and_routing(
     config: ArtesianConfig,
     routing: RoutingConfig,
 ) -> anyhow::Result<()> {
-    serve_artesian_stdio(config, routing, false).await
+    serve_artesian_stdio(config, routing, false, ToolNames::Auto).await
 }
 
 async fn serve_artesian_stdio(
     config: ArtesianConfig,
     routing: RoutingConfig,
     allow_skill_execution: bool,
+    tool_names: ToolNames,
 ) -> anyhow::Result<()> {
     let router_enabled = config.coordination.router_enabled;
     let mut server = MemoryServer::from_artesian_config(&config)
@@ -5541,6 +5650,7 @@ async fn serve_artesian_stdio(
         .with_routing_config(routing)
         .with_router_enabled(router_enabled);
     server.allow_skill_execution = allow_skill_execution;
+    server.tool_names = tool_names;
     stdio::serve_stdio(server).await
 }
 
@@ -5569,6 +5679,16 @@ pub async fn run_http_with_routing(
     routing: RoutingConfig,
     bind: std::net::SocketAddr,
 ) -> anyhow::Result<()> {
+    serve_artesian_http(config, routing, bind, ToolNames::Auto).await
+}
+
+#[cfg(feature = "http")]
+async fn serve_artesian_http(
+    config: ArtesianConfig,
+    routing: RoutingConfig,
+    bind: std::net::SocketAddr,
+    tool_names: ToolNames,
+) -> anyhow::Result<()> {
     use rmcp::transport::streamable_http_server::{
         StreamableHttpService, session::local::LocalSessionManager,
     };
@@ -5577,7 +5697,8 @@ pub async fn run_http_with_routing(
     let service = StreamableHttpService::new(
         move || {
             MemoryServer::from_config(&memory_config)
-                .map(|server| {
+                .map(|mut server| {
+                    server.tool_names = tool_names;
                     server
                         .with_routing_config(routing.clone())
                         .with_router_enabled(router_enabled)
@@ -6599,6 +6720,59 @@ mod tests {
         names.sort();
         assert_eq!(names, ["memory.find", "memory.store"]);
         assert!(!server.tool_router.has_route("memory.skill.replay"));
+    }
+
+    #[test]
+    fn every_wire_tool_has_a_unique_compatible_name_and_schema() {
+        use serde_json::Value;
+        use std::collections::HashSet;
+
+        fn assert_schema_keywords(node: &Value, tool: &str) {
+            match node {
+                Value::Object(object) => {
+                    for keyword in ["$defs", "$ref", "$schema", "anyOf"] {
+                        assert!(!object.contains_key(keyword), "{tool}: {node}");
+                    }
+                    assert!(!node["title"].is_string(), "{tool}: {node}");
+                    assert!(!node["type"].is_array(), "{tool}: {node}");
+                    if matches!(node["type"].as_str(), Some("integer" | "number")) {
+                        assert!(!object.contains_key("format"), "{tool}: {node}");
+                    }
+                    for child in object.values() {
+                        assert_schema_keywords(child, tool);
+                    }
+                }
+                Value::Array(children) => {
+                    for child in children {
+                        assert_schema_keywords(child, tool);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let temp = artesian_test_support::TempDir::new("compatible-wire-tools");
+        let mut config = memory_config(false, 0);
+        config.backend = MemoryBackendKind::Files;
+        config.root = temp.path().display().to_string();
+        let servers = [
+            MemoryServer::new(temp.path()).with_mode(Mode::Memory),
+            MemoryServer::new(temp.path()).with_mode(Mode::Orchestrate),
+            MemoryServer::new(temp.path()).with_mode(Mode::Full),
+            plugin_memory_server(&config).unwrap(),
+        ];
+        for server in servers {
+            let mut names = HashSet::new();
+            for tool in server.wire_tools(true) {
+                assert!((1..=64).contains(&tool.name.len()), "{}", tool.name);
+                assert_eq!(tool.name, sanitize_name(&tool.name));
+                assert!(names.insert(tool.name.clone()), "{}", tool.name);
+                let schema = Value::Object((*tool.input_schema).clone());
+                assert_eq!(schema["type"], "object", "{}", tool.name);
+                assert!(schema["properties"].is_object(), "{}", tool.name);
+                assert_schema_keywords(&schema, &tool.name);
+            }
+        }
     }
 
     #[cfg(unix)]

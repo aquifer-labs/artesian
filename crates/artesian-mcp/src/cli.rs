@@ -7,6 +7,8 @@ use std::{env, fs, path::PathBuf};
 use artesian_core::{ArtesianConfig, MemoryBackendKind, MemoryConfig, Mode};
 use clap::{Parser, ValueEnum};
 
+use crate::compat::ToolNames;
+
 #[derive(Debug, Parser)]
 #[command(name = "artesian-mcp", about = "Artesian MCP memory server", version)]
 struct Args {
@@ -15,6 +17,14 @@ struct Args {
     /// Serve only memory.find and memory.store over stdio for a host plugin.
     #[arg(long)]
     plugin_memory: bool,
+    /// Style of tool names advertised by tools/list. Auto uses underscores for Antigravity.
+    #[arg(
+        long,
+        value_enum,
+        env = "ARTESIAN_MCP_TOOL_NAMES",
+        default_value = "auto"
+    )]
+    tool_names: ToolNames,
     /// Permit stored skill execution in full local stdio mode. Off by default.
     #[arg(long, conflicts_with = "plugin_memory")]
     allow_skill_execution: bool,
@@ -106,13 +116,23 @@ pub async fn run() -> anyhow::Result<()> {
     let (config, routing) = load_runtime_config(&args)?;
     let result = match args.transport {
         TransportArg::Stdio if args.plugin_memory => {
-            crate::stdio::serve_stdio(crate::plugin_memory_server(&config.memory)?).await
+            let mut server = crate::plugin_memory_server(&config.memory)?;
+            server.tool_names = args.tool_names;
+            crate::stdio::serve_stdio(server).await
         }
         TransportArg::Http if args.plugin_memory => anyhow::bail!("--plugin-memory requires stdio"),
         TransportArg::Stdio => {
-            crate::serve_artesian_stdio(config, routing, args.allow_skill_execution).await
+            crate::serve_artesian_stdio(
+                config,
+                routing,
+                args.allow_skill_execution,
+                args.tool_names,
+            )
+            .await
         }
-        TransportArg::Http => run_http_transport(config, routing, &args.bind).await,
+        TransportArg::Http => {
+            run_http_transport(config, routing, &args.bind, args.tool_names).await
+        }
     };
     if let Some(log) = &log {
         match &result {
@@ -128,11 +148,12 @@ async fn run_http_transport(
     config: ArtesianConfig,
     routing: flume::RoutingConfig,
     bind: &str,
+    tool_names: ToolNames,
 ) -> anyhow::Result<()> {
     let addr: std::net::SocketAddr = bind
         .parse()
         .map_err(|error| anyhow::anyhow!("invalid --bind {bind:?}: {error}"))?;
-    crate::run_http_with_routing(config, routing, addr).await
+    crate::serve_artesian_http(config, routing, addr, tool_names).await
 }
 
 #[cfg(not(feature = "http"))]
@@ -140,6 +161,7 @@ async fn run_http_transport(
     _config: ArtesianConfig,
     _routing: flume::RoutingConfig,
     _bind: &str,
+    _tool_names: ToolNames,
 ) -> anyhow::Result<()> {
     anyhow::bail!("--transport http requires building artesian-mcp with --features http")
 }

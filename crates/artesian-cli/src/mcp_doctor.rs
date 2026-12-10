@@ -29,12 +29,14 @@ use tokio::process::Command as TokioCommand;
 use crate::update::{
     VersionProbe, discover_running_mcp_processes, probe_binary_version, resolve_on_path,
 };
-use crate::{home_dir, zed_settings_path};
+use crate::{command_on_path, home_dir, zed_settings_path};
 
 const CELLAR_MARKER: &str = "/Cellar/artesian/";
 const CELLAR_STABLE_PATH: &str = "/opt/homebrew/opt/artesian/bin/artesian-mcp";
 const MAX_STALE_RESUME_SESSIONS: usize = 6;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const ANTIGRAVITY_CONFIG_DIR: &str = ".gemini/config";
+pub(crate) const ANTIGRAVITY_LABEL: &str = "Antigravity";
 
 /// Dedup key for the handshake probe: (command, args, sorted env) — two registrations that agree
 /// on all three would produce an identical handshake, so only probe one of them.
@@ -50,6 +52,7 @@ pub(crate) enum RegistrationKind {
     ClaudeUser,
     Codex,
     Zed,
+    Antigravity,
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +62,7 @@ pub(crate) struct RegistrationSource {
     pub kind: RegistrationKind,
 }
 
-/// The four places `artesian init --register-mcp` writes to, resolved for this machine (some
+/// The places `artesian init --register-mcp` writes to, resolved for this machine (some
 /// may not exist yet — that is not itself a problem, just an empty inventory contribution).
 pub(crate) fn registration_sources() -> Vec<RegistrationSource> {
     let mut sources = vec![RegistrationSource {
@@ -78,6 +81,14 @@ pub(crate) fn registration_sources() -> Vec<RegistrationSource> {
             path: home.join(".codex").join("config.toml"),
             kind: RegistrationKind::Codex,
         });
+        let config_dir = home.join(ANTIGRAVITY_CONFIG_DIR);
+        if config_dir.is_dir() || command_on_path("agy") {
+            sources.push(RegistrationSource {
+                label: ANTIGRAVITY_LABEL,
+                path: config_dir.join("mcp_config.json"),
+                kind: RegistrationKind::Antigravity,
+            });
+        }
     }
     if let Ok(path) = zed_settings_path() {
         sources.push(RegistrationSource {
@@ -101,9 +112,9 @@ pub(crate) struct RawServerEntry {
 /// doctor should never crash because some *other* client's config is malformed.
 fn read_entries(source: &RegistrationSource) -> BTreeMap<String, RawServerEntry> {
     match source.kind {
-        RegistrationKind::ClaudeProject | RegistrationKind::ClaudeUser => {
-            read_claude_style_json(&source.path)
-        }
+        RegistrationKind::ClaudeProject
+        | RegistrationKind::ClaudeUser
+        | RegistrationKind::Antigravity => read_claude_style_json(&source.path),
         RegistrationKind::Codex => read_codex_toml(&source.path),
         RegistrationKind::Zed => read_zed_json(&source.path),
     }

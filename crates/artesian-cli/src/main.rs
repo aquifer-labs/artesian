@@ -2229,6 +2229,17 @@ pub(crate) fn mcp_registration_status() -> Vec<(&'static str, bool)> {
             "Zed",
             zed.is_some_and(|path| file_mentions(&path, MCP_SERVER_NAME)),
         ),
+        (
+            mcp_doctor::ANTIGRAVITY_LABEL,
+            home_dir().is_ok_and(|home| {
+                file_mentions(
+                    &home
+                        .join(mcp_doctor::ANTIGRAVITY_CONFIG_DIR)
+                        .join("mcp_config.json"),
+                    MCP_SERVER_NAME,
+                )
+            }),
+        ),
     ]
 }
 
@@ -6090,7 +6101,7 @@ fn apply_registration_hygiene(
     let existing = mcp_doctor::existing_command_for(source, MCP_SERVER_NAME);
     match mcp_doctor::plan_registration(existing.as_deref(), command) {
         mcp_doctor::RegistrationAction::Write { replaced_stale } => {
-            write_registration(source.kind, command, config_path)?;
+            write_registration(source, command, config_path)?;
             if replaced_stale {
                 if let Some(previous) = existing {
                     println!(
@@ -6113,12 +6124,14 @@ fn apply_registration_hygiene(
 }
 
 fn write_registration(
-    kind: mcp_doctor::RegistrationKind,
+    source: &mcp_doctor::RegistrationSource,
     command: &str,
     config_path: &Path,
 ) -> Result<()> {
-    match kind {
-        mcp_doctor::RegistrationKind::ClaudeProject => write_claude_mcp(config_path, command),
+    match source.kind {
+        mcp_doctor::RegistrationKind::ClaudeProject | mcp_doctor::RegistrationKind::Antigravity => {
+            write_mcp_servers_json(&source.path, command, config_path)
+        }
         mcp_doctor::RegistrationKind::Codex => write_codex_mcp(config_path, command),
         mcp_doctor::RegistrationKind::Zed => write_zed_mcp(config_path, command),
         mcp_doctor::RegistrationKind::ClaudeUser => {
@@ -6243,36 +6256,26 @@ fn register_claude_user_scope(command: &str, config_path: &Path) {
 }
 
 fn write_claude_user_json(command: &str, config_path: &Path) -> Result<()> {
-    let path = home_dir()?.join(".claude.json");
+    write_mcp_servers_json(&home_dir()?.join(".claude.json"), command, config_path)
+}
+
+fn write_mcp_servers_json(path: &Path, command: &str, config_path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut root = read_json_object(&path)?;
+    let mut root = read_json_object(path)?;
+    anyhow::ensure!(root.is_object(), "{} must be a JSON object", path.display());
     let server = json!({
         "command": command,
         "args": mcp_args(config_path),
         "env": { "ARTESIAN_MCP_TOOL_HINT": MCP_TOOL_HINT }
     });
     ensure_object(&mut root, "mcpServers")?.insert(MCP_SERVER_NAME.to_string(), server);
-    write_json(&path, &root)
+    write_json(path, &root)
 }
 
 fn mcp_args(config_path: &Path) -> Vec<String> {
     vec!["--config".to_string(), config_path.display().to_string()]
-}
-
-fn write_claude_mcp(config_path: &Path, command: &str) -> Result<()> {
-    let path = Path::new(".mcp.json");
-    let mut root = read_json_object(path)?;
-    let server = json!({
-        "command": command,
-        "args": mcp_args(config_path),
-        "env": {
-            "ARTESIAN_MCP_TOOL_HINT": MCP_TOOL_HINT
-        }
-    });
-    ensure_object(&mut root, "mcpServers")?.insert(MCP_SERVER_NAME.to_string(), server);
-    write_json(path, &root)
 }
 
 fn write_codex_mcp(config_path: &Path, command: &str) -> Result<()> {
