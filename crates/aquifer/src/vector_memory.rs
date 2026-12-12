@@ -213,6 +213,51 @@ impl TextEmbedder for FastembedTextEmbedder {
     }
 }
 
+/// Outcome of inspecting an existing vector collection for read-only compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectionCompatibility {
+    Compatible { verified_metadata: bool },
+    Incompatible { reason: String },
+}
+
+/// Inspect an existing vector collection for compatibility without writing or mutating it.
+pub async fn inspect_collection_compatibility<V: VectorStore + ?Sized>(
+    store: &V,
+    config: &VectorMemoryConfig,
+) -> MemoryResult<CollectionCompatibility> {
+    if let Some(dim) = store.collection_vector_size(&config.collection).await?
+        && dim != config.dimensions
+    {
+        return Ok(CollectionCompatibility::Incompatible {
+            reason: format!(
+                "vector dimension mismatch: collection has {dim}, expected {}",
+                config.dimensions
+            ),
+        });
+    }
+    let Some(point) = store.get(&config.collection, COMPAT_POINT_ID).await? else {
+        return Ok(CollectionCompatibility::Compatible {
+            verified_metadata: false,
+        });
+    };
+    let compat = match decode_compat_payload::<CompatPayload>(&config.collection, point.payload) {
+        Ok(payload) => payload.compat,
+        Err(error) => {
+            return Ok(CollectionCompatibility::Incompatible {
+                reason: error.to_string(),
+            });
+        }
+    };
+    if let Err(error) = compat.validate_compatible(&CollectionCompat::from_config(config)) {
+        return Ok(CollectionCompatibility::Incompatible {
+            reason: error.to_string(),
+        });
+    }
+    Ok(CollectionCompatibility::Compatible {
+        verified_metadata: true,
+    })
+}
+
 /// Configuration for a `VectorMemoryBackend`.
 ///
 /// New retrieval signals default to **off** (`false` / `0.0`) pending measurement on your corpus.
@@ -2686,5 +2731,183 @@ mod tests {
         let mut acc = "alpha".to_string();
         append_with_overlap(&mut acc, "beta", 8);
         assert_eq!(acc, "alphabeta");
+    }
+
+    #[cfg(feature = "sqlite-vec")]
+    #[tokio::test]
+    async fn inspect_collection_compatibility_checks_dimensions_and_compat_read_only() {
+        use crate::{SqliteVecVectorStore, SqliteVecVectorStoreConfig};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct TrackingStore {
+            inner: SqliteVecVectorStore,
+            dim: Option<usize>,
+            writes: AtomicUsize,
+        }
+
+        impl VectorStore for TrackingStore {
+            fn collection_vector_size(
+                &self,
+                _collection: &str,
+            ) -> futures_util::future::BoxFuture<'_, MemoryResult<Option<usize>>> {
+                let dim = self.dim;
+                futures_util::FutureExt::boxed(async move { Ok(dim) })
+            }
+            fn ensure_collection(
+                &self,
+                collection: crate::VectorCollection,
+            ) -> futures_util::future::BoxFuture<'_, MemoryResult<()>> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.inner.ensure_collection(collection)
+            }
+            fn ensure_payload_index(
+                &self,
+                collection: &str,
+                index: crate::PayloadIndex,
+            ) -> futures_util::future::BoxFuture<'_, MemoryResult<()>> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.inner.ensure_payload_index(collection, index)
+            }
+            fn upsert(
+                &self,
+                collection: &str,
+                points: Vec<VectorPoint>,
+            ) -> futures_util::future::BoxFuture<'_, MemoryResult<()>> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.inner.upsert(collection, points)
+            }
+            fn search(
+                &self,
+                collection: &str,
+                search: crate::VectorSearch,
+            ) -> futures_util::future::BoxFuture<'_, MemoryResult<Vec<crate::VectorSearchHit>>>
+            {
+                self.inner.search(collection, search)
+            }
+            fn get(
+                &self,
+                collection: &str,
+                point_id: &str,
+            ) -> futures_util::future::BoxFuture<'_, MemoryResult<Option<VectorPoint>>>
+            {
+                self.inner.get(collection, point_id)
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                self.inner.capabilities()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("aquifer-compat-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sqlite =
+            SqliteVecVectorStore::open(SqliteVecVectorStoreConfig::new(dir.join("test.db")))
+                .expect("sqlite");
+        let good_compat = VectorPoint {
+            id: COMPAT_POINT_ID.to_string(),
+            vector: vec![0.0; 384],
+            payload: serde_json::to_value(CompatPayload {
+                kind: compat_payload_kind(),
+                id: compat_point_id(),
+                node_id: compat_point_id(),
+                compat: CollectionCompat::from_config(&VectorMemoryConfig::new("good")),
+            })
+            .unwrap(),
+        };
+        sqlite
+            .ensure_collection(crate::VectorCollection {
+                name: "good".to_string(),
+                dimensions: 384,
+                distance: crate::Distance::Cosine,
+                quantization: crate::VectorQuantization::Float32,
+            })
+            .await
+            .unwrap();
+        sqlite.upsert("good", vec![good_compat]).await.unwrap();
+
+        let bad_compat = VectorPoint {
+            id: COMPAT_POINT_ID.to_string(),
+            vector: vec![0.0; 384],
+            payload: serde_json::to_value(CompatPayload {
+                kind: compat_payload_kind(),
+                id: compat_point_id(),
+                node_id: compat_point_id(),
+                compat: {
+                    let mut compat =
+                        CollectionCompat::from_config(&VectorMemoryConfig::new("bad_model"));
+                    compat.embedding_model = "other/model".to_string();
+                    compat
+                },
+            })
+            .unwrap(),
+        };
+        sqlite
+            .ensure_collection(crate::VectorCollection {
+                name: "bad_model".to_string(),
+                dimensions: 384,
+                distance: crate::Distance::Cosine,
+                quantization: crate::VectorQuantization::Float32,
+            })
+            .await
+            .unwrap();
+        sqlite.upsert("bad_model", vec![bad_compat]).await.unwrap();
+        sqlite
+            .ensure_collection(crate::VectorCollection {
+                name: "missing_compat".to_string(),
+                dimensions: 384,
+                distance: crate::Distance::Cosine,
+                quantization: crate::VectorQuantization::Float32,
+            })
+            .await
+            .unwrap();
+
+        let store = TrackingStore {
+            inner: sqlite,
+            dim: Some(384),
+            writes: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            inspect_collection_compatibility(&store, &VectorMemoryConfig::new("good"))
+                .await
+                .unwrap(),
+            CollectionCompatibility::Compatible {
+                verified_metadata: true
+            }
+        );
+        assert_eq!(
+            inspect_collection_compatibility(&store, &VectorMemoryConfig::new("missing_compat"))
+                .await
+                .unwrap(),
+            CollectionCompatibility::Compatible {
+                verified_metadata: false
+            }
+        );
+        let mismatch =
+            inspect_collection_compatibility(&store, &VectorMemoryConfig::new("bad_model"))
+                .await
+                .unwrap();
+        assert!(matches!(
+            mismatch,
+            CollectionCompatibility::Incompatible { .. }
+        ));
+
+        let foreign = Arc::new(TrackingStore {
+            inner: SqliteVecVectorStore::in_memory().expect("in-memory sqlite"),
+            dim: Some(1536),
+            writes: AtomicUsize::new(0),
+        });
+        let foreign_res =
+            inspect_collection_compatibility(&foreign, &VectorMemoryConfig::new("foreign"))
+                .await
+                .unwrap();
+        assert!(matches!(
+            foreign_res,
+            CollectionCompatibility::Incompatible { reason } if reason.contains("1536")
+        ));
+        assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(foreign.writes.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

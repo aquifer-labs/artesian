@@ -523,6 +523,7 @@ mod tests {
             root: ".artesian".to_string(),
             collection: "artesian-memory".to_string(),
             collections: std::collections::BTreeMap::new(),
+            collections_discovery: Default::default(),
             project: None,
             qdrant_url: None,
             qdrant_rest_url: None,

@@ -17,12 +17,13 @@ mod stdio;
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     hash::{Hash, Hasher},
     path::PathBuf,
+    pin::Pin,
     str::FromStr,
     sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "qdrant")]
@@ -30,16 +31,17 @@ use std::env;
 
 use anyhow::Context as _;
 use aquifer::{
-    AnchorAnchorStore, FilesBackend, MemoryBackend, MemoryQuery, MemoryRecord, MemoryScope,
-    MemoryTier, ProcedureStep, Relation, SESSION_RECORD_TAG, SHARED_PROJECT,
-    SKILL_PROCEDURE_METADATA_KEY, SearchHit, SessionAnchor, SessionKey, SessionStore,
-    SessionSummary, SqliteVecVectorStore, SqliteVecVectorStoreConfig, StoreMemory,
+    AnchorAnchorStore, CollectionCompatibility, FilesBackend, MemoryBackend, MemoryQuery,
+    MemoryRecord, MemoryScope, MemoryTier, ProcedureStep, Relation, SESSION_RECORD_TAG,
+    SHARED_PROJECT, SKILL_PROCEDURE_METADATA_KEY, SearchHit, SessionAnchor, SessionKey,
+    SessionStore, SessionSummary, SqliteVecVectorStore, SqliteVecVectorStoreConfig, StoreMemory,
     UNTAGGED_PROJECT_LABEL, VectorMemoryBackend, VectorMemoryConfig,
     insert_skill_procedure_metadata, normalize_project, skill_procedure_from_metadata,
 };
 use artesian_core::{
     AccConfig, Agent, AgentBinding, AgentCatalog, AgentMessage, ArtesianConfig, CollectionAccess,
-    MemoryBackendKind, MemoryConfig, Mode, PluginToolset, Role, SpawnRequest,
+    CollectionsDiscoveryConfig, MemoryBackendKind, MemoryConfig, Mode, PluginToolset,
+    ResolvedCollectionConfig, Role, SpawnRequest,
 };
 use artesian_process_agent::{
     ProcessAgent, ProcessAgentConfig, ProcessSupervisor, fallback_agent_catalog,
@@ -153,10 +155,195 @@ impl CollectionSlot {
     }
 }
 
+type BoxDiscoveryFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+trait DiscoveryBackend: Send + Sync {
+    fn list_collections(&self) -> BoxDiscoveryFuture<'_, aquifer::MemoryResult<Vec<String>>>;
+
+    fn inspect_compatibility<'a>(
+        &'a self,
+        config: &'a VectorMemoryConfig,
+    ) -> BoxDiscoveryFuture<'a, aquifer::MemoryResult<CollectionCompatibility>>;
+
+    fn open_backend(
+        &self,
+        config: &MemoryConfig,
+        access: CollectionAccess,
+        embedder: Arc<dyn aquifer::TextEmbedder>,
+    ) -> anyhow::Result<Arc<dyn MemoryBackend>>;
+}
+
+#[cfg(any(feature = "qdrant", test))]
+struct VectorStoreDiscovery<V>(Arc<V>);
+
+#[cfg(any(feature = "qdrant", test))]
+impl<V: aquifer::VectorStore + 'static> DiscoveryBackend for VectorStoreDiscovery<V> {
+    fn list_collections(&self) -> BoxDiscoveryFuture<'_, aquifer::MemoryResult<Vec<String>>> {
+        Box::pin(aquifer::VectorStore::list_collections(&*self.0))
+    }
+
+    fn inspect_compatibility<'a>(
+        &'a self,
+        config: &'a VectorMemoryConfig,
+    ) -> BoxDiscoveryFuture<'a, aquifer::MemoryResult<CollectionCompatibility>> {
+        Box::pin(aquifer::inspect_collection_compatibility(&*self.0, config))
+    }
+
+    fn open_backend(
+        &self,
+        config: &MemoryConfig,
+        access: CollectionAccess,
+        embedder: Arc<dyn aquifer::TextEmbedder>,
+    ) -> anyhow::Result<Arc<dyn MemoryBackend>> {
+        vector_backend(Arc::clone(&self.0), embedder, config, access)
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryCache {
+    last_refresh: Option<Instant>,
+    discovered: BTreeMap<String, CollectionSlot>,
+    skipped_incompatible: BTreeMap<String, String>,
+}
+
+struct DiscoveryRuntime {
+    config: CollectionsDiscoveryConfig,
+    base_memory_config: MemoryConfig,
+    static_names: BTreeSet<String>,
+    backend: Arc<dyn DiscoveryBackend>,
+    embedder: Arc<dyn aquifer::TextEmbedder>,
+    cache: AsyncMutex<DiscoveryCache>,
+}
+
+#[cfg(any(feature = "qdrant", test))]
+static READ_WRITE_DISCOVERY_WARNING: std::sync::Once = std::sync::Once::new();
+
+#[cfg(any(feature = "qdrant", test))]
+fn warn_read_write_discovery_once() {
+    READ_WRITE_DISCOVERY_WARNING.call_once(|| {
+        eprintln!(
+            "warning: [memory.collections_discovery].default_access is \"read-write\"; newly discovered collections will accept mutations unless overridden under [memory.collections.<name>]"
+        );
+    });
+}
+
+impl DiscoveryRuntime {
+    #[cfg(any(feature = "qdrant", test))]
+    fn new(
+        base_memory_config: MemoryConfig,
+        static_names: BTreeSet<String>,
+        backend: Arc<dyn DiscoveryBackend>,
+        embedder: Arc<dyn aquifer::TextEmbedder>,
+    ) -> Self {
+        let config = base_memory_config.collections_discovery.clone();
+        if config.enabled && config.default_access == CollectionAccess::ReadWrite {
+            warn_read_write_discovery_once();
+        }
+        Self {
+            config,
+            base_memory_config,
+            static_names,
+            backend,
+            embedder,
+            cache: AsyncMutex::new(DiscoveryCache::default()),
+        }
+    }
+
+    async fn refresh_if_needed(&self, force: bool) -> Result<(), String> {
+        let mut cache = self.cache.lock().await;
+        if !force
+            && cache.last_refresh.is_some_and(|at| {
+                at.elapsed() < Duration::from_secs(self.config.refresh_interval_secs)
+            })
+        {
+            return Ok(());
+        }
+
+        let listed = match self.backend.list_collections().await {
+            Ok(names) => names,
+            Err(error) => {
+                let msg = error.to_string();
+                if cache.last_refresh.is_some() {
+                    eprintln!(
+                        "warning: dynamic collection discovery refresh failed ({msg}); keeping cached collections"
+                    );
+                }
+                return Err(msg);
+            }
+        };
+
+        let mut next_discovered = BTreeMap::new();
+        let mut next_skipped = BTreeMap::new();
+        for name in listed {
+            if name.is_empty()
+                || name.trim() != name
+                || self.static_names.contains(&name)
+                || self.config.matches_exclude(&name)
+            {
+                continue;
+            }
+            let entry = ResolvedCollectionConfig {
+                name: name.clone(),
+                default_project: None,
+                root: None,
+                access: self.config.default_access,
+            };
+            let slot_config = self.base_memory_config.for_collection(&entry);
+            let vec_config = vector_memory_config_from(&slot_config);
+            match self.backend.inspect_compatibility(&vec_config).await {
+                Ok(CollectionCompatibility::Compatible { .. }) => {
+                    if let Some(existing) = cache.discovered.get(&name)
+                        && existing.access == self.config.default_access
+                    {
+                        next_discovered.insert(name, existing.clone());
+                        continue;
+                    }
+                    match self.backend.open_backend(
+                        &slot_config,
+                        self.config.default_access,
+                        Arc::clone(&self.embedder),
+                    ) {
+                        Ok(backend) => {
+                            next_discovered.insert(
+                                name.clone(),
+                                CollectionSlot {
+                                    name,
+                                    access: self.config.default_access,
+                                    default_project: None,
+                                    headwater_root: None,
+                                    native_okf: false,
+                                    track_savings: slot_config.track_savings,
+                                    backend,
+                                    anchor_store: None,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            next_skipped.insert(name, error.to_string());
+                        }
+                    }
+                }
+                Ok(CollectionCompatibility::Incompatible { reason }) => {
+                    next_skipped.insert(name, reason);
+                }
+                Err(error) => {
+                    next_skipped.insert(name, error.to_string());
+                }
+            }
+        }
+
+        cache.discovered = next_discovered;
+        cache.skipped_incompatible = next_skipped;
+        cache.last_refresh = Some(Instant::now());
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct MemoryServer {
     collections: Arc<BTreeMap<String, CollectionSlot>>,
     default_collection: String,
+    discovery: Option<Arc<DiscoveryRuntime>>,
     router_enabled: bool,
     mode: Mode,
     bindings: Arc<Mutex<Vec<AgentBinding>>>,
@@ -270,6 +457,7 @@ impl MemoryServer {
         Self {
             collections: Arc::new(collections),
             default_collection,
+            discovery: None,
             router_enabled: false,
             mode: Mode::Memory,
             bindings: Arc::new(Mutex::new(Vec::new())),
@@ -468,31 +656,73 @@ impl MemoryServer {
         &self.collections[&self.default_collection]
     }
 
-    fn resolve_collection(
+    async fn resolve_collection(
         &self,
         requested: Option<&str>,
         write: bool,
-    ) -> Result<&CollectionSlot, ErrorData> {
-        let slot = match requested {
-            None => self.default_slot(),
-            Some(name) => self.collections.get(name).filter(|_| !name.is_empty()).ok_or_else(|| {
-                let allowed = self.collections.keys().cloned().collect::<Vec<_>>().join(", ");
-                ErrorData::invalid_params(
-                    format!("memory collection {name:?} is not configured; allowed collections: {allowed}"),
+    ) -> Result<CollectionSlot, ErrorData> {
+        let enforce_access = |slot: CollectionSlot| -> Result<CollectionSlot, ErrorData> {
+            if write && slot.access == CollectionAccess::ReadOnly {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "memory collection {:?} is read-only; mutations are not permitted",
+                        slot.name
+                    ),
                     None,
-                )
-            })?,
+                ));
+            }
+            Ok(slot)
         };
-        if write && slot.access == CollectionAccess::ReadOnly {
+
+        let Some(name) = requested else {
+            return enforce_access(self.default_slot().clone());
+        };
+        if let Some(slot) = self.collections.get(name).filter(|_| !name.is_empty()) {
+            return enforce_access(slot.clone());
+        }
+        if let Some(discovery) = &self.discovery {
+            let refresh_err = discovery.refresh_if_needed(false).await.err();
+            let cache = discovery.cache.lock().await;
+            if let Some(slot) = cache.discovered.get(name) {
+                return enforce_access(slot.clone());
+            }
+            if let Some(reason) = cache.skipped_incompatible.get(name) {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "memory collection {name:?} is incompatible and was skipped by discovery: {reason}"
+                    ),
+                    None,
+                ));
+            }
+            let allowed = self
+                .collections
+                .keys()
+                .chain(cache.discovered.keys())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = refresh_err
+                .filter(|_| cache.last_refresh.is_none())
+                .map(|err| format!(" (discovery refresh failed: {err})"))
+                .unwrap_or_default();
             return Err(ErrorData::invalid_params(
                 format!(
-                    "memory collection {:?} is read-only; mutations are not permitted",
-                    slot.name
+                    "memory collection {name:?} is not configured; allowed collections: {allowed}{suffix}"
                 ),
                 None,
             ));
         }
-        Ok(slot)
+
+        let allowed = self
+            .collections
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(ErrorData::invalid_params(
+            format!("memory collection {name:?} is not configured; allowed collections: {allowed}"),
+            None,
+        ))
     }
 
     pub fn from_config(config: &MemoryConfig) -> anyhow::Result<Self> {
@@ -535,7 +765,20 @@ impl MemoryServer {
                 },
             );
         }
-        let server = Self::with_collections(config.collection.clone(), collections);
+        #[allow(unused_mut)]
+        let mut server = Self::with_collections(config.collection.clone(), collections);
+        #[cfg(feature = "qdrant")]
+        if config.collections_discovery.enabled
+            && let Some((store, embedder)) = qdrant
+        {
+            let static_names: BTreeSet<String> = server.collections.keys().cloned().collect();
+            server.discovery = Some(Arc::new(DiscoveryRuntime::new(
+                config.clone(),
+                static_names,
+                Arc::new(VectorStoreDiscovery(store)),
+                embedder,
+            )));
+        }
         #[cfg(unix)]
         let server = Self {
             shared_tokenizer: aquifer::shared_inference_enabled()
@@ -545,6 +788,53 @@ impl MemoryServer {
                 ),
             ..server
         };
+        Ok(server)
+    }
+
+    #[cfg(test)]
+    fn from_vector_store_for_test<V: aquifer::VectorStore + 'static>(
+        config: &MemoryConfig,
+        store: Arc<V>,
+        embedder: Arc<dyn aquifer::TextEmbedder>,
+    ) -> anyhow::Result<Self> {
+        let mut resolved_cfg = config.clone();
+        resolved_cfg.backend = MemoryBackendKind::Qdrant;
+        let resolved = resolved_cfg
+            .resolved_collections()
+            .map_err(anyhow::Error::msg)?;
+        let mut collections = BTreeMap::new();
+        for entry in resolved {
+            let slot_config = resolved_cfg.for_collection(&entry);
+            let backend = vector_backend(
+                Arc::clone(&store),
+                Arc::clone(&embedder),
+                &slot_config,
+                entry.access,
+            )?;
+            collections.insert(
+                entry.name.clone(),
+                CollectionSlot {
+                    name: entry.name,
+                    access: entry.access,
+                    default_project: entry.default_project,
+                    headwater_root: entry.root.as_ref().map(PathBuf::from),
+                    native_okf: false,
+                    track_savings: slot_config.track_savings,
+                    backend,
+                    anchor_store: entry.root.as_ref().map(|_| open_anchor_store(&slot_config)),
+                },
+            );
+        }
+        let mut server = Self::with_collections(resolved_cfg.collection.clone(), collections);
+        if resolved_cfg.collections_discovery.enabled {
+            let static_names: BTreeSet<String> = server.collections.keys().cloned().collect();
+            server.discovery = Some(Arc::new(DiscoveryRuntime::new(
+                resolved_cfg,
+                static_names,
+                Arc::new(VectorStoreDiscovery(store)),
+                embedder,
+            )));
+        }
         Ok(server)
     }
 
@@ -738,11 +1028,19 @@ pub struct CollectionsResponse {
     pub collections: Vec<CollectionInfo>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CollectionSource {
+    Configured,
+    Discovered,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct CollectionInfo {
     pub name: String,
     pub default_project: Option<String>,
     pub access: CollectionAccess,
+    pub source: CollectionSource,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -2951,7 +3249,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<FindRequest>,
     ) -> Result<Json<FindResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let mut query =
             MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
         query.limit = request.limit.unwrap_or(10);
@@ -2985,7 +3285,7 @@ impl MemoryServer {
             .into_iter()
             .map(|hit| find_hit(hit, slot.native_okf))
             .collect();
-        self.record_recall_savings(slot, "memory.find", &hits, None);
+        self.record_recall_savings(&slot, "memory.find", &hits, None);
         Ok(Json(FindResponse {
             hits,
             scope_applied: scope_applied(&project, user_id_for_scope, &slot.name),
@@ -2995,10 +3295,10 @@ impl MemoryServer {
     #[tool(
         name = "memory.collections",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List configured memory collections, their default projects, and access policies."
+        description = "List configured and dynamically discovered memory collections, their default projects, access policies, and sources."
     )]
     pub async fn memory_collections(&self) -> Json<CollectionsResponse> {
-        let collections = std::iter::once(self.default_slot())
+        let mut collections: Vec<CollectionInfo> = std::iter::once(self.default_slot())
             .chain(
                 self.collections
                     .values()
@@ -3008,8 +3308,21 @@ impl MemoryServer {
                 name: slot.name.clone(),
                 default_project: slot.default_project.clone(),
                 access: slot.access,
+                source: CollectionSource::Configured,
             })
             .collect();
+        if let Some(discovery) = &self.discovery {
+            let _ = discovery.refresh_if_needed(false).await;
+            let cache = discovery.cache.lock().await;
+            for slot in cache.discovered.values() {
+                collections.push(CollectionInfo {
+                    name: slot.name.clone(),
+                    default_project: slot.default_project.clone(),
+                    access: slot.access,
+                    source: CollectionSource::Discovered,
+                });
+            }
+        }
         Json(CollectionsResponse {
             default: self.default_collection.clone(),
             collections,
@@ -3029,7 +3342,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<CollectionRequest>,
     ) -> Result<Json<ProjectsResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let projects = slot
             .backend
             .projects()
@@ -3050,7 +3365,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<TagsRequest>,
     ) -> Result<Json<TagsResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let project = effective_project(request.project, slot.default_project.as_deref());
         let mut query = MemoryQuery::new("");
         apply_project_scope(&mut query, &project);
@@ -3074,7 +3391,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<AnswerRequest>,
     ) -> Result<Json<AnswerResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let response = answer_memory(
             slot.backend.as_ref(),
             &self.acc,
@@ -3094,7 +3413,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<QualifyRequest>,
     ) -> Result<Json<QualifyResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let response = qualify_memory_candidate(
             slot.backend.as_ref(),
             &self.acc,
@@ -3115,7 +3436,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<ContextRequest>,
     ) -> Result<Json<ContextResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let full_index = slot
             .headwater_root
             .as_ref()
@@ -3166,7 +3489,7 @@ impl MemoryServer {
             .map(|hit| find_hit(hit, slot.native_okf))
             .collect();
         self.record_recall_savings(
-            slot,
+            &slot,
             "memory.context",
             &hits,
             full_index.as_deref().zip(index.as_deref()),
@@ -3200,7 +3523,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<StoreRequest>,
     ) -> Result<Json<StoreResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let confidence = validate_confidence(request.confidence)?;
         let memory = qualify_session_store(
             StoreMemory {
@@ -3254,7 +3579,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<ReviseMemoryRequest>,
     ) -> Result<Json<ReviseMemoryResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let node = request.node.resolve(slot.default_project.as_deref());
         let receipt = revise_memory(
             slot.backend.as_ref(),
@@ -3288,7 +3615,9 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<MemoryHistoryRequest>,
     ) -> Result<Json<MemoryHistoryResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let node = request.node.resolve(slot.default_project.as_deref());
         let entries =
             aquifer::revision::history(slot.backend.as_ref(), &node, request.limit.unwrap_or(20))
@@ -3312,7 +3641,9 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
         &self,
         Parameters(request): Parameters<CommitRequest>,
     ) -> Result<Json<CommitResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let recall: Arc<dyn RecallStore> = Arc::new(MemoryRecallStore::new(slot.backend.clone()));
         let mut config = HeadgateConfig::from(&self.acc);
         if let Some(budget) = request.budget_tokens {
@@ -3369,7 +3700,9 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
         &self,
         Parameters(request): Parameters<CollectionRequest>,
     ) -> Result<Json<AnchorGetResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let store = slot
             .anchor_store
             .as_ref()
@@ -3390,7 +3723,9 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
         &self,
         Parameters(request): Parameters<AnchorSetRequest>,
     ) -> Result<Json<AnchorGetResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let store = slot
             .anchor_store
             .as_ref()
@@ -3418,7 +3753,9 @@ stores the committed OCF snapshot for memory.session.resume."
         Parameters(request): Parameters<SessionCheckpointWireRequest>,
     ) -> Result<Json<SessionCheckpointWireResponse>, ErrorData> {
         if let Some(working_state) = request.working_state {
-            let slot = self.resolve_collection(request.checkpoint.collection.as_deref(), true)?;
+            let slot = self
+                .resolve_collection(request.checkpoint.collection.as_deref(), true)
+                .await?;
             let project = effective_project(None, slot.default_project.as_deref());
             let outcome = governed_checkpoint(
                 slot.backend.as_ref(),
@@ -3440,7 +3777,9 @@ stores the committed OCF snapshot for memory.session.resume."
         &self,
         Parameters(request): Parameters<SessionCheckpointRequest>,
     ) -> Result<Json<SessionCheckpointResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let key = SessionKey::new(
             request.user_id.clone(),
             request.session_id.clone(),
@@ -3493,7 +3832,9 @@ stores the committed OCF snapshot for memory.session.resume."
         &self,
         Parameters(request): Parameters<SessionPromotionRequest>,
     ) -> Result<Json<SessionPromotionOutcome>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let project = effective_project(None, slot.default_project.as_deref());
         promote_session_entry(slot.backend.as_ref(), &project, &request)
             .await
@@ -3511,7 +3852,9 @@ and task_id. Restores the OCF snapshot without re-qualifying and never matches o
         Parameters(request): Parameters<SessionResumeWireRequest>,
     ) -> Result<Json<SessionResumeWireResponse>, ErrorData> {
         if let Some(working_state) = request.working_state {
-            let slot = self.resolve_collection(request.resume.collection.as_deref(), false)?;
+            let slot = self
+                .resolve_collection(request.resume.collection.as_deref(), false)
+                .await?;
             let key = SessionKey::new(
                 request.resume.user_id,
                 request.resume.session_id,
@@ -3539,7 +3882,9 @@ and task_id. Restores the OCF snapshot without re-qualifying and never matches o
         &self,
         Parameters(request): Parameters<SessionResumeRequest>,
     ) -> Result<Json<SessionResumeResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let key = SessionKey::new(request.user_id, request.session_id, request.task_id);
         let store = SessionStore::new(slot.backend.clone());
         let Some(session) = store
@@ -3580,7 +3925,9 @@ the matched task/session ids and any alternative matches."
         Parameters(request): Parameters<SessionResumeByTaskWireRequest>,
     ) -> Result<Json<SessionResumeByTaskWireResponse>, ErrorData> {
         if let Some(working_state) = request.working_state {
-            let slot = self.resolve_collection(request.resume.collection.as_deref(), false)?;
+            let slot = self
+                .resolve_collection(request.resume.collection.as_deref(), false)
+                .await?;
             let project = effective_project(None, slot.default_project.as_deref());
             let response = governed_resume_by_task(
                 slot.backend.as_ref(),
@@ -3609,7 +3956,9 @@ the matched task/session ids and any alternative matches."
         &self,
         Parameters(request): Parameters<SessionResumeByTaskRequest>,
     ) -> Result<Json<SessionResumeByTaskResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let store = SessionStore::new(slot.backend.clone());
         let Some(matched) = store
             .load_by_task(&request.task_query, request.user_id)
@@ -3663,7 +4012,9 @@ rollups when available. Pass `since` (ISO 8601) for a time-windowed view."
         &self,
         Parameters(request): Parameters<SavingsRequest>,
     ) -> Result<Json<SavingsResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let since = request
             .since
             .as_deref()
@@ -3697,7 +4048,9 @@ Load at session start so the agent has immediate context without re-reading all 
         &self,
         Parameters(request): Parameters<CollectionRequest>,
     ) -> Result<Json<KitGetResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let kit_root = slot.kit_root(slot.name == self.default_collection)?;
 
         let vision = kit_root
@@ -3735,7 +4088,9 @@ Call when the project vision or current phase changes."
         &self,
         Parameters(request): Parameters<KitSetRequest>,
     ) -> Result<Json<KitGetResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let kit_root = slot.kit_root(slot.name == self.default_collection)?;
 
         std::fs::create_dir_all(&kit_root)
@@ -4175,7 +4530,7 @@ Call when the project vision or current phase changes."
         Parameters(request): Parameters<HandoffRequest>,
     ) -> Result<Json<HandoffResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
-        let slot = self.resolve_collection(None, true)?;
+        let slot = self.resolve_collection(None, true).await?;
         let to = Role::from_str(&request.to)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         if !matches!(to, Role::Judge | Role::Master) {
@@ -4252,7 +4607,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         on_progress: Option<loop_core::LoopProgressCallback>,
     ) -> Result<Json<LoopResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
-        let slot = self.resolve_collection(None, true)?;
+        let slot = self.resolve_collection(None, true).await?;
         let run_id = loop_core::loop_run_id();
         let run_log_dir = loop_core::loop_run_log_dir()
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -4866,7 +5221,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
     }
 
     async fn store_routing_trace(&self, meta: &TeamRunTaskMeta, outcome: &str, token_cost: usize) {
-        let Ok(slot) = self.resolve_collection(None, true) else {
+        let Ok(slot) = self.resolve_collection(None, true).await else {
             return;
         };
         let Ok(routing) = self.routing_config() else {
@@ -5440,7 +5795,9 @@ decay decision is logged in qualify.jsonl. Opt-in — run on a schedule or at co
         &self,
         Parameters(request): Parameters<DreamRequest>,
     ) -> Result<Json<DreamResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let out_path = std::path::PathBuf::from(&request.out);
         std::fs::create_dir_all(&out_path)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
@@ -5505,7 +5862,9 @@ Optional procedure steps enable guarded replay without per-step model calls."
         &self,
         Parameters(request): Parameters<LearnRequest>,
     ) -> Result<Json<LearnResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), true)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
         let procedure = normalize_skill_procedure(
             request
                 .procedure
@@ -5590,7 +5949,9 @@ goal success. Pass by_usage=true to sort by most-used first."
         &self,
         Parameters(request): Parameters<SkillsRequest>,
     ) -> Result<Json<SkillsResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let limit = request.limit.unwrap_or(20);
         let by_usage = request.by_usage.unwrap_or(false);
 
@@ -5647,7 +6008,9 @@ guard stops replay."
         &self,
         Parameters(request): Parameters<SkillReplayRequest>,
     ) -> Result<Json<SkillReplayResponse>, ErrorData> {
-        let slot = self.resolve_collection(request.collection.as_deref(), false)?;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
         let execute = request.execute.unwrap_or(false);
         if execute && !self.allow_skill_execution {
             return Err(ErrorData::invalid_params(
@@ -5717,7 +6080,9 @@ impl MemoryServer {
                 name("memory.store"),
             )
         };
-        if self.collections.len() > 1 && self.tool_router.has_route("memory.collections") {
+        if (self.collections.len() > 1 || self.discovery.is_some())
+            && self.tool_router.has_route("memory.collections")
+        {
             instructions.push_str(&format!(
                 " Use {} to discover allowed collections and access policies.",
                 name("memory.collections")
@@ -7256,6 +7621,7 @@ mod tests {
             root: ".artesian".to_string(),
             collection: "artesian-memory".to_string(),
             collections: std::collections::BTreeMap::new(),
+            collections_discovery: Default::default(),
             project: None,
             qdrant_url: None,
             qdrant_rest_url: None,
@@ -7339,5 +7705,539 @@ mod tests {
             DEFAULT_RERANK_CANDIDATES
         );
         assert!(!backend.rerank_active_for_limit(10));
+    }
+
+    struct DynamicMockStore {
+        inner: SqliteVecVectorStore,
+        collections: Mutex<BTreeMap<String, Option<usize>>>,
+        writes: Mutex<BTreeMap<String, usize>>,
+    }
+
+    impl DynamicMockStore {
+        fn new() -> Self {
+            Self {
+                inner: SqliteVecVectorStore::in_memory().expect("sqlite store"),
+                collections: Mutex::new(BTreeMap::new()),
+                writes: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn register(&self, name: &str, dim: Option<usize>) {
+            self.collections
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), dim);
+        }
+
+        fn unregister(&self, name: &str) {
+            self.collections.lock().unwrap().remove(name);
+        }
+
+        fn write_count(&self, collection: &str) -> usize {
+            *self.writes.lock().unwrap().get(collection).unwrap_or(&0)
+        }
+
+        fn bump_write(&self, collection: &str) {
+            *self
+                .writes
+                .lock()
+                .unwrap()
+                .entry(collection.to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    impl aquifer::VectorStore for DynamicMockStore {
+        fn collection_present(
+            &self,
+            collection: &str,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<bool>> {
+            let present = self.collections.lock().unwrap().contains_key(collection);
+            Box::pin(async move { Ok(present) })
+        }
+
+        fn list_collections(&self) -> BoxDiscoveryFuture<'_, MemoryResult<Vec<String>>> {
+            let names: Vec<String> = self.collections.lock().unwrap().keys().cloned().collect();
+            Box::pin(async move { Ok(names) })
+        }
+
+        fn collection_vector_size(
+            &self,
+            collection: &str,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<Option<usize>>> {
+            let dim = self
+                .collections
+                .lock()
+                .unwrap()
+                .get(collection)
+                .copied()
+                .flatten();
+            Box::pin(async move { Ok(dim) })
+        }
+
+        fn ensure_collection(
+            &self,
+            collection: aquifer::VectorCollection,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<()>> {
+            self.bump_write(&collection.name);
+            self.register(&collection.name, Some(collection.dimensions));
+            self.inner.ensure_collection(collection)
+        }
+
+        fn ensure_payload_index(
+            &self,
+            collection: &str,
+            index: aquifer::PayloadIndex,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<()>> {
+            self.bump_write(collection);
+            self.inner.ensure_payload_index(collection, index)
+        }
+
+        fn upsert(
+            &self,
+            collection: &str,
+            points: Vec<aquifer::VectorPoint>,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<()>> {
+            self.bump_write(collection);
+            self.inner.upsert(collection, points)
+        }
+
+        fn upsert_no_wait(
+            &self,
+            collection: &str,
+            points: Vec<aquifer::VectorPoint>,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<()>> {
+            self.bump_write(collection);
+            self.inner.upsert_no_wait(collection, points)
+        }
+
+        fn record_access<'a>(
+            &'a self,
+            collection: &'a str,
+            hits: &'a [aquifer::SearchHit],
+            at: chrono::DateTime<chrono::Utc>,
+        ) -> BoxDiscoveryFuture<'a, MemoryResult<()>> {
+            self.bump_write(collection);
+            self.inner.record_access(collection, hits, at)
+        }
+
+        fn flush_upsert(&self, collection: &str) -> BoxDiscoveryFuture<'_, MemoryResult<()>> {
+            self.inner.flush_upsert(collection)
+        }
+
+        fn search(
+            &self,
+            collection: &str,
+            search: aquifer::VectorSearch,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<Vec<aquifer::VectorSearchHit>>> {
+            self.inner.search(collection, search)
+        }
+
+        fn get(
+            &self,
+            collection: &str,
+            point_id: &str,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<Option<aquifer::VectorPoint>>> {
+            self.inner.get(collection, point_id)
+        }
+
+        fn visit_payloads<'a>(
+            &'a self,
+            collection: &str,
+            filter: aquifer::Filter,
+            visit: &'a mut (dyn FnMut(aquifer::VectorPoint) -> MemoryResult<()> + Send),
+        ) -> BoxDiscoveryFuture<'a, MemoryResult<()>> {
+            self.inner.visit_payloads(collection, filter, visit)
+        }
+
+        fn search_goal_keywords<'a>(
+            &'a self,
+            collection: &'a str,
+            filter: aquifer::Filter,
+            goal: &str,
+            limit: usize,
+        ) -> BoxDiscoveryFuture<'a, MemoryResult<Vec<aquifer::VectorSearchHit>>> {
+            self.inner
+                .search_goal_keywords(collection, filter, goal, limit)
+        }
+
+        fn distinct_payload_values(
+            &self,
+            collection: &str,
+            field: &str,
+        ) -> BoxDiscoveryFuture<'_, MemoryResult<Vec<String>>> {
+            self.inner.distinct_payload_values(collection, field)
+        }
+
+        fn capabilities(&self) -> aquifer::VectorStoreCapabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    async fn seed_vector_collection(
+        store: &Arc<DynamicMockStore>,
+        collection: &str,
+        project: &str,
+        content: &str,
+    ) {
+        let mut cfg = memory_config(false, 0);
+        cfg.backend = MemoryBackendKind::Qdrant;
+        cfg.collection = collection.to_string();
+        cfg.project = Some(project.to_string());
+        let backend = super::vector_backend(
+            Arc::clone(store),
+            Arc::new(TestEmbedder),
+            &cfg,
+            CollectionAccess::ReadWrite,
+        )
+        .unwrap();
+        let mut record = StoreMemory::atom(content);
+        record.project = Some(project.to_string());
+        backend.store(record).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dynamic_discovery_enforces_read_only_overrides_excludes_compat_and_ttl() {
+        let temp = artesian_test_support::TempDir::new("dynamic-discovery");
+        let store = Arc::new(DynamicMockStore::new());
+        let embedder: Arc<dyn aquifer::TextEmbedder> = Arc::new(TestEmbedder);
+
+        seed_vector_collection(&store, "personal", "private", "personal note").await;
+        seed_vector_collection(&store, "bots", "bots-default", "bot convention").await;
+        seed_vector_collection(&store, "homelab", "shared", "homelab dns invariant").await;
+        seed_vector_collection(&store, "tmp-scratch", "shared", "ephemeral junk").await;
+        seed_vector_collection(&store, "internal-exact", "shared", "internal secret").await;
+        store.register("foreign-1536", Some(1536));
+
+        let writes_before_server = store.write_count("homelab");
+
+        let mut cfg = memory_config(false, 0);
+        cfg.backend = MemoryBackendKind::Qdrant;
+        cfg.root = temp.join("personal-root").display().to_string();
+        cfg.collection = "personal".to_string();
+        cfg.project = Some("private".to_string());
+        cfg.collections.insert(
+            "bots".to_string(),
+            artesian_core::CollectionConfig {
+                project: Some("bots-default".to_string()),
+                root: None,
+                access: CollectionAccess::ReadWrite,
+            },
+        );
+        cfg.collections_discovery = artesian_core::CollectionsDiscoveryConfig {
+            enabled: true,
+            default_access: CollectionAccess::ReadOnly,
+            exclude: vec!["tmp-*".to_string(), "internal-exact".to_string()],
+            refresh_interval_secs: 60,
+        };
+
+        let server = MemoryServer::from_vector_store_for_test(
+            &cfg,
+            Arc::clone(&store),
+            Arc::clone(&embedder),
+        )
+        .expect("server");
+
+        // Discovery populates compatible non-excluded collections without mutating read-only ones.
+        let listed = server.memory_collections().await.0;
+        assert_eq!(listed.default, "personal");
+        let summary: Vec<(&str, CollectionAccess, CollectionSource, Option<&str>)> = listed
+            .collections
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.access,
+                    c.source,
+                    c.default_project.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "personal",
+                    CollectionAccess::ReadWrite,
+                    CollectionSource::Configured,
+                    Some("private"),
+                ),
+                (
+                    "bots",
+                    CollectionAccess::ReadWrite,
+                    CollectionSource::Configured,
+                    Some("bots-default"),
+                ),
+                (
+                    "homelab",
+                    CollectionAccess::ReadOnly,
+                    CollectionSource::Discovered,
+                    None,
+                ),
+            ]
+        );
+
+        // Read works on discovered read-only collection and produces ZERO writes (no track_access).
+        let found = server
+            .memory_find(Parameters(FindRequest {
+                collection: Some("homelab".to_string()),
+                query: "homelab dns".to_string(),
+                limit: Some(5),
+                project: None,
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                tags_all: Vec::new(),
+                tags_any: Vec::new(),
+                expand: None,
+                node_id: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(found.scope_applied.collection, "homelab");
+        assert_eq!(found.scope_applied.project, "shared");
+        assert!(found.hits.iter().any(|h| h.content.contains("homelab dns")));
+        assert_eq!(store.write_count("homelab"), writes_before_server);
+
+        // Anchor/kit have no local root on discovered Qdrant collections.
+        let anchor_err = server
+            .memory_anchor_get_tool(Parameters(CollectionRequest {
+                collection: Some("homelab".to_string()),
+            }))
+            .await
+            .err()
+            .expect("missing root error");
+        assert!(anchor_err.message.contains("has no local root configured"));
+        let kit_err = server
+            .memory_kit_get_tool(Parameters(CollectionRequest {
+                collection: Some("homelab".to_string()),
+            }))
+            .await
+            .err()
+            .expect("missing root error");
+        assert!(kit_err.message.contains("has no local root configured"));
+
+        // All mutating tools are blocked on discovered read-only collection.
+        let err = server
+            .memory_store(Parameters(StoreRequest {
+                collection: Some("homelab".to_string()),
+                content: "blocked".to_string(),
+                concept_type: None,
+                title: None,
+                relations: None,
+                tags: None,
+                node_id: None,
+                source: None,
+                author_id: None,
+                confidence: None,
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                project: None,
+            }))
+            .await
+            .err()
+            .expect("read-only store error");
+        assert!(err.message.contains("read-only"), "{}", err.message);
+
+        let anchor_set_err = server
+            .memory_anchor_set(Parameters(AnchorSetRequest {
+                collection: Some("homelab".to_string()),
+                current_task: "x".to_string(),
+                plan_pointer: None,
+                last_decisions: None,
+                next_step: "y".to_string(),
+            }))
+            .await
+            .err()
+            .expect("read-only anchor_set error");
+        assert!(anchor_set_err.message.contains("read-only"));
+
+        // Explicit static override (`bots`) allows writes despite read-only discovery default.
+        server
+            .memory_store(Parameters(StoreRequest {
+                collection: Some("bots".to_string()),
+                content: "bot memory write".to_string(),
+                concept_type: None,
+                title: None,
+                relations: None,
+                tags: None,
+                node_id: None,
+                source: None,
+                author_id: None,
+                confidence: None,
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                project: None,
+            }))
+            .await
+            .unwrap();
+
+        // Excluded and incompatible collections are rejected clearly on explicit access.
+        let excluded_err = server
+            .memory_find(Parameters(FindRequest {
+                collection: Some("tmp-scratch".to_string()),
+                query: "junk".to_string(),
+                limit: None,
+                project: None,
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                tags_all: Vec::new(),
+                tags_any: Vec::new(),
+                expand: None,
+                node_id: None,
+            }))
+            .await
+            .err()
+            .expect("excluded collection error");
+        assert!(excluded_err.message.contains("not configured"));
+
+        let foreign_err = server
+            .memory_find(Parameters(FindRequest {
+                collection: Some("foreign-1536".to_string()),
+                query: "x".to_string(),
+                limit: None,
+                project: None,
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                tags_all: Vec::new(),
+                tags_any: Vec::new(),
+                expand: None,
+                node_id: None,
+            }))
+            .await
+            .err()
+            .expect("incompatible collection error");
+        assert!(foreign_err.message.contains("incompatible"));
+
+        // Mutate store: remove homelab, add mobile-notes. Within TTL (60s), cache stays.
+        store.unregister("homelab");
+        seed_vector_collection(&store, "mobile-notes", "shared", "ios note").await;
+        let cached = server.memory_collections().await.0;
+        let cached_names: Vec<&str> = cached.collections.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cached_names, vec!["personal", "bots", "homelab"]);
+
+        // With refresh_interval_secs = 0, changes appear immediately on next discovery call.
+        cfg.collections_discovery.refresh_interval_secs = 0;
+        let live_server = MemoryServer::from_vector_store_for_test(
+            &cfg,
+            Arc::clone(&store),
+            Arc::clone(&embedder),
+        )
+        .expect("live_server");
+        let refreshed = live_server.memory_collections().await.0;
+        let refreshed_names: Vec<&str> = refreshed
+            .collections
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(refreshed_names, vec!["personal", "bots", "mobile-notes"]);
+
+        // Verify Antigravity wire tools expose memory_collections with normalized schema.
+        let wire = live_server.wire_tools(true);
+        let mc_tool = wire
+            .iter()
+            .find(|t| t.name == "memory_collections")
+            .unwrap();
+        let schema_json = serde_json::to_string(&mc_tool.input_schema).unwrap();
+        for forbidden in ["$defs", "$ref", "oneOf", "anyOf", "allOf", "$schema"] {
+            assert!(!schema_json.contains(forbidden), "{schema_json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_discovery_read_write_mode_allows_writes_unless_overridden_read_only() {
+        let store = Arc::new(DynamicMockStore::new());
+        let embedder: Arc<dyn aquifer::TextEmbedder> = Arc::new(TestEmbedder);
+        seed_vector_collection(&store, "personal", "private", "personal note").await;
+        seed_vector_collection(&store, "pinned-ro", "shared", "pinned readonly").await;
+        seed_vector_collection(&store, "new-device", "shared", "new device note").await;
+
+        let mut cfg = memory_config(false, 0);
+        cfg.backend = MemoryBackendKind::Qdrant;
+        cfg.collection = "personal".to_string();
+        cfg.collections.insert(
+            "pinned-ro".to_string(),
+            artesian_core::CollectionConfig {
+                project: None,
+                root: None,
+                access: CollectionAccess::ReadOnly,
+            },
+        );
+        cfg.collections_discovery = artesian_core::CollectionsDiscoveryConfig {
+            enabled: true,
+            default_access: CollectionAccess::ReadWrite,
+            exclude: Vec::new(),
+            refresh_interval_secs: 0,
+        };
+
+        let server = MemoryServer::from_vector_store_for_test(
+            &cfg,
+            Arc::clone(&store),
+            Arc::clone(&embedder),
+        )
+        .expect("server");
+
+        // Static read-only override takes precedence over read-write discovery default.
+        let ro_err = server
+            .memory_store(Parameters(StoreRequest {
+                collection: Some("pinned-ro".to_string()),
+                content: "blocked".to_string(),
+                concept_type: None,
+                title: None,
+                relations: None,
+                tags: None,
+                node_id: None,
+                source: None,
+                author_id: None,
+                confidence: None,
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                project: None,
+            }))
+            .await
+            .err()
+            .expect("pinned-ro read-only error");
+        assert!(ro_err.message.contains("read-only"));
+
+        // Discovered collection accepts writes when default_access = read-write.
+        server
+            .memory_store(Parameters(StoreRequest {
+                collection: Some("new-device".to_string()),
+                content: "stored via discovery".to_string(),
+                concept_type: None,
+                title: None,
+                relations: None,
+                tags: None,
+                node_id: None,
+                source: None,
+                author_id: None,
+                confidence: None,
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                project: None,
+            }))
+            .await
+            .unwrap();
     }
 }

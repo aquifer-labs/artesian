@@ -1018,6 +1018,21 @@ access = "read-only"
         stdout(&invalid)
             .contains("memory collection \"bots\" requires an explicit, non-empty local root")
     );
+
+    let invalid_discovery = run(r#"mode = "memory"
+agents = []
+[memory]
+backend = "files"
+root = "primary"
+[memory.collections_discovery]
+enabled = true
+"#);
+    assert!(
+        !invalid_discovery.status.success(),
+        "{}",
+        stdout(&invalid_discovery)
+    );
+    assert!(stdout(&invalid_discovery).contains("qdrant"));
 }
 
 #[test]

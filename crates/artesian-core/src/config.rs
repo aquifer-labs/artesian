@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::Role;
 
 pub const DEFAULT_RERANK_CANDIDATES: usize = 50;
+pub const DEFAULT_DISCOVERY_REFRESH_INTERVAL_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -75,6 +76,78 @@ pub struct ResolvedCollectionConfig {
     pub access: CollectionAccess,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CollectionsDiscoveryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_discovery_access")]
+    pub default_access: CollectionAccess,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default = "default_discovery_refresh_interval_secs")]
+    pub refresh_interval_secs: u64,
+}
+
+impl Default for CollectionsDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_access: default_discovery_access(),
+            exclude: Vec::new(),
+            refresh_interval_secs: default_discovery_refresh_interval_secs(),
+        }
+    }
+}
+
+impl CollectionsDiscoveryConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn matches_exclude(&self, name: &str) -> bool {
+        self.exclude
+            .iter()
+            .any(|pattern| wildcard_matches(pattern, name))
+    }
+}
+
+fn default_discovery_access() -> CollectionAccess {
+    CollectionAccess::ReadOnly
+}
+
+fn default_discovery_refresh_interval_secs() -> u64 {
+    DEFAULT_DISCOVERY_REFRESH_INTERVAL_SECS
+}
+
+fn wildcard_matches(pattern: &str, candidate: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = candidate.chars().collect();
+    let (mut pi, mut si) = (0, 0);
+    let mut star: Option<usize> = None;
+    let mut star_match = 0;
+
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            star_match = si;
+        } else if let Some(star_idx) = star {
+            pi = star_idx + 1;
+            star_match += 1;
+            si = star_match;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct MemoryConfig {
     pub backend: MemoryBackendKind,
@@ -83,6 +156,11 @@ pub struct MemoryConfig {
     pub collection: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collections: BTreeMap<String, CollectionConfig>,
+    #[serde(
+        default,
+        skip_serializing_if = "CollectionsDiscoveryConfig::is_default"
+    )]
+    pub collections_discovery: CollectionsDiscoveryConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(default)]
@@ -153,6 +231,8 @@ struct MemoryConfigWire {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collections: BTreeMap<String, CollectionConfig>,
     #[serde(default)]
+    pub collections_discovery: CollectionsDiscoveryConfig,
+    #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
     pub qdrant_url: Option<String>,
@@ -207,6 +287,7 @@ impl<'de> Deserialize<'de> for MemoryConfig {
             root,
             collection: wire.collection,
             collections: wire.collections,
+            collections_discovery: wire.collections_discovery,
             project: wire.project,
             qdrant_url: wire.qdrant_url,
             qdrant_rest_url: wire.qdrant_rest_url,
@@ -281,6 +362,21 @@ impl MemoryConfig {
                 access: config.access,
             });
         }
+        if self.collections_discovery.enabled {
+            if self.backend != MemoryBackendKind::Qdrant {
+                return Err(
+                    "memory.collections_discovery is only supported for the qdrant backend"
+                        .to_string(),
+                );
+            }
+            for pattern in &self.collections_discovery.exclude {
+                if pattern.is_empty() || pattern.trim() != pattern {
+                    return Err(format!(
+                        "invalid memory.collections_discovery.exclude pattern {pattern:?}: use a non-empty pattern without leading or trailing whitespace"
+                    ));
+                }
+            }
+        }
         Ok(resolved)
     }
 
@@ -291,6 +387,7 @@ impl MemoryConfig {
             project: collection.default_project.clone(),
             root: collection.root.clone().unwrap_or_default(),
             collections: BTreeMap::new(),
+            collections_discovery: CollectionsDiscoveryConfig::default(),
             track_access: self.track_access && collection.access == CollectionAccess::ReadWrite,
             ..self.clone()
         }
@@ -617,6 +714,7 @@ impl ArtesianConfig {
                 root: root.into(),
                 collection: default_memory_collection(),
                 collections: BTreeMap::new(),
+                collections_discovery: CollectionsDiscoveryConfig::default(),
                 project: None,
                 qdrant_url: None,
                 qdrant_rest_url: None,
@@ -698,7 +796,8 @@ fn default_track_savings() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ArtesianConfig, CollectionAccess, CollectionConfig, MemoryBackendKind, PluginToolset,
+        ArtesianConfig, CollectionAccess, CollectionConfig, CollectionsDiscoveryConfig,
+        DEFAULT_DISCOVERY_REFRESH_INTERVAL_SECS, MemoryBackendKind, PluginToolset,
         resolve_qdrant_api_key_from,
     };
     use std::{
@@ -816,6 +915,7 @@ project = "shared"
         let mut config = ArtesianConfig::memory_files("memory", Vec::new());
         let unset = config.to_toml().unwrap();
         assert!(!unset.contains("plugin_toolset"));
+        assert!(!unset.contains("collections_discovery"));
         assert_eq!(
             ArtesianConfig::from_toml(&unset).unwrap().plugin_toolset,
             None
@@ -913,6 +1013,104 @@ project = "shared"
         assert_eq!(missing, None);
         assert_eq!(absent, None);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn collections_discovery_defaults_to_disabled_read_only_and_is_omitted_when_default() {
+        let config = ArtesianConfig::memory_files("memory", Vec::new());
+        assert!(!config.memory.collections_discovery.enabled);
+        assert_eq!(
+            config.memory.collections_discovery.default_access,
+            CollectionAccess::ReadOnly
+        );
+        assert!(config.memory.collections_discovery.exclude.is_empty());
+        assert_eq!(
+            config.memory.collections_discovery.refresh_interval_secs,
+            DEFAULT_DISCOVERY_REFRESH_INTERVAL_SECS
+        );
+        let toml = config.to_toml().unwrap();
+        assert!(!toml.contains("collections_discovery"));
+    }
+
+    #[test]
+    fn collections_discovery_toml_parses_defaults_and_resets_per_collection() {
+        let raw = r#"
+mode = "memory"
+agents = []
+
+[memory]
+backend = "qdrant"
+root = "/var/lib/artesian"
+collection = "personal"
+qdrant_url = "http://127.0.0.1:6334"
+
+[memory.collections_discovery]
+enabled = true
+exclude = ["tmp-*", "*-dev", "exact"]
+"#;
+        let parsed = ArtesianConfig::from_toml(raw).unwrap();
+        let discovery = &parsed.memory.collections_discovery;
+        assert!(discovery.enabled);
+        assert_eq!(discovery.default_access, CollectionAccess::ReadOnly);
+        assert_eq!(discovery.exclude, vec!["tmp-*", "*-dev", "exact"]);
+        assert_eq!(discovery.refresh_interval_secs, 60);
+
+        assert!(discovery.matches_exclude("tmp-scratch"));
+        assert!(discovery.matches_exclude("team-dev"));
+        assert!(discovery.matches_exclude("exact"));
+        assert!(!discovery.matches_exclude("exact-other"));
+        assert!(!discovery.matches_exclude("bots"));
+
+        let resolved = parsed.memory.resolved_collections().unwrap();
+        let derived = parsed.memory.for_collection(&resolved[0]);
+        assert!(!derived.collections_discovery.enabled);
+    }
+
+    #[test]
+    fn collections_discovery_wildcard_matcher_supports_glob_stars_and_question_marks() {
+        let cfg = CollectionsDiscoveryConfig {
+            enabled: true,
+            default_access: CollectionAccess::ReadOnly,
+            exclude: vec![
+                "exact".into(),
+                "tmp-*".into(),
+                "*-dev".into(),
+                "*scratch*".into(),
+                "bot-?".into(),
+            ],
+            refresh_interval_secs: 60,
+        };
+        assert!(cfg.matches_exclude("exact"));
+        assert!(!cfg.matches_exclude("exact2"));
+        assert!(cfg.matches_exclude("tmp-"));
+        assert!(cfg.matches_exclude("tmp-123"));
+        assert!(cfg.matches_exclude("foo-dev"));
+        assert!(cfg.matches_exclude("my-scratch-pad"));
+        assert!(cfg.matches_exclude("bot-1"));
+        assert!(!cfg.matches_exclude("bot-12"));
+        assert!(!cfg.matches_exclude("homelab"));
+    }
+
+    #[test]
+    fn collections_discovery_rejects_non_qdrant_and_blank_or_padded_excludes() {
+        let mut memory = ArtesianConfig::memory_files("default", Vec::new()).memory;
+        memory.collections_discovery.enabled = true;
+        for backend in [
+            MemoryBackendKind::Files,
+            MemoryBackendKind::Okf,
+            MemoryBackendKind::SqliteVec,
+        ] {
+            memory.backend = backend;
+            let error = memory.resolved_collections().unwrap_err();
+            assert!(error.contains("qdrant"), "{error}");
+        }
+
+        memory.backend = MemoryBackendKind::Qdrant;
+        for bad in ["", " ", " tmp-*", "tmp-* "] {
+            memory.collections_discovery.exclude = vec![bad.into()];
+            let error = memory.resolved_collections().unwrap_err();
+            assert!(error.contains("exclude"), "{error}");
+        }
     }
 
     fn temp_dir(name: &str) -> PathBuf {

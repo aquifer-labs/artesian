@@ -56,6 +56,22 @@ An omitted secondary `project` falls back to `shared`. An entry named after the 
 collection can override its project, root, or access. `memory.collections` reports the
 allowlist, and `artesian doctor --config <path>` checks every configured collection.
 
+To also discover new collections created on the same Qdrant cluster without restarting
+`artesian-mcp`, opt in explicitly:
+
+```toml
+[memory.collections_discovery]
+enabled = true
+default_access = "read-only"   # fail-closed default for discovered collections
+exclude = ["tmp-*", "scratch"] # exact names or '*' / '?' globs
+refresh_interval_secs = 60     # TTL cache between ListCollections refreshes
+```
+
+Explicit `[memory]` and `[memory.collections.<name>]` entries always take precedence over
+`[memory.collections_discovery]`. Discovered collections default to `read-only` (blocking all
+mutating tools and access-count writebacks), never inherit the default collection's local `root`
+or `project`, and ignore foreign/incompatible Qdrant collections (surfaced in `artesian doctor`).
+
 For Qdrant, one URL is enough on default ports: `:6333` is treated as REST and the gRPC sibling
 `:6334` is derived; `:6334` derives REST `:6333`. If you use custom ports, pass both
 `--qdrant-url` and `--qdrant-rest-url`. `init` and import commands preflight both endpoints

@@ -2427,7 +2427,7 @@ async fn doctor_qdrant_collections(
         }
     };
     for entry in entries {
-        report_collection_config(entry);
+        report_collection_config(entry, "configured");
         let exists = report_qdrant_access(store.collection_present(&entry.name).await);
         match exists {
             Some(true) => {
@@ -2450,12 +2450,89 @@ async fn doctor_qdrant_collections(
             None => problems += 1,
         }
     }
+    if config.collections_discovery.enabled {
+        let discovery = &config.collections_discovery;
+        let exclude = if discovery.exclude.is_empty() {
+            "none".to_string()
+        } else {
+            discovery.exclude.join(", ")
+        };
+        println!(
+            "  discovery:  enabled (default_access={}, refresh_interval_secs={}, exclude={exclude})",
+            discovery.default_access.as_str(),
+            discovery.refresh_interval_secs
+        );
+        let static_names: BTreeSet<&str> =
+            entries.iter().map(|entry| entry.name.as_str()).collect();
+        match store.list_collections().await {
+            Ok(listed) => {
+                let mut compatible_count = 0usize;
+                let mut excluded_count = 0usize;
+                let mut skipped_count = 0usize;
+                for name in listed {
+                    if static_names.contains(name.as_str()) {
+                        continue;
+                    }
+                    if discovery.matches_exclude(&name) || name.is_empty() || name.trim() != name {
+                        excluded_count += 1;
+                        continue;
+                    }
+                    let discovered_entry = ResolvedCollectionConfig {
+                        name: name.clone(),
+                        default_project: None,
+                        root: None,
+                        access: discovery.default_access,
+                    };
+                    let vector_cfg = aquifer::VectorMemoryConfig::new(&name);
+                    match aquifer::inspect_collection_compatibility(&store, &vector_cfg).await {
+                        Ok(aquifer::CollectionCompatibility::Compatible { verified_metadata }) => {
+                            compatible_count += 1;
+                            report_collection_config(&discovered_entry, "discovered");
+                            if verified_metadata {
+                                println!("  embedding:  stored metadata is compatible");
+                            } else {
+                                println!(
+                                    "  embedding:  stored metadata is absent; the collection's embedding model could not be verified"
+                                );
+                            }
+                            let slot_config = config.for_collection(&discovered_entry);
+                            let probe =
+                                runtime::probe_existing_qdrant_memory(&slot_config, &store).await;
+                            problems += report_memory_probe(
+                                &slot_config,
+                                probe.map(|(has_entries, _)| has_entries),
+                            );
+                        }
+                        Ok(aquifer::CollectionCompatibility::Incompatible { reason }) => {
+                            skipped_count += 1;
+                            println!(
+                                "  discovery:  skipped incompatible collection {name:?} — {reason}"
+                            );
+                        }
+                        Err(error) => {
+                            skipped_count += 1;
+                            println!(
+                                "  discovery:  skipped unreadable collection {name:?} — {error}"
+                            );
+                        }
+                    }
+                }
+                println!(
+                    "  discovery summary:  {compatible_count} compatible, {skipped_count} incompatible skipped, {excluded_count} excluded"
+                );
+            }
+            Err(error) => {
+                println!("  discovery:  ERROR listing collections — {error}");
+                problems += 1;
+            }
+        }
+    }
     problems
 }
 
-fn report_collection_config(entry: &ResolvedCollectionConfig) {
+fn report_collection_config(entry: &ResolvedCollectionConfig, source: &str) {
     println!(
-        "  collection: {:?} — access={}, default_project={}",
+        "  collection: {:?} — access={}, default_project={}, source={source}",
         entry.name,
         entry.access.as_str(),
         entry.default_project.as_deref().unwrap_or(SHARED_PROJECT),
@@ -2501,7 +2578,7 @@ async fn doctor_collections(config: &MemoryConfig) -> usize {
     }
     let mut problems = 0;
     for entry in entries {
-        report_collection_config(&entry);
+        report_collection_config(&entry, "configured");
         problems += doctor_local_memory(&config.for_collection(&entry), entry.access).await;
     }
     problems
@@ -2585,15 +2662,16 @@ async fn doctor(
         );
     }
 
-    let problems = if memory_config.collections.is_empty() {
-        match memory_config.backend {
-            #[cfg(feature = "qdrant")]
-            MemoryBackendKind::Qdrant => doctor_qdrant(&memory_config).await,
-            _ => doctor_local_memory(&memory_config, CollectionAccess::ReadWrite).await,
-        }
-    } else {
-        doctor_collections(&memory_config).await
-    };
+    let problems =
+        if memory_config.collections.is_empty() && !memory_config.collections_discovery.enabled {
+            match memory_config.backend {
+                #[cfg(feature = "qdrant")]
+                MemoryBackendKind::Qdrant => doctor_qdrant(&memory_config).await,
+                _ => doctor_local_memory(&memory_config, CollectionAccess::ReadWrite).await,
+            }
+        } else {
+            doctor_collections(&memory_config).await
+        };
 
     let registrations = mcp_registration_status();
     let registered: Vec<&str> = registrations
@@ -2978,6 +3056,7 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
             root: options.memory_root.display().to_string(),
             collection: options.collection,
             collections: std::collections::BTreeMap::new(),
+            collections_discovery: Default::default(),
             project: Some(options.project.clone()),
             qdrant_url: options.qdrant_url,
             qdrant_rest_url: options.qdrant_rest_url,
@@ -6045,6 +6124,7 @@ async fn preflight_qdrant_options(options: &InitOptions) -> Result<()> {
         root: options.memory_root.display().to_string(),
         collection: options.collection.clone(),
         collections: std::collections::BTreeMap::new(),
+        collections_discovery: Default::default(),
         project: Some(options.project.clone()),
         qdrant_url: options.qdrant_url.clone(),
         qdrant_rest_url: options.qdrant_rest_url.clone(),
@@ -6103,6 +6183,7 @@ fn resolve_command_memory_config(
             root: root.display().to_string(),
             collection: "artesian-memory".to_string(),
             collections: std::collections::BTreeMap::new(),
+            collections_discovery: Default::default(),
             project: None,
             qdrant_url: env::var("QDRANT_URL").ok(),
             qdrant_rest_url: env::var("QDRANT_REST_URL").ok(),
@@ -6821,6 +6902,7 @@ mod tests {
             root: ".artesian".to_string(),
             collection: "artesian-memory".to_string(),
             collections: std::collections::BTreeMap::new(),
+            collections_discovery: Default::default(),
             project: None,
             qdrant_url: Some("http://127.0.0.1:6334".to_string()),
             qdrant_rest_url: None,

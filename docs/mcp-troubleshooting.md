@@ -251,3 +251,13 @@ when the source has advanced and the request, content and evidence still match.
 Set the durable node ID and a stable request ID. Leave the expected destination generation absent
 to create a new node. Give the exact current destination generation to replace an existing node.
 The source checkpoint revision and the destination generation track separate records.
+
+## Dynamic Qdrant collection discovery
+
+When `[memory.collections_discovery]` is enabled (`enabled = true`, Qdrant backend only),
+`artesian-mcp` periodically calls Qdrant `ListCollections` (at most once per
+`refresh_interval_secs`, default `60`) and inspects vector dimensions and `__artesian_compat`
+metadata without writing to the collection. Foreign or incompatible collections are skipped
+instead of breaking `memory.collections`, and newly discovered collections default to
+`"read-only"`. Run `artesian doctor --config <path>` to inspect discovery status, compatible
+discovered collections, excluded counts, and reasons why any incompatible collections were skipped.
