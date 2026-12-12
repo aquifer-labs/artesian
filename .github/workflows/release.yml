@@ -130,9 +130,9 @@ jobs:
               send("notifications/initialized", {})
               tools = send("tools/list", {}, 2)["tools"]
               names = {tool["name"] for tool in tools}
-              expected = {"memory.find", "memory.store", "memory.context", "memory.revise", "memory.projects"}
-              if len(tools) != 24 or len(names) != 24 or not expected <= names:
-                  raise RuntimeError(f"Expected 24 local plugin tools, got {sorted(names)}")
+              expected = {"memory.find", "memory.store", "memory.context", "memory.revise", "memory.projects", "memory.collections"}
+              if len(tools) != 25 or len(names) != 25 or not expected <= names:
+                  raise RuntimeError(f"Expected 25 local plugin tools, got {sorted(names)}")
               server.stdin.close()
               if server.wait(timeout=10) != 0:
                   raise RuntimeError("MCP exited with an error")
