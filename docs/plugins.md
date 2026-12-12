@@ -80,7 +80,9 @@ The native server uses the first setting it finds in this order.
 Use any of the three values in these settings and open a new host session.
 Plugin mode always disables skill replay execution. The configured `mode` in
 `artesian.toml` controls standalone servers. The plugin uses `plugin_toolset`.
-The same config can allow multiple collections via `[memory.collections.<name>]`.
+The same config can allow multiple collections via `[memory.collections.<name>]`
+or opt into Qdrant dynamic collection discovery via `[memory.collections_discovery]`
+(defaulting newly discovered collections to `"read-only"`).
 Set `access = "read-only"` to prevent mutations, or use the default `"read-write"`.
 The `memory` and `full` toolsets expose `memory.collections`. The two tools in
 `minimal` also accept the optional `collection` argument. See the

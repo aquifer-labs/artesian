@@ -349,9 +349,9 @@ access = "read-write"
         json!({
             "default": "personal",
             "collections": [
-                {"name": "personal", "default_project": "private", "access": "read-write"},
-                {"name": "bots", "default_project": null, "access": "read-write"},
-                {"name": "reference", "default_project": "reference-project", "access": "read-only"}
+                {"name": "personal", "default_project": "private", "access": "read-write", "source": "configured"},
+                {"name": "bots", "default_project": null, "access": "read-write", "source": "configured"},
+                {"name": "reference", "default_project": "reference-project", "access": "read-only", "source": "configured"}
             ]
         })
     );

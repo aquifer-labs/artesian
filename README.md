@@ -66,7 +66,7 @@ MCP drop-in (Claude Code, Codex, opencode — any MCP client):
 
 `artesian init` writes the config. `artesian perf` prints live proof that memory is working.
 
-Install Artesian as a [plugin for Antigravity, Codex, or Claude Code](docs/plugins.md) or a [Pi package](docs/pi.md). The verified local runtime exposes 25 local memory tools by default. Add `plugin_toolset = "minimal"` to `artesian.toml` for 2 tools, or choose `memory` (25) or `full` (45). [Plugin toolset settings for CLI and GUI hosts](docs/plugins.md#choose-the-plugin-toolset). One server can expose an allowlist of collections through `[memory.collections.<name>]`. Use `memory.collections` to discover them and set `access` to `"read-only"` or `"read-write"` for each entry.
+Install Artesian as a [plugin for Antigravity, Codex, or Claude Code](docs/plugins.md) or a [Pi package](docs/pi.md). The verified local runtime exposes 25 local memory tools by default. Add `plugin_toolset = "minimal"` to `artesian.toml` for 2 tools, or choose `memory` (25) or `full` (45). [Plugin toolset settings for CLI and GUI hosts](docs/plugins.md#choose-the-plugin-toolset). One server can expose an allowlist of collections through `[memory.collections.<name>]` and optional Qdrant auto-discovery through `[memory.collections_discovery]`. Use `memory.collections` to discover them and set `access` to `"read-only"` or `"read-write"` for each entry.
 
 ## Proof
 

@@ -616,6 +616,50 @@ impl VectorStore for QdrantVectorStore {
         .boxed()
     }
 
+    fn list_collections(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
+        async move {
+            let response = self
+                .retry_request(|client| client.list_collections())
+                .await
+                .map_err(qdrant_error)?;
+            let mut names: Vec<String> = response
+                .collections
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            names.sort();
+            names.dedup();
+            Ok(names)
+        }
+        .boxed()
+    }
+
+    fn collection_vector_size(
+        &self,
+        collection: &str,
+    ) -> BoxFuture<'_, MemoryResult<Option<usize>>> {
+        let collection = collection.to_owned();
+        async move {
+            use qdrant_client::qdrant::vectors_config::Config as VectorsConfigKind;
+
+            let response = self
+                .retry_request(|client| client.collection_info(collection.clone()))
+                .await
+                .map_err(qdrant_error)?;
+            Ok(response
+                .result
+                .and_then(|info| info.config)
+                .and_then(|config| config.params)
+                .and_then(|params| params.vectors_config)
+                .and_then(|vectors| vectors.config)
+                .and_then(|config| match config {
+                    VectorsConfigKind::Params(params) => usize::try_from(params.size).ok(),
+                    VectorsConfigKind::ParamsMap(_) => None,
+                }))
+        }
+        .boxed()
+    }
+
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         Some(crate::control::ControlJournal::new(
             control::QdrantControlStorage::new(self.client.clone(), collection),

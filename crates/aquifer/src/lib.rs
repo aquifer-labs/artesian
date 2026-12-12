@@ -147,8 +147,9 @@ pub use vector::{
 };
 #[cfg(feature = "vector")]
 pub use vector_memory::{
-    FastembedTextEmbedder, PINNED_FASTEMBED_DIMENSIONS, PINNED_FASTEMBED_MODEL, TextEmbedder,
-    VectorMemoryBackend, VectorMemoryConfig,
+    CollectionCompatibility, FastembedTextEmbedder, PINNED_FASTEMBED_DIMENSIONS,
+    PINNED_FASTEMBED_MODEL, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
+    inspect_collection_compatibility,
 };
 pub const HEADWATER_VERSION: &str = "1";
 #[deprecated(note = "renamed to HEADWATER_VERSION")]

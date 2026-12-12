@@ -277,6 +277,19 @@ pub trait VectorStore: Send + Sync {
         async { Ok(true) }.boxed()
     }
 
+    /// List collection names currently present in this store.
+    fn list_collections(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
+        async { Ok(Vec::new()) }.boxed()
+    }
+
+    /// Return the unnamed vector dimensionality configured for an existing collection, if known.
+    fn collection_vector_size(
+        &self,
+        _collection: &str,
+    ) -> BoxFuture<'_, MemoryResult<Option<usize>>> {
+        async { Ok(None) }.boxed()
+    }
+
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>>;
 
     fn ensure_payload_index(
@@ -507,6 +520,17 @@ impl<T: VectorStore + ?Sized> VectorStore for &T {
         (**self).collection_present(collection)
     }
 
+    fn list_collections(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
+        (**self).list_collections()
+    }
+
+    fn collection_vector_size(
+        &self,
+        collection: &str,
+    ) -> BoxFuture<'_, MemoryResult<Option<usize>>> {
+        (**self).collection_vector_size(collection)
+    }
+
     fn record_revision_usefulness(
         &self,
         collection: &str,
@@ -634,6 +658,17 @@ impl<T: VectorStore + ?Sized> VectorStore for Arc<T> {
 
     fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
         (**self).collection_present(collection)
+    }
+
+    fn list_collections(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
+        (**self).list_collections()
+    }
+
+    fn collection_vector_size(
+        &self,
+        collection: &str,
+    ) -> BoxFuture<'_, MemoryResult<Option<usize>>> {
+        (**self).collection_vector_size(collection)
     }
 
     fn record_revision_usefulness(
