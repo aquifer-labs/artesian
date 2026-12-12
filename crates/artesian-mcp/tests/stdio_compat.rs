@@ -129,7 +129,16 @@ fn assert_listing(mcp: &mut Mcp, separator: char) -> Vec<String> {
     let find_name = format!("memory{separator}find");
     let store_name = format!("memory{separator}store");
     let find = tools.iter().find(|tool| tool["name"] == find_name).unwrap();
-    assert!(tools.iter().any(|tool| tool["name"] == store_name));
+    let store = tools
+        .iter()
+        .find(|tool| tool["name"] == store_name)
+        .unwrap();
+    for tool in [find, store] {
+        assert_eq!(
+            tool["inputSchema"]["properties"]["collection"]["type"],
+            "string"
+        );
+    }
     assert!(!tools.iter().any(|tool| tool["name"]
         == if separator == '_' {
             "memory.find"
@@ -154,10 +163,17 @@ fn assert_listing(mcp: &mut Mcp, separator: char) -> Vec<String> {
         .collect()
 }
 
-fn store_and_find(mcp: &mut Mcp, store_name: &str, find_name: &str) {
+fn store_and_find(mcp: &mut Mcp, store_name: &str, find_name: &str, projects_name: Option<&str>) {
     let content = "Synthetic Antigravity wire compatibility checklist";
     let node_id = format!("compat-{store_name}");
     mcp.tool(store_name, json!({"content": content, "node_id": node_id}));
+    // Run the listing before find schedules a background access writeback.
+    if let Some(projects_name) = projects_name {
+        assert_eq!(
+            mcp.tool(projects_name, json!({}))["projects"],
+            json!(["compat"])
+        );
+    }
     let found = mcp.tool(find_name, json!({"query": "", "node_id": node_id}));
     assert_eq!(found["hits"][0]["content"], content, "{found}");
 }
@@ -174,10 +190,11 @@ fn antigravity_discovers_lists_and_calls_underscore_tools() {
             .contains("memory_find")
     );
     assert!(assert_listing(&mut mcp, '_').len() > 2);
-    store_and_find(&mut mcp, "memory_store", "memory_find");
-    assert_eq!(
-        mcp.tool("memory_projects", json!({}))["projects"],
-        json!(["compat"])
+    store_and_find(
+        &mut mcp,
+        "memory_store",
+        "memory_find",
+        Some("memory_projects"),
     );
 }
 
@@ -192,11 +209,14 @@ fn antigravity_plugin_defaults_to_local_memory_tools_with_normalized_schemas() {
             .unwrap()
             .contains("memory_context")
     );
-    assert_eq!(assert_listing(&mut mcp, '_').len(), 24);
-    store_and_find(&mut mcp, "memory_store", "memory_find");
-    assert_eq!(
-        mcp.tool("memory_projects", json!({}))["projects"],
-        json!(["compat"])
+    let names = assert_listing(&mut mcp, '_');
+    assert_eq!(names.len(), 25);
+    assert!(names.iter().any(|name| name == "memory_collections"));
+    store_and_find(
+        &mut mcp,
+        "memory_store",
+        "memory_find",
+        Some("memory_projects"),
     );
 }
 
@@ -211,12 +231,362 @@ fn antigravity_minimal_plugin_lists_only_find_and_store() {
             .contains("memory_find and memory_store")
     );
     assert_eq!(assert_listing(&mut mcp, '_').len(), 2);
-    store_and_find(&mut mcp, "memory_store", "memory_find");
+    store_and_find(&mut mcp, "memory_store", "memory_find", None);
     let absent = mcp.request(
         "tools/call",
         json!({"name": "memory_projects", "arguments": {}}),
     );
     assert_eq!(absent["error"]["code"], -32602, "{absent}");
+}
+
+#[test]
+fn configured_collections_route_data_and_enforce_access_over_stdio() {
+    let fixture = TempDir::new("mcp-collections");
+    let config = r#"
+mode = "memory"
+agents = []
+[memory]
+backend = "files"
+root = "unused-root"
+collection = "personal"
+project = "base-private"
+track_access = true
+[memory.collections.personal]
+root = "personal"
+project = "private"
+[memory.collections.bots]
+root = "bots"
+[memory.collections.reference]
+root = "reference"
+project = "reference-project"
+access = "read-write"
+"#;
+    let start = |config| {
+        fs::write(fixture.join("artesian.toml"), config).unwrap();
+        let process = TempDir::new("mcp-collections-process");
+        let mut command = Mcp::command(&process);
+        command
+            .current_dir(fixture.path())
+            .env("ARTESIAN_STATS_DIR", fixture.join("stats"))
+            .args(["--plugin-memory", "--config", "artesian.toml"]);
+        Mcp::spawn(command, process)
+    };
+
+    let mut setup = start(config.to_string());
+    setup.initialize("codex");
+    let mut reference_id = Value::Null;
+    for (name, project) in [
+        ("personal", "private"),
+        ("bots", "shared"),
+        ("reference", "reference-project"),
+    ] {
+        let marker = format!("{name} checklist");
+        fs::create_dir_all(fixture.join(format!("{name}/memory"))).unwrap();
+        fs::write(fixture.join(format!("{name}/memory/index.md")), &marker).unwrap();
+        let stored = setup.tool(
+            "memory.store",
+            json!({
+                "collection": name, "node_id": "checklist", "content": marker, "tags": [name]
+            }),
+        );
+        let revised = setup.tool(
+            "memory.revise",
+            json!({
+                "collection": name, "node_id": "checklist", "expected_generation_id": stored["id"],
+                "request_id": "checklist-v2", "content": format!("{marker} verified")
+            }),
+        );
+        assert_eq!(revised["node"]["project"], project);
+        setup.tool(
+            "memory.learn",
+            json!({
+                "collection": name, "title": marker, "content": "Use the checklist",
+                "procedure": [{"run": "true"}]
+            }),
+        );
+        setup.tool(
+            "memory.session.checkpoint",
+            json!({
+                "collection": name, "agent_id": "fixture-agent", "session_id": "session",
+                "task_id": "task", "current_task": marker, "next_step": "verify checklist"
+            }),
+        );
+        setup.tool(
+            "memory.anchor.set",
+            json!({
+                "collection": name, "current_task": marker, "next_step": "verify checklist"
+            }),
+        );
+        setup.tool(
+            "memory.kit.set",
+            json!({"collection": name, "vision": marker}),
+        );
+        if name == "reference" {
+            reference_id = revised["generation_id"].clone();
+        }
+    }
+    drop(setup);
+
+    let record_path = fs::read_dir(fixture.join("reference/memory"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .map(|path| path.join(format!("{}.md", reference_id.as_str().unwrap())))
+        .find(|path| path.is_file())
+        .unwrap();
+    let reference_before = fs::read(&record_path).unwrap();
+
+    let mut mcp = start(config.replace("access = \"read-write\"", "access = \"read-only\""));
+    let info = mcp.initialize(ANTIGRAVITY);
+    assert!(
+        info["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("memory_collections")
+    );
+    assert_eq!(
+        mcp.tool("memory_collections", json!({})),
+        json!({
+            "default": "personal",
+            "collections": [
+                {"name": "personal", "default_project": "private", "access": "read-write"},
+                {"name": "bots", "default_project": null, "access": "read-write"},
+                {"name": "reference", "default_project": "reference-project", "access": "read-only"}
+            ]
+        })
+    );
+
+    let mut optional_selectors = 0;
+    for tool in mcp.call("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+    {
+        let name = tool["name"].as_str().unwrap();
+        assert!(!name.contains('.'));
+        if !name.starts_with("memory_") || name == "memory_collections" {
+            continue;
+        }
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["properties"]["collection"]["type"], "string",
+            "{name}: {schema}"
+        );
+        let rendered = schema.to_string();
+        for keyword in ["$defs", "$ref", "oneOf", "anyOf", "allOf", "$schema"] {
+            assert!(
+                !rendered.contains(&format!("\"{keyword}\":")),
+                "{name}: {schema}"
+            );
+        }
+        assert!(
+            !schema["required"]
+                .as_array()
+                .is_some_and(|required| required.contains(&json!("collection")))
+        );
+        optional_selectors += 1;
+    }
+    assert_eq!(optional_selectors, 23);
+
+    for (name, project) in [
+        ("personal", "private"),
+        ("bots", "shared"),
+        ("reference", "reference-project"),
+    ] {
+        let marker = format!("{name} checklist");
+        let args = json!({"collection": name});
+        let projects = mcp.tool("memory_projects", args.clone());
+        assert_eq!(projects["collection"], name);
+        if project != "shared" {
+            assert!(
+                projects["projects"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(project))
+            );
+        }
+        let tags = mcp.tool("memory_tags", args.clone());
+        assert_eq!(tags["scope_applied"]["project"], project);
+        assert_eq!(tags["scope_applied"]["collection"], name);
+        let tag_rows = tags["tags"].as_array().unwrap();
+        assert!(tag_rows.iter().any(|tag| tag["tag"] == name), "{tags}");
+        for other in ["personal", "bots", "reference"]
+            .into_iter()
+            .filter(|other| *other != name)
+        {
+            assert!(!tag_rows.iter().any(|tag| tag["tag"] == other), "{tags}");
+        }
+        let found = mcp.tool(
+            "memory_find",
+            json!({
+                "collection": name, "query": "", "node_id": "checklist"
+            }),
+        );
+        assert_eq!(found["scope_applied"]["collection"], name);
+        assert_eq!(found["scope_applied"]["project"], project);
+        assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(found["hits"][0]["content"], format!("{marker} verified"));
+        let context = mcp.tool(
+            "memory_context",
+            json!({"collection": name, "query": &marker, "index_chars": 6}),
+        );
+        assert_eq!(context["scope_applied"]["collection"], name);
+        assert_eq!(context["index"], &marker[..6]);
+        let history = mcp.tool(
+            "memory_history",
+            json!({"collection": name, "node_id": "checklist"}),
+        );
+        assert_eq!(
+            history["versions"][0]["body"]["content"],
+            format!("{marker} verified")
+        );
+        let skills = mcp.tool("memory_skills", args.clone());
+        assert_eq!(skills["skills"].as_array().unwrap().len(), 1);
+        assert_eq!(skills["skills"][0]["title"], marker);
+        assert_eq!(
+            mcp.tool(
+                "memory_skill_replay",
+                json!({"collection": name, "title": &marker})
+            )["status"],
+            "dry-run"
+        );
+        let resumed = mcp.tool(
+            "memory_session_resume",
+            json!({
+                "collection": name, "session_id": "session", "task_id": "task"
+            }),
+        );
+        assert!(
+            resumed["packet"]["restored_working_state"]
+                .as_str()
+                .unwrap()
+                .contains(&marker)
+        );
+        let by_task = mcp.tool(
+            "memory_session_resume_by_task",
+            json!({"collection": name, "task_query": "task"}),
+        );
+        assert_eq!(
+            by_task["packet"]["restored_working_state"],
+            resumed["packet"]["restored_working_state"]
+        );
+        assert_eq!(
+            mcp.tool("memory_anchor_get", args.clone())["anchor"]["current_task"],
+            marker
+        );
+        let kit = mcp.tool("memory_kit_get", args);
+        assert_eq!(kit["vision"], marker);
+        assert_eq!(kit["anchor"]["current_task"], marker);
+    }
+
+    assert_eq!(
+        mcp.tool("memory_projects", json!({}))["collection"],
+        "personal"
+    );
+    assert_eq!(
+        mcp.tool("memory_anchor_get", json!({}))["anchor"]["current_task"],
+        "personal checklist"
+    );
+    let without_arguments = mcp.call("tools/call", json!({"name": "memory_kit_get"}));
+    assert_eq!(
+        without_arguments["structuredContent"]["vision"],
+        "personal checklist"
+    );
+    let answer = mcp.tool(
+        "memory_answer",
+        json!({"collection": "reference", "question": "reference checklist"}),
+    );
+    assert!(
+        answer["answer"]
+            .as_str()
+            .unwrap()
+            .contains("reference checklist")
+    );
+    assert!(
+        mcp.tool(
+            "memory_qualify",
+            json!({
+                "collection": "reference", "candidate": "reference checklist"
+            })
+        )["admitted"]
+            .is_boolean()
+    );
+    let savings = mcp.tool("memory_savings", json!({"collection": "reference"}));
+    assert!(savings["calls"].as_u64().unwrap() >= 4, "{savings}");
+    let totals = mcp.tool("memory_savings", json!({}));
+    assert!(totals["calls"].as_u64().unwrap() > savings["calls"].as_u64().unwrap());
+
+    for (tool, mut args) in [
+        ("memory_store", json!({"content": "blocked"})),
+        (
+            "memory_revise",
+            json!({
+                "node_id": "checklist", "expected_generation_id": reference_id,
+                "request_id": "blocked", "content": "blocked"
+            }),
+        ),
+        (
+            "memory_learn",
+            json!({"title": "blocked", "content": "blocked"}),
+        ),
+        ("memory_commit", json!({"query": "blocked"})),
+        (
+            "memory_session_checkpoint",
+            json!({"agent_id": "fixture-agent"}),
+        ),
+        (
+            "memory_session_checkpoint",
+            json!({
+                "agent_id": "fixture-agent", "working_state": {"branch": "main", "request_id": "blocked"}
+            }),
+        ),
+        (
+            "memory_session_promote",
+            json!({
+                "branch": "main", "expected_checkpoint_revision": "blocked", "request_id": "blocked",
+                "entry_id": "blocked", "slot": "task", "node_id": "blocked", "content": "blocked"
+            }),
+        ),
+        (
+            "memory_anchor_set",
+            json!({"current_task": "blocked", "next_step": "blocked"}),
+        ),
+        ("memory_kit_set", json!({"vision": "blocked"})),
+        ("memory_dream", json!({"out": "blocked-dream"})),
+    ] {
+        args["collection"] = json!("reference");
+        let response = mcp.request("tools/call", json!({"name": tool, "arguments": args}));
+        assert_eq!(response["error"]["code"], -32602, "{tool}: {response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("\"reference\" is read-only"),
+            "{tool}: {response}"
+        );
+    }
+    for (tool, mut args) in [
+        ("memory_find", json!({"query": "checklist"})),
+        ("memory_store", json!({"content": "blocked"})),
+        ("memory_anchor_get", json!({})),
+        ("memory_kit_set", json!({})),
+        ("memory_savings", json!({})),
+    ] {
+        for name in ["unlisted", "", " bots", "BOTS"] {
+            args["collection"] = json!(name);
+            let response = mcp.request("tools/call", json!({"name": tool, "arguments": args}));
+            assert_eq!(response["error"]["code"], -32602, "{tool}: {response}");
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("allowed collections: bots, personal, reference"),
+                "{tool}: {response}"
+            );
+        }
+    }
+    drop(mcp);
+    assert!(!fixture.join("blocked-dream").exists());
+    assert_eq!(fs::read(record_path).unwrap(), reference_before);
 }
 
 #[test]
@@ -239,7 +609,7 @@ fn plugin_defaults_to_dotted_local_memory_even_with_full_runtime_config() {
             .contains("memory.context")
     );
     let names = assert_listing(&mut mcp, '.');
-    assert_eq!(names.len(), 24);
+    assert_eq!(names.len(), 25);
     assert!(names.iter().any(|name| name == "memory.context"));
     assert!(!names.iter().any(|name| name == "agents.list"));
     assert!(!catalog.exists(), "memory mode refreshed the agent catalog");
@@ -261,7 +631,8 @@ fn full_plugin_lists_orchestration_and_denies_skill_execution() {
         let info = mcp.initialize(client);
         let instructions = info["instructions"].as_str().unwrap();
         let names = assert_listing(&mut mcp, separator);
-        assert_eq!(names.len(), 44);
+        assert_eq!(names.len(), 45);
+        assert!(names.contains(&["memory", "collections"].join(&separator.to_string())));
         for name in ["agents.list", "orchestrate.delegate", "team.run"] {
             let name = name.replace('.', &separator.to_string());
             assert!(names.contains(&name), "{names:?}");
@@ -283,10 +654,10 @@ fn full_plugin_lists_orchestration_and_denies_skill_execution() {
 fn plugin_toolset_uses_flag_env_config_preference_then_default() {
     for (flag, env, config, preference, expected) in [
         (Some("minimal"), Some("full"), Some("memory"), "full", 2),
-        (None, Some("full"), Some("minimal"), "memory", 44),
-        (None, None, Some("memory"), "minimal", 24),
+        (None, Some("full"), Some("minimal"), "memory", 45),
+        (None, None, Some("memory"), "minimal", 25),
         (None, None, None, "  minimal\n", 2),
-        (None, None, None, " \n", 24),
+        (None, None, None, " \n", 25),
     ] {
         let temp = TempDir::new("mcp-plugin-precedence");
         fs::create_dir_all(temp.join("settings/artesian")).unwrap();
@@ -359,7 +730,7 @@ fn standalone_server_ignores_plugin_toolset_environment() {
         .args(["--config", "artesian.toml"]);
     let mut mcp = Mcp::spawn(command, temp);
     mcp.initialize("zed");
-    assert_eq!(assert_listing(&mut mcp, '.').len(), 24);
+    assert_eq!(assert_listing(&mut mcp, '.').len(), 25);
 }
 
 #[test]
@@ -406,7 +777,7 @@ fn codex_claude_and_discovery_first_zed_keep_dotted_names_and_accept_aliases() {
             ("memory.store", "memory.find"),
             ("memory_store", "memory_find"),
         ] {
-            store_and_find(&mut mcp, store, find);
+            store_and_find(&mut mcp, store, find, None);
         }
     }
 }

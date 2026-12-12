@@ -12,9 +12,9 @@ Open Pi or run `/reload`, then open `/mcp` and select `artesian-memory`. Pi decl
 
 The extension uses Pi's built-in MCP support, introduced in 0.99.0. The package was tested with Pi 1.7.0. The launcher requires Python 3.9 or later and supports Apple Silicon macOS and x86-64 Linux with glibc 2.39 or later. To select an existing backend, set `ARTESIAN_CONFIG` to an absolute path or place the configuration at `$XDG_CONFIG_HOME/artesian/artesian.toml` (default `~/.config/artesian/artesian.toml`). Without either, the launcher uses file-backed memory in `~/.artesian/plugin-memory`.
 
-The default `memory` toolset provides 24 local memory tools. Pi makes the
+The default `memory` toolset provides 25 local memory tools. Pi makes the
 remaining tools beyond find and store available through `tool_search`. Choose
-`minimal` for two tools or `full` for 44 tools including orchestration. Set
+`minimal` for two tools or `full` for 45 tools including orchestration. Set
 `ARTESIAN_PLUGIN_TOOLSET` in Pi's environment, set `plugin_toolset` in
 `artesian.toml`, or write the desired value to
 `${XDG_CONFIG_HOME:-$HOME/.config}/artesian/plugin-toolset`. For a directly

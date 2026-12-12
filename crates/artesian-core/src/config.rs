@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{env, fs, path::PathBuf, sync::Once};
+use std::{collections::BTreeMap, env, fs, path::PathBuf, sync::Once};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -23,10 +23,10 @@ pub enum Mode {
 pub enum PluginToolset {
     /// Expose only `memory.find` and `memory.store` (2 tools).
     Minimal,
-    /// Expose all local memory tools (24 tools; plugin default).
+    /// Expose all local memory tools (25 tools; plugin default).
     #[default]
     Memory,
-    /// Expose all memory and orchestration/team tools (44 tools).
+    /// Expose all memory and orchestration/team tools (45 tools).
     Full,
 }
 
@@ -40,12 +40,49 @@ pub enum MemoryBackendKind {
     TencentDb,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CollectionAccess {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
+impl CollectionAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "read-write",
+            Self::ReadOnly => "read-only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CollectionConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub access: CollectionAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCollectionConfig {
+    pub name: String,
+    pub default_project: Option<String>,
+    pub root: Option<String>,
+    pub access: CollectionAccess,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct MemoryConfig {
     pub backend: MemoryBackendKind,
     pub root: String,
     #[serde(default = "default_memory_collection")]
     pub collection: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collections: BTreeMap<String, CollectionConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(default)]
@@ -113,6 +150,8 @@ struct MemoryConfigWire {
     pub okf_root: Option<String>,
     #[serde(default = "default_memory_collection")]
     pub collection: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collections: BTreeMap<String, CollectionConfig>,
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
@@ -167,6 +206,7 @@ impl<'de> Deserialize<'de> for MemoryConfig {
             backend: wire.backend,
             root,
             collection: wire.collection,
+            collections: wire.collections,
             project: wire.project,
             qdrant_url: wire.qdrant_url,
             qdrant_rest_url: wire.qdrant_rest_url,
@@ -199,6 +239,63 @@ fn warn_legacy_okf_root_once() {
 }
 
 impl MemoryConfig {
+    /// Resolve the default collection first, followed by the allowlist in name order.
+    pub fn resolved_collections(&self) -> Result<Vec<ResolvedCollectionConfig>, String> {
+        for name in std::iter::once(&self.collection).chain(self.collections.keys()) {
+            if name.is_empty() || name.trim() != name {
+                return Err(format!(
+                    "invalid memory collection name {name:?}: use a non-empty name without leading or trailing whitespace"
+                ));
+            }
+        }
+
+        let default = self
+            .collections
+            .get(&self.collection)
+            .cloned()
+            .unwrap_or_default();
+        let mut resolved = vec![ResolvedCollectionConfig {
+            name: self.collection.clone(),
+            default_project: default.project.or_else(|| self.project.clone()),
+            root: Some(default.root.unwrap_or_else(|| self.root.clone())),
+            access: default.access,
+        }];
+        for (name, config) in &self.collections {
+            if name == &self.collection {
+                continue;
+            }
+            if config
+                .root
+                .as_deref()
+                .is_some_and(|root| root.trim().is_empty())
+                || (config.root.is_none() && self.backend != MemoryBackendKind::Qdrant)
+            {
+                return Err(format!(
+                    "memory collection {name:?} requires an explicit, non-empty local root"
+                ));
+            }
+            resolved.push(ResolvedCollectionConfig {
+                name: name.clone(),
+                default_project: config.project.clone(),
+                root: config.root.clone(),
+                access: config.access,
+            });
+        }
+        Ok(resolved)
+    }
+
+    /// Build the backend settings for one resolved collection.
+    pub fn for_collection(&self, collection: &ResolvedCollectionConfig) -> Self {
+        Self {
+            collection: collection.name.clone(),
+            project: collection.default_project.clone(),
+            root: collection.root.clone().unwrap_or_default(),
+            collections: BTreeMap::new(),
+            track_access: self.track_access && collection.access == CollectionAccess::ReadWrite,
+            ..self.clone()
+        }
+    }
+
     pub fn effective_rerank_candidates(&self) -> usize {
         if self.rerank {
             match self.rerank_candidates {
@@ -519,6 +616,7 @@ impl ArtesianConfig {
                 backend: MemoryBackendKind::Files,
                 root: root.into(),
                 collection: default_memory_collection(),
+                collections: BTreeMap::new(),
                 project: None,
                 qdrant_url: None,
                 qdrant_rest_url: None,
@@ -599,12 +697,119 @@ fn default_track_savings() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArtesianConfig, PluginToolset, resolve_qdrant_api_key_from};
+    use super::{
+        ArtesianConfig, CollectionAccess, CollectionConfig, MemoryBackendKind, PluginToolset,
+        resolve_qdrant_api_key_from,
+    };
     use std::{
         fs,
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn legacy_memory_config_has_only_an_implicit_default_collection() {
+        let config = ArtesianConfig::from_toml(
+            "mode = 'memory'\nagents = []\n[memory]\nbackend = 'files'\nroot = 'memory'",
+        )
+        .unwrap();
+        assert!(config.memory.collections.is_empty());
+        assert!(!config.to_toml().unwrap().contains("[memory.collections"));
+        let entries = config.memory.resolved_collections().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "artesian-memory");
+        assert_eq!(entries[0].access, CollectionAccess::ReadWrite);
+    }
+
+    #[test]
+    fn resolves_collection_overrides_without_inheriting_secondary_defaults() {
+        let config = ArtesianConfig::from_toml(
+            r#"
+mode = "memory"
+agents = []
+[memory]
+backend = "qdrant"
+collection = "personal"
+project = "main-project"
+root = "main-root"
+[memory.collections.personal]
+root = "overridden-root"
+access = "read-only"
+[memory.collections.homelab]
+access = "read-only"
+[memory.collections.bots]
+project = "shared"
+"#,
+        )
+        .unwrap();
+        let memory = &config.memory;
+        let entries = memory.resolved_collections().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["personal", "bots", "homelab"]
+        );
+        assert_eq!(entries[0].default_project.as_deref(), Some("main-project"));
+        assert_eq!(entries[0].root.as_deref(), Some("overridden-root"));
+        assert_eq!(entries[1].default_project.as_deref(), Some("shared"));
+        assert_eq!(entries[1].root, None);
+        assert_eq!(entries[2].default_project, None);
+        assert_eq!(entries[2].root, None);
+        assert!(!memory.for_collection(&entries[0]).track_access);
+        assert!(memory.for_collection(&entries[1]).track_access);
+        let read_only = memory.for_collection(&entries[2]);
+        assert!(!read_only.track_access);
+        assert!(read_only.collections.is_empty());
+        assert!(read_only.root.is_empty());
+        assert_eq!(
+            ArtesianConfig::from_toml(&config.to_toml().unwrap())
+                .unwrap()
+                .memory,
+            *memory
+        );
+    }
+
+    #[test]
+    fn rejects_blank_or_padded_names_and_missing_local_roots() {
+        let mut memory = ArtesianConfig::memory_files("default", Vec::new()).memory;
+        for name in ["", " ", " padded", "padded "] {
+            memory
+                .collections
+                .insert(name.into(), CollectionConfig::default());
+            assert!(
+                memory
+                    .resolved_collections()
+                    .unwrap_err()
+                    .contains("invalid memory collection name")
+            );
+            memory.collections.clear();
+        }
+        let default = std::mem::replace(&mut memory.collection, "   ".into());
+        assert!(
+            memory
+                .resolved_collections()
+                .unwrap_err()
+                .contains("invalid memory collection name")
+        );
+        memory.collection = default;
+        memory
+            .collections
+            .insert("secondary".into(), CollectionConfig::default());
+        for backend in [
+            MemoryBackendKind::Files,
+            MemoryBackendKind::Okf,
+            MemoryBackendKind::SqliteVec,
+        ] {
+            memory.backend = backend;
+            let error = memory.resolved_collections().unwrap_err();
+            assert!(
+                error.contains("secondary") && error.contains("root"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn plugin_toolset_round_trips_in_toml_and_is_omitted_when_unset() {

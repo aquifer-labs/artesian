@@ -71,8 +71,8 @@ pub use position::{
 pub use recall::{MemoryRecallStore, RecallItem, RecallStore, StaticRecallStore};
 pub use savings::{
     ARTESIAN_STATS_DIR_ENV, JudgeCostSavings, JudgeTokenCost, OpSavings, TokenSavingsEntry,
-    TokenSavingsMetadata, TokenSavingsRollup, load_savings_rollup, record_savings,
-    record_savings_with_metadata, stats_dir,
+    TokenSavingsMetadata, TokenSavingsRollup, load_savings_rollup,
+    load_savings_rollup_for_collection, record_savings, record_savings_with_metadata, stats_dir,
 };
 pub use tier::{JudgeTier, JudgeTierConfig, TieredQualifyGate};
 

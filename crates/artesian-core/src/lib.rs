@@ -14,9 +14,10 @@ pub use agent::{
     AgentSession, AgentUnreachableReason, SpawnRequest,
 };
 pub use config::{
-    AccConfig, AccLlmConfig, AgentBinding, ArtesianConfig, CoordinationConfig,
-    DEFAULT_RERANK_CANDIDATES, MemoryBackendKind, MemoryConfig, Mode, PluginToolset,
-    ResourceQuotaConfig, SemanticCacheConfig, VerifierCommandConfig,
+    AccConfig, AccLlmConfig, AgentBinding, ArtesianConfig, CollectionAccess, CollectionConfig,
+    CoordinationConfig, DEFAULT_RERANK_CANDIDATES, MemoryBackendKind, MemoryConfig, Mode,
+    PluginToolset, ResolvedCollectionConfig, ResourceQuotaConfig, SemanticCacheConfig,
+    VerifierCommandConfig,
 };
 pub use coordination::{Barrier, ResourceQuota, TokenAccounting};
 pub use event::{EventEnvelope, EventSender, EventType};

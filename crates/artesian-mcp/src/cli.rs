@@ -234,6 +234,7 @@ fn load_runtime_config(args: &Args) -> anyhow::Result<(ArtesianConfig, flume::Ro
                 backend: args.backend.into(),
                 root: args.root.display().to_string(),
                 collection: args.collection.clone(),
+                collections: std::collections::BTreeMap::new(),
                 project: args.project.clone(),
                 qdrant_url: args
                     .qdrant_url

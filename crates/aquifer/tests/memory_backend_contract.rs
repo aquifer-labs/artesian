@@ -153,6 +153,43 @@ async fn sqlite_vec_backend_satisfies_memory_contract() {
     assert_backend_contract(&backend).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
+#[tokio::test]
+async fn read_only_sqlite_recall_does_not_provision_or_update_records() {
+    let dir = TempDir::new("sqlite-read-only");
+    let path = dir.join("memory.db");
+    let store_config = aquifer::SqliteVecVectorStoreConfig::new(&path);
+    assert!(SqliteVecVectorStore::open_read_only(store_config.clone()).is_err());
+    assert!(!path.exists());
+
+    let config = VectorMemoryConfig {
+        dimensions: TEST_DIMENSIONS,
+        ..VectorMemoryConfig::new("reference")
+    };
+    let writable = VectorMemoryBackend::with_embedder(
+        SqliteVecVectorStore::open(store_config.clone()).unwrap(),
+        config.clone(),
+        Arc::new(TestEmbedder),
+    )
+    .unwrap();
+    let record = writable
+        .store(StoreMemory::atom("reference checklist"))
+        .await
+        .unwrap();
+    let read_only = VectorMemoryBackend::with_embedder(
+        SqliteVecVectorStore::open_read_only(store_config).unwrap(),
+        config,
+        Arc::new(TestEmbedder),
+    )
+    .unwrap()
+    .with_read_only_retrieval();
+    let hits = read_only.find(MemoryQuery::new("checklist")).await.unwrap();
+    assert_eq!(hits[0].record.id, record.id);
+    let unchanged = writable.get_node(&record.node_id).await.unwrap().unwrap();
+    assert_eq!(unchanged.access_count, 0);
+    assert!(unchanged.last_access.is_none());
+}
+
 async fn assert_entity_relation_graph<B: MemoryBackend>(backend: &B) {
     backend
         .store(StoreMemory {

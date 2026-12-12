@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures_util::{FutureExt, future::BoxFuture};
-use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::Value as SqlValue};
 use serde_json::Value;
 
 use crate::{
@@ -57,6 +57,21 @@ impl SqliteVecVectorStore {
                 "PRAGMA journal_mode = WAL;
                  PRAGMA foreign_keys = ON;",
             )
+            .map_err(sqlite_error)?;
+        Ok(Self {
+            config,
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    /// Open an existing database without creating it or changing its journal mode.
+    pub fn open_read_only(config: SqliteVecVectorStoreConfig) -> MemoryResult<Self> {
+        register_sqlite_vec();
+        let connection =
+            Connection::open_with_flags(&config.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(sqlite_error)?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
             .map_err(sqlite_error)?;
         Ok(Self {
             config,

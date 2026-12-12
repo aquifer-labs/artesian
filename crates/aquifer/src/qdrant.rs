@@ -609,8 +609,7 @@ impl VectorStore for QdrantVectorStore {
     fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
         let collection = collection.to_owned();
         async move {
-            self.client
-                .collection_exists(&collection)
+            self.retry_request(|client| client.collection_exists(&collection))
                 .await
                 .map_err(qdrant_error)
         }
@@ -625,11 +624,7 @@ impl VectorStore for QdrantVectorStore {
 
     fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
         async move {
-            let exists = self
-                .retry_request(|client| client.collection_exists(&collection.name))
-                .await
-                .map_err(qdrant_error)?;
-            if exists {
+            if self.collection_present(&collection.name).await? {
                 return Ok(());
             }
 

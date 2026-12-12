@@ -157,6 +157,19 @@ and that make the client-side resume issue diagnosable in isolation:
   Defaults to `~/.artesian/logs/mcp.log` when unset and `~/.artesian` already exists; rotates once
   to `.1` if the file exceeds 5 MB at startup. Logging is best-effort and never blocks startup.
 
+## Collection routing errors
+
+Use `memory.collections` (`memory_collections` in Antigravity) to see the configured names,
+default projects, and access policies. It is available in the `memory` (25 tools) and `full`
+(45 tools) toolsets. The `minimal` toolset has two tools, both with optional `collection` routing.
+
+An explicit collection name must exactly match `memory.collection` or an entry under
+`[memory.collections.<name>]`. An entry with `access = "read-only"` rejects mutations and
+suppresses recall access writebacks. `access = "read-write"` allows mutations. For anchor and kit
+calls, set a local `root` on any secondary Qdrant collection that needs those artifacts.
+Run `artesian doctor --config <path>` to verify the configured collections.
+Pass `collection` to `memory.savings` for a per-collection rollup. Omit it for server-wide totals.
+
 ## Skill preview and tool approvals
 
 `memory.skill.replay` previews a plan without running stored commands by default. In full local

@@ -24,7 +24,8 @@ use aquifer::{
     recover_after_compaction, verify_headwater_bundle,
 };
 use artesian_core::{
-    Agent, AgentBinding, ArtesianConfig, MemoryBackendKind, MemoryConfig, Mode, Role, SpawnRequest,
+    Agent, AgentBinding, ArtesianConfig, CollectionAccess, MemoryBackendKind, MemoryConfig, Mode,
+    ResolvedCollectionConfig, Role, SpawnRequest,
 };
 use artesian_mcp::{
     QualifyResponse, SessionCheckpointRequest, SessionLifecycleAction, SessionLifecycleRequest,
@@ -2353,8 +2354,23 @@ async fn doctor_qdrant(config: &MemoryConfig) -> usize {
             return 1;
         }
     };
+    let problems = report_qdrant_endpoints(probe.endpoints);
+    let Some(collection_exists) = report_qdrant_access(probe.collection_exists) else {
+        return problems + 1;
+    };
+    let memory = runtime::probe_qdrant_memory(config, qdrant, collection_exists).await;
+    if matches!(memory, Ok((true, false))) {
+        println!(
+            "  embedding:  stored metadata is absent; the collection's embedding model could not be verified"
+        );
+    }
+    problems + report_memory_probe(config, memory.map(|(has_entries, _)| has_entries))
+}
+
+#[cfg(feature = "qdrant")]
+fn report_qdrant_endpoints(probe: aquifer::MemoryResult<aquifer::QdrantPreflightReport>) -> usize {
     let mut problems = 0;
-    match probe.endpoints {
+    match probe {
         Ok(report) => println!(
             "  qdrant:  reachable (gRPC {}, REST {})",
             report.grpc_url, report.rest_status
@@ -2365,14 +2381,19 @@ async fn doctor_qdrant(config: &MemoryConfig) -> usize {
             println!("           settings: qdrant_url (gRPC), qdrant_rest_url (REST)");
         }
     }
-    let collection_exists = match probe.collection_exists {
+    problems
+}
+
+#[cfg(feature = "qdrant")]
+fn report_qdrant_access(result: aquifer::MemoryResult<bool>) -> Option<bool> {
+    let collection_exists = match result {
         Ok(exists) => exists,
         Err(error) => {
             println!("  qdrant access:  ERROR — {error}");
             println!(
                 "           fix: check reachability and read permissions for this gRPC collection"
             );
-            return problems + 1;
+            return None;
         }
     };
     if collection_exists {
@@ -2380,13 +2401,110 @@ async fn doctor_qdrant(config: &MemoryConfig) -> usize {
     } else {
         println!("  qdrant access:  collection check permitted (gRPC); collection is absent");
     }
-    let memory = runtime::probe_qdrant_memory(config, qdrant, collection_exists).await;
-    if matches!(memory, Ok((true, false))) {
-        println!(
-            "  embedding:  stored metadata is absent; the collection's embedding model could not be verified"
-        );
+    Some(collection_exists)
+}
+
+#[cfg(feature = "qdrant")]
+async fn doctor_qdrant_collections(
+    config: &MemoryConfig,
+    entries: &[ResolvedCollectionConfig],
+) -> usize {
+    use aquifer::VectorStore as _;
+
+    let qdrant = match runtime::qdrant_config_from(config) {
+        Ok(config) => config,
+        Err(error) => {
+            println!("  qdrant:  misconfigured — {error}");
+            return 1;
+        }
+    };
+    let mut problems = report_qdrant_endpoints(aquifer::preflight_qdrant(qdrant.clone()).await);
+    let store = match aquifer::QdrantVectorStore::connect(qdrant) {
+        Ok(store) => store,
+        Err(error) => {
+            println!("  qdrant:  ERROR — {error}");
+            return problems + 1;
+        }
+    };
+    for entry in entries {
+        report_collection_config(entry);
+        let exists = report_qdrant_access(store.collection_present(&entry.name).await);
+        match exists {
+            Some(true) => {
+                let slot_config = config.for_collection(entry);
+                let probe = runtime::probe_existing_qdrant_memory(&slot_config, &store).await;
+                match probe {
+                    Ok((_, true)) => println!("  embedding:  stored metadata is compatible"),
+                    Ok((_, false)) => println!(
+                        "  embedding:  stored metadata is absent; the collection's embedding model could not be verified"
+                    ),
+                    Err(_) => {}
+                }
+                problems +=
+                    report_memory_probe(&slot_config, probe.map(|(has_entries, _)| has_entries));
+            }
+            Some(false) => {
+                println!("  memory:  ERROR — configured collection does not exist");
+                problems += 1;
+            }
+            None => problems += 1,
+        }
     }
-    problems + report_memory_probe(config, memory.map(|(has_entries, _)| has_entries))
+    problems
+}
+
+fn report_collection_config(entry: &ResolvedCollectionConfig) {
+    println!(
+        "  collection: {:?} — access={}, default_project={}",
+        entry.name,
+        entry.access.as_str(),
+        entry.default_project.as_deref().unwrap_or(SHARED_PROJECT),
+    );
+}
+
+async fn doctor_local_memory(config: &MemoryConfig, access: CollectionAccess) -> usize {
+    let backend = match access {
+        CollectionAccess::ReadOnly => artesian_mcp::open_memory_backend_with_access(config, access),
+        CollectionAccess::ReadWrite => open_memory_backend(config),
+    };
+    match backend {
+        Ok(backend) => report_memory_probe(
+            config,
+            backend
+                .find(MemoryQuery::new("artesian doctor probe").with_limit(1))
+                .await
+                .map(|hits| !hits.is_empty()),
+        ),
+        Err(error) => {
+            if let Some(diagnostic) = qdrant_backend_diagnostic(config, &error.to_string()) {
+                println!("  backend: ERROR opening — {}", diagnostic.summary);
+                println!("           fix: {}", diagnostic.fix);
+            } else {
+                println!("  backend: ERROR opening — {error}");
+            }
+            1
+        }
+    }
+}
+
+async fn doctor_collections(config: &MemoryConfig) -> usize {
+    let entries = match config.resolved_collections() {
+        Ok(entries) => entries,
+        Err(error) => {
+            println!("  config:  ERROR — {error}");
+            return 1;
+        }
+    };
+    #[cfg(feature = "qdrant")]
+    if config.backend == MemoryBackendKind::Qdrant {
+        return doctor_qdrant_collections(config, &entries).await;
+    }
+    let mut problems = 0;
+    for entry in entries {
+        report_collection_config(&entry);
+        problems += doctor_local_memory(&config.for_collection(&entry), entry.access).await;
+    }
+    problems
 }
 
 fn report_memory_probe(config: &MemoryConfig, probe: aquifer::MemoryResult<bool>) -> usize {
@@ -2467,29 +2585,14 @@ async fn doctor(
         );
     }
 
-    let problems = match memory_config.backend {
-        #[cfg(feature = "qdrant")]
-        MemoryBackendKind::Qdrant => doctor_qdrant(&memory_config).await,
-        _ => match open_memory_backend(&memory_config) {
-            Ok(backend) => report_memory_probe(
-                &memory_config,
-                backend
-                    .find(MemoryQuery::new("artesian doctor probe").with_limit(1))
-                    .await
-                    .map(|hits| !hits.is_empty()),
-            ),
-            Err(error) => {
-                if let Some(diagnostic) =
-                    qdrant_backend_diagnostic(&memory_config, &error.to_string())
-                {
-                    println!("  backend: ERROR opening — {}", diagnostic.summary);
-                    println!("           fix: {}", diagnostic.fix);
-                } else {
-                    println!("  backend: ERROR opening — {error}");
-                }
-                1
-            }
-        },
+    let problems = if memory_config.collections.is_empty() {
+        match memory_config.backend {
+            #[cfg(feature = "qdrant")]
+            MemoryBackendKind::Qdrant => doctor_qdrant(&memory_config).await,
+            _ => doctor_local_memory(&memory_config, CollectionAccess::ReadWrite).await,
+        }
+    } else {
+        doctor_collections(&memory_config).await
     };
 
     let registrations = mcp_registration_status();
@@ -2874,6 +2977,7 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
             backend: options.backend.into(),
             root: options.memory_root.display().to_string(),
             collection: options.collection,
+            collections: std::collections::BTreeMap::new(),
             project: Some(options.project.clone()),
             qdrant_url: options.qdrant_url,
             qdrant_rest_url: options.qdrant_rest_url,
@@ -4842,6 +4946,7 @@ async fn session(command: SessionCommand) -> Result<()> {
             let anchor_store = open_anchor_store(&memory);
             let key = SessionKey::new(user_id, session_id, task_id);
             let request = SessionCheckpointRequest {
+                collection: None,
                 agent_id,
                 user_id: Some(key.user_id.clone()),
                 session_id: Some(key.session_id.clone()),
@@ -5005,6 +5110,7 @@ async fn session(command: SessionCommand) -> Result<()> {
             let project = effective_project(None, &memory);
             let backend = open_memory_backend(&memory)?;
             let request = SessionPromotionRequest {
+                collection: None,
                 user_id,
                 session_id: Some(session_id),
                 task_id,
@@ -5938,6 +6044,7 @@ async fn preflight_qdrant_options(options: &InitOptions) -> Result<()> {
         backend: MemoryBackendKind::Qdrant,
         root: options.memory_root.display().to_string(),
         collection: options.collection.clone(),
+        collections: std::collections::BTreeMap::new(),
         project: Some(options.project.clone()),
         qdrant_url: options.qdrant_url.clone(),
         qdrant_rest_url: options.qdrant_rest_url.clone(),
@@ -5995,6 +6102,7 @@ fn resolve_command_memory_config(
             backend: backend.unwrap_or(BackendArg::Files).into(),
             root: root.display().to_string(),
             collection: "artesian-memory".to_string(),
+            collections: std::collections::BTreeMap::new(),
             project: None,
             qdrant_url: env::var("QDRANT_URL").ok(),
             qdrant_rest_url: env::var("QDRANT_REST_URL").ok(),
@@ -6712,6 +6820,7 @@ mod tests {
             backend: MemoryBackendKind::Qdrant,
             root: ".artesian".to_string(),
             collection: "artesian-memory".to_string(),
+            collections: std::collections::BTreeMap::new(),
             project: None,
             qdrant_url: Some("http://127.0.0.1:6334".to_string()),
             qdrant_rest_url: None,
