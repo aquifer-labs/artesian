@@ -1,6 +1,6 @@
 {
   "name": "artesian",
-  "version": "0.5.21",
+  "version": "0.5.22",
   "description": "Manage project memory through the local Artesian MCP server with configurable toolsets.",
   "author": { "name": "Aquifer Labs" },
   "repository": "https://github.com/aquifer-labs/artesian",
