@@ -454,6 +454,7 @@ impl VectorMemoryConfig {
 pub struct VectorMemoryBackend<V: VectorStore> {
     store: V,
     config: VectorMemoryConfig,
+    read_only_retrieval: bool,
     embedder: Arc<dyn TextEmbedder>,
     reranker: Option<Arc<dyn crate::Reranker>>,
     entity_index: Arc<Mutex<EntityIndex>>,
@@ -474,12 +475,37 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(Self {
             store,
             config,
+            read_only_retrieval: false,
             embedder,
             reranker: None,
             entity_index: Arc::new(Mutex::new(EntityIndex::new())),
             episode_index: Arc::new(Mutex::new(EpisodeIndex::new())),
             parent_samples: Arc::new(Mutex::new(ParentSizeSamples::default())),
         })
+    }
+
+    /// Read existing vectors without provisioning indexes, metadata, or access writebacks.
+    pub fn with_read_only_retrieval(mut self) -> Self {
+        self.config.track_access = false;
+        self.read_only_retrieval = true;
+        self
+    }
+
+    async fn prepare_read(&self) -> MemoryResult<bool> {
+        if self.read_only_retrieval {
+            if !self
+                .store
+                .collection_present(&self.config.collection)
+                .await?
+            {
+                return Ok(false);
+            }
+            self.check_compat_metadata(&CollectionCompat::from_config(&self.config))
+                .await?;
+        } else {
+            self.ensure_ready().await?;
+        }
+        Ok(true)
     }
 
     /// Attach a reranker; combined with `config.rerank_candidates > 0`, retrieval reranks a
@@ -689,7 +715,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         query: &MemoryQuery,
         options: RrfOptions,
     ) -> MemoryResult<Vec<SearchHit>> {
-        self.ensure_ready().await?;
+        if !self.prepare_read().await? {
+            return Ok(Vec::new());
+        }
         // A literal ID takes precedence. Only stored parent links identify a chunk family.
         let scope = scoped_recall_filter(query);
         for field in ["node_id", "metadata.parent_node"] {
@@ -838,7 +866,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
     }
 
     async fn graph_records(&self) -> MemoryResult<Vec<MemoryRecord>> {
-        self.ensure_ready().await?;
+        if !self.prepare_read().await? {
+            return Ok(Vec::new());
+        }
         let hits = self
             .store
             .search(
@@ -1547,7 +1577,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     .await?
             } else {
                 // Signal path: client-side multi-channel RRF + post-processing.
-                self.ensure_ready().await?;
+                if !self.prepare_read().await? {
+                    return Ok(Vec::new());
+                }
                 let filter = filter_from_query(&pool_query);
                 let mut channels: Vec<Vec<SearchHit>> = vec![
                     self.keyword_hits(&pool_query, filter.clone()).await?,
@@ -1663,7 +1695,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             if evidence.is_empty() || query.limit == 0 {
                 return Ok(Vec::new());
             }
-            self.ensure_ready().await?;
+            if !self.prepare_read().await? {
+                return Ok(Vec::new());
+            }
             let mut filter = filter_from_query(&query);
             exclude_inactive(&query, &mut filter);
             let ranked = self
@@ -1810,7 +1844,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         options: RrfOptions,
     ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
-            self.ensure_ready().await?;
+            if !self.prepare_read().await? {
+                return Ok(Vec::new());
+            }
             if self.store.capabilities().supports_server_side_hybrid {
                 let vector = self.embedder.embed_query(&vector_query.text)?;
                 let hits = self
@@ -1847,7 +1883,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
     fn get_node(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         let node_id = node_id.to_string();
         async move {
-            self.ensure_ready().await?;
+            if !self.prepare_read().await? {
+                return Ok(None);
+            }
             if let Some(point) = self.store.get(&self.config.collection, &node_id).await? {
                 let record = point_to_record(point)?;
                 if !is_staged(&record) {
@@ -1882,7 +1920,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
     ) -> BoxFuture<'a, MemoryResult<()>> {
         async move {
-            self.ensure_ready().await?;
+            if !self.prepare_read().await? {
+                return Ok(());
+            }
             let query = filter.records_query();
             let mut selector = scoped_recall_filter(&query);
             selector.must_eq("source", crate::SESSION_RECORD_SOURCE);
@@ -2041,7 +2081,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         async move {
-            self.ensure_ready().await?;
+            if !self.prepare_read().await? {
+                return Ok(Vec::new());
+            }
             self.store
                 .distinct_payload_values(&self.config.collection, "project")
                 .await

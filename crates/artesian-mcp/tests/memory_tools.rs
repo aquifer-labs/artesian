@@ -324,6 +324,7 @@ async fn memory_tools_store_and_find_with_files_backend() {
 
     let stored = server
         .memory_store(Parameters(StoreRequest {
+            collection: None,
             concept_type: None,
             title: None,
             content: "MCP memory tool round trip".to_string(),
@@ -346,6 +347,7 @@ async fn memory_tools_store_and_find_with_files_backend() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
             query: "round".to_string(),
@@ -372,6 +374,7 @@ async fn memory_tools_store_and_find_with_files_backend() {
 
     let answer = server
         .memory_answer(Parameters(AnswerRequest {
+            collection: None,
             question: "What round trip does MCP remember?".to_string(),
             limit: Some(1),
         }))
@@ -396,6 +399,7 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
     ] {
         server
             .memory_store(Parameters(StoreRequest {
+                collection: None,
                 concept_type: None,
                 title: None,
                 content: format!("mcp partition sentinel {node}"),
@@ -418,6 +422,7 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
             query: "mcp partition sentinel".to_string(),
@@ -464,6 +469,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     server
         .memory_store(Parameters(StoreRequest {
+            collection: None,
             concept_type: None,
             title: None,
             content: "needle relation anchor".to_string(),
@@ -489,6 +495,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
         .expect("store anchor should succeed");
     server
         .memory_store(Parameters(StoreRequest {
+            collection: None,
             concept_type: None,
             title: None,
             content: "connected neighbor fact".to_string(),
@@ -515,6 +522,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let default_find = server
         .memory_find(Parameters(FindRequest {
+            collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
             query: "needle".to_string(),
@@ -536,6 +544,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let expanded_find = server
         .memory_find(Parameters(FindRequest {
+            collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
             query: "needle".to_string(),
@@ -572,6 +581,7 @@ async fn memory_commit_runs_acc_cycle_with_files_backend() {
     ] {
         server
             .memory_store(Parameters(StoreRequest {
+                collection: None,
                 concept_type: None,
                 title: None,
                 content: content.to_string(),
@@ -594,6 +604,7 @@ async fn memory_commit_runs_acc_cycle_with_files_backend() {
 
     let response = server
         .memory_commit(Parameters(CommitRequest {
+            collection: None,
             query: "rust deployment".to_string(),
             budget_tokens: Some(256),
             recall_limit: None,
@@ -621,6 +632,7 @@ async fn memory_qualify_returns_audited_admit_and_reject_decisions() {
 
     server
         .memory_store(Parameters(StoreRequest {
+            collection: None,
             concept_type: None,
             title: None,
             content: "the team chose Rust for the core crates".to_string(),
@@ -642,6 +654,7 @@ async fn memory_qualify_returns_audited_admit_and_reject_decisions() {
 
     let admitted = server
         .memory_qualify(Parameters(QualifyRequest {
+            collection: None,
             candidate: "the deployment gate checks freshness".to_string(),
             goal: Some("deployment gate".to_string()),
         }))
@@ -656,6 +669,7 @@ async fn memory_qualify_returns_audited_admit_and_reject_decisions() {
 
     let rejected = server
         .memory_qualify(Parameters(QualifyRequest {
+            collection: None,
             candidate: "the team chose Rust for the core crates".to_string(),
             goal: None,
         }))
@@ -679,6 +693,7 @@ async fn memory_anchor_tools_round_trip_with_files_backend() {
 
     server
         .memory_anchor_set(Parameters(AnchorSetRequest {
+            collection: None,
             current_task: "implement anchor tools".to_string(),
             plan_pointer: Some("docs/self-repair.md#anchor".to_string()),
             last_decisions: Some(vec!["append-only log".to_string()]),
@@ -705,6 +720,7 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
 
     server
         .memory_store(Parameters(StoreRequest {
+            collection: None,
             concept_type: None,
             title: None,
             content: "session scoped implementation detail".to_string(),
@@ -726,6 +742,7 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
 
     let checkpoint = server
         .memory_session_checkpoint(Parameters(SessionCheckpointRequest {
+            collection: None,
             agent_id: "codex".to_string(),
             session_id: Some("session-a".to_string()),
             user_id: Some("user-a".to_string()),
@@ -747,6 +764,7 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
 
     let resumed = server
         .memory_session_resume(Parameters(SessionResumeRequest {
+            collection: None,
             session_id: Some("session-a".to_string()),
             user_id: Some("user-a".to_string()),
             task_id: Some("task-a".to_string()),
@@ -779,6 +797,7 @@ async fn memory_session_resume_does_not_cross_read_other_users() {
     ] {
         server
             .memory_session_checkpoint(Parameters(SessionCheckpointRequest {
+                collection: None,
                 agent_id: "codex".to_string(),
                 session_id: Some("same-session".to_string()),
                 user_id: Some(user.to_string()),
@@ -797,6 +816,7 @@ async fn memory_session_resume_does_not_cross_read_other_users() {
 
     let resumed = server
         .memory_session_resume(Parameters(SessionResumeRequest {
+            collection: None,
             session_id: Some("same-session".to_string()),
             user_id: Some("user-a".to_string()),
             task_id: Some("same-task".to_string()),
@@ -818,6 +838,7 @@ async fn memory_session_default_key_round_trips_when_identity_is_unset() {
 
     server
         .memory_session_checkpoint(Parameters(SessionCheckpointRequest {
+            collection: None,
             agent_id: "codex".to_string(),
             session_id: None,
             user_id: None,
@@ -835,6 +856,7 @@ async fn memory_session_default_key_round_trips_when_identity_is_unset() {
 
     let resumed = server
         .memory_session_resume(Parameters(SessionResumeRequest {
+            collection: None,
             session_id: None,
             user_id: None,
             task_id: None,
@@ -2056,6 +2078,7 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
 
     server
         .memory_store(Parameters(StoreRequest {
+            collection: None,
             concept_type: None,
             title: None,
             content: "MCP sqlite vector memory round trip".to_string(),
@@ -2077,6 +2100,7 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
             query: "vector".to_string(),
@@ -2534,6 +2558,7 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
     // Store a session-scoped memory that the resumed agent should see.
     server
         .memory_store(Parameters(StoreRequest {
+            collection: None,
             concept_type: None,
             title: None,
             content: "dag_id and run_id must be propagated via XCom".to_string(),
@@ -2556,6 +2581,7 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
     // Store a second memory so we can confirm relevance recall.
     server
         .memory_store(Parameters(StoreRequest {
+            collection: None,
             concept_type: None,
             title: None,
             content: "backfill runs must not re-trigger the downstream sensor".to_string(),
@@ -2578,6 +2604,7 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
     // Codex checkpoints the keyed session.
     let checkpoint = server
         .memory_session_checkpoint(Parameters(SessionCheckpointRequest {
+            collection: None,
             agent_id: "codex".to_string(),
             user_id: Some("u1".to_string()),
             session_id: Some("s1".to_string()),
@@ -2613,6 +2640,7 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
     // Claude resumes by task query "DPT-4477" — no session_id needed.
     let resumed = server
         .memory_session_resume_by_task(Parameters(SessionResumeByTaskRequest {
+            collection: None,
             task_query: "DPT-4477".to_string(),
             user_id: Some("u1".to_string()),
         }))
@@ -2661,6 +2689,7 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
     // Non-matching query must return an error (clean miss).
     let miss = server
         .memory_session_resume_by_task(Parameters(SessionResumeByTaskRequest {
+            collection: None,
             task_query: "NONEXISTENT-9999".to_string(),
             user_id: Some("u1".to_string()),
         }))
@@ -2673,6 +2702,7 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
     // Exact-id handoff via the original memory.session.resume must still work.
     let exact_resumed = server
         .memory_session_resume(Parameters(SessionResumeRequest {
+            collection: None,
             session_id: Some("s1".to_string()),
             user_id: Some("u1".to_string()),
             task_id: Some("DPT-4477 add dag_id/run_id".to_string()),
@@ -2711,6 +2741,7 @@ async fn memory_learn_and_skills_list() {
     // ── learn AlphaSkill ────────────────────────────────────────────────────
     let alpha = server
         .memory_learn(Parameters(LearnRequest {
+            collection: None,
             title: "AlphaSkill".to_string(),
             content: "Use alpha pattern for optimal throughput".to_string(),
             sources: Some(vec!["docs/alpha.md".to_string()]),
@@ -2730,6 +2761,7 @@ async fn memory_learn_and_skills_list() {
     // ── idempotency: same title+content → same node_id, no duplicate ────────
     let alpha_again = server
         .memory_learn(Parameters(LearnRequest {
+            collection: None,
             title: "AlphaSkill".to_string(),
             content: "Use alpha pattern for optimal throughput".to_string(),
             sources: Some(vec!["docs/alpha.md".to_string()]),
@@ -2748,6 +2780,7 @@ async fn memory_learn_and_skills_list() {
     // ── learn BetaSkill (no sources → falls back to artesian-learn) ─────────
     let _beta = server
         .memory_learn(Parameters(LearnRequest {
+            collection: None,
             title: "BetaSkill".to_string(),
             content: "Use beta pattern for low latency".to_string(),
             sources: None,
@@ -2761,6 +2794,7 @@ async fn memory_learn_and_skills_list() {
     // ── skills list: both skills appear with expected fields ─────────────────
     let skills = server
         .memory_skills(Parameters(SkillsRequest {
+            collection: None,
             limit: Some(10),
             by_usage: Some(false),
         }))
@@ -2813,6 +2847,7 @@ async fn memory_learn_and_skills_list() {
     // Pin to AlphaSkill's node_id so the query is exact and BetaSkill is excluded.
     let found = server
         .memory_find(Parameters(FindRequest {
+            collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
             query: "alpha pattern".to_string(),
@@ -2843,6 +2878,7 @@ async fn memory_learn_and_skills_list() {
     // ── skills list: both skills appear with expected fields ─────────────────
     let skills = server
         .memory_skills(Parameters(SkillsRequest {
+            collection: None,
             limit: Some(10),
             by_usage: Some(false),
         }))
@@ -2898,6 +2934,7 @@ async fn memory_learn_and_skills_list() {
     // the backend is driven directly. Here we only verify the flag is wired end-to-end.
     let skills_by_usage = server
         .memory_skills(Parameters(SkillsRequest {
+            collection: None,
             limit: Some(10),
             by_usage: Some(true),
         }))
@@ -2943,6 +2980,7 @@ async fn memory_skill_replay_previews_and_refuses_execution_by_default() {
 
     server
         .memory_learn(Parameters(LearnRequest {
+            collection: None,
             title: "ReplaySkill".to_string(),
             content: "Replay this guarded procedure".to_string(),
             sources: None,
@@ -2957,6 +2995,7 @@ async fn memory_skill_replay_previews_and_refuses_execution_by_default() {
 
     let skills = server
         .memory_skills(Parameters(SkillsRequest {
+            collection: None,
             limit: Some(10),
             by_usage: Some(false),
         }))
@@ -2976,6 +3015,7 @@ async fn memory_skill_replay_previews_and_refuses_execution_by_default() {
 
     let dry_run = server
         .memory_skill_replay(Parameters(SkillReplayRequest {
+            collection: None,
             title: "ReplaySkill".to_string(),
             execute: None,
         }))
@@ -2988,6 +3028,7 @@ async fn memory_skill_replay_previews_and_refuses_execution_by_default() {
 
     let Err(error) = server
         .memory_skill_replay(Parameters(SkillReplayRequest {
+            collection: None,
             title: "ReplaySkill".to_string(),
             execute: Some(true),
         }))

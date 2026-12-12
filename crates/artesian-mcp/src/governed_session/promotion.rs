@@ -16,6 +16,8 @@ use super::{
 /// Explicitly promote one fact supported by an admitted checkpoint entry.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SessionPromotionRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
     pub user_id: Option<String>,
     pub session_id: Option<String>,
     pub task_id: Option<String>,

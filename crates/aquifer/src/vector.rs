@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
 use futures_util::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
@@ -499,6 +499,135 @@ pub trait VectorStore: Send + Sync {
 }
 
 impl<T: VectorStore + ?Sized> VectorStore for &T {
+    fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
+        (**self).control_journal(collection)
+    }
+
+    fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
+        (**self).collection_present(collection)
+    }
+
+    fn record_revision_usefulness(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).record_revision_usefulness(collection, id)
+    }
+
+    fn insert_revision_points(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).insert_revision_points(collection, points)
+    }
+
+    fn compare_revision_state(
+        &self,
+        collection: &str,
+        id: &str,
+        expected: crate::MemoryState,
+        staged: bool,
+        replacement: serde_json::Value,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).compare_revision_state(collection, id, expected, staged, replacement)
+    }
+
+    fn ensure_collection(&self, collection: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).ensure_collection(collection)
+    }
+
+    fn ensure_payload_index(
+        &self,
+        collection: &str,
+        index: PayloadIndex,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).ensure_payload_index(collection, index)
+    }
+
+    fn upsert(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).upsert(collection, points)
+    }
+
+    fn upsert_no_wait(
+        &self,
+        collection: &str,
+        points: Vec<VectorPoint>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).upsert_no_wait(collection, points)
+    }
+
+    fn record_access<'a>(
+        &'a self,
+        collection: &'a str,
+        hits: &'a [SearchHit],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        (**self).record_access(collection, hits, at)
+    }
+
+    fn flush_upsert(&self, collection: &str) -> BoxFuture<'_, MemoryResult<()>> {
+        (**self).flush_upsert(collection)
+    }
+
+    fn search(
+        &self,
+        collection: &str,
+        search: VectorSearch,
+    ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+        (**self).search(collection, search)
+    }
+
+    fn get(
+        &self,
+        collection: &str,
+        point_id: &str,
+    ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+        (**self).get(collection, point_id)
+    }
+
+    fn visit_payloads<'a>(
+        &'a self,
+        collection: &str,
+        filter: Filter,
+        visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        (**self).visit_payloads(collection, filter, visit)
+    }
+
+    fn search_goal_keywords<'a>(
+        &'a self,
+        collection: &'a str,
+        filter: Filter,
+        goal: &str,
+        limit: usize,
+    ) -> BoxFuture<'a, MemoryResult<Vec<VectorSearchHit>>> {
+        (**self).search_goal_keywords(collection, filter, goal, limit)
+    }
+
+    fn distinct_payload_values(
+        &self,
+        collection: &str,
+        field: &str,
+    ) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
+        (**self).distinct_payload_values(collection, field)
+    }
+
+    fn capabilities(&self) -> VectorStoreCapabilities {
+        (**self).capabilities()
+    }
+
+    fn uses_payload_keyword_scan(&self) -> bool {
+        (**self).uses_payload_keyword_scan()
+    }
+}
+
+impl<T: VectorStore + ?Sized> VectorStore for Arc<T> {
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
         (**self).control_journal(collection)
     }

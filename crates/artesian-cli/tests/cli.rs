@@ -962,6 +962,65 @@ collection = "doctor-configured-collection"
 }
 
 #[test]
+fn doctor_checks_each_configured_collection_and_accumulates_failures() {
+    let temp = TempDir::new("doctor-collections");
+    let isolated = IsolatedRegistrationEnv::new(&temp, "doctor");
+    let config = r#"mode = "memory"
+agents = []
+[memory]
+backend = "files"
+root = "primary"
+collection = "personal"
+project = "personal"
+[memory.collections.bots]
+root = "bots"
+[memory.collections.reference]
+root = "reference"
+access = "read-only"
+"#;
+    let run = |config: &str| {
+        std::fs::write(temp.join("artesian.toml"), config).unwrap();
+        isolated
+            .command(env!("CARGO_BIN_EXE_artesian"))
+            .args(["doctor", "--config", "artesian.toml"])
+            .current_dir(temp.path())
+            .output()
+            .unwrap()
+    };
+    let healthy = run(config);
+    assert!(healthy.status.success(), "{}", stderr(&healthy));
+    let report = stdout(&healthy);
+    assert!(
+        report.contains("collection: \"personal\" — access=read-write, default_project=personal"),
+        "{report}"
+    );
+    assert!(
+        report.contains("collection: \"reference\" — access=read-only, default_project=shared"),
+        "{report}"
+    );
+    assert_eq!(report.matches("memory:  responsive").count(), 3, "{report}");
+
+    // A regular file cannot act as the Files backend's memory root.
+    std::fs::write(temp.join("bots"), "not a directory").unwrap();
+    let unhealthy = run(config);
+    let report = stdout(&unhealthy);
+    assert!(!unhealthy.status.success(), "{report}");
+    assert!(
+        stderr(&unhealthy).contains("1 problem(s) found"),
+        "{report}"
+    );
+    assert!(report.contains("memory:  ERROR"), "{report}");
+    assert_eq!(report.matches("memory:  responsive").count(), 2, "{report}");
+
+    let invalid = run(&config.replace("root = \"bots\"\n", ""));
+    assert!(!invalid.status.success(), "{}", stdout(&invalid));
+    assert!(
+        stdout(&invalid)
+            .contains("memory collection \"bots\" requires an explicit, non-empty local root")
+    );
+}
+
+#[test]
 fn cli_backfill_reports_bad_markdown_and_imports_tasks() {
     let tempdir = TempDir::new("cli-import");
     let binary = env!("CARGO_BIN_EXE_artesian");

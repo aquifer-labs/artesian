@@ -407,7 +407,7 @@ fn stdio_discovery_probe_falls_back_to_initialize_on_the_same_process() {
         assert!(tools.iter().any(|tool| tool["name"] == "memory.find"));
         assert!(tools.iter().any(|tool| tool["name"] == "memory.store"));
         if plugin {
-            assert_eq!(tools.len(), 24);
+            assert_eq!(tools.len(), 25);
         } else {
             assert!(tools.iter().any(|tool| tool["name"] == "memory.context"));
         }

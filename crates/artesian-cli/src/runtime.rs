@@ -399,19 +399,27 @@ pub(crate) async fn probe_qdrant_memory(
     qdrant: QdrantVectorStoreConfig,
     collection_exists: bool,
 ) -> aquifer::MemoryResult<(bool, bool)> {
-    let text = "artesian doctor probe";
-    let embedder = aquifer::runtime_embedder();
     if !collection_exists {
-        embedder.embed_query(text)?;
+        aquifer::runtime_embedder().embed_query("artesian doctor probe")?;
         return Ok((false, false));
     }
     let store = QdrantVectorStore::connect(qdrant)?;
+    probe_existing_qdrant_memory(config, &store).await
+}
+
+#[cfg(feature = "qdrant")]
+pub(crate) async fn probe_existing_qdrant_memory(
+    config: &MemoryConfig,
+    store: &QdrantVectorStore,
+) -> aquifer::MemoryResult<(bool, bool)> {
     let backend = VectorMemoryBackend::with_embedder(
         store,
         vector_memory_config_from(config, false),
-        embedder,
+        aquifer::runtime_embedder(),
     )?;
-    backend.probe_existing_vectors(text).await
+    backend
+        .probe_existing_vectors("artesian doctor probe")
+        .await
 }
 
 #[cfg(not(feature = "qdrant"))]
@@ -514,6 +522,7 @@ mod tests {
             backend: MemoryBackendKind::SqliteVec,
             root: ".artesian".to_string(),
             collection: "artesian-memory".to_string(),
+            collections: std::collections::BTreeMap::new(),
             project: None,
             qdrant_url: None,
             qdrant_rest_url: None,

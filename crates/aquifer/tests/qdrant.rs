@@ -163,6 +163,29 @@ async fn live_qdrant_doctor_checks_access_without_writes() {
             .is_none()
     );
 
+    let backend = backend.with_read_only_retrieval();
+    let hits = backend
+        .find(MemoryQuery::new("existing entry"))
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.access_count, 0);
+    assert!(hits[0].record.last_access.is_none());
+    assert!(
+        admin
+            .get(&collection, aquifer::COMPAT_POINT_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let saved = admin
+        .get(&collection, "00000000000000000000000000000001")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.payload.get("access_count").is_none());
+    assert!(saved.payload.get("last_access").is_none());
+
     let actual_collection = admin
         .client()
         .collection_info(&collection)

@@ -2,7 +2,7 @@
 
 # Artesian memory plugins
 
-The Artesian plugin gives Antigravity, Codex, Claude Code, and Pi 24 local MCP tools
+The Artesian plugin gives Antigravity, Codex, Claude Code, and Pi 25 local MCP tools
 for project memory by default. It runs on Apple silicon macOS and x86-64 Linux
 (glibc 2.39 or later) and needs Python 3.9 or later for its shared release launcher.
 [Pi installation](pi.md).
@@ -63,8 +63,8 @@ location. [Backend configuration](onboarding.md).
 | Toolset | Tools |
 | --- | --- |
 | `minimal` | `memory.find` and `memory.store` (2 tools) |
-| `memory` (default) | All 24 local memory tools, including context, revision, history, and session tools |
-| `full` | All 44 tools, including agent discovery, orchestration, and team tools |
+| `memory` (default) | All 25 local memory tools, including context, revision, history, and session tools |
+| `full` | All 45 tools, including agent discovery, orchestration, and team tools |
 
 The native server uses the first setting it finds in this order.
 
@@ -80,6 +80,12 @@ The native server uses the first setting it finds in this order.
 Use any of the three values in these settings and open a new host session.
 Plugin mode always disables skill replay execution. The configured `mode` in
 `artesian.toml` controls standalone servers. The plugin uses `plugin_toolset`.
+The same config can allow multiple collections via `[memory.collections.<name>]`.
+Set `access = "read-only"` to prevent mutations, or use the default `"read-write"`.
+The `memory` and `full` toolsets expose `memory.collections`. The two tools in
+`minimal` also accept the optional `collection` argument. See the
+[configuration example](onboarding.md#a-human-path-quickstart).
+
 Cached runtimes that predate toolset selection continue to serve find and store
 until updated to a release with this feature.
 

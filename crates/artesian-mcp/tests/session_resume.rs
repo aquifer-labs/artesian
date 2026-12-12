@@ -50,6 +50,7 @@ async fn checkpoint_and_resume(open: impl Fn() -> Arc<dyn MemoryBackend>) {
         + "tail 記録.";
     let checkpoint = producer
         .memory_session_checkpoint(Parameters(SessionCheckpointRequest {
+            collection: None,
             agent_id: "producer".to_owned(),
             current_task: Some(content.clone()),
             goal: None,
@@ -71,6 +72,7 @@ async fn checkpoint_and_resume(open: impl Fn() -> Arc<dyn MemoryBackend>) {
     let consumer = MemoryServer::with_backend(open());
     let exact = consumer
         .memory_session_resume(Parameters(SessionResumeRequest {
+            collection: None,
             user_id: None,
             session_id: Some(SESSION.to_owned()),
             task_id: Some(TASK.to_owned()),
@@ -82,6 +84,7 @@ async fn checkpoint_and_resume(open: impl Fn() -> Arc<dyn MemoryBackend>) {
 
     let fuzzy = consumer
         .memory_session_resume_by_task(Parameters(SessionResumeByTaskRequest {
+            collection: None,
             task_query: "task-17 packet".to_owned(),
             user_id: Some("default".to_owned()),
         }))
@@ -191,6 +194,7 @@ async fn session_lookup_selects_before_decoding_legacy_revisions() {
     let consumer = MemoryServer::with_backend(sqlite_backend(&dir));
     let exact = || {
         Parameters(SessionResumeRequest {
+            collection: None,
             user_id: None,
             session_id: Some("primary".to_owned()),
             task_id: Some("ORCHID".to_owned()),
@@ -198,6 +202,7 @@ async fn session_lookup_selects_before_decoding_legacy_revisions() {
     };
     let by_task = || {
         Parameters(SessionResumeByTaskRequest {
+            collection: None,
             user_id: Some("default".to_owned()),
             task_query: "OrChiD".to_owned(),
         })
@@ -270,6 +275,7 @@ async fn session_lookup_selects_before_decoding_legacy_revisions() {
     for error in [
         consumer
             .memory_session_resume(Parameters(SessionResumeRequest {
+                collection: None,
                 user_id: None,
                 session_id: Some(sparse.session_id),
                 task_id: Some(sparse.task_id),
@@ -279,6 +285,7 @@ async fn session_lookup_selects_before_decoding_legacy_revisions() {
             .unwrap_err(),
         consumer
             .memory_session_resume_by_task(Parameters(SessionResumeByTaskRequest {
+                collection: None,
                 user_id: Some("default".into()),
                 task_query: "SPARSE-LEGACY".into(),
             }))

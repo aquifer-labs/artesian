@@ -380,10 +380,14 @@ pub(crate) fn load_rollup_from_dir(dir: &Path, since: Option<DateTime<Utc>>) -> 
         }
     }
     // Slow path: re-aggregate from the JSONL log for filtered queries.
-    aggregate_from_log(&dir.join(SAVINGS_LOG), since)
+    aggregate_from_log(&dir.join(SAVINGS_LOG), since, None)
 }
 
-fn aggregate_from_log(path: &Path, since: Option<DateTime<Utc>>) -> TokenSavingsRollup {
+fn aggregate_from_log(
+    path: &Path,
+    since: Option<DateTime<Utc>>,
+    collection: Option<&str>,
+) -> TokenSavingsRollup {
     let Ok(content) = fs::read_to_string(path) else {
         return TokenSavingsRollup::default();
     };
@@ -396,10 +400,10 @@ fn aggregate_from_log(path: &Path, since: Option<DateTime<Utc>>) -> TokenSavings
         let Ok(entry) = serde_json::from_str::<TokenSavingsEntry>(raw) else {
             continue;
         };
-        if let Some(since) = since {
-            if entry.ts < since {
-                continue;
-            }
+        if since.is_some_and(|since| entry.ts < since)
+            || collection.is_some_and(|collection| entry.collection != collection)
+        {
+            continue;
         }
         apply_entry_to_rollup(&mut rollup, &entry);
     }
@@ -461,6 +465,14 @@ pub fn record_savings_with_metadata(
 /// otherwise returns the precomputed compact rollup instantly.
 pub fn load_savings_rollup(since: Option<DateTime<Utc>>) -> TokenSavingsRollup {
     load_rollup_from_dir(&stats_dir(), since)
+}
+
+/// Re-aggregate the log for one collection and an optional time window.
+pub fn load_savings_rollup_for_collection(
+    collection: &str,
+    since: Option<DateTime<Utc>>,
+) -> TokenSavingsRollup {
+    aggregate_from_log(&stats_dir().join(SAVINGS_LOG), since, Some(collection))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────────────────────
@@ -532,6 +544,29 @@ mod tests {
         assert_eq!(ctx_op.calls, 1);
         assert_eq!(ctx_op.saved_total, 60);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn savings_filter_matches_the_exact_collection_and_time_window() {
+        let dir = make_temp_dir();
+        let since = Utc::now();
+        record_savings_to_dir(&dir, "memory.find", "reference", 30, 300);
+        record_savings_to_dir(&dir, "memory.find", "reference-copy", 50, 100);
+        let path = dir.join(SAVINGS_LOG);
+        let rollup = aggregate_from_log(&path, Some(since), Some("reference"));
+        assert_eq!(rollup.calls, 1);
+        assert_eq!(rollup.returned_total, 30);
+        assert_eq!(
+            aggregate_from_log(
+                &path,
+                Some(since + chrono::Duration::days(1)),
+                Some("reference")
+            )
+            .calls,
+            0
+        );
+        assert_eq!(load_rollup_from_dir(&dir, None).calls, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

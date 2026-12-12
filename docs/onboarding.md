@@ -37,6 +37,25 @@ default and return that project's memory plus `shared`; discover current partiti
 `artesian projects` or the MCP `memory.projects` tool. Use `--projects a,b,c` to document the known
 project set during setup; project names are free strings supplied by the operator.
 
+To expose multiple collections from one MCP registration, add explicit entries after
+`[memory]`. Omitting `collection` in a tool call uses `memory.collection`.
+
+```toml
+[memory.collections.team]
+project = "shared"
+root = "/path/to/team-memory"
+access = "read-write"
+
+[memory.collections.reference]
+access = "read-only"
+```
+
+This example uses Qdrant. For Files, OKF, and SQLite, set an explicit local `root` for every
+secondary collection and give each collection its own directory. Qdrant collections without a local root have no index, anchor, or kit.
+An omitted secondary `project` falls back to `shared`. An entry named after the default
+collection can override its project, root, or access. `memory.collections` reports the
+allowlist, and `artesian doctor --config <path>` checks every configured collection.
+
 For Qdrant, one URL is enough on default ports: `:6333` is treated as REST and the gRPC sibling
 `:6334` is derived; `:6334` derives REST `:6333`. If you use custom ports, pass both
 `--qdrant-url` and `--qdrant-rest-url`. `init` and import commands preflight both endpoints
