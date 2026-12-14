@@ -44,6 +44,9 @@ async fn live_qdrant_benchmark_path_uses_real_vector_backend() {
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 relations: Vec::new(),
             })
             .await

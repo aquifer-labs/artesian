@@ -50,6 +50,8 @@ pub enum MemoryError {
     Payload(#[from] serde_json::Error),
     #[error("invalid memory file: {0}")]
     InvalidFile(String),
+    #[error("evidence_ref is required for record_kind `record`")]
+    MissingEvidenceRef,
     #[error("confidence must be within 0.0..=1.0, got {0}")]
     InvalidConfidence(f32),
     #[error("database error: {0}")]
@@ -130,6 +132,46 @@ impl MemoryScope {
     }
 }
 
+/// The knowledge layer, independent of the record's lifecycle state.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordKind {
+    State,
+    History,
+    Record,
+}
+
+impl RecordKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::State => "state",
+            Self::History => "history",
+            Self::Record => "record",
+        }
+    }
+}
+
+impl std::fmt::Display for RecordKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RecordKind {
+    type Err = MemoryError;
+
+    fn from_str(value: &str) -> MemoryResult<Self> {
+        match value {
+            "state" => Ok(Self::State),
+            "history" => Ok(Self::History),
+            "record" => Ok(Self::Record),
+            _ => Err(MemoryError::InvalidFile(format!(
+                "unknown record kind: {value}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRecord {
     pub id: MemoryId,
@@ -160,6 +202,12 @@ pub struct MemoryRecord {
     pub confidence: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<Relation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_kind: Option<RecordKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_id: Option<String>,
     /// Last time this record was returned by a `find` call (access-tracking signal for decay).
     /// `None` for records that pre-date access tracking or that have never been retrieved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +253,9 @@ impl MemoryRecord {
             author_id: None,
             confidence: None,
             relations: Vec::new(),
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             last_access: None,
             access_count: 0,
             useful_count: 0,
@@ -246,6 +297,12 @@ pub struct StoreMemory {
     pub confidence: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<Relation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_kind: Option<RecordKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_id: Option<String>,
 }
 
 impl Eq for StoreMemory {}
@@ -279,7 +336,37 @@ impl StoreMemory {
             author_id: None,
             confidence: None,
             relations: Vec::new(),
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
         }
+    }
+
+    pub fn with_record_kind(mut self, kind: RecordKind) -> Self {
+        self.record_kind = Some(kind);
+        self
+    }
+
+    pub fn with_evidence_ref(mut self, evidence_ref: impl Into<String>) -> Self {
+        self.evidence_ref = Some(evidence_ref.into());
+        self
+    }
+
+    pub fn with_supersedes_id(mut self, supersedes_id: impl Into<String>) -> Self {
+        self.supersedes_id = Some(supersedes_id.into());
+        self
+    }
+
+    pub fn validate_record_semantics(&self) -> MemoryResult<()> {
+        if self.record_kind == Some(RecordKind::Record)
+            && self
+                .evidence_ref
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(MemoryError::MissingEvidenceRef);
+        }
+        Ok(())
     }
 
     pub fn validate_confidence(&self) -> MemoryResult<()> {
@@ -360,6 +447,9 @@ pub struct MemoryQuery {
     pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Require this exact knowledge layer; unclassified records do not match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_kind: Option<RecordKind>,
     /// When `true`, include `Archived` records in results. Default `false` (exclude archived).
     #[serde(default)]
     pub include_archived: bool,
@@ -379,6 +469,7 @@ impl MemoryQuery {
             task_id: None,
             user_id: None,
             project: None,
+            record_kind: None,
             include_archived: false,
         }
     }
@@ -398,6 +489,16 @@ impl MemoryQuery {
         self.tags.extend(tags_all);
         self.tags_any = tags_any;
         self
+    }
+
+    pub fn with_record_kind(mut self, kind: RecordKind) -> Self {
+        self.record_kind = Some(kind);
+        self
+    }
+
+    pub(crate) fn matches_record_kind(&self, record: &MemoryRecord) -> bool {
+        self.record_kind
+            .is_none_or(|kind| record.record_kind == Some(kind))
     }
 
     pub(crate) fn has_tag_filter(&self) -> bool {
@@ -527,5 +628,67 @@ impl Default for RrfOptions {
             rank_constant: 60.0,
             limit: 10,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v05_json_has_no_record_layer_fields() {
+        let record: MemoryRecord = serde_json::from_str(
+            r#"{
+            "id":"legacy", "node_id":"node:legacy", "content":"legacy memory",
+            "tags":[], "metadata":{}, "tier":"l1-atom", "created_at":"2025-01-01T00:00:00Z"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                record.record_kind,
+                &record.evidence_ref,
+                &record.supersedes_id
+            ),
+            (None, &None, &None)
+        );
+        let value = serde_json::to_value(record).unwrap();
+        for key in ["record_kind", "evidence_ref", "supersedes_id"] {
+            assert!(value.get(key).is_none());
+        }
+    }
+
+    #[test]
+    fn record_kind_uses_lowercase_names() {
+        for (kind, name) in [
+            (RecordKind::State, "state"),
+            (RecordKind::History, "history"),
+            (RecordKind::Record, "record"),
+        ] {
+            assert_eq!(kind.to_string(), name);
+            assert_eq!(name.parse::<RecordKind>().unwrap(), kind);
+            assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        }
+        assert!("unknown".parse::<RecordKind>().is_err());
+    }
+
+    #[test]
+    fn only_records_require_nonblank_evidence() {
+        let mut memory = StoreMemory::atom("claim").with_evidence_ref(" \t");
+        for kind in [None, Some(RecordKind::State), Some(RecordKind::History)] {
+            memory.record_kind = kind;
+            assert!(memory.validate_record_semantics().is_ok());
+        }
+        memory.record_kind = Some(RecordKind::Record);
+        assert!(matches!(
+            memory.validate_record_semantics(),
+            Err(MemoryError::MissingEvidenceRef)
+        ));
+        assert!(
+            memory
+                .with_evidence_ref("ledger#7")
+                .validate_record_semantics()
+                .is_ok()
+        );
     }
 }

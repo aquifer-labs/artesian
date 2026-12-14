@@ -193,6 +193,7 @@ pub fn expand_scoped_neighbors<'a, B: MemoryBackend + ?Sized>(
         (query.include_archived || record.state == crate::MemoryState::Active)
             && crate::files::matches_tenancy(record, query)
             && query.matches_tags(&record.tags)
+            && query.matches_record_kind(record)
     })
 }
 

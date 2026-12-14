@@ -51,6 +51,7 @@ mod recall;
 mod savings;
 mod session_admission;
 mod tier;
+mod transition;
 
 pub use bundle::{
     BUNDLE_FORMAT, BUNDLE_VERSION, BundleError, BundleManifest, Decision, LifecycleEntry,
@@ -75,6 +76,7 @@ pub use savings::{
     load_savings_rollup_for_collection, record_savings, record_savings_with_metadata, stats_dir,
 };
 pub use tier::{JudgeTier, JudgeTierConfig, TieredQualifyGate};
+pub use transition::{MemoryTransition, TransitionConfig, TransitionDecision, evaluate_transition};
 
 #[cfg(feature = "llm")]
 pub use compressor::LlmCompressor;

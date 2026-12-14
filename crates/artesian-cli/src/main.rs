@@ -3734,6 +3734,9 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                     author_id,
                     confidence,
                     relations,
+                    record_kind: None,
+                    evidence_ref: None,
+                    supersedes_id: None,
                 }
                 .with_concept_fields(concept_type, title),
             )?;
@@ -4189,6 +4192,9 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                     source,
                     author_id: None,
                     confidence: None,
+                    record_kind: None,
+                    evidence_ref: None,
+                    supersedes_id: None,
                     relations: Vec::new(),
                 })
                 .await?;

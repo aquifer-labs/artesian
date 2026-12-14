@@ -99,6 +99,9 @@ async fn sqlite_vec_multi_writer_integrity_and_tenant_isolation() {
                     source: None,
                     author_id: None,
                     confidence: None,
+                    record_kind: None,
+                    evidence_ref: None,
+                    supersedes_id: None,
                     relations: Vec::new(),
                 })
                 .await
@@ -156,6 +159,9 @@ async fn assert_concurrent_scope_isolation(backend: Arc<dyn MemoryBackend>) {
                     source: None,
                     author_id: None,
                     confidence: None,
+                    record_kind: None,
+                    evidence_ref: None,
+                    supersedes_id: None,
                     relations: Vec::new(),
                 })
                 .await
@@ -198,6 +204,9 @@ async fn assert_concurrent_scope_isolation(backend: Arc<dyn MemoryBackend>) {
                     source: None,
                     author_id: None,
                     confidence: None,
+                    record_kind: None,
+                    evidence_ref: None,
+                    supersedes_id: None,
                     relations: Vec::new(),
                 })
                 .await
@@ -263,6 +272,9 @@ async fn transactional_memory_n_agents_m_operators_zero_corruption() {
                         source: None,
                         author_id: None,
                         confidence: None,
+                        record_kind: None,
+                        evidence_ref: None,
+                        supersedes_id: None,
                         relations: Vec::new(),
                     },
                     32,

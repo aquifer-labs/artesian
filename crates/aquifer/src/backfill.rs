@@ -189,6 +189,9 @@ fn parse_json_memory(text: &str, path: &Path) -> MemoryResult<Vec<StoreMemory>> 
             source: record.source,
             author_id: record.author_id,
             confidence: record.confidence,
+            record_kind: record.record_kind,
+            evidence_ref: record.evidence_ref,
+            supersedes_id: record.supersedes_id,
             relations: record.relations,
         }]);
     }
@@ -223,6 +226,9 @@ fn parse_markdown_memory(text: &str, path: &Path) -> MemoryResult<Vec<StoreMemor
             source: record.source,
             author_id: record.author_id,
             confidence: record.confidence,
+            record_kind: record.record_kind,
+            evidence_ref: record.evidence_ref,
+            supersedes_id: record.supersedes_id,
             relations: record.relations,
         };
         return Ok(section_aware_chunks(memory, path));
@@ -249,6 +255,9 @@ fn parse_markdown_memory(text: &str, path: &Path) -> MemoryResult<Vec<StoreMemor
         source: None,
         author_id: None,
         confidence: None,
+        record_kind: None,
+        evidence_ref: None,
+        supersedes_id: None,
         relations: Vec::new(),
     };
     Ok(section_aware_chunks(memory, path))

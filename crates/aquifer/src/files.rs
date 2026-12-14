@@ -14,8 +14,8 @@ use tokio::{fs, io::AsyncWriteExt};
 
 use crate::{
     MemoryBackend, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope,
-    MemoryState, MemoryTier, Relation, RetractReport, SHARED_PROJECT, SearchHit, SearchSource,
-    SessionLaneLock, SessionListFilter, StoreMemory, annotate_session_distances,
+    MemoryState, MemoryTier, RecordKind, Relation, RetractReport, SHARED_PROJECT, SearchHit,
+    SearchSource, SessionLaneLock, SessionListFilter, StoreMemory, annotate_session_distances,
     decay::{DecayConfig, retrieval_strength},
     goal::GoalEvidence,
     graph::{by_entity_node_ids, neighbor_node_ids, normalize_relations, records_by_node_ids},
@@ -194,7 +194,7 @@ impl FilesBackend {
                     !is_staged(record) && (include_archived || record.state == MemoryState::Active)
                 })
                 .filter(|record| matches_node_filter(record, query.node_id.as_deref()))
-                .filter(|record| query.matches_tags(&record.tags))
+                .filter(|record| query.matches_tags(&record.tags) && query.matches_record_kind(record))
                 .filter(|record| matches_tenancy(record, &query))
                 .filter_map(score)
                 .collect::<Vec<_>>();
@@ -262,6 +262,7 @@ impl MemoryBackend for FilesBackend {
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         async move {
             memory.validate_confidence()?;
+            memory.validate_record_semantics()?;
             let collection = self.root.display().to_string();
             let _lane_guard = SessionLaneLock::default_rooted()
                 .acquire(&collection, memory.session_id.as_deref())
@@ -299,6 +300,9 @@ impl MemoryBackend for FilesBackend {
                 source: memory.source,
                 author_id: memory.author_id,
                 confidence: memory.confidence,
+                record_kind: memory.record_kind,
+                evidence_ref: memory.evidence_ref,
+                supersedes_id: memory.supersedes_id,
                 relations,
                 last_access: None,
                 access_count: 0,
@@ -507,6 +511,9 @@ impl MemoryBackend for FilesBackend {
                     source: Some("artesian.retract".to_string()),
                     author_id: record.author_id.clone(),
                     confidence: record.confidence,
+                    record_kind: None,
+                    evidence_ref: None,
+                    supersedes_id: None,
                     relations: vec![supersede_relation],
                 })
                 .await?;
@@ -597,6 +604,12 @@ struct FileHeader {
     #[serde(default)]
     relations: Vec<Relation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_kind: Option<RecordKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_access: Option<DateTime<Utc>>,
     #[serde(default)]
     access_count: u32,
@@ -665,6 +678,12 @@ struct HeadwaterHeader {
     #[serde(default)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     relations: Vec<Relation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_kind: Option<RecordKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes_id: Option<String>,
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     last_access: Option<DateTime<Utc>>,
@@ -781,6 +800,9 @@ pub fn render_record(record: &MemoryRecord) -> MemoryResult<String> {
         source: record.source.clone(),
         author_id: record.author_id.clone(),
         confidence: record.confidence,
+        record_kind: record.record_kind,
+        evidence_ref: record.evidence_ref.clone(),
+        supersedes_id: record.supersedes_id.clone(),
         relations: record.relations.clone(),
         last_access: record.last_access,
         access_count: record.access_count,
@@ -814,6 +836,9 @@ fn render_headwater_header(header: FileHeader) -> String {
         source: header.source,
         author_id: header.author_id,
         confidence: header.confidence,
+        record_kind: header.record_kind,
+        evidence_ref: header.evidence_ref,
+        supersedes_id: header.supersedes_id,
         relations: header.relations,
         last_access: header.last_access,
         access_count: header.access_count,
@@ -862,6 +887,9 @@ pub fn parse_record(text: &str) -> MemoryResult<MemoryRecord> {
         source: header.source,
         author_id: header.author_id,
         confidence: header.confidence,
+        record_kind: header.record_kind,
+        evidence_ref: header.evidence_ref,
+        supersedes_id: header.supersedes_id,
         relations,
         last_access: header.last_access,
         access_count: header.access_count,
@@ -923,6 +951,9 @@ fn parse_headwater_record(text: &str) -> MemoryResult<MemoryRecord> {
         source: header.source.clone(),
         author_id: header.author_id.clone(),
         confidence: header.confidence,
+        record_kind: header.record_kind,
+        evidence_ref: header.evidence_ref,
+        supersedes_id: header.supersedes_id,
         relations: header.relations.clone(),
     };
     let id = header.id.unwrap_or_else(|| stable_memory_id(&store_memory));
@@ -945,6 +976,9 @@ fn parse_headwater_record(text: &str) -> MemoryResult<MemoryRecord> {
         source: header.source,
         author_id: header.author_id,
         confidence: header.confidence,
+        record_kind: store_memory.record_kind,
+        evidence_ref: store_memory.evidence_ref,
+        supersedes_id: store_memory.supersedes_id,
         relations,
         last_access: header.last_access,
         access_count: header.access_count,

@@ -364,6 +364,7 @@ pub(crate) fn as_record(
     existing: Option<&MemoryRecord>,
 ) -> MemoryResult<MemoryRecord> {
     memory.validate_confidence()?;
+    memory.validate_record_semantics()?;
     let node_id = memory.node_id.unwrap_or_else(|| format!("node:{id}"));
     let relations = normalize_relations(memory.relations, &node_id);
     Ok(MemoryRecord {
@@ -386,6 +387,9 @@ pub(crate) fn as_record(
         source: memory.source,
         author_id: memory.author_id,
         confidence: memory.confidence,
+        record_kind: memory.record_kind,
+        evidence_ref: memory.evidence_ref,
+        supersedes_id: memory.supersedes_id,
         relations,
         last_access: existing.and_then(|r| r.last_access),
         access_count: existing.map_or(0, |r| r.access_count),
@@ -412,6 +416,7 @@ impl OkfBackend {
                 .filter(|r| {
                     matches_node_filter(r, query.node_id.as_deref())
                         && query.matches_tags(&r.tags)
+                        && query.matches_record_kind(r)
                         && matches_tenancy(r, &query)
                 })
                 .filter_map(|r| score(r.clone()))

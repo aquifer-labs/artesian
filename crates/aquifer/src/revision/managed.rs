@@ -95,6 +95,7 @@ pub async fn store_canonical(
         return backend.store(memory).await;
     }
     memory.validate_confidence()?;
+    memory.validate_record_semantics()?;
     if memory.content.trim().is_empty() {
         return Err(invalid("a canonical memory requires text"));
     }
@@ -512,6 +513,7 @@ fn promotion_binding(
     }
     evidence.validate()?;
     body.validate_confidence()?;
+    body.validate_record_semantics()?;
     let mut frozen = body.clone();
     frozen.created_at = None;
     Ok((
@@ -766,6 +768,9 @@ fn body_from_record(record: &MemoryRecord) -> StoreMemory {
         source: record.source.clone(),
         author_id: record.author_id.clone(),
         confidence: record.confidence,
+        record_kind: record.record_kind,
+        evidence_ref: record.evidence_ref.clone(),
+        supersedes_id: record.supersedes_id.clone(),
         relations: record.relations.clone(),
     }
 }
@@ -856,8 +861,8 @@ mod tests {
             evidence: None,
         };
         let (first_writer, duplicate_writer) = tokio::join!(
-            revise(backend, intent.clone()),
-            revise(backend, intent.clone()),
+            Box::pin(revise(backend, intent.clone())),
+            Box::pin(revise(backend, intent.clone())),
         );
         let accepted = first_writer.unwrap();
         assert_eq!(duplicate_writer.unwrap(), accepted);
@@ -944,7 +949,7 @@ mod tests {
         );
 
         let (one, two) = tokio::join!(
-            revise(
+            Box::pin(revise(
                 backend,
                 RevisionIntent {
                     expected_generation_id: accepted.generation_id.clone(),
@@ -952,8 +957,8 @@ mod tests {
                     content: "concurrent candidate A".into(),
                     ..intent.clone()
                 }
-            ),
-            revise(
+            )),
+            Box::pin(revise(
                 backend,
                 RevisionIntent {
                     expected_generation_id: accepted.generation_id.clone(),
@@ -961,7 +966,7 @@ mod tests {
                     content: "concurrent candidate B".into(),
                     ..intent.clone()
                 }
-            ),
+            )),
         );
         assert_ne!(one.is_ok(), two.is_ok());
         assert_eq!(revise(backend, intent).await.unwrap(), accepted);
@@ -1101,8 +1106,14 @@ mod tests {
     async fn explicit_legacy_adoption_archives_siblings_and_preserves_the_chosen_predecessor() {
         let root = TempDir::new("governed-adopt-legacy");
         let backend = FilesBackend::new(root.path());
-        let a = write("First older version", "synthetic-project");
-        let b = write("Second older version", "synthetic-project");
+        let a = write("First older version", "synthetic-project")
+            .with_record_kind(crate::RecordKind::Record)
+            .with_evidence_ref("first#1")
+            .with_supersedes_id("before-first");
+        let b = write("Second older version", "synthetic-project")
+            .with_record_kind(crate::RecordKind::Record)
+            .with_evidence_ref("second#1")
+            .with_supersedes_id("before-second");
         let outside = backend
             .store(write("Another owner stays active", "outside"))
             .await
@@ -1149,6 +1160,14 @@ mod tests {
         let hits = backend.find(query).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].record.id, accepted.generation_id);
+        let predecessor = if accepted.predecessor_id.as_ref() == Some(&first.id) {
+            first
+        } else {
+            second
+        };
+        assert_eq!(hits[0].record.record_kind, predecessor.record_kind);
+        assert_eq!(hits[0].record.evidence_ref, predecessor.evidence_ref);
+        assert_eq!(hits[0].record.supersedes_id, predecessor.supersedes_id);
         assert_eq!(
             backend
                 .get_node(outside.id.as_str())

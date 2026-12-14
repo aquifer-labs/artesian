@@ -1,17 +1,93 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = new URL("../../../", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
 const [extension] = manifest.pi.extensions;
-const { default: register } = await import(new URL(extension, root));
+const mod = await import(new URL(extension, root));
+const {
+  default: register,
+  shouldRegisterMcp,
+  boundText,
+  buildAnchorSetArgs,
+  buildSessionCheckpointArgs,
+  buildDreamArgs,
+  runArtesianCli,
+} = mod;
+
+function withEnv(overrides, fn) {
+  const previous = {};
+  for (const key of Object.keys(overrides)) {
+    previous[key] = Object.prototype.hasOwnProperty.call(process.env, key)
+      ? process.env[key]
+      : undefined;
+    if (overrides[key] === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = overrides[key];
+    }
+  }
+  const restore = () => {
+    for (const key of Object.keys(overrides)) {
+      if (previous[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = previous[key];
+      }
+    }
+  };
+  try {
+    const result = fn();
+    if (result && typeof result.then === "function") {
+      return result.finally(restore);
+    }
+    restore();
+    return result;
+  } catch (err) {
+    restore();
+    throw err;
+  }
+}
+
+function createMockPi() {
+  const mcpServers = [];
+  const handlers = new Map();
+  const commands = new Map();
+  const messages = [];
+
+  const pi = {
+    registerMcpServer(name, config) {
+      mcpServers.push({ name, config });
+    },
+    on(event, handler) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(handler);
+      return () => {};
+    },
+    registerCommand(name, options) {
+      commands.set(name, options);
+    },
+    sendMessage(message) {
+      messages.push(message);
+    },
+  };
+
+  return { pi, mcpServers, handlers, commands, messages };
+}
 
 test("the Pi package defers discovery except for direct find and store", () => {
   const registrations = [];
-  register({ registerMcpServer: (name, config) => registrations.push({ name, config }) });
+  withEnv(
+    { PIADUCT_SUBAGENT: undefined, ARTESIAN_PI_NO_MCP: undefined },
+    () => {
+      register({ registerMcpServer: (name, config) => registrations.push({ name, config }) });
+    },
+  );
   assert.equal(registrations.length, 1);
   const [{ name, config }] = registrations;
   assert.equal(name, "artesian-memory");
@@ -21,5 +97,362 @@ test("the Pi package defers discovery except for direct find and store", () => {
 });
 
 test("older Pi releases identify the missing feature", () => {
-  assert.throws(() => register({}), /Upgrade Pi/);
+  withEnv(
+    { PIADUCT_SUBAGENT: undefined, ARTESIAN_PI_NO_MCP: undefined },
+    () => {
+      assert.throws(() => register({}), /Upgrade Pi/);
+    },
+  );
+});
+
+test("shouldRegisterMcp skips under PIADUCT_SUBAGENT=1, ARTESIAN_PI_NO_MCP=1, and --no-mcp", () => {
+  assert.equal(shouldRegisterMcp({}, ["node", "pi"]), true);
+  assert.equal(shouldRegisterMcp({ PIADUCT_SUBAGENT: "1" }, ["node", "pi"]), false);
+  assert.equal(shouldRegisterMcp({ ARTESIAN_PI_NO_MCP: "1" }, ["node", "pi"]), false);
+  assert.equal(shouldRegisterMcp({}, ["node", "pi", "--no-mcp"]), false);
+  assert.equal(shouldRegisterMcp({ PIADUCT_SUBAGENT: "0", ARTESIAN_PI_NO_MCP: "0" }, []), true);
+});
+
+test("register quietly skips MCP registration and does not throw when subagent or ARTESIAN_PI_NO_MCP=1", () => {
+  withEnv({ PIADUCT_SUBAGENT: "1" }, () => {
+    const { pi, mcpServers, handlers, commands } = createMockPi();
+    register(pi);
+    assert.equal(mcpServers.length, 0);
+    assert.equal(handlers.size, 0);
+    assert.equal(commands.size, 0);
+    assert.doesNotThrow(() => register({}));
+  });
+
+  withEnv({ PIADUCT_SUBAGENT: undefined, ARTESIAN_PI_NO_MCP: "1" }, () => {
+    const { pi, mcpServers, handlers, commands } = createMockPi();
+    register(pi);
+    assert.equal(mcpServers.length, 0);
+    assert.equal(handlers.has("session_start"), true);
+    assert.equal(commands.has("memory-anchor"), true);
+    assert.doesNotThrow(() => register({}));
+  });
+
+  const savedArgv = process.argv;
+  process.argv = [...savedArgv, "--no-mcp"];
+  try {
+    withEnv({ PIADUCT_SUBAGENT: undefined, ARTESIAN_PI_NO_MCP: undefined }, () => {
+      assert.doesNotThrow(() => register({}));
+    });
+  } finally {
+    process.argv = savedArgv;
+  }
+});
+
+test("boundText enforces strict character caps", () => {
+  assert.equal(boundText("hello", 10), "hello");
+  assert.equal(boundText("a".repeat(1600)), "a".repeat(1600));
+  const boundedDefault = boundText("b".repeat(2000));
+  assert.equal(boundedDefault.length, 1600);
+  assert.equal(boundedDefault.endsWith("..."), true);
+
+  const boundedSmall = boundText("abcdef", 5);
+  assert.equal(boundedSmall, "ab...");
+  assert.equal(boundText("abcdef", 2), "ab");
+  assert.equal(boundText("abcdef", 0), "");
+});
+
+test("CLI argument builders include expected flags and optional --config", () => {
+  assert.deepEqual(
+    buildAnchorSetArgs({ currentTask: "task A", nextStep: "step B" }),
+    ["memory", "anchor", "set", "--current-task", "task A", "--next-step", "step B"],
+  );
+  assert.deepEqual(
+    buildAnchorSetArgs({ currentTask: "task A", nextStep: "step B", configPath: "/etc/artesian.toml" }),
+    [
+      "memory",
+      "anchor",
+      "set",
+      "--current-task",
+      "task A",
+      "--next-step",
+      "step B",
+      "--config",
+      "/etc/artesian.toml",
+    ],
+  );
+
+  assert.deepEqual(
+    buildSessionCheckpointArgs({
+      sessionId: "sess-123",
+      currentTask: "task A",
+      nextStep: "step B",
+      configPath: "/tmp/a.toml",
+    }),
+    [
+      "session",
+      "checkpoint",
+      "--agent-id",
+      "pi",
+      "--session",
+      "sess-123",
+      "--current-task",
+      "task A",
+      "--next-step",
+      "step B",
+      "--config",
+      "/tmp/a.toml",
+    ],
+  );
+
+  assert.deepEqual(
+    buildDreamArgs({ outDir: "/tmp/dreams/1" }),
+    ["dream", "--out", "/tmp/dreams/1"],
+  );
+  assert.deepEqual(
+    buildDreamArgs({ outDir: "/tmp/dreams/1", configPath: "/tmp/a.toml" }),
+    ["dream", "--out", "/tmp/dreams/1", "--config", "/tmp/a.toml"],
+  );
+});
+
+test("runArtesianCli fails open for missing binaries and non-zero exits", async () => {
+  const missing = await runArtesianCli("/nonexistent/artesian-missing-bin", ["--version"], 1000);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.stdout, "");
+  assert.ok(missing.error);
+
+  const nonZero = await runArtesianCli(process.execPath, ["-e", "process.exit(2)"], 1000);
+  assert.equal(nonZero.ok, false);
+
+  const ok = await runArtesianCli(process.execPath, ["-e", "console.log('ready')"], 1000);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.stdout.trim(), "ready");
+});
+
+test("lifecycle hooks and /memory-anchor work with mocked ExtensionAPI and fail open when binary is missing", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-test-"));
+  const logFile = path.join(tmpDir, "cli-calls.jsonl");
+  const dreamDir = path.join(tmpDir, "dream-out");
+  const fakeBin = path.join(tmpDir, "fake-artesian.mjs");
+
+  const fakeScript = `#!/usr/bin/env node
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+
+if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
+  if (process.env.FAKE_ANCHOR_MODE === "empty") {
+    console.log("null");
+  } else {
+    console.log("ANCHOR:" + "x".repeat(2000));
+  }
+} else if (args[0] === "memory" && args[1] === "anchor" && args[2] === "recover") {
+  console.log("RECOVER:" + "y".repeat(3000));
+} else if (args[0] === "dream") {
+  const outIdx = args.indexOf("--out");
+  const outDir = outIdx >= 0 ? args[outIdx + 1] : "";
+  if (outDir) {
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(path.join(outDir, "dream.ok"), args.join(" "));
+  }
+}
+`;
+  await writeFile(fakeBin, fakeScript, "utf8");
+  await chmod(fakeBin, 0o755);
+
+  try {
+    // 1. Happy path with fake binary + ARTESIAN_CONFIG + ARTESIAN_DREAM_ON_COMPACT=1
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_BIN: fakeBin,
+        ARTESIAN_CONFIG: "/tmp/custom-artesian.toml",
+        ARTESIAN_DREAM_ON_COMPACT: "1",
+        ARTESIAN_DREAM_DIR: dreamDir,
+        FAKE_ANCHOR_MODE: "full",
+      },
+      async () => {
+        const { pi, mcpServers, handlers, commands, messages } = createMockPi();
+        register(pi);
+
+        assert.equal(mcpServers.length, 1);
+        assert.equal(handlers.has("session_start"), true);
+        assert.equal(handlers.has("session_before_compact"), true);
+        assert.equal(handlers.has("session_compact"), true);
+        assert.equal(commands.has("memory-anchor"), true);
+
+        const [onSessionStart] = handlers.get("session_start");
+        const [onBeforeCompact] = handlers.get("session_before_compact");
+        const [onCompact] = handlers.get("session_compact");
+
+        // Reload must be ignored to avoid duplicate injections
+        await onSessionStart({ type: "session_start", reason: "reload" }, {});
+        assert.equal(messages.length, 0);
+
+        // Startup injects bounded anchor message
+        await onSessionStart({ type: "session_start", reason: "startup" }, {});
+        assert.equal(messages.length, 1);
+        assert.equal(messages[0].customType, "artesian-session-anchor");
+        assert.equal(messages[0].display, false);
+        assert.equal(messages[0].content.length, 1600);
+
+        // Resume injects bounded anchor message
+        await onSessionStart({ type: "session_start", reason: "resume" }, {});
+        assert.equal(messages.length, 2);
+
+        // Empty anchor placeholder ("null") is ignored
+        process.env.FAKE_ANCHOR_MODE = "empty";
+        await onSessionStart({ type: "session_start", reason: "startup" }, {});
+        assert.equal(messages.length, 2);
+        process.env.FAKE_ANCHOR_MODE = "full";
+
+        // session_before_compact writes anchor set, checkpoint, and spawns detached dream
+        await onBeforeCompact(
+          {
+            type: "session_before_compact",
+            branchEntries: [
+              {
+                type: "message",
+                id: "1",
+                parentId: null,
+                timestamp: "2026-01-01T00:00:00Z",
+                message: { role: "user", content: "Implement Milestone 2D in Pi extension" },
+              },
+              {
+                type: "message",
+                id: "2",
+                parentId: "1",
+                timestamp: "2026-01-01T00:00:01Z",
+                message: { role: "assistant", content: [{ type: "text", text: "Add unit tests and run node --test" }] },
+              },
+            ],
+          },
+          { sessionManager: { getSessionId: () => "pi-sess-42" } },
+        );
+
+        // Wait briefly for detached child to finish writing dream.ok
+        let dreamMarker = "";
+        for (let i = 0; i < 40; i++) {
+          try {
+            dreamMarker = await readFile(path.join(dreamDir, "dream.ok"), "utf8");
+            break;
+          } catch {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+        }
+        assert.ok(dreamMarker.includes(`--out ${dreamDir}`));
+        assert.ok(dreamMarker.includes("--config /tmp/custom-artesian.toml"));
+
+        // session_compact recovers and notifies UI lightly
+        const notifications = [];
+        await onCompact(
+          { type: "session_compact", reason: "threshold", willRetry: false, fromExtension: false },
+          { hasUI: true, ui: { notify: (msg, level) => notifications.push({ msg, level }) } },
+        );
+        assert.equal(messages.length, 3);
+        assert.equal(messages[2].customType, "artesian-compaction-recovery");
+        assert.equal(messages[2].display, false);
+        assert.equal(messages[2].content.length, 2400);
+        assert.equal(notifications.length, 1);
+        assert.equal(notifications[0].level, "info");
+
+        // /memory-anchor inspects read-only
+        const cmd = commands.get("memory-anchor");
+        await cmd.handler("", {
+          hasUI: true,
+          ui: { notify: (msg, level) => notifications.push({ msg, level }) },
+        });
+        assert.equal(notifications.length, 2);
+        assert.equal(notifications[1].msg.length, 1600);
+        assert.equal(notifications[1].level, "info");
+
+        process.env.FAKE_ANCHOR_MODE = "empty";
+        await cmd.handler("", {
+          hasUI: true,
+          ui: { notify: (msg, level) => notifications.push({ msg, level }) },
+        });
+        assert.equal(notifications[2].msg, "No Artesian session anchor set.");
+
+        const loggedCalls = (await readFile(logFile, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        const anchorSetCall = loggedCalls.find(
+          (args) => args[0] === "memory" && args[1] === "anchor" && args[2] === "set",
+        );
+        assert.ok(anchorSetCall);
+        assert.ok(anchorSetCall.includes("Implement Milestone 2D in Pi extension"));
+        assert.ok(anchorSetCall.includes("Add unit tests and run node --test"));
+        assert.ok(anchorSetCall.includes("--config"));
+
+        const checkpointCall = loggedCalls.find(
+          (args) => args[0] === "session" && args[1] === "checkpoint",
+        );
+        assert.ok(checkpointCall);
+        assert.ok(checkpointCall.includes("--agent-id"));
+        assert.ok(checkpointCall.includes("pi"));
+        assert.ok(checkpointCall.includes("pi-sess-42"));
+
+        const recoverCall = loggedCalls.find(
+          (args) => args[0] === "memory" && args[1] === "anchor" && args[2] === "recover",
+        );
+        assert.deepEqual(recoverCall, [
+          "memory",
+          "anchor",
+          "recover",
+          "--limit",
+          "6",
+          "--config",
+          "/tmp/custom-artesian.toml",
+        ]);
+      },
+    );
+
+    // 2. Missing binary fails open without throwing across hooks and /memory-anchor
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_BIN: path.join(tmpDir, "does-not-exist"),
+        ARTESIAN_DREAM_ON_COMPACT: "1",
+      },
+      async () => {
+        const { pi, handlers, commands, messages } = createMockPi();
+        register(pi);
+        const [onSessionStart] = handlers.get("session_start");
+        const [onBeforeCompact] = handlers.get("session_before_compact");
+        const [onCompact] = handlers.get("session_compact");
+
+        await onSessionStart({ type: "session_start", reason: "startup" }, {});
+        await onBeforeCompact({ type: "session_before_compact", branchEntries: [] }, {});
+        await onCompact({ type: "session_compact", reason: "manual" }, {});
+        assert.equal(messages.length, 0);
+
+        const notifications = [];
+        await commands.get("memory-anchor").handler("", {
+          hasUI: true,
+          ui: { notify: (msg, level) => notifications.push({ msg, level }) },
+        });
+        assert.equal(notifications.length, 1);
+        assert.equal(notifications[0].level, "warning");
+      },
+    );
+
+    // 3. ARTESIAN_PI_LIFECYCLE=0 skips lifecycle hooks while keeping MCP
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: "0",
+      },
+      () => {
+        const { pi, mcpServers, handlers, commands } = createMockPi();
+        register(pi);
+        assert.equal(mcpServers.length, 1);
+        assert.equal(handlers.size, 0);
+        assert.equal(commands.has("memory-anchor"), true);
+      },
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

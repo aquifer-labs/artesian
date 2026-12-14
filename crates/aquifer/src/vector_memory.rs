@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     COMPAT_POINT_ID, CollectionCompat, Distance, Filter, FilterCondition, FilterValue,
     MemoryBackend, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope,
-    MemoryState, MemoryTier, PayloadIndex, Relation, RetractReport, RrfOptions, SearchHit,
-    SearchSource, SessionLaneLock, SessionListFilter, StoreMemory, VectorCollection, VectorPoint,
-    VectorSearch, VectorSearchHit, VectorSearchSource, VectorStore, annotate_session_distances,
+    MemoryState, MemoryTier, PayloadIndex, RecordKind, Relation, RetractReport, RrfOptions,
+    SearchHit, SearchSource, SessionLaneLock, SessionListFilter, StoreMemory, VectorCollection,
+    VectorPoint, VectorSearch, VectorSearchHit, VectorSearchSource, VectorStore,
+    annotate_session_distances,
     backend::BulkStoreReport,
     chunking::{Chunk, ChunkConfig, chunk_text},
     compat::decode_compat_payload,
@@ -797,7 +798,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         &self,
         hits: Vec<SearchHit>,
         window: usize,
-        tag_query: Option<&MemoryQuery>,
+        filtered_query: Option<&MemoryQuery>,
     ) -> MemoryResult<Vec<SearchHit>> {
         let mut result = hits;
         let mut seen: std::collections::BTreeSet<String> =
@@ -822,7 +823,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             }
             if let Some(record) = self.get_node(&mate_id).await?
                 && record.state == MemoryState::Active
-                && tag_query.is_none_or(|query| tagged_hit_is_eligible(query, &record))
+                && filtered_query.is_none_or(|query| filtered_hit_is_eligible(query, &record))
             {
                 seen.insert(mate_id);
                 result.push(SearchHit {
@@ -1174,30 +1175,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 matched,
                 ..
             } = group;
-            let MemoryRecord {
-                id,
-                tags,
-                tier,
-                created_at,
-                scope,
-                agent_id,
-                session_id,
-                task_id,
-                user_id,
-                project,
-                source: provenance_source,
-                author_id,
-                confidence,
-                relations,
-                last_access,
-                access_count,
-                useful_count,
-                state,
-                mut metadata,
-                ..
-            } = record;
-            metadata.remove("chunk_index");
-            metadata.insert(
+            let mut record = record;
+            record.metadata.remove("chunk_index");
+            record.metadata.insert(
                 "expanded_from_chunk".to_string(),
                 matched
                     .iter()
@@ -1210,27 +1190,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 source,
                 telemetry: Default::default(),
                 record: MemoryRecord {
-                    id,
                     node_id: parent_node,
                     content: window,
-                    tags,
-                    metadata,
-                    tier,
-                    created_at,
-                    scope,
-                    agent_id,
-                    session_id,
-                    task_id,
-                    user_id,
-                    project,
-                    source: provenance_source,
-                    author_id,
-                    confidence,
-                    relations,
-                    last_access,
-                    access_count,
-                    useful_count,
-                    state,
+                    ..record
                 },
             });
         }
@@ -1631,15 +1593,15 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     self.vector_hits(&pool_query, filter).await?,
                 ];
 
+                let filtered = query.has_tag_filter() || query.record_kind.is_some();
                 if self.config.entity_linking {
                     let mut entity_hits = {
                         let guard = self
                             .entity_index
                             .lock()
                             .map_err(|e| MemoryError::Database(e.to_string()))?;
-                        if query.has_tag_filter() {
-                            // The entity index retains records from earlier writes. Use the filtered
-                            // store results as authority for tags, scope and lifecycle of this recall.
+                        if filtered {
+                            // Use the store results rather than stale entity-index entries.
                             let eligible: std::collections::HashMap<_, _> = channels
                                 .iter()
                                 .flatten()
@@ -1659,7 +1621,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                             guard.entity_hits(&pool_query.text, pool_limit)
                         }
                     };
-                    if !query.has_tag_filter() && self.control_journal().is_some() {
+                    if !filtered && self.control_journal().is_some() {
                         let selector = scoped_recall_filter(&pool_query);
                         let mut visible = Vec::new();
                         for mut hit in entity_hits {
@@ -1701,7 +1663,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         .expand_episode_context(
                             hits,
                             self.config.episode_context_window,
-                            query.has_tag_filter().then_some(&query),
+                            filtered.then_some(&query),
                         )
                         .await?;
                     hits.truncate(pool_limit);
@@ -1759,6 +1721,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         async move {
             memory.validate_confidence()?;
+            memory.validate_record_semantics()?;
             let _lane_guard = SessionLaneLock::default_rooted()
                 .acquire(&self.config.collection, memory.session_id.as_deref())
                 .await?;
@@ -1837,6 +1800,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     source: memory.source.clone(),
                     author_id: memory.author_id.clone(),
                     confidence: memory.confidence,
+                    record_kind: memory.record_kind,
+                    evidence_ref: memory.evidence_ref.clone(),
+                    supersedes_id: memory.supersedes_id.clone(),
                     relations,
                     last_access: None,
                     access_count: 0,
@@ -2068,6 +2034,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     source: Some("artesian.retract".to_string()),
                     author_id: retracted.author_id.clone(),
                     confidence: retracted.confidence,
+                    record_kind: None,
+                    evidence_ref: None,
+                    supersedes_id: None,
                     relations: vec![supersede_relation],
                 })
                 .await?;
@@ -2178,6 +2147,10 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             for memory in memories {
                 memory.validate_confidence().unwrap_or(());
                 let base_id = stable_memory_id(&memory);
+                if let Err(error) = memory.validate_record_semantics() {
+                    failures.push((base_id.to_string(), error.to_string()));
+                    continue;
+                }
                 let base_node = memory
                     .node_id
                     .clone()
@@ -2237,6 +2210,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         source: memory.source.clone(),
                         author_id: memory.author_id.clone(),
                         confidence: memory.confidence,
+                        record_kind: memory.record_kind,
+                        evidence_ref: memory.evidence_ref.clone(),
+                        supersedes_id: memory.supersedes_id.clone(),
                         relations,
                         last_access: None,
                         access_count: 0,
@@ -2356,6 +2332,9 @@ fn reconstruct_parent_record(parent_node: &str, siblings: Vec<MemoryRecord>) -> 
         source: first.source.clone(),
         author_id: first.author_id.clone(),
         confidence: first.confidence,
+        record_kind: first.record_kind,
+        evidence_ref: first.evidence_ref.clone(),
+        supersedes_id: first.supersedes_id.clone(),
         relations: first.relations.clone(),
         last_access: first.last_access,
         access_count: first.access_count,
@@ -2457,6 +2436,12 @@ struct MemoryPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     relations: Vec<Relation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_kind: Option<RecordKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supersedes_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_access: Option<chrono::DateTime<Utc>>,
     #[serde(default)]
     access_count: u32,
@@ -2506,6 +2491,9 @@ impl From<&MemoryRecord> for MemoryPayload {
             source: record.source.clone(),
             author_id: record.author_id.clone(),
             confidence: record.confidence,
+            record_kind: record.record_kind,
+            evidence_ref: record.evidence_ref.clone(),
+            supersedes_id: record.supersedes_id.clone(),
             relations: record.relations.clone(),
             last_access: record.last_access,
             access_count: record.access_count,
@@ -2534,6 +2522,9 @@ impl From<MemoryPayload> for MemoryRecord {
             source: payload.source,
             author_id: payload.author_id,
             confidence: payload.confidence,
+            record_kind: payload.record_kind,
+            evidence_ref: payload.evidence_ref,
+            supersedes_id: payload.supersedes_id,
             relations: payload.relations,
             last_access: payload.last_access,
             access_count: payload.access_count,
@@ -2543,15 +2534,16 @@ impl From<MemoryPayload> for MemoryRecord {
     }
 }
 
-fn tagged_hit_is_eligible(query: &MemoryQuery, record: &MemoryRecord) -> bool {
+fn filtered_hit_is_eligible(query: &MemoryQuery, record: &MemoryRecord) -> bool {
     query.matches_tags(&record.tags)
+        && query.matches_record_kind(record)
         && matches_tenancy(record, query)
         && (query.include_archived || record.state == MemoryState::Active)
 }
 
 fn filter_from_query(query: &MemoryQuery) -> Filter {
     let mut filter = recall_filter(query);
-    if query.has_tag_filter() {
+    if query.has_tag_filter() || query.record_kind.is_some() {
         exclude_inactive(query, &mut filter);
     }
     if let Some(node_id) = &query.node_id {
@@ -2600,6 +2592,9 @@ fn recall_filter(query: &MemoryQuery) -> Filter {
     }
     if let Some(user_id) = &query.user_id {
         filter.must_eq("user_id", user_id);
+    }
+    if let Some(kind) = query.record_kind {
+        filter.must_eq("record_kind", kind.as_str());
     }
     // Every requested tag must be present (AND), matching the files backend's tag filter.
     // `must_eq` on the keyword-indexed `tags` array means "array contains the tag".
@@ -2719,6 +2714,9 @@ mod tests {
         assert_eq!(record.source, None);
         assert_eq!(record.author_id, None);
         assert_eq!(record.confidence, None);
+        assert_eq!(record.record_kind, None);
+        assert_eq!(record.evidence_ref, None);
+        assert_eq!(record.supersedes_id, None);
         assert!(record.relations.is_empty());
         // Access-tracking fields default to None/0 for legacy payloads.
         assert_eq!(record.last_access, None);

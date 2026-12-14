@@ -318,6 +318,75 @@ async fn context_tag_filters_keep_the_invariant_requirement() {
 }
 
 #[tokio::test]
+async fn memory_tools_validate_and_round_trip_record_layers() {
+    use rmcp::model::ErrorCode;
+    use serde_json::{from_value, json, to_value};
+
+    let tempdir = TempDir::new("mcp-record-layers");
+    let server = MemoryServer::new(tempdir.path());
+    let mut record = json!({
+        "content": "fixture artifact", "node_id": "fixture-artifact",
+        "record_kind": "record", "supersedes_id": "old-id"
+    });
+    for evidence in [None, Some(json!("  \t"))] {
+        if let Some(evidence) = evidence {
+            record["evidence_ref"] = evidence;
+        }
+        let error = server
+            .memory_store(Parameters(from_value(record.clone()).unwrap()))
+            .await
+            .err()
+            .expect("record without usable evidence must be rejected");
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("evidence_ref"));
+    }
+    record["evidence_ref"] = json!("ledger#7");
+    let stored = server
+        .memory_store(Parameters(from_value(record).unwrap()))
+        .await
+        .unwrap()
+        .0;
+    server
+        .memory_store(Parameters(
+            from_value(json!({"content": "fixture legacy"})).unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        from_value::<FindRequest>(json!({"query": "fixture", "record_kind": "unknown"})).is_err()
+    );
+    assert!(
+        from_value::<StoreRequest>(json!({"content": "fixture", "record_kind": "unknown"}))
+            .is_err()
+    );
+
+    let filtered = server
+        .memory_find(Parameters(
+            from_value(json!({"query": "fixture", "record_kind": "record"})).unwrap(),
+        ))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(filtered.hits.len(), 1);
+    assert_eq!(filtered.hits[0].id, stored.id);
+    let hit = to_value(&filtered.hits[0]).unwrap();
+    assert_eq!(hit["record_kind"], "record");
+    assert_eq!(hit["evidence_ref"], "ledger#7");
+    assert_eq!(hit["supersedes_id"], "old-id");
+
+    let all = server
+        .memory_find(Parameters(from_value(json!({"query": "fixture"})).unwrap()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(all.hits.len(), 2);
+    let legacy = to_value(all.hits.iter().find(|hit| hit.id != stored.id).unwrap()).unwrap();
+    for key in ["record_kind", "evidence_ref", "supersedes_id"] {
+        assert!(legacy.get(key).is_none());
+    }
+}
+
+#[tokio::test]
 async fn memory_tools_store_and_find_with_files_backend() {
     let tempdir = TempDir::new("mcp");
     let server = MemoryServer::new(tempdir.path());
@@ -334,6 +403,9 @@ async fn memory_tools_store_and_find_with_files_backend() {
             source: Some("mcp-test".to_string()),
             author_id: None,
             confidence: Some(0.9),
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             scope: None,
             agent_id: None,
             session_id: None,
@@ -347,6 +419,7 @@ async fn memory_tools_store_and_find_with_files_backend() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            record_kind: None,
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
@@ -409,6 +482,9 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -422,6 +498,7 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            record_kind: None,
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
@@ -484,6 +561,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             scope: None,
             agent_id: None,
             session_id: None,
@@ -510,6 +590,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             scope: None,
             agent_id: None,
             session_id: None,
@@ -522,6 +605,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let default_find = server
         .memory_find(Parameters(FindRequest {
+            record_kind: None,
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
@@ -544,6 +628,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let expanded_find = server
         .memory_find(Parameters(FindRequest {
+            record_kind: None,
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
@@ -591,6 +676,9 @@ async fn memory_commit_runs_acc_cycle_with_files_backend() {
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -642,6 +730,9 @@ async fn memory_qualify_returns_audited_admit_and_reject_decisions() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             scope: None,
             agent_id: None,
             session_id: None,
@@ -730,6 +821,9 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             scope: Some(artesian_mcp::ScopeRequest::Session),
             agent_id: Some("codex".to_string()),
             session_id: Some("session-a".to_string()),
@@ -2088,6 +2182,9 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             scope: None,
             agent_id: None,
             session_id: None,
@@ -2100,6 +2197,7 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            record_kind: None,
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
@@ -2568,6 +2666,9 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
             source: Some("DPT-4477".to_string()),
             author_id: None,
             confidence: Some(1.0),
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             scope: Some(artesian_mcp::ScopeRequest::Session),
             agent_id: Some("codex".to_string()),
             session_id: Some("s1".to_string()),
@@ -2591,6 +2692,9 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
             source: Some("DPT-4477".to_string()),
             author_id: None,
             confidence: Some(1.0),
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             scope: None,
             agent_id: None,
             session_id: None,
@@ -2847,6 +2951,7 @@ async fn memory_learn_and_skills_list() {
     // Pin to AlphaSkill's node_id so the query is exact and BetaSkill is excluded.
     let found = server
         .memory_find(Parameters(FindRequest {
+            record_kind: None,
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),

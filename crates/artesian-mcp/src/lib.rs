@@ -32,7 +32,7 @@ use std::env;
 use anyhow::Context as _;
 use aquifer::{
     AnchorAnchorStore, CollectionCompatibility, FilesBackend, MemoryBackend, MemoryQuery,
-    MemoryRecord, MemoryScope, MemoryTier, ProcedureStep, Relation, SESSION_RECORD_TAG,
+    MemoryRecord, MemoryScope, MemoryTier, ProcedureStep, RecordKind, Relation, SESSION_RECORD_TAG,
     SHARED_PROJECT, SKILL_PROCEDURE_METADATA_KEY, SearchHit, SessionAnchor, SessionKey,
     SessionStore, SessionSummary, SqliteVecVectorStore, SqliteVecVectorStoreConfig, StoreMemory,
     UNTAGGED_PROJECT_LABEL, VectorMemoryBackend, VectorMemoryConfig,
@@ -993,6 +993,8 @@ pub struct FindRequest {
     pub tags_any: Vec<String>,
     pub limit: Option<usize>,
     pub node_id: Option<String>,
+    /// Require this exact knowledge layer.
+    pub record_kind: Option<RecordKind>,
     pub expand: Option<bool>,
     pub scope: Option<ScopeRequest>,
     pub agent_id: Option<String>,
@@ -1083,6 +1085,12 @@ pub struct FindHit {
     pub session_distance: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_kind: Option<RecordKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1227,6 +1235,12 @@ pub struct StoreRequest {
     pub task_id: Option<String>,
     pub user_id: Option<String>,
     pub project: Option<String>,
+    /// Optional knowledge layer, independent of the concept type.
+    pub record_kind: Option<RecordKind>,
+    /// Nonblank evidence reference, required when record_kind is `record`.
+    pub evidence_ref: Option<String>,
+    /// ID of a previous record this write supersedes; does not change its lifecycle.
+    pub supersedes_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1975,6 +1989,9 @@ fn find_hit(hit: SearchHit, native_okf: bool) -> FindHit {
         useful_count: hit.record.useful_count,
         session_distance: hit.telemetry.session_distance,
         confidence: hit.record.confidence,
+        record_kind: hit.record.record_kind,
+        evidence_ref: hit.record.evidence_ref,
+        supersedes_id: hit.record.supersedes_id,
     }
 }
 
@@ -3256,6 +3273,7 @@ impl MemoryServer {
             MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
         query.limit = request.limit.unwrap_or(10);
         query.node_id = request.node_id;
+        query.record_kind = request.record_kind;
         let expand = request.expand.unwrap_or(false);
         query.scope = request.scope.map(Into::into);
         query.agent_id = request.agent_id;
@@ -3527,36 +3545,41 @@ impl MemoryServer {
             .resolve_collection(request.collection.as_deref(), true)
             .await?;
         let confidence = validate_confidence(request.confidence)?;
-        let memory = qualify_session_store(
-            StoreMemory {
-                content: request.content,
-                tags: request.tags.unwrap_or_default(),
-                metadata: Default::default(),
-                tier: MemoryTier::L1Atom,
-                node_id: request.node_id,
-                created_at: None,
-                scope: request.scope.map(Into::into),
-                agent_id: request.agent_id,
-                session_id: request.session_id,
-                task_id: request.task_id,
-                user_id: request.user_id,
-                project: Some(effective_project(
-                    request.project,
-                    slot.default_project.as_deref(),
-                )),
-                source: request.source,
-                author_id: request.author_id,
-                confidence,
-                relations: request
-                    .relations
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(Into::into)
-                    .collect(),
-            }
-            .with_concept_fields(request.concept_type, request.title),
-        )
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let memory = StoreMemory {
+            content: request.content,
+            tags: request.tags.unwrap_or_default(),
+            metadata: Default::default(),
+            tier: MemoryTier::L1Atom,
+            node_id: request.node_id,
+            created_at: None,
+            scope: request.scope.map(Into::into),
+            agent_id: request.agent_id,
+            session_id: request.session_id,
+            task_id: request.task_id,
+            user_id: request.user_id,
+            project: Some(effective_project(
+                request.project,
+                slot.default_project.as_deref(),
+            )),
+            source: request.source,
+            author_id: request.author_id,
+            confidence,
+            relations: request
+                .relations
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            record_kind: request.record_kind,
+            evidence_ref: request.evidence_ref,
+            supersedes_id: request.supersedes_id,
+        }
+        .with_concept_fields(request.concept_type, request.title);
+        memory
+            .validate_record_semantics()
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let memory = qualify_session_store(memory)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let record = aquifer::revision::store_canonical(slot.backend.as_ref(), memory)
             .await
             .map_err(revision_error)?;
@@ -4559,6 +4582,9 @@ Call when the project vision or current phase changes."
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 relations: Vec::new(),
             })
             .await;
@@ -5266,6 +5292,9 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 source: Some("flume-routing".to_string()),
                 author_id: None,
                 confidence: Some(if outcome == "pass" { 1.0 } else { 0.6 }),
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 relations: Vec::new(),
             })
             .await;
@@ -5927,6 +5956,9 @@ Optional procedure steps enable guarded replay without per-step model calls."
                 source,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 relations: Vec::new(),
             })
             .await
@@ -7980,6 +8012,7 @@ mod tests {
         // Read works on discovered read-only collection and produces ZERO writes (no track_access).
         let found = server
             .memory_find(Parameters(FindRequest {
+                record_kind: None,
                 collection: Some("homelab".to_string()),
                 query: "homelab dns".to_string(),
                 limit: Some(5),
@@ -8033,6 +8066,9 @@ mod tests {
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -8071,6 +8107,9 @@ mod tests {
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -8084,6 +8123,7 @@ mod tests {
         // Excluded and incompatible collections are rejected clearly on explicit access.
         let excluded_err = server
             .memory_find(Parameters(FindRequest {
+                record_kind: None,
                 collection: Some("tmp-scratch".to_string()),
                 query: "junk".to_string(),
                 limit: None,
@@ -8105,6 +8145,7 @@ mod tests {
 
         let foreign_err = server
             .memory_find(Parameters(FindRequest {
+                record_kind: None,
                 collection: Some("foreign-1536".to_string()),
                 query: "x".to_string(),
                 limit: None,
@@ -8205,6 +8246,9 @@ mod tests {
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -8230,6 +8274,9 @@ mod tests {
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,

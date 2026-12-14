@@ -119,10 +119,10 @@ pub use txn::{
 };
 pub use types::{
     MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope, MemoryState,
-    MemoryTier, ProcedureStep, RecallTelemetry, RetractReport, RrfOptions, SHARED_PROJECT,
-    SKILL_PROCEDURE_METADATA_KEY, SearchHit, SearchSource, StoreMemory, UNTAGGED_PROJECT_LABEL,
-    annotate_session_distances, insert_skill_procedure_metadata, normalize_project,
-    skill_procedure_from_metadata,
+    MemoryTier, ProcedureStep, RecallTelemetry, RecordKind, RetractReport, RrfOptions,
+    SHARED_PROJECT, SKILL_PROCEDURE_METADATA_KEY, SearchHit, SearchSource, StoreMemory,
+    UNTAGGED_PROJECT_LABEL, annotate_session_distances, insert_skill_procedure_metadata,
+    normalize_project, skill_procedure_from_metadata,
 };
 #[cfg(feature = "vector")]
 #[allow(deprecated)]

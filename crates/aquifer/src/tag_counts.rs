@@ -34,6 +34,7 @@ impl TagCounts {
         if record.state != MemoryState::Active
             || record.tags.is_empty()
             || !matches_tenancy(&record, query)
+            || !query.matches_record_kind(&record)
         {
             return;
         }

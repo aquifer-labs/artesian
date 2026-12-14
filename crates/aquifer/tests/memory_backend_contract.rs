@@ -6,9 +6,9 @@ use std::{
 };
 
 use aquifer::{
-    DEFAULT_GRAPH_HOPS, FilesBackend, MemoryBackend, MemoryId, MemoryQuery, MemoryRecord,
-    MemoryResult, MemoryScope, MemoryState, MemoryTier, Relation, RrfOptions, SearchHit,
-    StoreMemory,
+    DEFAULT_GRAPH_HOPS, FilesBackend, MemoryBackend, MemoryError, MemoryId, MemoryQuery,
+    MemoryRecord, MemoryResult, MemoryScope, MemoryState, MemoryTier, OkfBackend, RecordKind,
+    Relation, RrfOptions, SearchHit, StoreMemory,
 };
 #[cfg(feature = "sqlite-vec")]
 use aquifer::{
@@ -151,6 +151,98 @@ async fn sqlite_vec_backend_satisfies_memory_contract() {
     .expect("backend should construct");
 
     assert_backend_contract(&backend).await;
+}
+
+#[tokio::test]
+async fn file_backends_preserve_and_filter_record_layers() {
+    let files = TempDir::new("files-record-layers");
+    let okf = TempDir::new("okf-record-layers");
+    assert_record_layers(&FilesBackend::new(files.path())).await;
+    assert_record_layers(&OkfBackend::new(okf.path())).await;
+}
+
+#[cfg(feature = "sqlite-vec")]
+#[tokio::test]
+async fn vector_backend_preserves_record_layers_through_bulk_store_and_parent_lookup() {
+    let store = SqliteVecVectorStore::in_memory().unwrap();
+    let config = VectorMemoryConfig {
+        dimensions: TEST_DIMENSIONS,
+        ..VectorMemoryConfig::new("record-layers")
+    };
+    let backend =
+        VectorMemoryBackend::with_embedder(store, config, Arc::new(TestEmbedder)).unwrap();
+    assert_record_layers(&backend).await;
+
+    let mut memory = StoreMemory::atom("Long transcript for reconstruction. ".repeat(300))
+        .with_record_kind(RecordKind::Record)
+        .with_evidence_ref("transcript#12")
+        .with_supersedes_id("old-transcript");
+    memory.node_id = Some("transcript".into());
+    let report = backend.bulk_store(vec![memory.clone()], 4).await;
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert!(report.stored > 1);
+    let parent = backend.get_node("transcript").await.unwrap().unwrap();
+    assert_eq!(parent.metadata["reconstructed"], "true");
+    assert_eq!(parent.record_kind, memory.record_kind);
+    assert_eq!(parent.evidence_ref, memory.evidence_ref);
+    assert_eq!(parent.supersedes_id, memory.supersedes_id);
+    let mut query = MemoryQuery::new("").with_record_kind(RecordKind::Record);
+    query.node_id = Some("transcript".into());
+    let hits = backend.find(query).await.unwrap();
+    assert!(!hits.is_empty());
+    assert!(
+        hits.iter()
+            .all(|hit| hit.record.record_kind == parent.record_kind
+                && hit.record.evidence_ref == parent.evidence_ref
+                && hit.record.supersedes_id == parent.supersedes_id)
+    );
+}
+
+async fn assert_record_layers(backend: &dyn MemoryBackend) {
+    let legacy = backend
+        .store(StoreMemory::atom("common legacy"))
+        .await
+        .unwrap();
+    backend
+        .store(StoreMemory::atom("common state").with_record_kind(RecordKind::State))
+        .await
+        .unwrap();
+    let previous = backend
+        .store(StoreMemory::atom("common history").with_record_kind(RecordKind::History))
+        .await
+        .unwrap();
+    let candidate = StoreMemory::atom("common artifact")
+        .with_record_kind(RecordKind::Record)
+        .with_supersedes_id(previous.id.as_str());
+    assert!(matches!(
+        backend.store(candidate.clone()).await,
+        Err(MemoryError::MissingEvidenceRef)
+    ));
+    let stored = backend
+        .store(candidate.with_evidence_ref("ledger#7"))
+        .await
+        .unwrap();
+
+    let query = MemoryQuery::new("common");
+    let all = backend.find(query.clone()).await.unwrap();
+    assert_eq!(all.len(), 4);
+    assert!(
+        all.iter()
+            .any(|hit| hit.record.id == legacy.id && hit.record.record_kind.is_none())
+    );
+    let filtered = backend
+        .find(query.with_record_kind(RecordKind::Record))
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    let recalled = &filtered[0].record;
+    assert_eq!(recalled.id, stored.id);
+    assert_eq!(recalled.record_kind, Some(RecordKind::Record));
+    assert_eq!(recalled.evidence_ref.as_deref(), Some("ledger#7"));
+    assert_eq!(
+        recalled.supersedes_id.as_deref(),
+        Some(previous.id.as_str())
+    );
 }
 
 #[cfg(feature = "sqlite-vec")]
@@ -683,6 +775,9 @@ async fn assert_provenance_round_trip<B: MemoryBackend>(backend: &B) {
             source: Some("docs/provenance.md".to_string()),
             author_id: Some("agent:writer".to_string()),
             confidence: Some(0.82),
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -872,6 +967,9 @@ async fn vector_collections_isolate_two_projects_on_one_store() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -893,6 +991,9 @@ async fn vector_collections_isolate_two_projects_on_one_store() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -931,6 +1032,9 @@ async fn assert_backend_contract<B: MemoryBackend>(backend: &B) {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -953,6 +1057,9 @@ async fn assert_backend_contract<B: MemoryBackend>(backend: &B) {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -1005,6 +1112,9 @@ async fn assert_backend_contract<B: MemoryBackend>(backend: &B) {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -1026,6 +1136,9 @@ async fn assert_backend_contract<B: MemoryBackend>(backend: &B) {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -1119,6 +1232,9 @@ async fn large_content_is_chunked_so_recall_stays_bounded() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -1335,6 +1451,9 @@ async fn single_chunk_records_are_unaffected_by_small_to_big() {
                 source: None,
                 author_id: None,
                 confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 relations: Vec::new(),
             })
             .await

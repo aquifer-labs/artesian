@@ -242,7 +242,7 @@ fn word_set(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn jaccard(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f32 {
+pub(crate) fn jaccard(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f32 {
     let union = left.union(right).count();
     if union == 0 {
         return 0.0;

@@ -29,6 +29,9 @@ async fn files_backend_stores_headwater_markdown_and_finds_it() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -79,6 +82,9 @@ async fn files_backend_drills_down_by_node_id() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await

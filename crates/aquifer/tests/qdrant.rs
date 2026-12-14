@@ -675,6 +675,9 @@ async fn live_qdrant_vector_backend_satisfies_memory_contract() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -696,6 +699,9 @@ async fn live_qdrant_vector_backend_satisfies_memory_contract() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -782,6 +788,9 @@ async fn live_qdrant_small_to_big_expands_and_reconstructs() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -878,6 +887,9 @@ async fn live_qdrant_collections_isolate_two_projects() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await
@@ -899,6 +911,9 @@ async fn live_qdrant_collections_isolate_two_projects() {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
         })
         .await

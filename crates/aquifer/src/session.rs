@@ -234,6 +234,9 @@ impl SessionStore {
                 source: Some(SESSION_RECORD_SOURCE.to_string()),
                 author_id: None,
                 confidence: Some(1.0),
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
                 relations: Vec::new(),
             })
             .await?;

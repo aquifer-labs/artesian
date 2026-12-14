@@ -82,6 +82,9 @@ fn atom(content: &str) -> StoreMemory {
         source: None,
         author_id: None,
         confidence: None,
+        record_kind: None,
+        evidence_ref: None,
+        supersedes_id: None,
         relations: Vec::new(),
     }
 }

@@ -73,6 +73,7 @@ pub struct Event {
 ///     created_at: Utc::now() - ChronoDuration::days(days_old),
 ///     scope: None, agent_id: None, session_id: None, task_id: None,
 ///     user_id: None, project: None, source: None, author_id: None, confidence: None,
+///     record_kind: None, evidence_ref: None, supersedes_id: None,
 ///     relations: Vec::new(), last_access: None, access_count: 0, useful_count: 0,
 ///     state: MemoryState::Active,
 /// };
@@ -267,6 +268,9 @@ mod tests {
             source: None,
             author_id: None,
             confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
             relations: Vec::new(),
             last_access: None,
             access_count: 0,

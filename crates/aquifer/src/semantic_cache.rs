@@ -169,7 +169,7 @@ pub fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
 }
 
 /// A [`MemoryBackend`] decorator that serves `find` from a [`SemanticCache`] on a similar
-/// prior query. Only plain text queries are cached; queries carrying a `node_id` or tenancy
+/// prior query. Only plain text queries are cached; queries carrying a `node_id` or other
 /// filter bypass the cache (their results depend on more than the query text). `store` clears
 /// the cache so a new write is never hidden by a stale cached read.
 pub struct CachingMemoryBackend<B, V> {
@@ -201,6 +201,7 @@ fn is_cacheable(query: &MemoryQuery) -> bool {
         && query.user_id.is_none()
         && query.project.is_none()
         && !query.has_tag_filter()
+        && query.record_kind.is_none()
 }
 
 impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBackend<B, V> {
