@@ -875,7 +875,12 @@ project = "shared"
         let read_only = memory.for_collection(&entries[2]);
         assert!(!read_only.track_access);
         assert!(read_only.collections.is_empty());
-        assert!(read_only.root.is_empty());
+        // Embedded Qdrant (no qdrant_url) shares the configured local root across collections.
+        assert_eq!(read_only.root, "main-root");
+
+        let mut remote = memory.clone();
+        remote.qdrant_url = Some("http://127.0.0.1:6334".to_string());
+        assert!(remote.for_collection(&entries[2]).root.is_empty());
         assert_eq!(
             ArtesianConfig::from_toml(&config.to_toml().unwrap())
                 .unwrap()
