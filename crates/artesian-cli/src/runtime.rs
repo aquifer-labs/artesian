@@ -12,9 +12,13 @@ use std::env;
 
 use anyhow::{Context, Result, bail};
 use aquifer::{
-    FilesBackend, MemoryBackend, PayloadIndex, SqliteVecVectorStore, SqliteVecVectorStoreConfig,
-    VectorCollection, VectorMemoryBackend, VectorMemoryConfig, VectorStore,
+    FilesBackend, MemoryBackend, PayloadIndex, VectorCollection, VectorMemoryBackend,
+    VectorMemoryConfig, VectorStore,
 };
+#[cfg(feature = "qdrant-edge")]
+use aquifer::{QdrantEdgeVectorStore, QdrantEdgeVectorStoreConfig};
+#[cfg(feature = "sqlite-vec")]
+use aquifer::{SqliteVecVectorStore, SqliteVecVectorStoreConfig};
 use artesian_core::{Agent, AgentBinding, ArtesianConfig, MemoryBackendKind, MemoryConfig, Role};
 use artesian_process_agent::{ProcessAgent, ProcessAgentConfig, ProcessSupervisor};
 use basin::{DryRunAgent, Orchestrator, OrchestratorConfig};
@@ -130,11 +134,13 @@ pub async fn ensure_memory_collection(config: &MemoryConfig) -> Result<()> {
     match config.backend {
         MemoryBackendKind::Okf => Ok(aquifer::OkfBackend::new(&config.root).initialize()?),
         MemoryBackendKind::Files => Ok(()),
+        #[cfg(feature = "sqlite-vec")]
         MemoryBackendKind::SqliteVec => {
-            let store = SqliteVecVectorStore::open(SqliteVecVectorStoreConfig::new(sqlite_path(
-                &config.root,
-            )))?;
-            ensure_vector_collection(&store, config).await
+            ensure_vector_collection(&open_sqlite_store(config)?, config).await
+        }
+        #[cfg(not(feature = "sqlite-vec"))]
+        MemoryBackendKind::SqliteVec => {
+            bail!("backend = sqlite-vec requires building artesian-cli with the sqlite-vec feature")
         }
         MemoryBackendKind::Qdrant => ensure_qdrant_memory_collection(config).await,
         MemoryBackendKind::TencentDb => bail!("TencentDB backend is not available yet"),
@@ -182,18 +188,13 @@ fn open_memory_backend_inner(
         MemoryBackendKind::Files => Ok(Arc::new(
             FilesBackend::new(&config.root).with_track_access(config.track_access),
         )),
+        #[cfg(feature = "sqlite-vec")]
         MemoryBackendKind::SqliteVec => {
-            let store = SqliteVecVectorStore::open(SqliteVecVectorStoreConfig::new(sqlite_path(
-                &config.root,
-            )))?;
-            let vector_config = vector_memory_config_from(config, relation_extraction);
-            let backend = VectorMemoryBackend::with_embedder(
-                store,
-                vector_config,
-                aquifer::runtime_embedder(),
-            )?;
-            let backend = attach_configured_reranker(backend, config);
-            Ok(finish_vector_backend(backend, config))
+            open_vector_backend(open_sqlite_store(config)?, config, relation_extraction)
+        }
+        #[cfg(not(feature = "sqlite-vec"))]
+        MemoryBackendKind::SqliteVec => {
+            bail!("backend = sqlite-vec requires building artesian-cli with the sqlite-vec feature")
         }
         MemoryBackendKind::Qdrant => open_qdrant_backend_inner(config, relation_extraction),
         MemoryBackendKind::TencentDb => bail!("TencentDB backend is not available yet"),
@@ -361,36 +362,43 @@ fn spawn_registry_dir(config: &ArtesianConfig, repo_root: &Path) -> PathBuf {
         .unwrap_or_else(|| repo_root.join(".artesian").join("spawns"))
 }
 
-#[cfg(feature = "qdrant")]
 fn open_qdrant_backend_inner(
     config: &MemoryConfig,
     relation_extraction: bool,
 ) -> Result<Arc<dyn MemoryBackend>> {
-    let url = config
-        .qdrant_url
-        .clone()
-        .or_else(|| env::var("QDRANT_URL").ok())
-        .context("Qdrant backend requires qdrant_url in config or QDRANT_URL")?;
-    let mut vector_config = QdrantVectorStoreConfig::new(url);
-    vector_config.rest_url = config
-        .qdrant_rest_url
-        .clone()
-        .or_else(|| env::var("QDRANT_REST_URL").ok());
-    vector_config.fallback_url = config
-        .qdrant_fallback_url
-        .clone()
-        .or_else(|| env::var("QDRANT_FALLBACK_URL").ok());
-    vector_config.fallback_rest_url = config
-        .qdrant_fallback_rest_url
-        .clone()
-        .or_else(|| env::var("QDRANT_FALLBACK_REST_URL").ok());
-    vector_config.api_key = config.resolve_qdrant_api_key();
-    let store = QdrantVectorStore::connect(vector_config)?;
-    let mem_config = vector_memory_config_from(config, relation_extraction);
-    let backend =
-        VectorMemoryBackend::with_embedder(store, mem_config, aquifer::runtime_embedder())?;
-    let backend = attach_configured_reranker(backend, config);
-    Ok(finish_vector_backend(backend, config))
+    if config.resolve_qdrant_url().is_some() {
+        #[cfg(feature = "qdrant")]
+        return open_vector_backend(
+            QdrantVectorStore::connect(qdrant_config_from(config)?)?,
+            config,
+            relation_extraction,
+        );
+        #[cfg(not(feature = "qdrant"))]
+        bail!("remote Qdrant requires building artesian-cli with the qdrant feature");
+    }
+    #[cfg(feature = "qdrant-edge")]
+    return open_vector_backend(open_qdrant_edge_store(config), config, relation_extraction);
+    #[cfg(not(feature = "qdrant-edge"))]
+    bail!(
+        "embedded Qdrant requires building artesian-cli with the qdrant-edge feature, or configure a remote Qdrant URL"
+    );
+}
+
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge", feature = "sqlite-vec"))]
+fn open_vector_backend<V: VectorStore + 'static>(
+    store: V,
+    config: &MemoryConfig,
+    relation_extraction: bool,
+) -> Result<Arc<dyn MemoryBackend>> {
+    let backend = VectorMemoryBackend::with_embedder(
+        store,
+        vector_memory_config_from(config, relation_extraction),
+        aquifer::runtime_embedder(),
+    )?;
+    Ok(finish_vector_backend(
+        attach_configured_reranker(backend, config),
+        config,
+    ))
 }
 
 #[cfg(feature = "qdrant")]
@@ -422,33 +430,38 @@ pub(crate) async fn probe_existing_qdrant_memory(
         .await
 }
 
-#[cfg(not(feature = "qdrant"))]
-fn open_qdrant_backend_inner(
-    _config: &MemoryConfig,
-    _relation_extraction: bool,
-) -> Result<Arc<dyn MemoryBackend>> {
-    bail!("Qdrant backend requires building artesian-cli with the qdrant feature")
-}
-
-#[cfg(feature = "qdrant")]
 async fn ensure_qdrant_memory_collection(config: &MemoryConfig) -> Result<()> {
-    let store = QdrantVectorStore::connect(qdrant_config_from(config)?)?;
-    ensure_vector_collection(&store, config).await
+    if config.resolve_qdrant_url().is_some() {
+        #[cfg(feature = "qdrant")]
+        return ensure_vector_collection(
+            &QdrantVectorStore::connect(qdrant_config_from(config)?)?,
+            config,
+        )
+        .await;
+        #[cfg(not(feature = "qdrant"))]
+        bail!("remote Qdrant requires building artesian-cli with the qdrant feature");
+    }
+    #[cfg(feature = "qdrant-edge")]
+    return ensure_vector_collection(&open_qdrant_edge_store(config), config).await;
+    #[cfg(not(feature = "qdrant-edge"))]
+    bail!(
+        "embedded Qdrant requires building artesian-cli with the qdrant-edge feature, or configure a remote Qdrant URL"
+    );
 }
 
-#[cfg(not(feature = "qdrant"))]
-async fn ensure_qdrant_memory_collection(_config: &MemoryConfig) -> Result<()> {
-    bail!("Qdrant backend requires building artesian-cli with the qdrant feature")
+#[cfg(feature = "qdrant-edge")]
+pub(crate) fn open_qdrant_edge_store(config: &MemoryConfig) -> QdrantEdgeVectorStore {
+    QdrantEdgeVectorStore::new(QdrantEdgeVectorStoreConfig::new(
+        Path::new(&config.root).join("qdrant-edge"),
+    ))
 }
 
 /// Build a Qdrant store config from the memory config (URLs + configured API key), for preflight.
 #[cfg(feature = "qdrant")]
 pub fn qdrant_config_from(config: &MemoryConfig) -> Result<QdrantVectorStoreConfig> {
     let url = config
-        .qdrant_url
-        .clone()
-        .or_else(|| env::var("QDRANT_URL").ok())
-        .context("Qdrant backend requires qdrant_url in config or QDRANT_URL")?;
+        .resolve_qdrant_url()
+        .context("remote Qdrant requires qdrant_url in config or QDRANT_URL")?;
     let mut vector_config = QdrantVectorStoreConfig::new(url);
     vector_config.rest_url = config
         .qdrant_rest_url
@@ -466,6 +479,12 @@ pub fn qdrant_config_from(config: &MemoryConfig) -> Result<QdrantVectorStoreConf
     Ok(vector_config)
 }
 
+#[cfg(feature = "sqlite-vec")]
+fn open_sqlite_store(config: &MemoryConfig) -> aquifer::MemoryResult<SqliteVecVectorStore> {
+    SqliteVecVectorStore::open(SqliteVecVectorStoreConfig::new(sqlite_path(&config.root)))
+}
+
+#[cfg(feature = "sqlite-vec")]
 fn sqlite_path(root: &str) -> PathBuf {
     let path = PathBuf::from(root);
     if path
@@ -479,7 +498,7 @@ fn sqlite_path(root: &str) -> PathBuf {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "qdrant-edge"))]
 mod tests {
     use std::sync::{
         Arc,
@@ -519,7 +538,7 @@ mod tests {
 
     fn memory_config(rerank: bool, rerank_candidates: usize) -> MemoryConfig {
         MemoryConfig {
-            backend: MemoryBackendKind::SqliteVec,
+            backend: MemoryBackendKind::Qdrant,
             root: ".artesian".to_string(),
             collection: "artesian-memory".to_string(),
             collections: std::collections::BTreeMap::new(),
@@ -544,9 +563,9 @@ mod tests {
         }
     }
 
-    fn vector_backend(config: &MemoryConfig) -> VectorMemoryBackend<aquifer::SqliteVecVectorStore> {
+    fn vector_backend(config: &MemoryConfig) -> VectorMemoryBackend<QdrantEdgeVectorStore> {
         VectorMemoryBackend::with_embedder(
-            aquifer::SqliteVecVectorStore::in_memory().expect("sqlite store"),
+            open_qdrant_edge_store(config),
             vector_memory_config_from(config, false),
             Arc::new(TestEmbedder),
         )

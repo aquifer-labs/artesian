@@ -67,3 +67,24 @@ fn stable_id(
     }
     MemoryId::new(format!("{:x}", hasher.finalize()))
 }
+
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
+pub(crate) fn qdrant_point_id(memory_id: &str) -> String {
+    let hex = if memory_id.len() >= 32
+        && memory_id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        memory_id.to_string()
+    } else {
+        format!("{:x}", Sha256::digest(memory_id.as_bytes()))
+    };
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}

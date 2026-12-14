@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, sync::Arc};
+#[cfg(feature = "sqlite-vec")]
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
+#[cfg(any(feature = "qdrant", feature = "sqlite-vec"))]
+use aquifer::SessionKey;
+use aquifer::{FilesBackend, MemoryBackend, MemoryResult};
+#[cfg(feature = "sqlite-vec")]
 use aquifer::{
-    FilesBackend, MemoryBackend, MemoryResult, MemoryScope, MemoryTier, SESSION_RECORD_SOURCE,
-    SESSION_RECORD_TAG, SessionAnchor, SessionKey, SqliteVecVectorStore,
-    SqliteVecVectorStoreConfig, StoreMemory, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
-    VectorStore,
+    MemoryScope, MemoryTier, SESSION_RECORD_SOURCE, SESSION_RECORD_TAG, SessionAnchor, StoreMemory,
 };
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge", feature = "sqlite-vec"))]
+use aquifer::{TextEmbedder, VectorMemoryBackend, VectorMemoryConfig, VectorStore};
+#[cfg(feature = "sqlite-vec")]
+use artesian_mcp::build_session_bundle_for_cli;
 use artesian_mcp::{
     MemoryServer, SessionCheckpointRequest, SessionResumeByTaskRequest, SessionResumeRequest,
-    build_session_bundle_for_cli,
 };
 use artesian_test_support::TempDir;
+#[cfg(feature = "sqlite-vec")]
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::wrapper::Parameters;
 
 const TASK: &str = "TASK-17 Packet fidelity";
 const SESSION: &str = "handoff";
 
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge", feature = "sqlite-vec"))]
 struct TestEmbedder;
 
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge", feature = "sqlite-vec"))]
 impl TextEmbedder for TestEmbedder {
     fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
         Ok(vec![1.0, 0.0])
@@ -31,13 +40,16 @@ impl TextEmbedder for TestEmbedder {
     }
 }
 
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge", feature = "sqlite-vec"))]
 fn vector_backend(store: impl VectorStore + 'static, collection: &str) -> Arc<dyn MemoryBackend> {
     let mut config = VectorMemoryConfig::new(collection);
     config.dimensions = 2;
     Arc::new(VectorMemoryBackend::with_embedder(store, config, Arc::new(TestEmbedder)).unwrap())
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn sqlite_backend(dir: &TempDir) -> Arc<dyn MemoryBackend> {
+    use aquifer::{SqliteVecVectorStore, SqliteVecVectorStoreConfig};
     let store = SqliteVecVectorStore::open(SqliteVecVectorStoreConfig::new(dir.join("memory.db")))
         .expect("open fixture database");
     vector_backend(store, "fixture")
@@ -97,12 +109,23 @@ async fn checkpoint_and_resume(open: impl Fn() -> Arc<dyn MemoryBackend>) {
 }
 
 #[tokio::test]
-async fn long_session_checkpoint_roundtrips_in_files_and_sqlite() {
+async fn long_session_checkpoint_roundtrips_across_backends() {
     let dir = TempDir::new("long-session-resume");
     checkpoint_and_resume(|| Arc::new(FilesBackend::new(dir.join("files")))).await;
+    #[cfg(feature = "sqlite-vec")]
     checkpoint_and_resume(|| sqlite_backend(&dir)).await;
+    #[cfg(feature = "qdrant-edge")]
+    checkpoint_and_resume(|| {
+        use aquifer::{QdrantEdgeVectorStore, QdrantEdgeVectorStoreConfig};
+        vector_backend(
+            QdrantEdgeVectorStore::new(QdrantEdgeVectorStoreConfig::new(dir.join("edge"))),
+            "fixture",
+        )
+    })
+    .await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 async fn store_legacy(
     backend: &dyn MemoryBackend,
     user: &str,
@@ -153,6 +176,7 @@ async fn store_legacy(
         .expect("store fixture using the legacy format");
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn session_lookup_selects_before_decoding_legacy_revisions() {
     let dir = TempDir::new("legacy-session-resume");

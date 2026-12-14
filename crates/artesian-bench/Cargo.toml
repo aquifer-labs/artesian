@@ -14,7 +14,7 @@ license.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-aquifer.workspace = true
+aquifer = { workspace = true, features = ["sqlite-vec"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

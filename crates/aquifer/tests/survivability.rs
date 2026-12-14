@@ -10,11 +10,11 @@ use std::{
 #[cfg(feature = "vector")]
 use aquifer::{
     Distance, MemoryResult, MigrationPlan, SnapshotReport, TextEmbedder, VectorCollection,
-    VectorCollectionAdmin, VectorMemoryBackend, VectorMemoryConfig, VectorPoint, VectorSearch,
-    VectorSearchHit, VectorStore, VectorStoreCapabilities, migrate_headwater_bundle,
+    VectorCollectionAdmin, VectorMemoryConfig, VectorPoint, VectorSearch, VectorSearchHit,
+    VectorStore, VectorStoreCapabilities, migrate_headwater_bundle,
 };
 #[cfg(feature = "sqlite-vec")]
-use aquifer::{MemoryBackend, MemoryError, SqliteVecVectorStore};
+use aquifer::{MemoryBackend, MemoryError, SqliteVecVectorStore, VectorMemoryBackend};
 use aquifer::{export_headwater_bundle, verify_headwater_bundle};
 use artesian_test_support::TempDir;
 #[cfg(feature = "vector")]

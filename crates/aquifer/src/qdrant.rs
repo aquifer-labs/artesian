@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
+pub(crate) use crate::identity::qdrant_point_id;
 use futures_util::{FutureExt, future::BoxFuture};
 use qdrant_client::{
     Payload, Qdrant, QdrantError,
@@ -19,7 +20,6 @@ use qdrant_client::{
     },
 };
 use serde_json::Value as JsonValue;
-use sha2::{Digest, Sha256};
 
 mod control;
 pub(crate) use control::control_address;
@@ -1786,26 +1786,6 @@ fn strip_score(mut point: VectorPoint) -> VectorPoint {
         map.remove("_score");
     }
     point
-}
-
-pub(crate) fn qdrant_point_id(memory_id: &str) -> String {
-    let hex = if memory_id.len() >= 32
-        && memory_id
-            .chars()
-            .all(|character| character.is_ascii_hexdigit())
-    {
-        memory_id.to_string()
-    } else {
-        format!("{:x}", Sha256::digest(memory_id.as_bytes()))
-    };
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
 }
 
 /// Convert a Qdrant `PointId` back to a UUID string. The incremental replication ID-diff stores

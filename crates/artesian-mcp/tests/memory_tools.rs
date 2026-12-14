@@ -7,10 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aquifer::{
-    FilesBackend, MemoryBackend, MemoryQuery, MemoryResult, SqliteVecVectorStore, TextEmbedder,
-    VectorMemoryBackend, VectorMemoryConfig,
-};
+use aquifer::{FilesBackend, MemoryBackend, MemoryQuery};
+#[cfg(feature = "sqlite-vec")]
+use aquifer::{MemoryResult, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig};
 use artesian_core::{AgentBinding, AgentCatalog, AgentCatalogEntry, AgentModel, Mode, Role};
 use artesian_mcp::{
     AnchorSetRequest, AnswerRequest, BindRequest, CommitRequest, DelegateRequest, FindRequest,
@@ -111,8 +110,10 @@ async fn files_context_requires_goal_evidence_for_invariants() {
     check_context_goal_evidence(MemoryServer::new(dir.path())).await;
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn sqlite_context_requires_goal_evidence_for_invariants() {
+    use aquifer::SqliteVecVectorStore;
     let store = SqliteVecVectorStore::in_memory().unwrap();
     let mut config = VectorMemoryConfig::new("goal_fixture").with_track_access(false);
     config.dimensions = TEST_DIMENSIONS;
@@ -2155,8 +2156,10 @@ async fn team_message_redacts_success_output_and_event_log() {
     assert!(text.contains("[REDACTED]"));
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
+    use aquifer::SqliteVecVectorStore;
     let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec should open");
     let backend = VectorMemoryBackend::with_embedder(
         store,
@@ -2388,10 +2391,13 @@ fn routing_test_server(
         .with_routing_config(routing)
 }
 
+#[cfg(feature = "sqlite-vec")]
 const TEST_DIMENSIONS: usize = 8;
 
+#[cfg(feature = "sqlite-vec")]
 struct TestEmbedder;
 
+#[cfg(feature = "sqlite-vec")]
 impl TextEmbedder for TestEmbedder {
     fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Ok(test_embedding(text))
@@ -2402,6 +2408,7 @@ impl TextEmbedder for TestEmbedder {
     }
 }
 
+#[cfg(feature = "sqlite-vec")]
 fn test_embedding(text: &str) -> Vec<f32> {
     let mut vector = vec![0.0; TEST_DIMENSIONS];
     for token in text.split_whitespace() {

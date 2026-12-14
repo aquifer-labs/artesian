@@ -14,7 +14,7 @@ artesian-process-agent = { path = "../artesian-process-agent" }
 chrono.workspace = true
 clap.workspace = true
 flume.workspace = true
-aquifer = { path = "../aquifer" }
+aquifer = { path = "../aquifer", default-features = false, features = ["vector"] }
 axum = { workspace = true, optional = true }
 rmcp = { workspace = true, features = ["transport-io"] }
 schemars.workspace = true
@@ -29,7 +29,10 @@ toml.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
+default = ["qdrant-edge"]
 qdrant = ["aquifer/qdrant"]
+qdrant-edge = ["aquifer/qdrant-edge"]
+sqlite-vec = ["aquifer/sqlite-vec"]
 llm = ["headgate/llm"]
 # Serve MCP over streamable HTTP (networked / shared memory) in addition to stdio.
 http = ["dep:axum", "rmcp/transport-streamable-http-server"]

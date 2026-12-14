@@ -111,6 +111,7 @@ impl Filter {
 /// than scanning the first N rows. `payload_matches_filter` still runs as the
 /// full-correctness backstop for any conditions not pushed down. Shared so every vector
 /// backend treats filter-only retrieval identically. Tag equality tests array membership.
+#[cfg(any(test, feature = "sqlite-vec", feature = "pgvector"))]
 pub(crate) fn must_string_eq(filter: &Filter) -> Vec<(&str, &str)> {
     filter
         .must
@@ -125,6 +126,7 @@ pub(crate) fn must_string_eq(filter: &Filter) -> Vec<(&str, &str)> {
         .collect()
 }
 
+#[cfg(any(feature = "sqlite-vec", feature = "pgvector"))]
 pub(crate) fn has_node_selector(filter: &Filter) -> bool {
     filter.must.iter().any(|condition| {
         matches!(

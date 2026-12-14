@@ -2573,7 +2573,7 @@ async fn doctor_collections(config: &MemoryConfig) -> usize {
         }
     };
     #[cfg(feature = "qdrant")]
-    if config.backend == MemoryBackendKind::Qdrant {
+    if config.backend == MemoryBackendKind::Qdrant && config.resolve_qdrant_url().is_some() {
         return doctor_qdrant_collections(config, &entries).await;
     }
     let mut problems = 0;
@@ -2666,7 +2666,9 @@ async fn doctor(
         if memory_config.collections.is_empty() && !memory_config.collections_discovery.enabled {
             match memory_config.backend {
                 #[cfg(feature = "qdrant")]
-                MemoryBackendKind::Qdrant => doctor_qdrant(&memory_config).await,
+                MemoryBackendKind::Qdrant if memory_config.resolve_qdrant_url().is_some() => {
+                    doctor_qdrant(&memory_config).await
+                }
                 _ => doctor_local_memory(&memory_config, CollectionAccess::ReadWrite).await,
             }
         } else {
@@ -3043,9 +3045,6 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
         fs::create_dir_all(options.memory_root.join("memory"))
             .with_context(|| format!("create memory root {}", options.memory_root.display()))?;
     }
-    if options.backend == BackendArg::Qdrant {
-        preflight_qdrant_options(&options).await?;
-    }
     let mut agents = detect_agents();
     prefill_models_from_catalog(&mut agents);
     let config = ArtesianConfig {
@@ -3080,6 +3079,9 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
         acc: Default::default(),
         dream_on_compact: false,
     };
+    if config.memory.backend == MemoryBackendKind::Qdrant {
+        preflight_qdrant_memory(&config.memory).await?;
+    }
     let config_path = Path::new(DEFAULT_CONFIG);
     if !config_path.exists() || options.explicit_project {
         fs::write(config_path, config.to_toml()?)?;
@@ -5786,6 +5788,12 @@ async fn migrate_headwater(
     Ok(())
 }
 
+#[cfg(not(feature = "sqlite-vec"))]
+async fn migrate_rechunk(_config_path: PathBuf) -> Result<()> {
+    bail!("artesian migrate rechunk requires building artesian-cli with the sqlite-vec feature")
+}
+
+#[cfg(feature = "sqlite-vec")]
 async fn migrate_rechunk(config_path: PathBuf) -> Result<()> {
     let config = load_config(&config_path)?;
     if config.memory.backend != MemoryBackendKind::SqliteVec {
@@ -6087,69 +6095,29 @@ async fn snapshot_qdrant(
 
 #[cfg(feature = "qdrant")]
 fn qdrant_config(memory: &MemoryConfig) -> Result<aquifer::QdrantVectorStoreConfig> {
-    let url = memory
-        .qdrant_url
-        .clone()
-        .or_else(|| env::var("QDRANT_URL").ok())
-        .context("Qdrant backend requires qdrant_url in config or QDRANT_URL")?;
-    let mut config = aquifer::QdrantVectorStoreConfig::new(url);
-    config.rest_url = memory
-        .qdrant_rest_url
-        .clone()
-        .or_else(|| env::var("QDRANT_REST_URL").ok());
-    config.fallback_url = memory
-        .qdrant_fallback_url
-        .clone()
-        .or_else(|| env::var("QDRANT_FALLBACK_URL").ok());
-    config.fallback_rest_url = memory
-        .qdrant_fallback_rest_url
-        .clone()
-        .or_else(|| env::var("QDRANT_FALLBACK_REST_URL").ok());
-    config.api_key = memory.resolve_qdrant_api_key();
-    Ok(config)
+    runtime::qdrant_config_from(memory)
 }
 
-#[cfg(feature = "qdrant")]
 async fn preflight_qdrant_memory(memory: &MemoryConfig) -> Result<()> {
-    let report = aquifer::preflight_qdrant(qdrant_config(memory)?).await?;
-    eprintln!(
-        "Qdrant preflight ok: grpc={} rest={} version={}",
-        report.grpc_url, report.rest_url, report.grpc_version
-    );
-    Ok(())
-}
-
-#[cfg(not(feature = "qdrant"))]
-async fn preflight_qdrant_memory(_memory: &MemoryConfig) -> Result<()> {
-    bail!("Qdrant preflight requires building artesian-cli with the qdrant feature")
-}
-
-async fn preflight_qdrant_options(options: &InitOptions) -> Result<()> {
-    let memory = MemoryConfig {
-        backend: MemoryBackendKind::Qdrant,
-        root: options.memory_root.display().to_string(),
-        collection: options.collection.clone(),
-        collections: std::collections::BTreeMap::new(),
-        collections_discovery: Default::default(),
-        project: Some(options.project.clone()),
-        qdrant_url: options.qdrant_url.clone(),
-        qdrant_rest_url: options.qdrant_rest_url.clone(),
-        qdrant_fallback_url: env::var("QDRANT_FALLBACK_URL").ok(),
-        qdrant_fallback_rest_url: env::var("QDRANT_FALLBACK_REST_URL").ok(),
-        qdrant_api_key_env: Some(options.qdrant_api_key_env.clone()),
-        qdrant_api_key_file: options.qdrant_api_key_file.clone(),
-        local_rerank_enabled: true,
-        hyde_enabled: false,
-        multi_query_enabled: false,
-        debate_enabled: false,
-        llm_consolidation_enabled: false,
-        rerank: false,
-        rerank_candidates: 0,
-        semantic_cache: Default::default(),
-        track_access: true,
-        track_savings: true,
-    };
-    preflight_qdrant_memory(&memory).await
+    if memory.resolve_qdrant_url().is_none() {
+        #[cfg(feature = "qdrant-edge")]
+        return Ok(());
+        #[cfg(not(feature = "qdrant-edge"))]
+        bail!(
+            "embedded Qdrant requires building artesian-cli with the qdrant-edge feature, or configure a remote Qdrant URL"
+        );
+    }
+    #[cfg(feature = "qdrant")]
+    {
+        let report = aquifer::preflight_qdrant(qdrant_config(memory)?).await?;
+        eprintln!(
+            "Qdrant preflight ok: grpc={} rest={} version={}",
+            report.grpc_url, report.rest_url, report.grpc_version
+        );
+        Ok(())
+    }
+    #[cfg(not(feature = "qdrant"))]
+    bail!("remote Qdrant preflight requires building artesian-cli with the qdrant feature")
 }
 
 fn open_backend_for_command(

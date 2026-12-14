@@ -34,9 +34,9 @@ use aquifer::{
     AnchorAnchorStore, CollectionCompatibility, FilesBackend, MemoryBackend, MemoryQuery,
     MemoryRecord, MemoryScope, MemoryTier, ProcedureStep, RecordKind, Relation, SESSION_RECORD_TAG,
     SHARED_PROJECT, SKILL_PROCEDURE_METADATA_KEY, SearchHit, SessionAnchor, SessionKey,
-    SessionStore, SessionSummary, SqliteVecVectorStore, SqliteVecVectorStoreConfig, StoreMemory,
-    UNTAGGED_PROJECT_LABEL, VectorMemoryBackend, VectorMemoryConfig,
-    insert_skill_procedure_metadata, normalize_project, skill_procedure_from_metadata,
+    SessionStore, SessionSummary, StoreMemory, UNTAGGED_PROJECT_LABEL, VectorMemoryBackend,
+    VectorMemoryConfig, insert_skill_procedure_metadata, normalize_project,
+    skill_procedure_from_metadata,
 };
 use artesian_core::{
     AccConfig, Agent, AgentBinding, AgentCatalog, AgentMessage, ArtesianConfig, CollectionAccess,
@@ -86,8 +86,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "qdrant-edge")]
+use aquifer::{QdrantEdgeVectorStore, QdrantEdgeVectorStoreConfig};
 #[cfg(feature = "qdrant")]
 use aquifer::{QdrantVectorStore, QdrantVectorStoreConfig};
+#[cfg(feature = "sqlite-vec")]
+use aquifer::{SqliteVecVectorStore, SqliteVecVectorStoreConfig};
 
 const TOOL_INSTRUCTIONS: &str =
     "ALWAYS search the project memory before non-trivial work; store durable, reusable learnings.";
@@ -173,10 +177,10 @@ trait DiscoveryBackend: Send + Sync {
     ) -> anyhow::Result<Arc<dyn MemoryBackend>>;
 }
 
-#[cfg(any(feature = "qdrant", test))]
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
 struct VectorStoreDiscovery<V>(Arc<V>);
 
-#[cfg(any(feature = "qdrant", test))]
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
 impl<V: aquifer::VectorStore + 'static> DiscoveryBackend for VectorStoreDiscovery<V> {
     fn list_collections(&self) -> BoxDiscoveryFuture<'_, aquifer::MemoryResult<Vec<String>>> {
         Box::pin(aquifer::VectorStore::list_collections(&*self.0))
@@ -215,10 +219,10 @@ struct DiscoveryRuntime {
     cache: AsyncMutex<DiscoveryCache>,
 }
 
-#[cfg(any(feature = "qdrant", test))]
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
 static READ_WRITE_DISCOVERY_WARNING: std::sync::Once = std::sync::Once::new();
 
-#[cfg(any(feature = "qdrant", test))]
+#[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
 fn warn_read_write_discovery_once() {
     READ_WRITE_DISCOVERY_WARNING.call_once(|| {
         eprintln!(
@@ -228,7 +232,7 @@ fn warn_read_write_discovery_once() {
 }
 
 impl DiscoveryRuntime {
-    #[cfg(any(feature = "qdrant", test))]
+    #[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
     fn new(
         base_memory_config: MemoryConfig,
         static_names: BTreeSet<String>,
@@ -727,25 +731,39 @@ impl MemoryServer {
 
     pub fn from_config(config: &MemoryConfig) -> anyhow::Result<Self> {
         let resolved = config.resolved_collections().map_err(anyhow::Error::msg)?;
-        #[cfg(feature = "qdrant")]
-        let qdrant = (config.backend == MemoryBackendKind::Qdrant)
-            .then(|| {
-                open_qdrant_store(config)
-                    .map(|store| (Arc::new(store), aquifer::runtime_embedder()))
-            })
-            .transpose()?;
+        #[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
+        let qdrant = if config.backend != MemoryBackendKind::Qdrant {
+            None
+        } else if config.resolve_qdrant_url().is_some() {
+            #[cfg(feature = "qdrant")]
+            let backend = Some(
+                Arc::new(VectorStoreDiscovery(Arc::new(open_qdrant_store(config)?)))
+                    as Arc<dyn DiscoveryBackend>,
+            );
+            #[cfg(not(feature = "qdrant"))]
+            let backend = None;
+            backend
+        } else {
+            #[cfg(feature = "qdrant-edge")]
+            let backend = Some(
+                Arc::new(VectorStoreDiscovery(Arc::new(open_qdrant_edge_store(
+                    config,
+                )))) as Arc<dyn DiscoveryBackend>,
+            );
+            #[cfg(not(feature = "qdrant-edge"))]
+            let backend = None;
+            backend
+        }
+        .map(|backend| (backend, aquifer::runtime_embedder()));
         let mut collections = BTreeMap::new();
         for entry in resolved {
             let slot_config = config.for_collection(&entry);
             let backend = || {
-                #[cfg(feature = "qdrant")]
-                if let Some((store, embedder)) = &qdrant {
-                    return vector_backend(
-                        Arc::clone(store),
-                        Arc::clone(embedder),
-                        &slot_config,
-                        entry.access,
-                    );
+                #[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
+                if let Some((store, embedder)) = &qdrant
+                    && (slot_config.root == config.root || config.resolve_qdrant_url().is_some())
+                {
+                    return store.open_backend(&slot_config, entry.access, Arc::clone(embedder));
                 }
                 open_memory_backend_with_access(&slot_config, entry.access)
             };
@@ -767,7 +785,7 @@ impl MemoryServer {
         }
         #[allow(unused_mut)]
         let mut server = Self::with_collections(config.collection.clone(), collections);
-        #[cfg(feature = "qdrant")]
+        #[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
         if config.collections_discovery.enabled
             && let Some((store, embedder)) = qdrant
         {
@@ -775,7 +793,7 @@ impl MemoryServer {
             server.discovery = Some(Arc::new(DiscoveryRuntime::new(
                 config.clone(),
                 static_names,
-                Arc::new(VectorStoreDiscovery(store)),
+                store,
                 embedder,
             )));
         }
@@ -791,7 +809,7 @@ impl MemoryServer {
         Ok(server)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "qdrant-edge"))]
     fn from_vector_store_for_test<V: aquifer::VectorStore + 'static>(
         config: &MemoryConfig,
         store: Arc<V>,
@@ -6441,6 +6459,7 @@ pub fn open_memory_backend_with_access(
             FilesBackend::new(&config.root)
                 .with_track_access(config.track_access && access == CollectionAccess::ReadWrite),
         )),
+        #[cfg(feature = "sqlite-vec")]
         MemoryBackendKind::SqliteVec => {
             let store_config = SqliteVecVectorStoreConfig::new(sqlite_path(&config.root));
             let store = match access {
@@ -6449,16 +6468,35 @@ pub fn open_memory_backend_with_access(
             };
             vector_backend(store, aquifer::runtime_embedder(), config, access)
         }
+        #[cfg(not(feature = "sqlite-vec"))]
+        MemoryBackendKind::SqliteVec => anyhow::bail!(
+            "backend = sqlite-vec requires building artesian-mcp with the sqlite-vec feature"
+        ),
         MemoryBackendKind::Qdrant => {
-            #[cfg(feature = "qdrant")]
+            if config.resolve_qdrant_url().is_some() {
+                #[cfg(feature = "qdrant")]
+                return vector_backend(
+                    open_qdrant_store(config)?,
+                    aquifer::runtime_embedder(),
+                    config,
+                    access,
+                );
+                #[cfg(not(feature = "qdrant"))]
+                anyhow::bail!(
+                    "remote Qdrant requires building artesian-mcp with the qdrant feature"
+                );
+            }
+            #[cfg(feature = "qdrant-edge")]
             return vector_backend(
-                open_qdrant_store(config)?,
+                open_qdrant_edge_store(config),
                 aquifer::runtime_embedder(),
                 config,
                 access,
             );
-            #[cfg(not(feature = "qdrant"))]
-            anyhow::bail!("Qdrant backend requires building artesian-mcp with the qdrant feature")
+            #[cfg(not(feature = "qdrant-edge"))]
+            anyhow::bail!(
+                "embedded Qdrant requires building artesian-mcp with the qdrant-edge feature, or configure a remote Qdrant URL"
+            );
         }
         MemoryBackendKind::TencentDb => anyhow::bail!("TencentDB backend is not available yet"),
     }
@@ -6555,10 +6593,8 @@ fn finish_vector_backend<V: aquifer::VectorStore + Send + Sync + 'static>(
 #[cfg(feature = "qdrant")]
 fn open_qdrant_store(config: &MemoryConfig) -> anyhow::Result<QdrantVectorStore> {
     let url = config
-        .qdrant_url
-        .clone()
-        .or_else(|| env::var("QDRANT_URL").ok())
-        .ok_or_else(|| anyhow::anyhow!("Qdrant backend requires qdrant_url or QDRANT_URL"))?;
+        .resolve_qdrant_url()
+        .context("remote Qdrant requires qdrant_url or QDRANT_URL")?;
     let mut vector_config = QdrantVectorStoreConfig::new(url);
     vector_config.rest_url = config
         .qdrant_rest_url
@@ -6576,6 +6612,14 @@ fn open_qdrant_store(config: &MemoryConfig) -> anyhow::Result<QdrantVectorStore>
     Ok(QdrantVectorStore::connect(vector_config)?)
 }
 
+#[cfg(feature = "qdrant-edge")]
+fn open_qdrant_edge_store(config: &MemoryConfig) -> QdrantEdgeVectorStore {
+    QdrantEdgeVectorStore::new(QdrantEdgeVectorStoreConfig::new(
+        PathBuf::from(&config.root).join("qdrant-edge"),
+    ))
+}
+
+#[cfg(feature = "sqlite-vec")]
 fn sqlite_path(root: &str) -> PathBuf {
     let path = PathBuf::from(root);
     if path
@@ -7386,7 +7430,9 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    #[cfg(feature = "qdrant-edge")]
     use aquifer::{MemoryResult, SearchHit};
+    #[cfg(feature = "qdrant-edge")]
     use artesian_core::DEFAULT_RERANK_CANDIDATES;
 
     use super::*;
@@ -7621,8 +7667,10 @@ mod tests {
         assert!(counts[1..].iter().all(|count| *count == 0));
     }
 
+    #[cfg(feature = "qdrant-edge")]
     struct TestEmbedder;
 
+    #[cfg(feature = "qdrant-edge")]
     impl aquifer::TextEmbedder for TestEmbedder {
         fn embed_query(&self, _text: &str) -> MemoryResult<Vec<f32>> {
             Ok(vec![0.0; aquifer::PINNED_FASTEMBED_DIMENSIONS])
@@ -7633,8 +7681,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "qdrant-edge")]
     struct TestReranker;
 
+    #[cfg(feature = "qdrant-edge")]
     impl aquifer::Reranker for TestReranker {
         fn rerank(
             &self,
@@ -7647,9 +7697,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "qdrant-edge")]
     fn memory_config(rerank: bool, rerank_candidates: usize) -> MemoryConfig {
         MemoryConfig {
-            backend: MemoryBackendKind::SqliteVec,
+            backend: MemoryBackendKind::Qdrant,
             root: ".artesian".to_string(),
             collection: "artesian-memory".to_string(),
             collections: std::collections::BTreeMap::new(),
@@ -7674,15 +7725,17 @@ mod tests {
         }
     }
 
-    fn vector_backend(config: &MemoryConfig) -> VectorMemoryBackend<aquifer::SqliteVecVectorStore> {
+    #[cfg(feature = "qdrant-edge")]
+    fn vector_backend(config: &MemoryConfig) -> VectorMemoryBackend<QdrantEdgeVectorStore> {
         VectorMemoryBackend::with_embedder(
-            aquifer::SqliteVecVectorStore::in_memory().expect("sqlite store"),
+            open_qdrant_edge_store(config),
             vector_memory_config_from(config),
             Arc::new(TestEmbedder),
         )
         .expect("vector backend")
     }
 
+    #[cfg(feature = "qdrant-edge")]
     #[test]
     fn rerank_false_does_not_load_or_attach_reranker() {
         let config = memory_config(false, 0);
@@ -7702,6 +7755,7 @@ mod tests {
         assert!(!backend.rerank_active_for_limit(10));
     }
 
+    #[cfg(feature = "qdrant-edge")]
     #[test]
     fn rerank_true_uses_default_pool_and_attaches_mock_reranker() {
         let config = memory_config(true, 0);
@@ -7722,6 +7776,7 @@ mod tests {
         assert!(backend.rerank_active_for_limit(10));
     }
 
+    #[cfg(feature = "qdrant-edge")]
     #[test]
     fn rerank_load_failure_falls_back_without_attachment() {
         let config = memory_config(true, 0);
@@ -7739,16 +7794,21 @@ mod tests {
         assert!(!backend.rerank_active_for_limit(10));
     }
 
+    #[cfg(feature = "qdrant-edge")]
     struct DynamicMockStore {
-        inner: SqliteVecVectorStore,
+        inner: QdrantEdgeVectorStore,
         collections: Mutex<BTreeMap<String, Option<usize>>>,
         writes: Mutex<BTreeMap<String, usize>>,
+        _dir: artesian_test_support::TempDir,
     }
 
+    #[cfg(feature = "qdrant-edge")]
     impl DynamicMockStore {
         fn new() -> Self {
+            let dir = artesian_test_support::TempDir::new("discovery-edge");
             Self {
-                inner: SqliteVecVectorStore::in_memory().expect("sqlite store"),
+                inner: QdrantEdgeVectorStore::new(QdrantEdgeVectorStoreConfig::new(dir.path())),
+                _dir: dir,
                 collections: Mutex::new(BTreeMap::new()),
                 writes: Mutex::new(BTreeMap::new()),
             }
@@ -7779,6 +7839,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "qdrant-edge")]
     impl aquifer::VectorStore for DynamicMockStore {
         fn collection_present(
             &self,
@@ -7906,6 +7967,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "qdrant-edge")]
     async fn seed_vector_collection(
         store: &Arc<DynamicMockStore>,
         collection: &str,
@@ -7928,6 +7990,7 @@ mod tests {
         backend.store(record).await.unwrap();
     }
 
+    #[cfg(feature = "qdrant-edge")]
     #[tokio::test]
     async fn dynamic_discovery_enforces_read_only_overrides_excludes_compat_and_ttl() {
         let temp = artesian_test_support::TempDir::new("dynamic-discovery");
@@ -8200,6 +8263,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "qdrant-edge")]
     #[tokio::test]
     async fn dynamic_discovery_read_write_mode_allows_writes_unless_overridden_read_only() {
         let store = Arc::new(DynamicMockStore::new());

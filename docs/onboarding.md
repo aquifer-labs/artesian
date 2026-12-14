@@ -26,9 +26,10 @@ artesian memory find durable
 Pick a backend (config choice, not a code change):
 
 ```shell
-artesian init --backend sqlite-vec          # local hybrid, zero infra
-artesian init --backend qdrant \            # shared / multi-user
-  --project my-project --qdrant-url http://HOST:6333
+# Local hybrid on Qdrant Edge (leave QDRANT_URL unset)
+artesian init --backend qdrant
+# Shared Qdrant Server (requires the qdrant build feature)
+artesian init --backend qdrant --project my-project --qdrant-url http://HOST:6334
 ```
 
 `init` writes `[memory] project = "..."` to `artesian.toml` (`shared` when omitted) and ensures the
@@ -200,9 +201,9 @@ without breaking anything**.
 
 **Inputs to collect from the operator:**
 - `mode`: `memory` (default) | `orchestrate` | `full` | `advanced`
-- `backend`: `files` (default) | `sqlite-vec` | `qdrant`
-- `qdrant_url` and API key — only if `backend = qdrant`; `qdrant_rest_url` is optional on default
-  ports
+- `backend`: `files` (default) | `qdrant` (embedded unless an endpoint is set) | `sqlite-vec` (legacy build feature)
+- A remote `qdrant_url` (normally gRPC `:6334`) and API key, only for Qdrant Server;
+  `qdrant_rest_url` is optional on default ports
 - `project`: the project partition name (defaults to `shared` when omitted), optional known
   `projects`, and the path to any existing memory to backfill
 
@@ -211,8 +212,9 @@ without breaking anything**.
 2. `artesian init --project <project> --projects <a,b,c> --backend <backend> [--qdrant-url …]`.
    This writes `[memory] project`, ensures the `project` payload index, and only writes Artesian's
    own MCP entry; it must NOT touch unrelated config.
-3. If `backend = qdrant`: verify the server is reachable (`/healthz`) and that the collection's
-   compat metadata (model + dim) matches the pinned model; if it mismatches, STOP and ask — run
+3. For remote Qdrant, verify the server is reachable (`/healthz` on the REST endpoint). For any
+   vector backend, verify that the collection's compat metadata (model + dim) matches the pinned
+   model; if it mismatches, STOP and ask before migrating — run
    `artesian migrate` rather than mixing vector spaces.
 4. Backfill the project's existing memory/tasks into the headwater bundle and selected backend:
    `artesian backfill <path> --project <project>` (idempotent, content-hash dedup; never deletes
@@ -263,10 +265,10 @@ DIRS=(
 
 # Backend — pick ONE:
 #   Local (default; private, no server, works offline):
-BACKEND_ARGS=(--backend sqlite-vec)
+BACKEND_ARGS=(--backend qdrant) # Leave QDRANT_URL unset for embedded mode.
 #   OR a shared Qdrant (several machines share one store): comment the line above, uncomment the
 #   three lines below, and fill the URL + API key.
-# QDRANT_URL="http://your-qdrant-host:6333"
+# QDRANT_URL="http://your-qdrant-host:6334"
 # QDRANT_API_KEY="your-qdrant-api-key"
 # BACKEND_ARGS=(--backend qdrant --qdrant-url "$QDRANT_URL" --qdrant-api-key-env QDRANT_API_KEY)
 =================================================================
@@ -287,7 +289,7 @@ Steps:
 2) Qdrant variant only — export the API key for this session and persist it:
    export QDRANT_API_KEY="$QDRANT_API_KEY"
    grep -q QDRANT_API_KEY ~/.zshrc 2>/dev/null || echo "export QDRANT_API_KEY=\"$QDRANT_API_KEY\"" >> ~/.zshrc
-   curl -fsS -H "api-key: $QDRANT_API_KEY" "$QDRANT_URL/healthz" && echo " qdrant ok"
+   # Verify the REST health endpoint separately (normally on port 6333).
 
 3) Set up + import the first directory (writes ~/artesian/artesian.toml, registers the
    artesian-memory MCP server for Codex/Zed/Claude Code, and recursively imports the directory).

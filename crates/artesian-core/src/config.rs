@@ -385,7 +385,14 @@ impl MemoryConfig {
         Self {
             collection: collection.name.clone(),
             project: collection.default_project.clone(),
-            root: collection.root.clone().unwrap_or_default(),
+            root: collection.root.clone().unwrap_or_else(|| {
+                if self.backend == MemoryBackendKind::Qdrant && self.resolve_qdrant_url().is_none()
+                {
+                    self.root.clone()
+                } else {
+                    String::new()
+                }
+            }),
             collections: BTreeMap::new(),
             collections_discovery: CollectionsDiscoveryConfig::default(),
             track_access: self.track_access && collection.access == CollectionAccess::ReadWrite,
@@ -402,6 +409,13 @@ impl MemoryConfig {
         } else {
             0
         }
+    }
+
+    /// An explicit endpoint selects remote Qdrant; without one, Qdrant runs embedded.
+    pub fn resolve_qdrant_url(&self) -> Option<String> {
+        self.qdrant_url
+            .clone()
+            .or_else(|| env::var("QDRANT_URL").ok())
     }
 
     /// Resolve the configured Qdrant API key without logging or exposing the secret.

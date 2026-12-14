@@ -15,8 +15,8 @@ artesian-process-agent = { path = "../artesian-process-agent" }
 clap.workspace = true
 flume.workspace = true
 sandbox = { path = "../sandbox" }
-aquifer = { path = "../aquifer" }
-artesian-mcp = { path = "../artesian-mcp" }
+aquifer = { path = "../aquifer", default-features = false, features = ["vector"] }
+artesian-mcp = { path = "../artesian-mcp", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 headrace = { path = "../headrace" }
@@ -31,7 +31,10 @@ toml_edit.workspace = true
 basin = { path = "../basin" }
 
 [features]
+default = ["qdrant-edge"]
 qdrant = ["aquifer/qdrant", "artesian-mcp/qdrant"]
+qdrant-edge = ["aquifer/qdrant-edge", "artesian-mcp/qdrant-edge"]
+sqlite-vec = ["aquifer/sqlite-vec", "artesian-mcp/sqlite-vec"]
 llm = ["headgate/llm", "artesian-mcp/llm"]
 # The unified `artesian` binary also serves the MCP server (invoked as `artesian-mcp`); `http`
 # forwards to enable its streamable-HTTP transport.

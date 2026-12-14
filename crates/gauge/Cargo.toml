@@ -9,7 +9,7 @@ license.workspace = true
 
 [features]
 default = []
-ci-eval = ["dep:aquifer"]
+ci-eval = ["dep:aquifer", "aquifer/sqlite-vec"]
 llm = ["headgate/llm", "dep:futures-util"]
 # Vector recall for the QA eval (real VectorMemoryBackend + fastembed via aquifer).
 vector = ["ci-eval", "dep:futures-util"]

@@ -27,6 +27,7 @@ pub struct SessionAdmission<'a> {
 /// An actual policy verdict. An admitted snapshot still needs to commit at the expected head
 /// before the application exposes it to other readers.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum SessionAssessment {
     Admitted(Session),
     Rejected(Box<SessionQualifyReceipt>),

@@ -692,6 +692,55 @@ fn cli_init_defaults_project_to_shared() {
     isolated.assert_registration_isolated(tempdir.path());
 }
 
+#[cfg(feature = "qdrant-edge")]
+#[test]
+fn cli_init_qdrant_without_a_url_creates_an_embedded_shard() {
+    let tempdir = TempDir::new("cli-init-edge");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-edge");
+    let init = isolated
+        .command(env!("CARGO_BIN_EXE_artesian"))
+        .args([
+            "init",
+            "--backend",
+            "qdrant",
+            "--collection",
+            "fixture",
+            "--no-register-mcp",
+        ])
+        .env_remove("QDRANT_URL")
+        .current_dir(tempdir.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", stderr(&init));
+    assert!(
+        tempdir
+            .join(".artesian/qdrant-edge/fixture/edge_config.json")
+            .is_file()
+    );
+}
+
+#[cfg(all(feature = "qdrant-edge", not(feature = "qdrant")))]
+#[test]
+fn cli_does_not_fall_back_to_edge_when_qdrant_url_is_set() {
+    let tempdir = TempDir::new("cli-requires-qdrant");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "init-remote");
+    let init = isolated
+        .command(env!("CARGO_BIN_EXE_artesian"))
+        .args(["init", "--backend", "qdrant", "--no-register-mcp"])
+        .env("QDRANT_URL", "http://127.0.0.1:6334")
+        .current_dir(tempdir.path())
+        .output()
+        .unwrap();
+    assert!(!init.status.success());
+    assert!(
+        stderr(&init).contains("qdrant feature"),
+        "{}",
+        stderr(&init)
+    );
+    assert!(!tempdir.join(".artesian/qdrant-edge").exists());
+}
+
+#[cfg(feature = "sqlite-vec")]
 #[test]
 fn cli_init_sqlite_vec_ensures_project_payload_index() {
     let tempdir = TempDir::new("cli-init-project-index");
@@ -733,7 +782,7 @@ fn cli_init_sqlite_vec_ensures_project_payload_index() {
     isolated.assert_registration_isolated(tempdir.path());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "qdrant-edge"))]
 #[test]
 fn doctor_reports_an_inference_worker_startup_deadline() {
     use nix::fcntl::{Flock, FlockArg};
@@ -748,7 +797,8 @@ fn doctor_reports_an_inference_worker_startup_deadline() {
     let _owner = Flock::lock(owner, FlockArg::LockExclusiveNonblock).unwrap();
 
     let result = Command::new(env!("CARGO_BIN_EXE_artesian"))
-        .args(["doctor", "--backend", "sqlite-vec"])
+        .args(["doctor", "--backend", "qdrant"])
+        .env_remove("QDRANT_URL")
         .current_dir(tempdir.path())
         .env("HOME", tempdir.path())
         .env("ARTESIAN_HOME", tempdir.path())
@@ -1426,6 +1476,7 @@ fn cli_runs_watch_renders_fixture_turns_and_summary() {
     );
 }
 
+#[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn cli_names_legacy_compatibility_point() {
     use aquifer::{

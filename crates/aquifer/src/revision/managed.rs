@@ -1309,6 +1309,23 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "qdrant-edge")]
+    #[tokio::test]
+    async fn qdrant_edge_preserves_exact_revision_history_and_head() {
+        let tmp = TempDir::new("governed-revision-edge");
+        let store =
+            crate::QdrantEdgeVectorStore::new(crate::QdrantEdgeVectorStoreConfig::new(tmp.path()));
+        let backend = configured(store, "fixture");
+        let initial = write("previously absent", "synthetic-project");
+        assert!(
+            super::history(&backend, &QualifiedNode::from_store(&initial).unwrap(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        contract(&backend).await;
+    }
+
     #[cfg(feature = "sqlite-vec")]
     #[tokio::test]
     async fn sqlite_preserves_exact_revision_history_and_head() {

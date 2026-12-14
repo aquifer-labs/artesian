@@ -51,7 +51,7 @@ durable memory (sqlite-vec / Qdrant / pgvector / files)
 brew install aquifer-labs/tap/artesian
 # (or build from source: cargo install --git https://github.com/aquifer-labs/artesian artesian-cli)
 
-artesian init --backend sqlite-vec        # zero infrastructure
+artesian init --backend qdrant            # embedded Qdrant Edge; no QDRANT_URL
 artesian memory store "chose Rust+tokio" --tag decision
 artesian memory find "which language"
 artesian tokens                           # how many tokens recall has saved so far
@@ -110,7 +110,8 @@ Artesian is built like LEGO — take only the pieces you need, bring your own fo
 
 | Store / layer | Role | How to use |
 |---|---|---|
-| **sqlite-vec** | Local vector store — zero infrastructure | `backend = "sqlite-vec"` (default `init`) |
+| **Qdrant Edge** | Default embedded vector engine — no server | `backend = "qdrant"` with no Qdrant URL |
+| **sqlite-vec** | Legacy local vector store (optional `sqlite-vec` build feature) | `backend = "sqlite-vec"` |
 | **Qdrant** | Shared vector store — multi-agent / multi-operator | `backend = "qdrant"` + `QDRANT_URL` |
 | **pgvector** | PostgreSQL-native vectors | `features = ["pgvector"]` |
 | **plain files** | Human-readable headwater files (formerly called OKF inside this project; not to be confused with Google's Open Knowledge Format, an adjacent organizational-knowledge layer our OCF spec composes with) — no DB needed | `backend = "files"` |
@@ -127,7 +128,7 @@ Qualitative only — architectures differ enough that cross-system benchmark num
 | | Artesian | mem0 | LangMem | plain markdown |
 |---|---|---|---|---|
 | **What it is** | ACC control plane + memory | Managed memory API | LangGraph memory layer | Files + prompting |
-| **Self-hosted, zero infra** | ✓ sqlite-vec or files | Cloud-first | Requires LangGraph runtime | ✓ |
+| **Self-hosted, zero infra** | ✓ Qdrant Edge or files | Cloud-first | Requires LangGraph runtime | ✓ |
 | **No per-write LLM call** | ✓ | ✗ | ✗ | ✓ |
 | **ACC qualify-gate** | ✓ drift/novelty/relevance | ✗ | ✗ | ✗ |
 | **Compaction survival** | ✓ anchor + recall | ✗ | ✗ | ✗ |

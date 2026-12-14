@@ -72,9 +72,22 @@ Hybrid behavior:
 - `hybrid_rrf` uses the default `MemoryBackend` implementation, so both channels are keyword
   searches unless a caller supplies different query text.
 
+## QdrantEdgeBackend
+
+Set `backend = "qdrant"` and leave both `qdrant_url` and `QDRANT_URL` unset to use Qdrant Edge,
+the default embedded vector engine (`qdrant-edge` Cargo feature). Each collection has its own shard
+under `<memory.root>/qdrant-edge/<collection>/`. Edge uses the same point IDs, payload filters,
+and hybrid retrieval as Qdrant Server without running a server. It does not import data from
+SQLite or remote Qdrant automatically.
+
+Only one process can hold a given Edge shard open at a time. Use Qdrant Server for a collection
+shared by multiple simultaneous MCP or CLI processes. Server snapshots, replication, and atomic
+alias migration require a remote endpoint.
+
 ## SqliteVecBackend
 
-`SqliteVecBackend` is `VectorMemoryBackend<SqliteVecVectorStore>`.
+`SqliteVecBackend` is `VectorMemoryBackend<SqliteVecVectorStore>`. It is a legacy backend; build
+with `--features sqlite-vec` to use an existing `backend = "sqlite-vec"` configuration.
 
 Storage:
 
@@ -100,7 +113,9 @@ Default CLI config stores the SQLite file at `.artesian/memory.sqlite3` when `ba
 
 ## QdrantBackend
 
-`QdrantBackend` is `VectorMemoryBackend<QdrantVectorStore>`.
+`QdrantBackend` is `VectorMemoryBackend<QdrantVectorStore>`. With the `qdrant` Cargo feature,
+setting `qdrant_url` or `QDRANT_URL` selects Qdrant Server at its gRPC endpoint (normally `:6334`).
+A configured endpoint never falls back to an embedded shard.
 
 Storage:
 

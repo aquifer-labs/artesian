@@ -6,3 +6,8 @@ Copyright 2026 Artesian contributors
 Artesian is licensed under the Apache License, Version 2.0.
 
 The Artesian name and marks are not licensed for trademark use by Apache-2.0.
+
+This product includes Qdrant Edge (`qdrant-edge`).
+Copyright Qdrant Solutions GmbH and Qdrant contributors.
+https://github.com/qdrant/qdrant
+Licensed under the Apache License, Version 2.0 (Apache-2.0).

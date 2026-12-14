@@ -33,6 +33,8 @@ pub use okf::{OkfBackend, OkfContext, okf_context, publication as okf_publicatio
 mod pgvector;
 #[cfg(feature = "qdrant")]
 mod qdrant;
+#[cfg(feature = "qdrant-edge")]
+mod qdrant_edge;
 pub mod reconcile;
 mod retrieval;
 pub mod revision;
@@ -94,6 +96,8 @@ pub use qdrant::{
     QdrantVectorStore, QdrantVectorStoreConfig, ReplicateReport, preflight_qdrant,
     preflight_qdrant_collection, replicate_collection, replicate_collection_incremental,
 };
+#[cfg(feature = "qdrant-edge")]
+pub use qdrant_edge::{QdrantEdgeBackend, QdrantEdgeVectorStore, QdrantEdgeVectorStoreConfig};
 pub use reconcile::{DEFAULT_RECONCILE_THRESHOLD, ReconcileConfig, ReconcileDecision, reconcile};
 #[cfg(feature = "vector")]
 pub use retrieval::FastembedReranker;

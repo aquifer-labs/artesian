@@ -499,9 +499,10 @@ fn push_failure(report: &mut ImportReport, path: &Path, error: impl std::fmt::Di
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "qdrant-edge")]
     use aquifer::{
-        MemoryQuery, MemoryResult, SqliteVecVectorStore, TextEmbedder, VectorMemoryBackend,
-        VectorMemoryConfig,
+        MemoryResult, QdrantEdgeVectorStore, QdrantEdgeVectorStoreConfig, TextEmbedder,
+        VectorMemoryBackend, VectorMemoryConfig,
     };
     use artesian_test_support::TempDir;
 
@@ -515,13 +516,15 @@ mod tests {
         assert_import_stamps_project(tempdir.path(), source, backend).await;
     }
 
+    #[cfg(feature = "qdrant-edge")]
     #[tokio::test]
-    async fn import_directory_stamps_requested_project_for_sqlite_vec_backend() {
-        let tempdir = TempDir::new("import-project-sqlite");
+    async fn import_directory_stamps_requested_project_for_qdrant_edge_backend() {
+        let tempdir = TempDir::new("import-project-edge");
         let source = tempdir.join("source");
         write_mixed_project_source(&source);
 
-        let store = SqliteVecVectorStore::in_memory().expect("sqlite-vec should open");
+        let store =
+            QdrantEdgeVectorStore::new(QdrantEdgeVectorStoreConfig::new(tempdir.join("shards")));
         let backend = VectorMemoryBackend::with_embedder(
             store,
             VectorMemoryConfig {
@@ -724,10 +727,13 @@ structured project stamp sentinel from a stale-project OCF record
         .expect("stale-project structured memory should be written");
     }
 
+    #[cfg(feature = "qdrant-edge")]
     const TEST_DIMENSIONS: usize = 8;
 
+    #[cfg(feature = "qdrant-edge")]
     struct TestEmbedder;
 
+    #[cfg(feature = "qdrant-edge")]
     impl TextEmbedder for TestEmbedder {
         fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
             Ok(test_embedding(text))
@@ -738,6 +744,7 @@ structured project stamp sentinel from a stale-project OCF record
         }
     }
 
+    #[cfg(feature = "qdrant-edge")]
     fn test_embedding(text: &str) -> Vec<f32> {
         let mut vector = vec![0.0; TEST_DIMENSIONS];
         for token in text.split_whitespace() {
