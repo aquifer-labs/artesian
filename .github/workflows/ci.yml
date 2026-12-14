@@ -19,6 +19,8 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     services:
       pgvector:
         image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
@@ -78,8 +80,6 @@ jobs:
         with:
           just-version: '1.52.0'
       - name: Run contributor checks
-        env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
         run: just ci
       - name: Verify live pgvector upserts
         env:
