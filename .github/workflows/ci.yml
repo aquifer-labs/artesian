@@ -65,6 +65,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -76,6 +78,8 @@ jobs:
         with:
           just-version: '1.52.0'
       - name: Run contributor checks
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: just ci
       - name: Verify live pgvector upserts
         env:
