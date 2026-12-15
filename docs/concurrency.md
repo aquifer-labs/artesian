@@ -98,8 +98,10 @@ take lane locks.
 
 This is the OpenClaw-style "session lane" rule in Artesian terms: independent sessions can write in
 parallel, but a single session's append stream is ordered so two concurrent runs cannot interleave
-destructively. The lock directory defaults to `.artesian/locks` and can be overridden with
-`ARTESIAN_LANE_LOCK_DIR`.
+destructively. The lock directory honors `ARTESIAN_LANE_LOCK_DIR` first, otherwise defaults to
+`<root>/locks` for rooted backends, and falls back to `$XDG_CACHE_HOME/artesian/locks`
+(`$HOME/.cache/artesian/locks`, then a user-scoped directory in `temp_dir()`) when unrooted — so
+writes never fail on a read-only working directory.
 
 ## Access funnel
 

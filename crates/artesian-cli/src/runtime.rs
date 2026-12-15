@@ -390,11 +390,14 @@ fn open_vector_backend<V: VectorStore + 'static>(
     config: &MemoryConfig,
     relation_extraction: bool,
 ) -> Result<Arc<dyn MemoryBackend>> {
-    let backend = VectorMemoryBackend::with_embedder(
+    let mut backend = VectorMemoryBackend::with_embedder(
         store,
         vector_memory_config_from(config, relation_extraction),
         aquifer::runtime_embedder(),
     )?;
+    if let Some(lock_root) = config.lane_lock_root() {
+        backend = backend.with_lane_lock_root(lock_root);
+    }
     Ok(finish_vector_backend(
         attach_configured_reranker(backend, config),
         config,
