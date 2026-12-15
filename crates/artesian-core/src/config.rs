@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, env, fs, path::PathBuf, sync::Once};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    sync::Once,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -416,6 +421,35 @@ impl MemoryConfig {
         self.qdrant_url
             .clone()
             .or_else(|| env::var("QDRANT_URL").ok())
+    }
+
+    /// Directory to scope `SessionLaneLock` files under, or `None` to fall back to the
+    /// user cache directory when the root is empty or relative for remote Qdrant.
+    pub fn lane_lock_root(&self) -> Option<PathBuf> {
+        let trimmed = self.root.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        match self.backend {
+            MemoryBackendKind::SqliteVec => {
+                let is_sqlite_file = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| matches!(ext, "db" | "sqlite" | "sqlite3"));
+                if is_sqlite_file {
+                    path.parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                } else {
+                    Some(path)
+                }
+            }
+            MemoryBackendKind::Qdrant if self.resolve_qdrant_url().is_some() => {
+                path.is_absolute().then_some(path)
+            }
+            _ => Some(path),
+        }
     }
 
     /// Resolve the configured Qdrant API key without logging or exposing the secret.
@@ -1130,6 +1164,41 @@ exclude = ["tmp-*", "*-dev", "exact"]
             let error = memory.resolved_collections().unwrap_err();
             assert!(error.contains("exclude"), "{error}");
         }
+    }
+
+    #[test]
+    fn lane_lock_root_respects_backend_root_and_remote_qdrant_rules() {
+        let mut cfg = ArtesianConfig::memory_files("/var/lib/artesian", Vec::new()).memory;
+        assert_eq!(
+            cfg.lane_lock_root(),
+            Some(PathBuf::from("/var/lib/artesian"))
+        );
+
+        cfg.root = "   ".to_string();
+        assert_eq!(cfg.lane_lock_root(), None);
+
+        cfg.backend = MemoryBackendKind::SqliteVec;
+        cfg.root = "/var/lib/artesian/memory.sqlite3".to_string();
+        assert_eq!(
+            cfg.lane_lock_root(),
+            Some(PathBuf::from("/var/lib/artesian"))
+        );
+        cfg.root = "memory.sqlite3".to_string();
+        assert_eq!(cfg.lane_lock_root(), None);
+
+        cfg.backend = MemoryBackendKind::Qdrant;
+        cfg.qdrant_url = None;
+        cfg.root = ".artesian".to_string();
+        assert_eq!(cfg.lane_lock_root(), Some(PathBuf::from(".artesian")));
+
+        cfg.qdrant_url = Some("http://127.0.0.1:6334".to_string());
+        cfg.root = ".artesian".to_string();
+        assert_eq!(cfg.lane_lock_root(), None);
+        cfg.root = "/var/lib/artesian/headwater".to_string();
+        assert_eq!(
+            cfg.lane_lock_root(),
+            Some(PathBuf::from("/var/lib/artesian/headwater"))
+        );
     }
 
     fn temp_dir(name: &str) -> PathBuf {
