@@ -805,3 +805,148 @@ fn flags_override_auto_and_environment() {
         assert_listing(&mut mcp, separator);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn writes_succeed_from_read_only_cwd_with_absolute_root() {
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+
+    struct ReadOnlyGuard(PathBuf);
+    impl Drop for ReadOnlyGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let temp = TempDir::new("mcp-ro-cwd");
+    let readonly_cwd = temp.join("readonly-cwd");
+    let writable_root = temp.join("memory-root");
+    let home = temp.join("home");
+    fs::create_dir_all(&readonly_cwd).unwrap();
+    fs::create_dir_all(&writable_root).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&readonly_cwd, fs::Permissions::from_mode(0o500)).unwrap();
+    let _guard = ReadOnlyGuard(readonly_cwd.clone());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_artesian-mcp"));
+    command
+        .current_dir(&readonly_cwd)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", temp.join("xdg-cache"))
+        .env("ARTESIAN_MCP_LOG", temp.join("mcp.log"))
+        .env("ARTESIAN_STATS_DIR", temp.join("stats"))
+        .env("XDG_CONFIG_HOME", temp.join("settings"))
+        .env_remove("ARTESIAN_LANE_LOCK_DIR")
+        .env_remove("ARTESIAN_MCP_TOOL_NAMES")
+        .env_remove("ARTESIAN_PLUGIN_TOOLSET")
+        .args([
+            "--backend",
+            "files",
+            "--root",
+            writable_root.to_str().unwrap(),
+            "--project",
+            "ro-cwd",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+
+    let mut mcp = Mcp::spawn(command, temp);
+    mcp.initialize("codex");
+
+    let stored = mcp.tool(
+        "memory.store",
+        json!({"content": "remember write without cwd permissions"}),
+    );
+    assert!(stored["id"].as_str().is_some(), "{stored}");
+
+    let canonical = mcp.tool(
+        "memory.store",
+        json!({"node_id": "ro-plan", "content": "plan v1"}),
+    );
+    let revised = mcp.tool(
+        "memory.revise",
+        json!({
+            "node_id": "ro-plan",
+            "expected_generation_id": canonical["id"],
+            "request_id": "ro-plan-v2",
+            "content": "plan v2"
+        }),
+    );
+    assert_ne!(revised["generation_id"], canonical["id"]);
+
+    mcp.tool(
+        "memory.session.checkpoint",
+        json!({
+            "agent_id": "worker",
+            "session_id": "ro-session",
+            "task_id": "ro-task",
+            "current_task": "Verify write path",
+            "next_step": "Assert lock location"
+        }),
+    );
+    mcp.tool(
+        "memory.anchor.set",
+        json!({"current_task": "Verify write path", "next_step": "Done"}),
+    );
+    mcp.tool("memory.kit.set", json!({"vision": "Write without cwd"}));
+
+    assert!(
+        !readonly_cwd.join(".artesian").exists(),
+        "server must not write .artesian into cwd"
+    );
+    assert!(
+        writable_root.join("locks").is_dir(),
+        "lane locks should live under the configured root"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_lane_lock_dir_overrides_root_under_read_only_cwd() {
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+
+    struct ReadOnlyGuard(PathBuf);
+    impl Drop for ReadOnlyGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let temp = TempDir::new("mcp-ro-cwd-override");
+    let readonly_cwd = temp.join("readonly-cwd");
+    let writable_root = temp.join("memory-root");
+    let explicit_locks = temp.join("explicit-locks");
+    fs::create_dir_all(&readonly_cwd).unwrap();
+    fs::create_dir_all(&writable_root).unwrap();
+    fs::set_permissions(&readonly_cwd, fs::Permissions::from_mode(0o500)).unwrap();
+    let _guard = ReadOnlyGuard(readonly_cwd.clone());
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_artesian-mcp"));
+    command
+        .current_dir(&readonly_cwd)
+        .env("ARTESIAN_LANE_LOCK_DIR", &explicit_locks)
+        .env("ARTESIAN_MCP_LOG", temp.join("mcp.log"))
+        .env("ARTESIAN_STATS_DIR", temp.join("stats"))
+        .env("XDG_CONFIG_HOME", temp.join("settings"))
+        .args([
+            "--backend",
+            "files",
+            "--root",
+            writable_root.to_str().unwrap(),
+            "--project",
+            "ro-cwd-override",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+
+    let mut mcp = Mcp::spawn(command, temp);
+    mcp.initialize("codex");
+    mcp.tool(
+        "memory.store",
+        json!({"content": "explicit lane lock dir wins"}),
+    );
+
+    assert!(explicit_locks.is_dir());
+    assert!(!writable_root.join("locks").exists());
+    assert!(!readonly_cwd.join(".artesian").exists());
+}

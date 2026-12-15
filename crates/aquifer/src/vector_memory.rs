@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -500,6 +501,7 @@ impl VectorMemoryConfig {
 pub struct VectorMemoryBackend<V: VectorStore> {
     store: V,
     config: VectorMemoryConfig,
+    lane_lock_root: Option<PathBuf>,
     read_only_retrieval: bool,
     embedder: Arc<dyn TextEmbedder>,
     reranker: Option<Arc<dyn crate::Reranker>>,
@@ -521,6 +523,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(Self {
             store,
             config,
+            lane_lock_root: None,
             read_only_retrieval: false,
             embedder,
             reranker: None,
@@ -528,6 +531,13 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             episode_index: Arc::new(Mutex::new(EpisodeIndex::new())),
             parent_samples: Arc::new(Mutex::new(ParentSizeSamples::default())),
         })
+    }
+
+    /// Scope `SessionLaneLock` files to a rooted directory instead of user cache.
+    pub fn with_lane_lock_root(mut self, root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        self.lane_lock_root = (!root.as_os_str().is_empty()).then_some(root);
+        self
     }
 
     /// Read existing vectors without provisioning indexes, metadata, or access writebacks.
@@ -1722,7 +1732,11 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         async move {
             memory.validate_confidence()?;
             memory.validate_record_semantics()?;
-            let _lane_guard = SessionLaneLock::default_rooted()
+            let lane_lock = match self.lane_lock_root.as_deref() {
+                Some(root) => SessionLaneLock::for_root(root),
+                None => SessionLaneLock::default_rooted(),
+            };
+            let _lane_guard = lane_lock
                 .acquire(&self.config.collection, memory.session_id.as_deref())
                 .await?;
             self.ensure_ready().await?;
@@ -2906,6 +2920,46 @@ mod tests {
         ));
         assert_eq!(store.writes.load(Ordering::SeqCst), 0);
         assert_eq!(foreign.writes.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite-vec")]
+    #[tokio::test]
+    async fn with_lane_lock_root_places_locks_under_configured_root() {
+        use crate::SqliteVecVectorStore;
+
+        struct ZeroEmbedder;
+
+        impl TextEmbedder for ZeroEmbedder {
+            fn embed_query(&self, _text: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![0.0; PINNED_FASTEMBED_DIMENSIONS])
+            }
+            fn embed_passage(&self, _text: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![0.0; PINNED_FASTEMBED_DIMENSIONS])
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-vector-lock-root-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteVecVectorStore::in_memory().expect("in-memory sqlite");
+        let backend = VectorMemoryBackend::with_embedder(
+            store,
+            VectorMemoryConfig::new("lock_root_test"),
+            Arc::new(ZeroEmbedder),
+        )
+        .unwrap()
+        .with_lane_lock_root(&dir);
+
+        let record = backend
+            .store(StoreMemory::atom("lane lock follows configured root"))
+            .await
+            .unwrap();
+        assert_eq!(record.content, "lane lock follows configured root");
+        assert!(dir.join("locks").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
