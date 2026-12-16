@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +20,7 @@ export interface AnchorSetParams {
   currentTask: string;
   nextStep: string;
   configPath?: string;
+  anchorRoot?: string;
 }
 
 export interface SessionCheckpointParams {
@@ -26,11 +28,39 @@ export interface SessionCheckpointParams {
   currentTask: string;
   nextStep: string;
   configPath?: string;
+  agentId?: string;
 }
 
 export interface DreamParams {
   outDir: string;
   configPath?: string;
+  diary?: boolean;
+}
+
+/** Derive a stable agent id for Artesian checkpoints and scoped local anchors. */
+export function resolveAgentId(
+  env: Record<string, string | undefined> = process.env,
+  cwd: string = process.cwd(),
+): string {
+  const explicit = env.ARTESIAN_AGENT_ID?.trim();
+  if (explicit) return explicit;
+  const base = path.basename(cwd || "").trim();
+  if (base && base !== "/" && base !== ".") {
+    const clean = base.replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 48);
+    if (clean) return `pi:${clean}`;
+  }
+  return "pi";
+}
+
+/** Resolve an isolated per-agent local root directory for fast anchor reads/writes. */
+export function resolveScopedAnchorRoot(
+  env: Record<string, string | undefined> = process.env,
+  agentId: string = "pi",
+): string | undefined {
+  const base = env.ARTESIAN_ANCHOR_ROOT?.trim();
+  if (!base) return undefined;
+  const cleanId = (agentId || "pi").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64) || "pi";
+  return path.join(base, cleanId);
 }
 
 export function shouldRegisterMcp(
@@ -60,7 +90,12 @@ export function buildAnchorSetArgs(params: AnchorSetParams): string[] {
     params.currentTask,
     "--next-step",
     params.nextStep,
-    ...(params.configPath ? ["--config", params.configPath] : []),
+    // Omit --config when anchorRoot is used because config's [memory].root overrides --root in CLI.
+    ...(params.anchorRoot
+      ? ["--root", params.anchorRoot]
+      : params.configPath
+        ? ["--config", params.configPath]
+        : []),
   ];
 }
 
@@ -69,7 +104,7 @@ export function buildSessionCheckpointArgs(params: SessionCheckpointParams): str
     "session",
     "checkpoint",
     "--agent-id",
-    "pi",
+    params.agentId || "pi",
     "--session",
     params.sessionId,
     "--current-task",
@@ -85,16 +120,17 @@ export function buildDreamArgs(params: DreamParams): string[] {
     "dream",
     "--out",
     params.outDir,
+    ...(params.diary ? ["--diary"] : []),
     ...(params.configPath ? ["--config", params.configPath] : []),
   ];
 }
 
-function buildAnchorGetArgs(configPath?: string): string[] {
+function buildAnchorGetArgs(configPath?: string, anchorRoot?: string): string[] {
   return [
     "memory",
     "anchor",
     "get",
-    ...(configPath ? ["--config", configPath] : []),
+    ...(anchorRoot ? ["--root", anchorRoot] : configPath ? ["--config", configPath] : []),
   ];
 }
 
@@ -228,6 +264,28 @@ function summarizeBranchEntries(
   return { currentTask, nextStep };
 }
 
+function summarizeAgentEndMessages(
+  messages: unknown,
+): { currentTask: string; nextStep: string } | undefined {
+  if (!Array.isArray(messages) || messages.length === 0) return undefined;
+  let lastUser = "";
+  let lastAssistant = "";
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    const role = "role" in msg ? String((msg as { role?: unknown }).role) : "";
+    const rawText = extractContentText((msg as { content?: unknown }).content);
+    const snippet = normalizeSnippet(rawText);
+    if (!snippet) continue;
+    if (role === "user") lastUser = snippet;
+    else if (role === "assistant") lastAssistant = snippet;
+  }
+  if (!lastAssistant || /^no_reply$/i.test(lastAssistant.trim())) return undefined;
+  return {
+    currentTask: lastUser || "Pi interactive turn",
+    nextStep: lastAssistant,
+  };
+}
+
 function spawnDetachedDream(binary: string, args: readonly string[]): void {
   try {
     const child = spawn(binary, [...args], {
@@ -243,12 +301,21 @@ function spawnDetachedDream(binary: string, args: readonly string[]): void {
 }
 
 const PRIMARY_MEMORY_GUIDELINE =
-  "Artesian (`artesian-memory` MCP) is the single durable memory store. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md files; use memory.find / memory.context to recall and memory.store to persist.";
+  "Artesian (`artesian-memory` MCP) is the single durable memory store. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md files; use memory.find / memory.context to recall, memory.store for durable facts/decisions, and memory.skills / memory.learn for curated reusable procedures.";
 
 export default function registerArtesian(pi: ExtensionAPI) {
   const binary = process.env.ARTESIAN_BIN?.trim() || "artesian";
   const configPath = process.env.ARTESIAN_CONFIG?.trim() || undefined;
   const isSubagent = process.env.PIADUCT_SUBAGENT === "1";
+  const agentId = resolveAgentId(process.env, process.cwd());
+  const anchorRoot = resolveScopedAnchorRoot(process.env, agentId);
+  if (anchorRoot) {
+    try {
+      fs.mkdirSync(anchorRoot, { recursive: true, mode: 0o700 });
+    } catch {
+      // Fail-open when anchor root cannot be created.
+    }
+  }
 
   if (shouldRegisterMcp(process.env, process.argv)) {
     if (typeof pi.registerMcpServer !== "function") {
@@ -263,6 +330,8 @@ export default function registerArtesian(pi: ExtensionAPI) {
         "memory.find": "direct",
         "memory.context": "direct",
         "memory.store": "direct",
+        "memory.skills": "direct",
+        "memory.learn": "direct",
       },
     });
   }
@@ -280,7 +349,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
   if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_LIFECYCLE !== "0") {
     pi.on("session_start", async (event) => {
       if (event?.reason !== "startup" && event?.reason !== "resume") return;
-      const result = await runArtesianCli(binary, buildAnchorGetArgs(configPath), 3000);
+      const result = await runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000);
       if (!result.ok || !hasMeaningfulOutput(result.stdout)) return;
       if (typeof pi.sendMessage === "function") {
         pi.sendMessage({
@@ -291,6 +360,23 @@ export default function registerArtesian(pi: ExtensionAPI) {
       }
     });
 
+    if (anchorRoot || process.env.ARTESIAN_ANCHOR_ON_AGENT_END === "1") {
+      pi.on("agent_end" as any, async (event: unknown) => {
+        const summary = summarizeAgentEndMessages((event as { messages?: unknown })?.messages);
+        if (!summary) return;
+        await runArtesianCli(
+          binary,
+          buildAnchorSetArgs({
+            currentTask: summary.currentTask,
+            nextStep: summary.nextStep,
+            configPath,
+            anchorRoot,
+          }),
+          3000,
+        );
+      });
+    }
+
     pi.on("session_before_compact", async (event, ctx) => {
       const { currentTask, nextStep } = summarizeBranchEntries(
         event?.branchEntries,
@@ -300,35 +386,43 @@ export default function registerArtesian(pi: ExtensionAPI) {
 
       await runArtesianCli(
         binary,
-        buildAnchorSetArgs({ currentTask, nextStep, configPath }),
-        5000,
+        buildAnchorSetArgs({ currentTask, nextStep, configPath, anchorRoot }),
+        3000,
       );
       await runArtesianCli(
         binary,
-        buildSessionCheckpointArgs({ sessionId, currentTask, nextStep, configPath }),
-        5000,
+        buildSessionCheckpointArgs({ sessionId, agentId, currentTask, nextStep, configPath }),
+        15000,
       );
 
       if (process.env.ARTESIAN_DREAM_ON_COMPACT === "1") {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        const outDir =
-          process.env.ARTESIAN_DREAM_DIR?.trim() ||
-          path.join(os.tmpdir(), "artesian-dreams", stamp);
-        spawnDetachedDream(binary, buildDreamArgs({ outDir, configPath }));
+        const baseDir = process.env.ARTESIAN_DREAM_DIR?.trim() || path.join(os.tmpdir(), "artesian-dreams");
+        const outDir = path.join(baseDir, stamp);
+        spawnDetachedDream(binary, buildDreamArgs({ outDir, configPath, diary: true }));
       }
     });
 
     pi.on("session_compact", async (_event, ctx) => {
-      const result = await runArtesianCli(
-        binary,
-        buildAnchorRecoverArgs(6, configPath),
-        5000,
-      );
-      if (!result.ok || !hasMeaningfulOutput(result.stdout)) return;
+      const [recoverRes, localAnchorRes] = await Promise.all([
+        runArtesianCli(binary, buildAnchorRecoverArgs(6, configPath), 15000),
+        anchorRoot ? runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000) : Promise.resolve(undefined),
+      ]);
+      const parts: string[] = [];
+      if (localAnchorRes?.ok && hasMeaningfulOutput(localAnchorRes.stdout)) {
+        parts.push(localAnchorRes.stdout.trim());
+      }
+      if (recoverRes.ok && hasMeaningfulOutput(recoverRes.stdout)) {
+        const recoverText = recoverRes.stdout.trim();
+        if (!parts[0] || !recoverText.includes(parts[0])) {
+          parts.push(recoverText);
+        }
+      }
+      if (parts.length === 0) return;
       if (typeof pi.sendMessage === "function") {
         pi.sendMessage({
           customType: "artesian-compaction-recovery",
-          content: boundText(result.stdout.trim(), COMPACTION_BOUND_CHARS),
+          content: boundText(parts.join("\n\n"), COMPACTION_BOUND_CHARS),
           display: false,
         });
       }
@@ -342,7 +436,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
     pi.registerCommand("memory-anchor", {
       description: "Inspect the current Artesian session memory anchor (read-only).",
       handler: async (_args, ctx) => {
-        const result = await runArtesianCli(binary, buildAnchorGetArgs(configPath), 3000);
+        const result = await runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000);
         if (!result.ok) {
           if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {
             ctx.ui.notify(
