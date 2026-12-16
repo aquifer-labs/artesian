@@ -539,18 +539,22 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
 
     async fn prepare_read(&self) -> MemoryResult<bool> {
         if self.read_only_retrieval {
-            if !self
-                .store
-                .collection_present(&self.config.collection)
-                .await?
-            {
-                return Ok(false);
-            }
-            self.check_compat_metadata(&CollectionCompat::from_config(&self.config))
-                .await?;
-        } else {
-            self.ensure_ready().await?;
+            return self.prepare_existing_read().await;
         }
+        self.ensure_ready().await?;
+        Ok(true)
+    }
+
+    async fn prepare_existing_read(&self) -> MemoryResult<bool> {
+        if !self
+            .store
+            .collection_present(&self.config.collection)
+            .await?
+        {
+            return Ok(false);
+        }
+        self.check_compat_metadata(&CollectionCompat::from_config(&self.config))
+            .await?;
         Ok(true)
     }
 
@@ -2095,7 +2099,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
         async move {
-            if !self.prepare_read().await? {
+            if !self.prepare_existing_read().await? {
                 return Ok(Vec::new());
             }
             self.store
