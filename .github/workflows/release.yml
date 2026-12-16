@@ -142,6 +142,7 @@ jobs:
         if: steps.published.outputs.skip != 'true'
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
           # Belt and braces behind the skip above: never replace an asset that is already there.
           overwrite_files: false
           files: |
