@@ -80,7 +80,7 @@ function createMockPi() {
   return { pi, mcpServers, handlers, commands, messages };
 }
 
-test("the Pi package defers discovery except for direct find and store", () => {
+test("the Pi package defers discovery except for direct find, context, and store", () => {
   const registrations = [];
   withEnv(
     { PIADUCT_SUBAGENT: undefined, ARTESIAN_PI_NO_MCP: undefined },
@@ -93,7 +93,11 @@ test("the Pi package defers discovery except for direct find and store", () => {
   assert.equal(name, "artesian-memory");
   assert.equal(config.command, fileURLToPath(new URL("plugins/artesian/bin/artesian-mcp", root)));
   assert.equal(config.exposure, "deferred");
-  assert.deepEqual(config.toolExposure, { "memory.find": "direct", "memory.store": "direct" });
+  assert.deepEqual(config.toolExposure, {
+    "memory.find": "direct",
+    "memory.context": "direct",
+    "memory.store": "direct",
+  });
 });
 
 test("older Pi releases identify the missing feature", () => {
@@ -443,6 +447,7 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         PIADUCT_SUBAGENT: undefined,
         ARTESIAN_PI_NO_MCP: undefined,
         ARTESIAN_PI_LIFECYCLE: "0",
+        ARTESIAN_PI_PRIMARY_MEMORY: undefined,
       },
       () => {
         const { pi, mcpServers, handlers, commands } = createMockPi();
@@ -450,6 +455,28 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         assert.equal(mcpServers.length, 1);
         assert.equal(handlers.size, 0);
         assert.equal(commands.has("memory-anchor"), true);
+      },
+    );
+
+    // 4. ARTESIAN_PI_PRIMARY_MEMORY=1 injects concise primary-memory guideline once per promptOptions
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_PI_PRIMARY_MEMORY: "1",
+      },
+      async () => {
+        const { pi, handlers } = createMockPi();
+        register(pi);
+        assert.equal(handlers.has("before_agent_start"), true);
+        const [onBeforeAgentStart] = handlers.get("before_agent_start");
+        const promptGuidelines = [];
+        await onBeforeAgentStart({ systemPromptOptions: { promptGuidelines } }, {});
+        await onBeforeAgentStart({ systemPromptOptions: { promptGuidelines } }, {});
+        assert.equal(promptGuidelines.length, 1);
+        assert.match(promptGuidelines[0], /memory\.store/);
+        assert.match(promptGuidelines[0], /MEMORY\.md/);
       },
     );
   } finally {

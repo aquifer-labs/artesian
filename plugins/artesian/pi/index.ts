@@ -242,6 +242,9 @@ function spawnDetachedDream(binary: string, args: readonly string[]): void {
   }
 }
 
+const PRIMARY_MEMORY_GUIDELINE =
+  "Artesian (`artesian-memory` MCP) is the single durable memory store. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md files; use memory.find / memory.context to recall and memory.store to persist.";
+
 export default function registerArtesian(pi: ExtensionAPI) {
   const binary = process.env.ARTESIAN_BIN?.trim() || "artesian";
   const configPath = process.env.ARTESIAN_CONFIG?.trim() || undefined;
@@ -256,7 +259,21 @@ export default function registerArtesian(pi: ExtensionAPI) {
       command: fileURLToPath(new URL("../bin/artesian-mcp", import.meta.url)),
       description: "Manage project memory with Artesian.",
       exposure: "deferred",
-      toolExposure: { "memory.find": "direct", "memory.store": "direct" },
+      toolExposure: {
+        "memory.find": "direct",
+        "memory.context": "direct",
+        "memory.store": "direct",
+      },
+    });
+  }
+
+  if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_PRIMARY_MEMORY === "1") {
+    pi.on("before_agent_start" as any, async (event: unknown) => {
+      const guidelines = (event as { systemPromptOptions?: { promptGuidelines?: unknown } })
+        ?.systemPromptOptions?.promptGuidelines;
+      if (Array.isArray(guidelines) && !guidelines.includes(PRIMARY_MEMORY_GUIDELINE)) {
+        guidelines.push(PRIMARY_MEMORY_GUIDELINE);
+      }
     });
   }
 
