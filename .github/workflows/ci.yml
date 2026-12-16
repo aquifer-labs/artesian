@@ -162,7 +162,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             old_sha256: 94c368f7caf74d739f4567969d41430d5cb7b48b2da78d32b4aabce3851d9cbe
             current_sha256: 522ed5c6baad73914518dca737c281481854ba3937dc5bfeb1caa6c7c40e37c2
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             old_sha256: fa4ed07d14db017c69428e14ddedf551bebe7a66595350cf3833a2c9003b2fb1
             current_sha256: 13c5c53dcf83337460c42b564702bcd59406050f84faeaf1cdbb1c24bf67d0a2

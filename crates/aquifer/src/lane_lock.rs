@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    env,
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -29,12 +31,16 @@ impl SessionLaneLock {
         }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn for_root(root: impl AsRef<Path>) -> Self {
+        Self::new(resolve_lock_dir(Some(root.as_ref())))
+    }
+
     pub fn default_rooted() -> Self {
-        Self::new(
-            std::env::var_os("ARTESIAN_LANE_LOCK_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(".artesian").join("locks")),
-        )
+        Self::new(resolve_lock_dir(None))
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -186,4 +192,130 @@ fn now_unix_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis())
+}
+
+fn resolve_lock_dir(root: Option<&Path>) -> PathBuf {
+    resolve_lock_dir_with(root, |name| env::var_os(name), env::home_dir, env::temp_dir)
+}
+
+fn resolve_lock_dir_with(
+    root: Option<&Path>,
+    env_var: impl Fn(&str) -> Option<OsString>,
+    home_dir: impl Fn() -> Option<PathBuf>,
+    temp_dir: impl Fn() -> PathBuf,
+) -> PathBuf {
+    if let Some(dir) = env_var("ARTESIAN_LANE_LOCK_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        return dir;
+    }
+    if let Some(root) = root.filter(|path| !path.as_os_str().is_empty()) {
+        return root.join("locks");
+    }
+    if let Some(xdg) = env_var("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return xdg.join("artesian").join("locks");
+    }
+    if let Some(home) = env_var("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(home_dir)
+        .filter(|path| path.is_absolute())
+    {
+        return home.join(".cache").join("artesian").join("locks");
+    }
+    temp_dir().join(user_scoped_temp_locks_dir())
+}
+
+fn user_scoped_temp_locks_dir() -> String {
+    #[cfg(all(unix, feature = "vector"))]
+    {
+        format!("artesian-locks-{}", nix::unistd::Uid::effective())
+    }
+    #[cfg(not(all(unix, feature = "vector")))]
+    {
+        let user = env::var("USER")
+            .or_else(|_| env::var("LOGNAME"))
+            .or_else(|_| env::var("USERNAME"))
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| std::process::id().to_string());
+        format!("artesian-locks-{}", sanitize_lane_part(&user))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn resolves_lock_dir_precedence_without_cwd_fallback() {
+        let env_map = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), OsString::from(v)))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        let explicit = resolve_lock_dir_with(
+            Some(Path::new("/var/lib/artesian")),
+            env_map(&[
+                ("ARTESIAN_LANE_LOCK_DIR", "/custom/locks"),
+                ("XDG_CACHE_HOME", "/xdg"),
+                ("HOME", "/home/user"),
+            ]),
+            || Some(PathBuf::from("/home/user")),
+            || PathBuf::from("/tmp"),
+        );
+        assert_eq!(explicit, PathBuf::from("/custom/locks"));
+
+        let rooted = resolve_lock_dir_with(
+            Some(Path::new("/var/lib/artesian")),
+            env_map(&[
+                ("ARTESIAN_LANE_LOCK_DIR", ""),
+                ("XDG_CACHE_HOME", "/xdg"),
+                ("HOME", "/home/user"),
+            ]),
+            || Some(PathBuf::from("/home/user")),
+            || PathBuf::from("/tmp"),
+        );
+        assert_eq!(rooted, PathBuf::from("/var/lib/artesian/locks"));
+
+        let xdg = resolve_lock_dir_with(
+            Some(Path::new("")),
+            env_map(&[("XDG_CACHE_HOME", "/xdg/cache"), ("HOME", "/home/user")]),
+            || Some(PathBuf::from("/home/user")),
+            || PathBuf::from("/tmp"),
+        );
+        assert_eq!(xdg, PathBuf::from("/xdg/cache/artesian/locks"));
+
+        let home_fallback = resolve_lock_dir_with(
+            None,
+            env_map(&[("XDG_CACHE_HOME", "relative/cache"), ("HOME", "/home/user")]),
+            || Some(PathBuf::from("/home/user")),
+            || PathBuf::from("/tmp"),
+        );
+        assert_eq!(
+            home_fallback,
+            PathBuf::from("/home/user/.cache/artesian/locks")
+        );
+
+        let temp_fallback = resolve_lock_dir_with(
+            None,
+            env_map(&[]),
+            || None,
+            || PathBuf::from("/tmp/artesian-test-tmp"),
+        );
+        assert_eq!(
+            temp_fallback,
+            PathBuf::from("/tmp/artesian-test-tmp").join(user_scoped_temp_locks_dir())
+        );
+    }
 }

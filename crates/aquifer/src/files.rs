@@ -264,7 +264,7 @@ impl MemoryBackend for FilesBackend {
             memory.validate_confidence()?;
             memory.validate_record_semantics()?;
             let collection = self.root.display().to_string();
-            let _lane_guard = SessionLaneLock::default_rooted()
+            let _lane_guard = SessionLaneLock::for_root(&self.root)
                 .acquire(&collection, memory.session_id.as_deref())
                 .await?;
             let _guard = memory_write_lock(&self.memory_dir()).await?;

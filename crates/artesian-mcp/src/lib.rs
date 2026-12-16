@@ -785,6 +785,13 @@ impl MemoryServer {
         }
         #[allow(unused_mut)]
         let mut server = Self::with_collections(config.collection.clone(), collections);
+        if !config.root.trim().is_empty() {
+            let task_root = PathBuf::from(&config.root).join("tasks");
+            server.task_root = task_root.clone();
+            server.team_runtime = Arc::new(AsyncMutex::new(TeamRuntime::new(
+                TeamRuntimeConfig::new(server.repo_root.clone(), task_root),
+            )));
+        }
         #[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
         if config.collections_discovery.enabled
             && let Some((store, embedder)) = qdrant
@@ -2626,7 +2633,17 @@ impl ProcessDefaults {
                     repo_root.join(path)
                 }
             })
-            .unwrap_or_else(|| repo_root.join(".artesian").join("spawns"));
+            .unwrap_or_else(|| {
+                let root = PathBuf::from(&config.memory.root);
+                let base = if root.as_os_str().is_empty() {
+                    repo_root.join(".artesian")
+                } else if root.is_absolute() {
+                    root
+                } else {
+                    repo_root.join(root)
+                };
+                base.join("spawns")
+            });
         Self {
             registry_dir,
             max_concurrent_spawns: config
@@ -6510,6 +6527,9 @@ fn vector_backend<V: aquifer::VectorStore + 'static>(
 ) -> anyhow::Result<Arc<dyn MemoryBackend>> {
     let mut backend =
         VectorMemoryBackend::with_embedder(store, vector_memory_config_from(config), embedder)?;
+    if let Some(lock_root) = config.lane_lock_root() {
+        backend = backend.with_lane_lock_root(lock_root);
+    }
     if access == CollectionAccess::ReadOnly {
         backend = backend.with_read_only_retrieval();
     }
