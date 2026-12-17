@@ -20,6 +20,7 @@ const {
   buildSessionCheckpointArgs,
   buildDreamArgs,
   runArtesianCli,
+  stripHostPromptWrappers,
 } = mod;
 
 function withEnv(overrides, fn) {
@@ -569,6 +570,28 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         assert.equal(calls[0].includes("--config"), false);
         assert.ok(calls[0].includes("Check partition parity"));
         assert.ok(calls[0].includes("Parity verified OK"));
+
+        // Orca & OpenBot leading banners are stripped so anchor current_task holds the real request
+        const wrappedUserPrompt =
+          '[Orca: your live work now, from your Items and `"${ORCA_CLI_COMMAND:-orca}" bot work list`.]\n' +
+          "<<<\nitem:12 demo\n>>>\n\n" +
+          "[Your SOUL.md changed outside this chat since you last saw it.]\n" +
+          "Added:\n<<<\n- rule A\n>>>\n\n" +
+          "Review PR #42 end-to-end";
+        await onAgentEnd({
+          messages: [
+            { role: "user", content: wrappedUserPrompt },
+            { role: "assistant", content: [{ type: "text", text: "Approved PR #42" }] },
+          ],
+        });
+
+        const calls2 = (await readFile(scopedLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.equal(calls2.length, 2);
+        assert.ok(calls2[1].includes("Review PR #42 end-to-end"));
+        assert.equal(stripHostPromptWrappers(wrappedUserPrompt), "Review PR #42 end-to-end");
       },
     );
   } finally {

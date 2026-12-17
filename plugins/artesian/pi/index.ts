@@ -225,6 +225,44 @@ function normalizeSnippet(text: string, maxChars: number = 240): string {
   return boundText(collapsed, maxChars);
 }
 
+const HOST_CONTEXT_CARRYOVER_RE =
+  /^\[Conversation context carried over from[\s\S]*?\[End of prior conversation context\.[^\]]*\]\s*/i;
+const HOST_ORCA_FIRST_RUN_RE =
+  /^\[Orca:\s*you are in your first run\b[^\]]*\]\s*(?:##\s*First run[^\n]*(?:\n+- [^\n]*)*)?\s*/i;
+const HOST_ORCA_HEADER_RE = /^\[(?:Orca|Host|System):[^\]]+\]\s*(?:<<<[\s\S]*?>>>\s*)?/i;
+const HOST_FILE_CHANGE_RE =
+  /^\[Your [^\]]+ changed outside this chat[^\]]*\](?:\n+(?:Added|Removed|Changed|Updated):\n<<<[\s\S]*?>>>|\n+(?:New|Changed|Removed|Updated):[^\n]*)*\s*/i;
+const HOST_OPENBOT_TAG_RE = /^<openbot_[a-z_]+>[\s\S]*?<\/openbot_[a-z_]+>\s*/i;
+
+/** Strip leading host-injected prompt wrappers (Orca/OpenBot banners) so anchor current_task captures the real task. */
+export function stripHostPromptWrappers(rawText: string): string {
+  const trimmed = (rawText ?? "").trim();
+  if (!trimmed) return "";
+
+  let out = trimmed;
+  for (const sep of ["\n--- user reply ---\n", "\n--- current message ---\n"]) {
+    const idx = out.lastIndexOf(sep);
+    if (idx !== -1) {
+      out = out.slice(idx + sep.length).trimStart();
+    }
+  }
+
+  for (let i = 0; i < 16; i += 1) {
+    const before = out;
+    out = out
+      .replace(HOST_CONTEXT_CARRYOVER_RE, "")
+      .replace(HOST_ORCA_FIRST_RUN_RE, "")
+      .replace(HOST_FILE_CHANGE_RE, "")
+      .replace(HOST_ORCA_HEADER_RE, "")
+      .replace(HOST_OPENBOT_TAG_RE, "")
+      .trimStart();
+    if (out === before) break;
+  }
+
+  const finalOut = out.trim();
+  return finalOut || trimmed;
+}
+
 function summarizeBranchEntries(
   branchEntries: readonly SessionEntry[] | undefined,
   customInstructions?: string,
@@ -239,7 +277,8 @@ function summarizeBranchEntries(
     if (entry.type === "message" && entry.message) {
       const role = "role" in entry.message ? String(entry.message.role) : "";
       if (role === "toolResult") continue;
-      const text = normalizeSnippet(extractContentText(entry.message.content));
+      const raw = extractContentText(entry.message.content);
+      const text = normalizeSnippet(role === "user" ? stripHostPromptWrappers(raw) : raw);
       if (!text) continue;
       lastAny = text;
       if (role === "user") lastUser = text;
@@ -256,7 +295,7 @@ function summarizeBranchEntries(
     }
   }
 
-  const hint = customInstructions ? normalizeSnippet(customInstructions) : "";
+  const hint = customInstructions ? normalizeSnippet(stripHostPromptWrappers(customInstructions)) : "";
   const currentTask = lastUser || hint || lastAny || "Pi session before compaction";
   const nextStep =
     lastAssistantOrSummary || hint || lastAny || "Resume from compacted Pi session context";
@@ -274,7 +313,7 @@ function summarizeAgentEndMessages(
     if (!msg || typeof msg !== "object") continue;
     const role = "role" in msg ? String((msg as { role?: unknown }).role) : "";
     const rawText = extractContentText((msg as { content?: unknown }).content);
-    const snippet = normalizeSnippet(rawText);
+    const snippet = normalizeSnippet(role === "user" ? stripHostPromptWrappers(rawText) : rawText);
     if (!snippet) continue;
     if (role === "user") lastUser = snippet;
     else if (role === "assistant") lastAssistant = snippet;
