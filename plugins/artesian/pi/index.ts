@@ -225,16 +225,39 @@ function normalizeSnippet(text: string, maxChars: number = 240): string {
   return boundText(collapsed, maxChars);
 }
 
+const HOST_MAIL_HEADER_RE =
+  /^(?:─{3,}|-{3,})\s*From:\s*\S+[^\n]*─{0,}\s*\n(?:\s*Subject:\s*([^\n]+)\n?)?/i;
 const HOST_CONTEXT_CARRYOVER_RE =
   /^\[Conversation context carried over from[\s\S]*?\[End of prior conversation context\.[^\]]*\]\s*/i;
 const HOST_ORCA_FIRST_RUN_RE =
-  /^\[Orca:\s*you are in your first run\b[^\]]*\]\s*(?:##\s*First run[^\n]*(?:\n+- [^\n]*)*)?\s*/i;
+  /^\[Orca:\s*you are in your first run\b[^\]]*\]\s*(?:##\s*First run[^\n]*(?:\n+- [^\n]*)+)?\s*/i;
 const HOST_ORCA_HEADER_RE = /^\[(?:Orca|Host|System):[^\]]+\]\s*(?:<<<[\s\S]*?>>>\s*)?/i;
 const HOST_FILE_CHANGE_RE =
   /^\[Your [^\]]+ changed outside this chat[^\]]*\](?:\n+(?:Added|Removed|Changed|Updated):\n<<<[\s\S]*?>>>|\n+(?:New|Changed|Removed|Updated):[^\n]*)*\s*/i;
 const HOST_OPENBOT_TAG_RE = /^<openbot_[a-z_]+>[\s\S]*?<\/openbot_[a-z_]+>\s*/i;
 
-/** Strip leading host-injected prompt wrappers (Orca/OpenBot banners) so anchor current_task captures the real task. */
+const TRIVIAL_ACK_WORDS = new Set([
+  "ok", "okay", "k", "kk", "yes", "yep", "yeah", "yea", "sure", "done", "thx", "thanks", "ty",
+  "ок", "окей", "оки", "да", "ага", "угу", "подтверждаю", "принято", "хорошо", "ясно", "понял",
+  "поняла", "понятно", "спс", "спасибо", "готово", "+", "++",
+]);
+
+/** True for brief confirmations/emoji reactions so anchors preserve the substantive task instead. */
+export function isTrivialAck(text: string): boolean {
+  const clean = (text ?? "").trim();
+  if (!clean) return true;
+  if (clean.length > 36) return false;
+  if (!/[\p{L}\p{N}]/u.test(clean) && /\p{Extended_Pictographic}|[\u2600-\u27BF]/u.test(clean)) {
+    return true;
+  }
+  const tokens = clean
+    .toLowerCase()
+    .split(/[\s,;:!?.…]+/)
+    .filter(Boolean);
+  return tokens.length >= 1 && tokens.length <= 3 && tokens.every((w) => TRIVIAL_ACK_WORDS.has(w));
+}
+
+/** Strip leading host-injected prompt wrappers and agent-mail headers so anchors hold the real task. */
 export function stripHostPromptWrappers(rawText: string): string {
   const trimmed = (rawText ?? "").trim();
   if (!trimmed) return "";
@@ -256,11 +279,39 @@ export function stripHostPromptWrappers(rawText: string): string {
       .replace(HOST_ORCA_HEADER_RE, "")
       .replace(HOST_OPENBOT_TAG_RE, "")
       .trimStart();
+    const mailMatch = HOST_MAIL_HEADER_RE.exec(out);
+    if (mailMatch) {
+      const subject = (mailMatch[1] || "").trim();
+      const rest = out.slice(mailMatch[0].length).trimStart();
+      out = subject && rest ? `${subject} — ${rest}` : subject || rest;
+    }
     if (out === before) break;
   }
 
   const finalOut = out.trim();
   return finalOut || trimmed;
+}
+
+/** Extract clean Goal and Next Steps from a Pi compaction summary markdown block. */
+export function summarizeCompactionEntry(
+  summary?: string,
+): { currentTask: string; nextStep: string } | undefined {
+  const text = (summary ?? "").trim();
+  if (!text) return undefined;
+  const extractSection = (headingRe: RegExp): string => {
+    const match = headingRe.exec(text);
+    if (!match) return "";
+    const after = text.slice(match.index + match[0].length);
+    const nextHeading = /\n##\s+/.exec(after);
+    const body = (nextHeading ? after.slice(0, nextHeading.index) : after).trim();
+    return normalizeSnippet(body.replace(/^[-*]\s+/gm, ""), 240);
+  };
+  const goal = extractSection(/^##\s*Goal\b[^\n]*\n?/im) || normalizeSnippet(text, 240);
+  const nextStep =
+    extractSection(/^##\s*(?:Next Steps?|In Progress|Active)\b[^\n]*\n?/im) ||
+    "Continue from compacted summary";
+  if (!goal || isTrivialAck(goal)) return undefined;
+  return { currentTask: goal, nextStep };
 }
 
 function summarizeBranchEntries(
@@ -281,7 +332,7 @@ function summarizeBranchEntries(
       const text = normalizeSnippet(role === "user" ? stripHostPromptWrappers(raw) : raw);
       if (!text) continue;
       lastAny = text;
-      if (role === "user") lastUser = text;
+      if (role === "user" && !isTrivialAck(text)) lastUser = text;
       else if (role === "assistant") lastAssistantOrSummary = text;
     } else if (entry.type === "compaction" || entry.type === "branch_summary") {
       const text = normalizeSnippet(entry.summary ?? "");
@@ -315,12 +366,12 @@ function summarizeAgentEndMessages(
     const rawText = extractContentText((msg as { content?: unknown }).content);
     const snippet = normalizeSnippet(role === "user" ? stripHostPromptWrappers(rawText) : rawText);
     if (!snippet) continue;
-    if (role === "user") lastUser = snippet;
+    if (role === "user" && !isTrivialAck(snippet)) lastUser = snippet;
     else if (role === "assistant") lastAssistant = snippet;
   }
-  if (!lastAssistant || /^no_reply$/i.test(lastAssistant.trim())) return undefined;
+  if (!lastAssistant || /^no_reply$/i.test(lastAssistant.trim()) || !lastUser) return undefined;
   return {
-    currentTask: lastUser || "Pi interactive turn",
+    currentTask: lastUser,
     nextStep: lastAssistant,
   };
 }
@@ -442,7 +493,36 @@ export default function registerArtesian(pi: ExtensionAPI) {
       }
     });
 
-    pi.on("session_compact", async (_event, ctx) => {
+    pi.on("session_compact", async (event, ctx) => {
+      const compactSummaryText = (event as { compactionEntry?: { summary?: string } })?.compactionEntry?.summary;
+      const distilled = summarizeCompactionEntry(compactSummaryText);
+      const sessionId = ctx?.sessionManager?.getSessionId?.() || "pi-session";
+      if (distilled) {
+        await Promise.all([
+          runArtesianCli(
+            binary,
+            buildAnchorSetArgs({
+              currentTask: distilled.currentTask,
+              nextStep: distilled.nextStep,
+              configPath,
+              anchorRoot,
+            }),
+            3000,
+          ),
+          runArtesianCli(
+            binary,
+            buildSessionCheckpointArgs({
+              sessionId,
+              agentId,
+              currentTask: distilled.currentTask,
+              nextStep: distilled.nextStep,
+              configPath,
+            }),
+            15000,
+          ),
+        ]);
+      }
+
       const [recoverRes, localAnchorRes] = await Promise.all([
         runArtesianCli(binary, buildAnchorRecoverArgs(6, configPath), 15000),
         anchorRoot ? runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000) : Promise.resolve(undefined),
@@ -452,8 +532,21 @@ export default function registerArtesian(pi: ExtensionAPI) {
         parts.push(localAnchorRes.stdout.trim());
       }
       if (recoverRes.ok && hasMeaningfulOutput(recoverRes.stdout)) {
-        const recoverText = recoverRes.stdout.trim();
-        if (!parts[0] || !recoverText.includes(parts[0])) {
+        let recoverText = recoverRes.stdout.trim();
+        try {
+          const parsed = JSON.parse(recoverText) as { anchor?: { current_task?: string }; hits?: unknown[] };
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const task = parsed.anchor?.current_task?.trim() || "";
+            if (anchorRoot || !task || isTrivialAck(task) || task === "probe") {
+              delete parsed.anchor;
+            }
+            const hasHits = Array.isArray(parsed.hits) && parsed.hits.length > 0;
+            recoverText = parsed.anchor || hasHits ? JSON.stringify(parsed, null, 2) : "";
+          }
+        } catch {
+          // Keep plain-text CLI output as-is
+        }
+        if (recoverText && (!parts[0] || !recoverText.includes(parts[0]))) {
           parts.push(recoverText);
         }
       }

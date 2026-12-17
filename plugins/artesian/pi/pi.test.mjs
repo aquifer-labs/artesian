@@ -21,6 +21,8 @@ const {
   buildDreamArgs,
   runArtesianCli,
   stripHostPromptWrappers,
+  isTrivialAck,
+  summarizeCompactionEntry,
 } = mod;
 
 function withEnv(overrides, fn) {
@@ -592,6 +594,51 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         assert.equal(calls2.length, 2);
         assert.ok(calls2[1].includes("Review PR #42 end-to-end"));
         assert.equal(stripHostPromptWrappers(wrappedUserPrompt), "Review PR #42 end-to-end");
+
+        // Agent mail envelope + trivial ack + session_compact distilled Goal/Next Steps
+        const mailWrapped =
+          "──── From: ORCH_123 (question) ────\nSubject: Verify pipeline readiness\nBody details";
+        assert.equal(
+          stripHostPromptWrappers(mailWrapped),
+          "Verify pipeline readiness — Body details",
+        );
+        assert.equal(isTrivialAck("ок, подтверждаю"), true);
+        assert.equal(isTrivialAck("Verify pipeline readiness"), false);
+
+        const distilled = summarizeCompactionEntry(
+          "## Goal\n- Ship feature X safely\n## Next Steps\n- Run integration gate\n",
+        );
+        assert.deepEqual(distilled, {
+          currentTask: "Ship feature X safely",
+          nextStep: "Run integration gate",
+        });
+
+        await onAgentEnd({
+          messages: [
+            { role: "user", content: "ок, подтверждаю" },
+            { role: "assistant", content: "Started Step 1" },
+          ],
+        });
+        const callsAfterAck = (await readFile(scopedLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.equal(callsAfterAck.length, 2);
+
+        const [onCompact] = handlers.get("session_compact");
+        await onCompact(
+          {
+            compactionEntry: {
+              summary: "## Goal\n- Ship feature X safely\n## Next Steps\n- Run integration gate\n",
+            },
+          },
+          { sessionManager: { getSessionId: () => "sess-cmp" } },
+        );
+        const callsAfterCompact = (await readFile(scopedLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.ok(callsAfterCompact.some((a) => a.includes("Ship feature X safely") && a.includes("Run integration gate")));
       },
     );
   } finally {
