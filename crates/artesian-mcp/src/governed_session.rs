@@ -270,9 +270,13 @@ pub async fn governed_checkpoint(
         &request.last_failed_check,
         request.limit.unwrap_or(8),
     );
-    let serialized_intent = match &write.entry {
-        None => serde_json::to_vec(&intent)?,
-        Some(entry) => serde_json::to_vec(&(intent, entry))?,
+    let serialized_intent = if request.tags_all.is_empty() && request.tags_any.is_empty() {
+        match &write.entry {
+            None => serde_json::to_vec(&intent)?,
+            Some(entry) => serde_json::to_vec(&(intent, entry))?,
+        }
+    } else {
+        serde_json::to_vec(&(intent, &write.entry, &request.tags_all, &request.tags_any))?
     };
     let fingerprint = format!("{:x}", Sha256::digest(serialized_intent));
     if let Some(generation) = journal

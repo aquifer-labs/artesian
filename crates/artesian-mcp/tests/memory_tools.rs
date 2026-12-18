@@ -8,7 +8,7 @@ use std::{
 };
 
 use aquifer::{FilesBackend, MemoryBackend, MemoryQuery};
-#[cfg(feature = "sqlite-vec")]
+#[cfg(any(feature = "sqlite-vec", feature = "qdrant"))]
 use aquifer::{MemoryResult, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig};
 use artesian_core::{AgentBinding, AgentCatalog, AgentCatalogEntry, AgentModel, Mode, Role};
 use artesian_mcp::{
@@ -424,9 +424,11 @@ async fn memory_tools_store_and_find_with_files_backend() {
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
-            query: "round".to_string(),
+            query: Some("round".to_string()),
             limit: Some(5),
             node_id: Some("node:mcp".to_string()),
+            node_ids: None,
+            sort_by: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -503,9 +505,11 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
-            query: "mcp partition sentinel".to_string(),
+            query: Some("mcp partition sentinel".to_string()),
             limit: Some(10),
             node_id: None,
+            node_ids: None,
+            sort_by: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -610,9 +614,11 @@ async fn memory_find_expand_includes_relation_neighbor() {
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
-            query: "needle".to_string(),
+            query: Some("needle".to_string()),
             limit: Some(1),
             node_id: None,
+            node_ids: None,
+            sort_by: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -633,9 +639,11 @@ async fn memory_find_expand_includes_relation_neighbor() {
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
-            query: "needle".to_string(),
+            query: Some("needle".to_string()),
             limit: Some(1),
             node_id: None,
+            node_ids: None,
+            sort_by: None,
             expand: Some(true),
             scope: None,
             agent_id: None,
@@ -849,6 +857,8 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
             goal: Some("implementation detail".to_string()),
             last_failed_check: Some("clippy failed before handoff".to_string()),
             limit: Some(5),
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
         }))
         .await
         .expect("checkpoint should succeed")
@@ -904,6 +914,8 @@ async fn memory_session_resume_does_not_cross_read_other_users() {
                 goal: None,
                 last_failed_check: None,
                 limit: Some(5),
+                tags_all: Vec::new(),
+                tags_any: Vec::new(),
             }))
             .await
             .expect("checkpoint should succeed");
@@ -945,6 +957,8 @@ async fn memory_session_default_key_round_trips_when_identity_is_unset() {
             goal: None,
             last_failed_check: None,
             limit: Some(5),
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
         }))
         .await
         .expect("default checkpoint should succeed");
@@ -2204,9 +2218,11 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
-            query: "vector".to_string(),
+            query: Some("vector".to_string()),
             limit: Some(5),
             node_id: Some("node:mcp-sqlite".to_string()),
+            node_ids: None,
+            sort_by: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -2391,13 +2407,13 @@ fn routing_test_server(
         .with_routing_config(routing)
 }
 
-#[cfg(feature = "sqlite-vec")]
+#[cfg(any(feature = "sqlite-vec", feature = "qdrant"))]
 const TEST_DIMENSIONS: usize = 8;
 
-#[cfg(feature = "sqlite-vec")]
+#[cfg(any(feature = "sqlite-vec", feature = "qdrant"))]
 struct TestEmbedder;
 
-#[cfg(feature = "sqlite-vec")]
+#[cfg(any(feature = "sqlite-vec", feature = "qdrant"))]
 impl TextEmbedder for TestEmbedder {
     fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Ok(test_embedding(text))
@@ -2408,7 +2424,7 @@ impl TextEmbedder for TestEmbedder {
     }
 }
 
-#[cfg(feature = "sqlite-vec")]
+#[cfg(any(feature = "sqlite-vec", feature = "qdrant"))]
 fn test_embedding(text: &str) -> Vec<f32> {
     let mut vector = vec![0.0; TEST_DIMENSIONS];
     for token in text.split_whitespace() {
@@ -2732,6 +2748,8 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
                 "mypy: Argument 1 to XCom.set has incompatible type".to_string(),
             ),
             limit: Some(8),
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
         }))
         .await
         .expect("codex checkpoint should succeed")
@@ -2962,9 +2980,11 @@ async fn memory_learn_and_skills_list() {
             collection: None,
             tags_all: Vec::new(),
             tags_any: Vec::new(),
-            query: "alpha pattern".to_string(),
+            query: Some("alpha pattern".to_string()),
             limit: Some(5),
             node_id: Some(alpha.node_id.clone()),
+            node_ids: None,
+            sort_by: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -3149,4 +3169,271 @@ async fn memory_skill_replay_previews_and_refuses_execution_by_default() {
         panic!("MCP execution is disabled by default");
     };
     assert!(error.message.contains("execute=false to preview"));
+}
+
+#[tokio::test]
+async fn isolation_policy_enforced_fail_closed_across_tools() {
+    use serde_json::json;
+
+    let tempdir = TempDir::new("mcp-isolation-policy");
+    let config = artesian_core::ArtesianConfig::from_toml(&format!(
+        r#"
+mode = "memory"
+agents = []
+[memory]
+backend = "files"
+root = "{}"
+collection = "tenant-store"
+project = "agent-x"
+require_user_id = true
+require_tags_prefix = ["ring:", "owner:"]
+"#,
+        tempdir.path().display()
+    ))
+    .expect("parse isolated config");
+    let server = MemoryServer::new(tempdir.path()).with_runtime_config(&config);
+
+    // Missing user_id fails closed across recall, write, history, revise, tags, context, checkpoint.
+    assert!(
+        server
+            .memory_store(Parameters(
+                serde_json::from_value(json!({
+                    "node_id": "card:1",
+                    "content": "isolated body",
+                    "tags": ["ring:private", "owner:user-1"]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_find(Parameters(
+                serde_json::from_value(json!({
+                    "tags_all": ["ring:private", "owner:user-1"]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_context(Parameters(
+                serde_json::from_value(json!({
+                    "query": "isolated",
+                    "tags_all": ["ring:private", "owner:user-1"]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_tags(Parameters(serde_json::from_value(json!({})).unwrap(),))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_history(Parameters(
+                serde_json::from_value(json!({
+                    "node_id": "card:1",
+                    "tags_all": ["ring:private", "owner:user-1"]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_session_checkpoint(Parameters(
+                serde_json::from_value(json!({
+                    "agent_id": "worker-a",
+                    "tags_all": ["ring:private", "owner:user-1"]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+
+    // Providing user_id without required tag prefix fails closed on find/store/history/revise.
+    assert!(
+        server
+            .memory_store(Parameters(
+                serde_json::from_value(json!({
+                    "node_id": "card:1",
+                    "user_id": "user-1",
+                    "content": "isolated body",
+                    "tags": ["ring:private"]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_find(Parameters(
+                serde_json::from_value(json!({
+                    "user_id": "user-1",
+                    "node_id": "card:1",
+                    "tags_all": ["ring:private"]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+
+    // Properly scoped call with user_id + required prefixes succeeds.
+    let stored = server
+        .memory_store(Parameters(
+            serde_json::from_value(json!({
+                "node_id": "card:1",
+                "user_id": "user-1",
+                "content": "isolated body",
+                "tags": ["ring:private", "owner:user-1"]
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("store with valid isolation should succeed")
+        .0;
+    assert_eq!(stored.node_id, "card:1");
+
+    // Attempting to strip a required prefix tag in memory.revise fails closed.
+    let strip_err = server
+        .memory_revise(Parameters(
+            serde_json::from_value(json!({
+                "node_id": "card:1",
+                "user_id": "user-1",
+                "tags_all": ["ring:private", "owner:user-1"],
+                "expected_generation_id": stored.id,
+                "request_id": "strip-prefix",
+                "remove_tags": ["owner:user-1"]
+            }))
+            .unwrap(),
+        ))
+        .await
+        .err()
+        .expect("stripping required tag prefix must fail closed");
+    assert!(
+        strip_err
+            .message
+            .contains("forbids removing required tag prefix")
+    );
+}
+
+#[tokio::test]
+async fn memory_find_filter_only_batch_and_compact_history_revise_flow() {
+    use serde_json::json;
+
+    let tempdir = TempDir::new("mcp-efficiency-flow");
+    let server = MemoryServer::new(tempdir.path());
+
+    for (node_id, content, tag) in [
+        ("card:one", "Alpha identity card", "day:2026-12-17"),
+        ("card:two", "Beta phenotype card", "day:2026-12-18"),
+    ] {
+        server
+            .memory_store(Parameters(
+                serde_json::from_value(json!({
+                    "node_id": node_id,
+                    "project": "agent-space",
+                    "user_id": "owner-a",
+                    "content": content,
+                    "tags": ["ring:private", tag]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    // Filter-only memory.find without `query` + batch `node_ids` + FindHit generation_id/ownership.
+    let batch = server
+        .memory_find(Parameters(
+            serde_json::from_value(json!({
+                "project": "agent-space",
+                "user_id": "owner-a",
+                "node_ids": ["card:one", "card:two"],
+                "tags_all": ["ring:private"],
+                "sort_by": "created-desc"
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("filter-only batch find should succeed")
+        .0;
+    assert_eq!(batch.hits.len(), 2);
+    let one = batch
+        .hits
+        .iter()
+        .find(|hit| hit.node_id == "card:one")
+        .expect("card:one hit");
+    assert_eq!(one.generation_id, one.id);
+    assert_eq!(one.ownership.project.as_deref(), Some("agent-space"));
+    assert_eq!(one.ownership.user_id.as_deref(), Some("owner-a"));
+    assert!(!one.created_at.is_empty());
+
+    // Revise using FindHit.generation_id directly (no extra memory.history round-trip) + metadata update + tags_all guard.
+    let revised = server
+        .memory_revise(Parameters(
+            serde_json::from_value(json!({
+                "node_id": "card:one",
+                "project": "agent-space",
+                "user_id": "owner-a",
+                "tags_all": ["ring:private"],
+                "expected_generation_id": one.generation_id,
+                "request_id": "update-tags-and-body",
+                "content": "Alpha identity card v2",
+                "add_tags": ["pinned"],
+                "title": "Alpha Card"
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("revise using FindHit.generation_id should succeed")
+        .0;
+
+    // Compact history omits body content while preserving generation_id & tags.
+    let compact = server
+        .memory_history(Parameters(
+            serde_json::from_value(json!({
+                "node_id": "card:one",
+                "project": "agent-space",
+                "user_id": "owner-a",
+                "tags_all": ["ring:private"],
+                "compact": true
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("compact history with matching guard should succeed")
+        .0;
+    assert_eq!(compact.versions.len(), 2);
+    assert_eq!(compact.versions[0]["generation_id"], revised.generation_id);
+    assert!(compact.versions[0]["body"].get("content").is_none());
+
+    // Second find returns the new generation_id matching revised.generation_id.
+    let after = server
+        .memory_find(Parameters(
+            serde_json::from_value(json!({
+                "project": "agent-space",
+                "user_id": "owner-a",
+                "node_id": "card:one",
+                "tags_all": ["ring:private"]
+            }))
+            .unwrap(),
+        ))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(after.hits.len(), 1);
+    assert_eq!(after.hits[0].generation_id, revised.generation_id);
 }

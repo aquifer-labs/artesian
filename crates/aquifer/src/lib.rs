@@ -122,8 +122,8 @@ pub use txn::{
     CommitLog, SyncReport, TransactionalMemory, TxnError, TxnSeq, sync_headwater_directory,
 };
 pub use types::{
-    MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope, MemoryState,
-    MemoryTier, ProcedureStep, RecallTelemetry, RecordKind, RetractReport, RrfOptions,
+    MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope, MemorySort,
+    MemoryState, MemoryTier, ProcedureStep, RecallTelemetry, RecordKind, RetractReport, RrfOptions,
     SHARED_PROJECT, SKILL_PROCEDURE_METADATA_KEY, SearchHit, SearchSource, StoreMemory,
     UNTAGGED_PROJECT_LABEL, annotate_session_distances, insert_skill_procedure_metadata,
     normalize_project, skill_procedure_from_metadata,

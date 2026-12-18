@@ -563,6 +563,9 @@ mod tests {
             semantic_cache: Default::default(),
             track_access: true,
             track_savings: true,
+            require_user_id: false,
+            require_tags_prefix: Vec::new(),
+            projects: std::collections::BTreeMap::new(),
         }
     }
 

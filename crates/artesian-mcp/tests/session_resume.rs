@@ -74,6 +74,8 @@ async fn checkpoint_and_resume(open: impl Fn() -> Arc<dyn MemoryBackend>) {
             session_id: Some(SESSION.to_owned()),
             task_id: Some(TASK.to_owned()),
             user_id: None,
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
         }))
         .await
         .expect("checkpoint should return the full packet")
