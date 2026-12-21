@@ -167,7 +167,10 @@ async fn repeated_anchor_updates_stay_bounded() {
 
     for i in 0..20 {
         store
-            .set(SessionAnchor::new(format!("default task {i}"), format!("next {i}")))
+            .set(SessionAnchor::new(
+                format!("default task {i}"),
+                format!("next {i}"),
+            ))
             .await
             .expect("default anchor update should succeed");
     }
@@ -181,7 +184,11 @@ async fn repeated_anchor_updates_stay_bounded() {
             .expect("keyed anchor update should succeed");
     }
 
-    let default_anchor = store.get().await.unwrap().expect("default anchor should exist");
+    let default_anchor = store
+        .get()
+        .await
+        .unwrap()
+        .expect("default anchor should exist");
     assert_eq!(default_anchor.current_task, "default task 19");
     assert_eq!(default_anchor.next_step, "next 19");
 
