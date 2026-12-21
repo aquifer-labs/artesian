@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -14,11 +14,22 @@ const {
   default: register,
   shouldRegisterMcp,
   boundText,
+  resolveAgentId,
+  resolveScopedAnchorRoot,
   buildAnchorSetArgs,
   buildSessionCheckpointArgs,
   buildDreamArgs,
   runArtesianCli,
+  stripHostPromptWrappers,
+  isTrivialAck,
+  summarizeCompactionEntry,
+  filterSessionSnapshotsFromText,
+  isEphemeralCompactionPath,
+  boundPreviousSummary,
+  sanitizeCompactionPreparation,
 } = mod;
+const stateMod = await import(new URL("./plugins/artesian/pi/state-store.ts", root));
+const { pruneDreamDirectories } = stateMod;
 
 function withEnv(overrides, fn) {
   const previous = {};
@@ -80,7 +91,7 @@ function createMockPi() {
   return { pi, mcpServers, handlers, commands, messages };
 }
 
-test("the Pi package defers discovery except for direct find and store", () => {
+test("the Pi package defers discovery except for direct find, context, store, skills, and learn", () => {
   const registrations = [];
   withEnv(
     { PIADUCT_SUBAGENT: undefined, ARTESIAN_PI_NO_MCP: undefined },
@@ -93,7 +104,13 @@ test("the Pi package defers discovery except for direct find and store", () => {
   assert.equal(name, "artesian-memory");
   assert.equal(config.command, fileURLToPath(new URL("plugins/artesian/bin/artesian-mcp", root)));
   assert.equal(config.exposure, "deferred");
-  assert.deepEqual(config.toolExposure, { "memory.find": "direct", "memory.store": "direct" });
+  assert.deepEqual(config.toolExposure, {
+    "memory.find": "direct",
+    "memory.context": "direct",
+    "memory.store": "direct",
+    "memory.skills": "direct",
+    "memory.learn": "direct",
+  });
 });
 
 test("older Pi releases identify the missing feature", () => {
@@ -200,12 +217,39 @@ test("CLI argument builders include expected flags and optional --config", () =>
   );
 
   assert.deepEqual(
+    buildAnchorSetArgs({
+      currentTask: "task A",
+      nextStep: "step B",
+      configPath: "/etc/artesian.toml",
+      anchorRoot: "/tmp/anchors/pi-demo",
+    }),
+    [
+      "memory",
+      "anchor",
+      "set",
+      "--current-task",
+      "task A",
+      "--next-step",
+      "step B",
+      "--root",
+      "/tmp/anchors/pi-demo",
+    ],
+  );
+  assert.equal(resolveAgentId({ ARTESIAN_AGENT_ID: "custom-agent" }, "/tmp/ignored"), "custom-agent");
+  assert.equal(resolveAgentId({}, "/tmp/chief-of-staff"), "pi:chief-of-staff");
+  assert.equal(
+    resolveScopedAnchorRoot({ ARTESIAN_ANCHOR_ROOT: "/tmp/anchors" }, "pi:chief-of-staff"),
+    path.join("/tmp/anchors", "pi-chief-of-staff"),
+  );
+  assert.equal(resolveScopedAnchorRoot({}, "pi:chief-of-staff"), undefined);
+
+  assert.deepEqual(
     buildDreamArgs({ outDir: "/tmp/dreams/1" }),
     ["dream", "--out", "/tmp/dreams/1"],
   );
   assert.deepEqual(
-    buildDreamArgs({ outDir: "/tmp/dreams/1", configPath: "/tmp/a.toml" }),
-    ["dream", "--out", "/tmp/dreams/1", "--config", "/tmp/a.toml"],
+    buildDreamArgs({ outDir: "/tmp/dreams/1", diary: true, configPath: "/tmp/a.toml" }),
+    ["dream", "--out", "/tmp/dreams/1", "--diary", "--config", "/tmp/a.toml"],
   );
 });
 
@@ -328,17 +372,22 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
           { sessionManager: { getSessionId: () => "pi-sess-42" } },
         );
 
-        // Wait briefly for detached child to finish writing dream.ok
+        // Wait briefly for detached child to finish writing dream.ok in dated subfolder
         let dreamMarker = "";
         for (let i = 0; i < 40; i++) {
           try {
-            dreamMarker = await readFile(path.join(dreamDir, "dream.ok"), "utf8");
-            break;
+            const subdirs = await readdir(dreamDir);
+            if (subdirs.length > 0) {
+              dreamMarker = await readFile(path.join(dreamDir, subdirs[0], "dream.ok"), "utf8");
+              break;
+            }
           } catch {
-            await new Promise((r) => setTimeout(r, 25));
+            // wait
           }
+          await new Promise((r) => setTimeout(r, 25));
         }
-        assert.ok(dreamMarker.includes(`--out ${dreamDir}`));
+        assert.ok(dreamMarker.includes(`--out ${dreamDir}/`));
+        assert.ok(dreamMarker.includes("--diary"));
         assert.ok(dreamMarker.includes("--config /tmp/custom-artesian.toml"));
 
         // session_compact recovers and notifies UI lightly
@@ -388,7 +437,7 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         );
         assert.ok(checkpointCall);
         assert.ok(checkpointCall.includes("--agent-id"));
-        assert.ok(checkpointCall.includes("pi"));
+        assert.ok(checkpointCall.includes(resolveAgentId({}, process.cwd())));
         assert.ok(checkpointCall.includes("pi-sess-42"));
 
         const recoverCall = loggedCalls.find(
@@ -443,6 +492,7 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         PIADUCT_SUBAGENT: undefined,
         ARTESIAN_PI_NO_MCP: undefined,
         ARTESIAN_PI_LIFECYCLE: "0",
+        ARTESIAN_PI_PRIMARY_MEMORY: undefined,
       },
       () => {
         const { pi, mcpServers, handlers, commands } = createMockPi();
@@ -450,6 +500,428 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         assert.equal(mcpServers.length, 1);
         assert.equal(handlers.size, 0);
         assert.equal(commands.has("memory-anchor"), true);
+      },
+    );
+
+    // 4. ARTESIAN_PI_PRIMARY_MEMORY=1 injects concise primary-memory guideline once per promptOptions
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_PI_PRIMARY_MEMORY: "1",
+      },
+      async () => {
+        const { pi, handlers } = createMockPi();
+        register(pi);
+        assert.equal(handlers.has("before_agent_start"), true);
+        const [onBeforeAgentStart] = handlers.get("before_agent_start");
+        const promptGuidelines = [];
+        await onBeforeAgentStart({ systemPromptOptions: { promptGuidelines } }, {});
+        await onBeforeAgentStart({ systemPromptOptions: { promptGuidelines } }, {});
+        assert.equal(promptGuidelines.length, 1);
+        assert.match(promptGuidelines[0], /memory\.store/);
+        assert.match(promptGuidelines[0], /MEMORY\.md/);
+        assert.match(promptGuidelines[0], /never override `collection`/);
+        assert.match(promptGuidelines[0], /Tidy-up/);
+      },
+    );
+
+    // 4b. filterSessionSnapshotsFromText strips artesian-session checkpoints from TSV and JSON
+    const tsvWithNoise = [
+      'warning: stored metadata for collection "demo" contains deprecated key',
+      "# scope_applied",
+      '{"project":"shared"}',
+      "# memory.find",
+      '0.04\tabc\tsession:11111111\t{"snapshot":true}\tsource=artesian-session\tsession_distance=0',
+      "0.03\tdef\tnode:22222222\tINVARIANT: keep prod read-only\tsession_distance=2",
+    ].join("\n");
+    const cleanedTsv = filterSessionSnapshotsFromText(tsvWithNoise);
+    assert.equal(cleanedTsv.includes("artesian-session"), false);
+    assert.equal(cleanedTsv.includes("deprecated key"), false);
+    assert.match(cleanedTsv, /INVARIANT: keep prod read-only/);
+
+    const jsonWithNoise = JSON.stringify({
+      anchor: { current_task: "Ship PR" },
+      hits: [
+        { node_id: "session:aaa", tags: ["artesian-session"], content: "noise" },
+        { node_id: "node:bbb", tags: ["invariant"], content: "keep me" },
+      ],
+    });
+    const cleanedJson = JSON.parse(filterSessionSnapshotsFromText(jsonWithNoise));
+    assert.equal(cleanedJson.hits.length, 1);
+    assert.equal(cleanedJson.hits[0].node_id, "node:bbb");
+
+    // 4c. session_start loads filtered startup invariants when ARTESIAN_PI_PRIMARY_MEMORY=1
+    const invFakeBin = path.join(tmpDir, "fake-inv-artesian.mjs");
+    await writeFile(
+      invFakeBin,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
+  console.log("Task: Demo anchor");
+} else if (args[0] === "memory" && args[1] === "context") {
+  console.log("0.04\\tabc\\tsession:deadbeef\\tnoise\\tsource=artesian-session\\n0.03\\tdef\\tnode:abcd\\tINVARIANT: verify with tests");
+}
+`,
+      "utf8",
+    );
+    await chmod(invFakeBin, 0o755);
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_PI_PRIMARY_MEMORY: "1",
+        ARTESIAN_PI_STARTUP_INVARIANTS: undefined,
+        ARTESIAN_BIN: invFakeBin,
+        ARTESIAN_CONFIG: "/tmp/custom-artesian.toml",
+      },
+      async () => {
+        const { pi, handlers, messages } = createMockPi();
+        register(pi);
+        const [onSessionStart] = handlers.get("session_start");
+        await onSessionStart({ type: "session_start", reason: "startup" }, {});
+        assert.equal(messages.length, 1);
+        assert.match(messages[0].content, /Task: Demo anchor/);
+        assert.match(messages[0].content, /INVARIANT: verify with tests/);
+        assert.equal(messages[0].content.includes("artesian-session"), false);
+      },
+    );
+    // 5. Scoped ARTESIAN_ANCHOR_ROOT updates on agent_end and skips NO_REPLY turns
+    const scopedBase = path.join(tmpDir, "scoped-anchors");
+    const scopedLog = path.join(tmpDir, "scoped-calls.jsonl");
+    const scopedFakeBin = path.join(tmpDir, "fake-scoped-artesian.mjs");
+    await writeFile(
+      scopedFakeBin,
+      `#!/usr/bin/env node\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(scopedLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nconsole.log("null");\n`,
+      "utf8",
+    );
+    await chmod(scopedFakeBin, 0o755);
+
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_BIN: scopedFakeBin,
+        ARTESIAN_CONFIG: "/tmp/custom-artesian.toml",
+        ARTESIAN_AGENT_ID: "pi:demo-bot",
+        ARTESIAN_ANCHOR_ROOT: scopedBase,
+      },
+      async () => {
+        const { pi, handlers } = createMockPi();
+        register(pi);
+        assert.equal(handlers.has("agent_end"), true);
+        const [onAgentEnd] = handlers.get("agent_end");
+
+        // NO_REPLY turn must not overwrite anchor
+        await onAgentEnd({
+          messages: [
+            { role: "user", content: "Check status" },
+            { role: "assistant", content: "NO_REPLY" },
+          ],
+        });
+
+        // Substantive turn writes scoped --root anchor without --config
+        await onAgentEnd({
+          messages: [
+            { role: "user", content: "Check partition parity" },
+            { role: "assistant", content: [{ type: "text", text: "Parity verified OK" }] },
+          ],
+        });
+
+        const calls = (await readFile(scopedLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.equal(calls.length, 1);
+        const expectedRoot = path.join(scopedBase, "pi-demo-bot");
+        assert.ok(calls[0].includes("--root"));
+        assert.ok(calls[0].includes(expectedRoot));
+        assert.equal(calls[0].includes("--config"), false);
+        assert.ok(calls[0].includes("Check partition parity"));
+        assert.ok(calls[0].includes("Parity verified OK"));
+
+        // Orca & OpenBot leading banners are stripped so anchor current_task holds the real request
+        const wrappedUserPrompt =
+          '[Orca: your live work now, from your Items and `"${ORCA_CLI_COMMAND:-orca}" bot work list`.]\n' +
+          "<<<\nitem:12 demo\n>>>\n\n" +
+          "[Your SOUL.md changed outside this chat since you last saw it.]\n" +
+          "Added:\n<<<\n- rule A\n>>>\n\n" +
+          "Review PR #42 end-to-end";
+        await onAgentEnd({
+          messages: [
+            { role: "user", content: wrappedUserPrompt },
+            { role: "assistant", content: [{ type: "text", text: "Approved PR #42" }] },
+          ],
+        });
+
+        const calls2 = (await readFile(scopedLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.equal(calls2.length, 2);
+        assert.ok(calls2[1].includes("Review PR #42 end-to-end"));
+        assert.equal(stripHostPromptWrappers(wrappedUserPrompt), "Review PR #42 end-to-end");
+
+        // Agent mail envelope + trivial ack + session_compact distilled Goal/Next Steps
+        const mailWrapped =
+          "──── From: ORCH_123 (question) ────\nSubject: Verify pipeline readiness\nBody details";
+        assert.equal(
+          stripHostPromptWrappers(mailWrapped),
+          "Verify pipeline readiness — Body details",
+        );
+        assert.equal(isTrivialAck("ок, подтверждаю"), true);
+        assert.equal(isTrivialAck("Verify pipeline readiness"), false);
+
+        const distilled = summarizeCompactionEntry(
+          "## Goal\n- Ship feature X safely\n## Next Steps\n- Run integration gate\n",
+        );
+        assert.deepEqual(distilled, {
+          currentTask: "Ship feature X safely",
+          nextStep: "Run integration gate",
+        });
+
+        await onAgentEnd({
+          messages: [
+            { role: "user", content: "ок, подтверждаю" },
+            { role: "assistant", content: "Started Step 1" },
+          ],
+        });
+        const callsAfterAck = (await readFile(scopedLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.equal(callsAfterAck.length, 2);
+
+        const [onCompact] = handlers.get("session_compact");
+        await onCompact(
+          {
+            compactionEntry: {
+              summary: "## Goal\n- Ship feature X safely\n## Next Steps\n- Run integration gate\n",
+            },
+          },
+          { sessionManager: { getSessionId: () => "sess-cmp" } },
+        );
+        const callsAfterCompact = (await readFile(scopedLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.ok(callsAfterCompact.some((a) => a.includes("Ship feature X safely") && a.includes("Run integration gate")));
+      },
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("sanitizeCompactionPreparation prunes ephemeral paths and bounds previousSummary", () => {
+  assert.equal(isEphemeralCompactionPath("/tmp/cos-upa-123/report.md"), true);
+  assert.equal(isEphemeralCompactionPath("/private/tmp/foo.txt"), true);
+  assert.equal(
+    isEphemeralCompactionPath("/Users/demo/Library/Application Support/orca/chat-scratch/abc/plan.md"),
+    true,
+  );
+  assert.equal(
+    isEphemeralCompactionPath("/Users/demo/Library/Application Support/orca/agent-session-attachments/id/note.md"),
+    true,
+  );
+  assert.equal(isEphemeralCompactionPath("/Users/demo/.local/state/artesian/anchors/bot/log.md"), true);
+  assert.equal(isEphemeralCompactionPath("/Users/demo/repo/src/main.ts"), false);
+
+  const read = new Set([
+    "/tmp/throwaway-1.md",
+    "/Users/demo/chat-scratch/x/y.md",
+    "/Users/demo/repo/a.ts",
+    "/Users/demo/repo/b.ts",
+    "/Users/demo/repo/c.ts",
+    "/Users/demo/repo/d.ts",
+  ]);
+  const edited = new Set([
+    "/private/tmp/patch.diff",
+    "/Users/demo/repo/edited.ts",
+  ]);
+  const longHistory = "x".repeat(500);
+  const previousSummary = [
+    "## Goal",
+    "Keep production query latency under 5s.",
+    "",
+    "## Old Closed Notes",
+    longHistory,
+    "",
+    "## Next Steps",
+    "Verify sandbox copy B read plan.",
+    "",
+    "<read-files>",
+    "/tmp/throwaway-1.md",
+    "</read-files>",
+    "<modified-files>",
+    "/private/tmp/patch.diff",
+    "</modified-files>",
+  ].join("\n");
+
+  const prep = { fileOps: { read, written: new Set(), edited }, previousSummary };
+  const stats = sanitizeCompactionPreparation(prep, { maxFiles: 2, maxPrevSummaryChars: 240 });
+
+  assert.deepEqual([...prep.fileOps.read], ["/Users/demo/repo/c.ts", "/Users/demo/repo/d.ts"]);
+  assert.deepEqual([...prep.fileOps.edited], ["/Users/demo/repo/edited.ts"]);
+  assert.equal(stats.droppedFiles, 5);
+  assert.equal(stats.trimmedSummary, true);
+  assert.equal(prep.previousSummary.includes("<read-files>"), false);
+  assert.equal(prep.previousSummary.includes("<modified-files>"), false);
+  assert.match(prep.previousSummary, /## Goal/);
+  assert.match(prep.previousSummary, /## Next Steps/);
+  assert.match(prep.previousSummary, /archived in Artesian/);
+  assert.ok(prep.previousSummary.length <= 240);
+
+  const shortClean = boundPreviousSummary("## Goal\nTiny\n\n<read-files>\n/tmp/a\n</read-files>\n", 500);
+  assert.equal(shortClean, "## Goal\nTiny");
+});
+
+test("SQLite WAL state store handles zero-subprocess anchors, immediate recovery, outbox retry, and dream pruning", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-sqlite-"));
+  const dbPath = path.join(tmpDir, "pi-state.sqlite");
+  const dreamsDir = path.join(tmpDir, "dreams");
+  const callsLog = path.join(tmpDir, "calls.jsonl");
+  const failFlag = path.join(tmpDir, "fail-checkpoint");
+  const fakeBin = path.join(tmpDir, "fake-artesian.mjs");
+
+  await writeFile(
+    fakeBin,
+    `#!/usr/bin/env node
+import { appendFileSync, existsSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ args, ts: Date.now() }) + "\\n");
+if (args[0] === "session" && args[1] === "checkpoint" && existsSync(${JSON.stringify(failFlag)})) {
+  process.exit(1);
+}
+if (args[0] === "memory" && args[1] === "context") {
+  console.log("INVARIANT: stay concise");
+} else {
+  console.log("{}");
+}
+`,
+    "utf8",
+  );
+  await chmod(fakeBin, 0o755);
+  await mkdir(dreamsDir, { recursive: true });
+  for (const name of [
+    "audit-2026-12-15",
+    "2026-12-17T08-00-00-000Z",
+    "2026-12-18T08-00-00-000Z",
+    "2026-12-19T08-00-00-000Z",
+    "2026-12-20T08-00-00-000Z",
+    "2026-12-21T08-00-00-000Z",
+  ]) {
+    await mkdir(path.join(dreamsDir, name), { recursive: true });
+  }
+  await writeFile(failFlag, "1", "utf8");
+
+  try {
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_PI_PRIMARY_MEMORY: "1",
+        ARTESIAN_BIN: fakeBin,
+        ARTESIAN_CONFIG: "/tmp/demo.toml",
+        ARTESIAN_AGENT_ID: "pi:chief",
+        ARTESIAN_STATE_DB: dbPath,
+        ARTESIAN_DREAM_ON_COMPACT: "1",
+        ARTESIAN_DREAM_DIR: dreamsDir,
+        ARTESIAN_DREAM_KEEP: "3",
+        ARTESIAN_DREAM_COOLDOWN_SEC: "3600",
+      },
+      async () => {
+        const { pi, handlers, messages } = createMockPi();
+        register(pi);
+
+        // 1. agent_end updates SQLite in-process without spawning `artesian memory anchor set`
+        const [onAgentEnd] = handlers.get("agent_end");
+        await onAgentEnd(
+          {
+            messages: [
+              { role: "user", content: "Check pipeline parity" },
+              { role: "assistant", content: "Parity OK" },
+            ],
+          },
+          { sessionManager: { getSessionId: () => "sess-1" } },
+        );
+        await assert.rejects(() => readFile(callsLog, "utf8"));
+
+        // 2. session_before_compact sanitizes prep, fails Qdrant checkpoint cleanly (kept in outbox),
+        //    spawns dream once, and prunes old ISO dream dirs while preserving audit-2026-12-15.
+        const [onBeforeCompact] = handlers.get("session_before_compact");
+        const prep = {
+          fileOps: {
+            read: new Set(["/tmp/junk.md", "/Users/demo/repo/real.ts"]),
+            written: new Set(),
+            edited: new Set(),
+          },
+          previousSummary: "## Goal\nParity check\n<read-files>\n/tmp/junk.md\n</read-files>",
+        };
+        const ret = await onBeforeCompact(
+          { preparation: prep, branchEntries: [{ type: "message", message: { role: "user", content: "Check pipeline parity" } }] },
+          { sessionManager: { getSessionId: () => "sess-1" } },
+        );
+        assert.equal(ret, undefined);
+        assert.deepEqual([...prep.fileOps.read], ["/Users/demo/repo/real.ts"]);
+        assert.equal(prep.previousSummary.includes("<read-files>"), false);
+
+        const keptDirs = (await readdir(dreamsDir)).sort();
+        assert.ok(keptDirs.includes("audit-2026-12-15"));
+        const isoKept = keptDirs.filter((d) => /^\d{4}-\d{2}-\d{2}T/.test(d));
+        assert.equal(isoKept.length, 3);
+        assert.deepEqual(isoKept, [
+          "2026-12-19T08-00-00-000Z",
+          "2026-12-20T08-00-00-000Z",
+          "2026-12-21T08-00-00-000Z",
+        ]);
+
+        // 3. session_compact emits local recovery BEFORE outbox flush finishes (even while Qdrant is offline!)
+        const [onCompact] = handlers.get("session_compact");
+        await onCompact(
+          {
+            compactionEntry: {
+              tokensBefore: 123456,
+              summary: "## Goal\nShip parity fix\n## Next Steps\nRun unit tests\n",
+            },
+          },
+          { sessionManager: { getSessionId: () => "sess-1" } },
+        );
+        const recMsg = messages.find((m) => m.customType === "artesian-compaction-recovery");
+        assert.ok(recMsg, "expected immediate local artesian-compaction-recovery message");
+        assert.match(recMsg.content, /Ship parity fix/);
+        assert.match(recMsg.content, /Run unit tests/);
+
+        // 4. Restore Qdrant and verify next session_start drains pending outbox item
+        await rm(failFlag, { force: true });
+        const [onStart] = handlers.get("session_start");
+        await onStart({ reason: "resume" });
+        await new Promise((r) => setTimeout(r, 150));
+
+        const lines = (await readFile(callsLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        const checkpointCalls = lines.filter((c) => c.args[0] === "session" && c.args[1] === "checkpoint");
+        assert.ok(checkpointCalls.length >= 2, "expected failed checkpoint then successful drain");
+        assert.equal(
+          lines.some((c) => c.args[0] === "memory" && c.args[1] === "anchor" && c.args[2] === "set"),
+          false,
+          "SQLite WAL path must not spawn legacy anchor set CLI subprocesses",
+        );
+
+        // 5. Direct pruneDreamDirectories helper check
+        assert.deepEqual(pruneDreamDirectories(dreamsDir, 2), ["2026-12-19T08-00-00-000Z"]);
+        const remaining = (await readdir(dreamsDir)).sort();
+        assert.ok(remaining.includes("audit-2026-12-15"));
+
+        const [onShutdown] = handlers.get("session_shutdown");
+        await onShutdown();
       },
     );
   } finally {

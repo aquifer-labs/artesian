@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::fs;
 
 use crate::{MemoryBackend, MemoryError, MemoryQuery, MemoryResult, SearchHit, SessionKey};
 
@@ -100,19 +100,46 @@ impl AnchorAnchorStore {
                 .map_err(|error| MemoryError::Backend(error.to_string()))?;
         }
         anchor.updated_at = Utc::now();
+        let default_key = SessionKey::default_session();
+        let key = anchor.session.as_ref().unwrap_or(&default_key);
+        let rendered = render_anchor(&anchor)?;
+        let out = if self.log_path.exists() {
+            let existing = fs::read_to_string(&self.log_path).await?;
+            if existing.starts_with(LEGACY_LOG_HEADER) {
+                // Keep only the latest anchor per distinct SessionKey in Artesian-generated logs.
+                let mut retained = parse_anchors(&existing)?;
+                retained.retain(|item| !anchor_matches(item, key));
+                retained.push(anchor.clone());
+                let mut buf = String::from(LEGACY_LOG_HEADER);
+                for item in &retained {
+                    buf.push_str(&render_anchor(item)?);
+                }
+                buf
+            } else {
+                // Preserve human-authored markdown logs untouched (never add generated frontmatter).
+                format!("{existing}{rendered}")
+            }
+        } else {
+            format!("{LEGACY_LOG_HEADER}{rendered}")
+        };
         if let Some(parent) = self.log_path.parent() {
             fs::create_dir_all(parent).await?;
         }
-        if !self.log_path.exists() {
-            fs::write(&self.log_path, LEGACY_LOG_HEADER).await?;
+        let tmp_name = format!(
+            ".{}.tmp-{}-{}",
+            self.log_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("anchor"),
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let tmp_path = self.log_path.with_file_name(tmp_name);
+        fs::write(&tmp_path, out.as_bytes()).await?;
+        if let Err(err) = fs::rename(&tmp_path, &self.log_path).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(err.into());
         }
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&self.log_path)
-            .await?;
-        file.write_all(render_anchor(&anchor)?.as_bytes()).await?;
-        file.flush().await?;
         Ok(anchor)
     }
 
