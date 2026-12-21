@@ -184,6 +184,9 @@ impl FilesBackend {
         async move {
             let now = Utc::now();
             let include_archived = query.include_archived;
+            let sort_by = query.sort_by;
+            let limit = query.limit;
+            let session_id = query.session_id.clone();
             let decay_config = self.decay_config.clone();
 
             let all_records = self.load_records()?;
@@ -193,26 +196,53 @@ impl FilesBackend {
                 .filter(|record| {
                     !is_staged(record) && (include_archived || record.state == MemoryState::Active)
                 })
-                .filter(|record| matches_node_filter(record, query.node_id.as_deref()))
+                .filter(|record| matches_node_filter(record, query.node_id.as_deref(), &query.node_ids))
                 .filter(|record| query.matches_tags(&record.tags) && query.matches_record_kind(record))
                 .filter(|record| matches_tenancy(record, &query))
                 .filter_map(score)
                 .collect::<Vec<_>>();
 
-            // Apply recency-aware soft-decay: re-sort by (base_score * retrieval_strength).
+            // Apply recency-aware soft-decay unless an explicit chronological sort was requested.
             // The stored `score` on the record is never mutated.
-            hits.sort_by(|left, right| {
-                let ls = left.score * retrieval_strength(&left.record, &decay_config, now);
-                let rs = right.score * retrieval_strength(&right.record, &decay_config, now);
-                rs.partial_cmp(&ls)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| right.record.created_at.cmp(&left.record.created_at))
-            });
-            hits.truncate(query.limit);
+            match sort_by {
+                Some(crate::types::MemorySort::CreatedDesc) => {
+                    hits.sort_by(|left, right| {
+                        right
+                            .record
+                            .created_at
+                            .cmp(&left.record.created_at)
+                            .then_with(|| left.record.id.as_str().cmp(right.record.id.as_str()))
+                    });
+                }
+                Some(crate::types::MemorySort::UpdatedDesc) => {
+                    hits.sort_by(|left, right| {
+                        let lu = left
+                            .record
+                            .last_access
+                            .map_or(left.record.created_at, |acc| acc.max(left.record.created_at));
+                        let ru = right
+                            .record
+                            .last_access
+                            .map_or(right.record.created_at, |acc| acc.max(right.record.created_at));
+                        ru.cmp(&lu)
+                            .then_with(|| left.record.id.as_str().cmp(right.record.id.as_str()))
+                    });
+                }
+                None | Some(crate::types::MemorySort::Relevance) => {
+                    hits.sort_by(|left, right| {
+                        let ls = left.score * retrieval_strength(&left.record, &decay_config, now);
+                        let rs = right.score * retrieval_strength(&right.record, &decay_config, now);
+                        rs.partial_cmp(&ls)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| right.record.created_at.cmp(&left.record.created_at))
+                    });
+                }
+            }
+            hits.truncate(limit);
             annotate_session_distances(
                 &mut hits,
                 &self.load_records()?,
-                query.session_id.as_deref(),
+                session_id.as_deref(),
             );
 
             // Access tracking: bump access_count / last_access on returned records.
@@ -243,8 +273,8 @@ impl MemoryBackend for FilesBackend {
 
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         let terms = query_terms(&query.text);
-        // Ordinary tagged recall can browse records without text overlap.
-        let keep_zero = query.has_tag_filter();
+        // Ordinary tagged recall and filter-only lookups can browse records without text overlap.
+        let keep_zero = query.has_tag_filter() || query.is_filter_only();
         self.find_scored(query, move |record| score_record(record, &terms, keep_zero))
     }
 
@@ -400,7 +430,7 @@ impl MemoryBackend for FilesBackend {
             let mut found: Option<MemoryRecord> = None;
             self.visit_records(&mut |record| {
                 if !is_staged(&record)
-                    && matches_node_filter(&record, Some(&node_id))
+                    && matches_node_filter(&record, Some(&node_id), &[])
                     && found.as_ref().is_none_or(|current| {
                         if record.id.as_str() == node_id || current.id.as_str() == node_id {
                             return record.id.as_str() == node_id;
@@ -1029,8 +1059,18 @@ pub(crate) fn query_terms(input: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn matches_node_filter(record: &MemoryRecord, node_id: Option<&str>) -> bool {
-    node_id.is_none_or(|node_id| record.node_id == node_id || record.id.as_str() == node_id)
+pub(crate) fn matches_node_filter(
+    record: &MemoryRecord,
+    node_id: Option<&str>,
+    node_ids: &[String],
+) -> bool {
+    if node_id.is_none() && node_ids.is_empty() {
+        return true;
+    }
+    node_id.is_some_and(|id| record.node_id == id || record.id.as_str() == id)
+        || node_ids
+            .iter()
+            .any(|id| record.node_id == *id || record.id.as_str() == *id)
 }
 
 pub(crate) fn matches_tenancy(record: &MemoryRecord, query: &MemoryQuery) -> bool {

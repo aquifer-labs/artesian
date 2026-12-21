@@ -2482,6 +2482,8 @@ async fn doctor_qdrant_collections(
                         default_project: None,
                         root: None,
                         access: discovery.default_access,
+                        isolation: Default::default(),
+                        project_isolations: Default::default(),
                     };
                     let vector_cfg = aquifer::VectorMemoryConfig::new(&name);
                     match aquifer::inspect_collection_compatibility(&store, &vector_cfg).await {
@@ -3073,6 +3075,9 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
             semantic_cache: Default::default(),
             track_access: true,
             track_savings: true,
+            require_user_id: false,
+            require_tags_prefix: Vec::new(),
+            projects: std::collections::BTreeMap::new(),
         },
         agents,
         coordination: Default::default(),
@@ -3761,8 +3766,17 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                     expected_generation_id: aquifer::MemoryId::new(expected),
                     request_id,
                     content,
+                    preserve_content: false,
                     reason,
                     evidence: None,
+                    tag_guard: None,
+                    tags: None,
+                    add_tags: Vec::new(),
+                    remove_tags: Vec::new(),
+                    title: None,
+                    confidence: None,
+                    record_kind: None,
+                    evidence_ref: None,
                 },
             )
             .await?;
@@ -5049,6 +5063,8 @@ async fn session(command: SessionCommand) -> Result<()> {
                 goal: None,
                 last_failed_check,
                 limit: None,
+                tags_all: Vec::new(),
+                tags_any: Vec::new(),
             };
             if let Some(request_id) = request_id {
                 let working = WorkingSessionWrite {
@@ -6175,6 +6191,9 @@ fn resolve_command_memory_config(
             semantic_cache: Default::default(),
             track_access: true,
             track_savings: true,
+            require_user_id: false,
+            require_tags_prefix: Vec::new(),
+            projects: std::collections::BTreeMap::new(),
         }
     };
     let config = if let Some(backend) = backend {
@@ -6894,6 +6913,9 @@ mod tests {
             semantic_cache: Default::default(),
             track_access: true,
             track_savings: true,
+            require_user_id: false,
+            require_tags_prefix: Vec::new(),
+            projects: std::collections::BTreeMap::new(),
         };
 
         let diagnostic = qdrant_backend_diagnostic_with_key_state(

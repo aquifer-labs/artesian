@@ -244,6 +244,28 @@ async fn revise_request(
         return Ok(accepted);
     }
     let head = journal.head(&key).await?;
+    if let Some(guard) = intent.tag_guard.as_ref().filter(|guard| !guard.is_empty()) {
+        let current_tags = if let Some(head) = &head {
+            read_value(&journal, &key, head).await?.body.tags
+        } else {
+            let rows = active_legacy_records(backend, &intent.node).await?;
+            let Some(chosen) = rows
+                .iter()
+                .find(|row| row.id == intent.expected_generation_id)
+                .or_else(|| rows.first())
+            else {
+                return Err(invalid(
+                    "tag guard mismatch: target node not found or does not satisfy the required tags",
+                ));
+            };
+            chosen.tags.clone()
+        };
+        if !guard.matches(&current_tags) {
+            return Err(invalid(
+                "tag guard mismatch: target node not found or does not satisfy the required tags",
+            ));
+        }
+    }
     let (mut body, before, needs_adoption) = if let Some(head) = &head {
         let value = read_value(&journal, &key, head).await?;
         if value.id != intent.expected_generation_id {
@@ -283,8 +305,20 @@ async fn revise_request(
             needs_adoption,
         )
     };
-    if body.content == intent.content && !needs_adoption {
-        return Err(invalid("a revision must provide different text"));
+    let mut candidate = body.clone();
+    apply_intent_updates(&mut candidate, &intent)?;
+    candidate.validate_confidence()?;
+    candidate.validate_record_semantics()?;
+    let content_changed = !intent.preserve_content && body.content != candidate.content;
+    let metadata_changed = candidate.tags != body.tags
+        || candidate.metadata.get("heading") != body.metadata.get("heading")
+        || candidate.confidence != body.confidence
+        || candidate.record_kind != body.record_kind
+        || candidate.evidence_ref != body.evidence_ref;
+    if !content_changed && !metadata_changed && !needs_adoption {
+        return Err(invalid(
+            "a revision must provide different text or metadata updates",
+        ));
     }
     let prepared = if requires_qualification {
         journal
@@ -313,7 +347,7 @@ async fn revise_request(
             ));
         }
         let id = MemoryId::new(digest("memory-revision-projection", &(&key, &request_id))?);
-        let value = replacement_value(id, body, before, &intent);
+        let value = replacement_value(id, body, before, &intent)?;
         prepare(&journal, &key, &request_id, &fingerprint, &value).await?
     };
     if requires_qualification && !has_qualification(&value) {
@@ -351,20 +385,70 @@ fn has_qualification(value: &RevisionValue) -> bool {
         .is_some_and(|receipt| !receipt.trim().is_empty())
 }
 
+fn apply_intent_updates(body: &mut StoreMemory, intent: &RevisionIntent) -> MemoryResult<()> {
+    if !intent.preserve_content {
+        body.content.clone_from(&intent.content);
+    }
+    if let Some(replaced_tags) = &intent.tags {
+        let mut next = Vec::new();
+        for tag in replaced_tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() && !next.iter().any(|existing| existing == trimmed) {
+                next.push(trimmed.to_string());
+            }
+        }
+        body.tags = next;
+    }
+    if !intent.remove_tags.is_empty() {
+        let removals: Vec<&str> = intent.remove_tags.iter().map(|tag| tag.trim()).collect();
+        body.tags.retain(|tag| !removals.contains(&tag.as_str()));
+    }
+    for tag in &intent.add_tags {
+        let trimmed = tag.trim();
+        if !trimmed.is_empty() && !body.tags.iter().any(|existing| existing == trimmed) {
+            body.tags.push(trimmed.to_string());
+        }
+    }
+    if let Some(title) = &intent.title {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            body.metadata.remove("heading");
+        } else {
+            body.metadata.insert("heading".into(), trimmed.to_string());
+        }
+    }
+    if let Some(confidence) = intent.confidence {
+        body.confidence = Some(confidence);
+    }
+    if let Some(record_kind) = intent.record_kind {
+        body.record_kind = Some(record_kind);
+    }
+    if let Some(evidence_ref) = &intent.evidence_ref {
+        let trimmed = evidence_ref.trim();
+        body.evidence_ref = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    body.validate_confidence()?;
+    body.validate_record_semantics()?;
+    Ok(())
+}
+
 fn replacement_value(
     id: MemoryId,
     mut body: StoreMemory,
     before: Predecessor,
     intent: &RevisionIntent,
-) -> RevisionValue {
-    body.content.clone_from(&intent.content);
+) -> MemoryResult<RevisionValue> {
+    let was_chunked = body.metadata.contains_key("chunk_count")
+        || body.metadata.contains_key("chunk_index")
+        || body.metadata.contains_key("parent_node");
     body.created_at = Some(Utc::now());
     body.metadata.retain(|name, _| {
         !matches!(
             name.as_str(),
-            GROUP | PHASE | "parent_node" | "chunk_index" | "chunk_count" | "heading"
-        )
+            GROUP | PHASE | "parent_node" | "chunk_index" | "chunk_count"
+        ) && (!was_chunked || name.as_str() != "heading")
     });
+    apply_intent_updates(&mut body, intent)?;
     crate::okf::detach_previous_document(&mut body);
     let parent = before.id();
     body.metadata
@@ -380,13 +464,13 @@ fn replacement_value(
         parent.as_str(),
         &intent.node.node_id,
     ));
-    RevisionValue {
+    Ok(RevisionValue {
         id,
         before: Some(before),
         body,
         reason: intent.reason.clone(),
         evidence: intent.evidence.clone(),
-    }
+    })
 }
 
 /// Recover a previously accepted promotion using its exact frozen body and evidence.
@@ -440,8 +524,17 @@ pub async fn promote(
                 expected_generation_id,
                 request_id: request_id.into(),
                 content: body.content,
+                preserve_content: false,
                 reason: Some("promoted from accepted working state".into()),
                 evidence: Some(evidence),
+                tag_guard: None,
+                tags: None,
+                add_tags: Vec::new(),
+                remove_tags: Vec::new(),
+                title: None,
+                confidence: None,
+                record_kind: None,
+                evidence_ref: None,
             },
             operation,
             fingerprint,
@@ -546,11 +639,47 @@ pub async fn history(
     node: &QualifiedNode,
     limit: usize,
 ) -> MemoryResult<Vec<HistoryValue>> {
-    if limit == 0 {
+    history_guarded(backend, node, limit, None).await
+}
+
+/// Return accepted history for the selected node after verifying any fail-closed `tag_guard`.
+pub async fn history_guarded(
+    backend: &dyn MemoryBackend,
+    node: &QualifiedNode,
+    limit: usize,
+    tag_guard: Option<&super::TagGuard>,
+) -> MemoryResult<Vec<HistoryValue>> {
+    let active_guard = tag_guard.filter(|guard| !guard.is_empty());
+    if limit == 0 && active_guard.is_none() {
         return Ok(Vec::new());
     }
     let journal = required_journal(backend)?;
     let key = node.control_key();
+    if let Some(guard) = active_guard {
+        if let Some(head) = journal.head(&key).await? {
+            let value = read_value(&journal, &key, &head).await?;
+            if !guard.matches(&value.body.tags) {
+                return Err(invalid(
+                    "tag guard mismatch: target node not found or does not satisfy the required tags",
+                ));
+            }
+        } else {
+            let records = active_legacy_records(backend, node).await?;
+            let Some(chosen) = records.first() else {
+                return Err(invalid(
+                    "tag guard mismatch: target node not found or does not satisfy the required tags",
+                ));
+            };
+            if !guard.matches(&chosen.tags) {
+                return Err(invalid(
+                    "tag guard mismatch: target node not found or does not satisfy the required tags",
+                ));
+            }
+        }
+    }
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let accepted = journal.history(&key, limit).await?;
     if accepted.is_empty() {
         let records = active_legacy_records(backend, node).await?;
@@ -857,8 +986,17 @@ mod tests {
             expected_generation_id: first.id.clone(),
             request_id: "explicit-first".into(),
             content: "beta canonical replacement".into(),
+            preserve_content: false,
             reason: Some("correct synthetic test procedure".into()),
             evidence: None,
+            tag_guard: None,
+            tags: None,
+            add_tags: Vec::new(),
+            remove_tags: Vec::new(),
+            title: None,
+            confidence: None,
+            record_kind: None,
+            evidence_ref: None,
         };
         let (first_writer, duplicate_writer) = tokio::join!(
             Box::pin(revise(backend, intent.clone())),
@@ -1026,8 +1164,17 @@ mod tests {
             expected_generation_id: stored.id,
             request_id: "qualified-session-revision".into(),
             content: "Replacement session fact, separately qualified.".into(),
+            preserve_content: false,
             reason: None,
             evidence: None,
+            tag_guard: None,
+            tags: None,
+            add_tags: Vec::new(),
+            remove_tags: Vec::new(),
+            title: None,
+            confidence: None,
+            record_kind: None,
+            evidence_ref: None,
         };
         assert!(revise(&backend, edit.clone()).await.is_err());
         let accepted =
@@ -1079,7 +1226,8 @@ mod tests {
             prepared_body,
             Predecessor::Managed(accepted.generation_id),
             &prepared_edit,
-        );
+        )
+        .unwrap();
         prepare(
             &journal,
             &key,
@@ -1132,8 +1280,17 @@ mod tests {
                 expected_generation_id: predecessor.clone(),
                 request_id: request_id.into(),
                 content: body.content.clone(),
+                preserve_content: false,
                 reason: None,
                 evidence: None,
+                tag_guard: None,
+                tags: None,
+                add_tags: Vec::new(),
+                remove_tags: Vec::new(),
+                title: None,
+                confidence: None,
+                record_kind: None,
+                evidence_ref: None,
             };
         assert!(
             revise(&backend, propose(&outside.id, &a, "foreign"))
@@ -1387,8 +1544,17 @@ mod tests {
                 expected_generation_id: source.id.clone(),
                 request_id: "long-checkpoint".into(),
                 content: after_body.clone(),
+                preserve_content: false,
                 reason: None,
                 evidence: None,
+                tag_guard: None,
+                tags: None,
+                add_tags: Vec::new(),
+                remove_tags: Vec::new(),
+                title: None,
+                confidence: None,
+                record_kind: None,
+                evidence_ref: None,
             },
         )
         .await
@@ -1486,8 +1652,17 @@ mod tests {
             expected_generation_id: legacy_rows[1].id.clone(),
             request_id: "complete-chunk-family".into(),
             content: "Keep one complete revised procedure.".into(),
+            preserve_content: false,
             reason: None,
             evidence: None,
+            tag_guard: None,
+            tags: None,
+            add_tags: Vec::new(),
+            remove_tags: Vec::new(),
+            title: None,
+            confidence: None,
+            record_kind: None,
+            evidence_ref: None,
         };
         assert!(revise(&backend, edit.clone()).await.is_err());
         let revised = revise(
@@ -1524,5 +1699,142 @@ mod tests {
                 .is_empty()
         );
         contract(&backend).await;
+    }
+
+    #[tokio::test]
+    async fn tag_guard_and_metadata_only_revision_contract() {
+        let root = TempDir::new("governed-tag-guard");
+        let backend = FilesBackend::new(root.path());
+        let mut initial =
+            StoreMemory::atom("Fixture card body").with_record_kind(crate::RecordKind::State);
+        initial.node_id = Some("fixture:card".into());
+        initial.project = Some("tenant-proj".into());
+        initial.user_id = Some("user-1".into());
+        initial.tags = vec!["ring:private".into(), "owner:user-1".into(), "stale".into()];
+        let first = store_canonical(&backend, initial.clone()).await.unwrap();
+        let node = QualifiedNode::from_store(&initial).unwrap();
+
+        let wrong_guard = super::super::TagGuard {
+            tags_all: vec!["ring:private".into(), "owner:other".into()],
+            tags_any: Vec::new(),
+        };
+        let err = history_guarded(&backend, &node, 10, Some(&wrong_guard))
+            .await
+            .expect_err("wrong tag guard must fail history");
+        assert!(err.to_string().contains("tag guard mismatch"));
+
+        let missing_node = QualifiedNode {
+            node_id: "fixture:absent".into(),
+            ..node.clone()
+        };
+        let missing_err = history_guarded(&backend, &missing_node, 10, Some(&wrong_guard))
+            .await
+            .expect_err("missing node with tag guard must fail uniformly");
+        assert!(missing_err.to_string().contains("tag guard mismatch"));
+
+        let ok_guard = super::super::TagGuard {
+            tags_all: vec!["ring:private".into(), "owner:user-1".into()],
+            tags_any: Vec::new(),
+        };
+        assert_eq!(
+            history_guarded(&backend, &node, 10, Some(&ok_guard))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let wrong_revise = revise(
+            &backend,
+            RevisionIntent {
+                node: node.clone(),
+                expected_generation_id: MemoryId::new("bogus"),
+                request_id: "blocked".into(),
+                content: "Hacked body".into(),
+                preserve_content: false,
+                reason: None,
+                evidence: None,
+                tag_guard: Some(wrong_guard),
+                tags: None,
+                add_tags: Vec::new(),
+                remove_tags: Vec::new(),
+                title: None,
+                confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+            },
+        )
+        .await
+        .expect_err("tag guard must run fail-closed before head generation error");
+        assert!(wrong_revise.to_string().contains("tag guard mismatch"));
+
+        let invalid_record = revise(
+            &backend,
+            RevisionIntent {
+                node: node.clone(),
+                expected_generation_id: first.id.clone(),
+                request_id: "invalid-record".into(),
+                content: String::new(),
+                preserve_content: true,
+                reason: None,
+                evidence: None,
+                tag_guard: Some(ok_guard.clone()),
+                tags: None,
+                add_tags: Vec::new(),
+                remove_tags: Vec::new(),
+                title: None,
+                confidence: None,
+                record_kind: Some(crate::RecordKind::Record),
+                evidence_ref: None,
+            },
+        )
+        .await
+        .expect_err("record_kind=record without evidence_ref must be rejected");
+        assert!(!invalid_record.to_string().is_empty());
+
+        let meta_receipt = revise(
+            &backend,
+            RevisionIntent {
+                node: node.clone(),
+                expected_generation_id: first.id.clone(),
+                request_id: "meta-only-v2".into(),
+                content: String::new(),
+                preserve_content: true,
+                reason: Some("refresh tags and confidence".into()),
+                evidence: None,
+                tag_guard: Some(ok_guard.clone()),
+                tags: None,
+                add_tags: vec!["verified".into()],
+                remove_tags: vec!["stale".into()],
+                title: Some("Profile Card".into()),
+                confidence: Some(0.95),
+                record_kind: Some(crate::RecordKind::Record),
+                evidence_ref: Some("session:s-1".into()),
+            },
+        )
+        .await
+        .expect("metadata-only revision with valid tag guard must succeed");
+
+        let updated = backend
+            .get_node("fixture:card")
+            .await
+            .unwrap()
+            .expect("updated record present");
+        assert_eq!(updated.content, "Fixture card body");
+        assert_eq!(
+            updated.tags,
+            vec!["ring:private", "owner:user-1", "verified"]
+        );
+        assert_eq!(
+            updated.metadata.get("heading").map(String::as_str),
+            Some("Profile Card")
+        );
+        assert_eq!(updated.confidence, Some(0.95));
+        assert_eq!(updated.record_kind, Some(crate::RecordKind::Record));
+        assert_eq!(updated.evidence_ref.as_deref(), Some("session:s-1"));
+        assert_eq!(
+            updated.metadata.get(GROUP).map(String::as_str),
+            Some(meta_receipt.generation_id.as_str())
+        );
     }
 }

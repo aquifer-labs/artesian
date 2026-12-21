@@ -63,6 +63,53 @@ impl CollectionAccess {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IsolationPolicy {
+    /// Reject memory operations that omit `user_id` (fail-closed tenant isolation).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_user_id: bool,
+    /// Require written records and explicit tag guards to include at least one tag per prefix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_tags_prefix: Vec<String>,
+}
+
+impl IsolationPolicy {
+    pub fn is_empty(&self) -> bool {
+        !self.require_user_id && self.require_tags_prefix.is_empty()
+    }
+
+    pub fn merged_with(&self, override_policy: &Self) -> Self {
+        let mut require_tags_prefix = self.require_tags_prefix.clone();
+        for prefix in &override_policy.require_tags_prefix {
+            if !require_tags_prefix
+                .iter()
+                .any(|existing| existing == prefix)
+            {
+                require_tags_prefix.push(prefix.clone());
+            }
+        }
+        Self {
+            require_user_id: self.require_user_id || override_policy.require_user_id,
+            require_tags_prefix,
+        }
+    }
+
+    fn validate(&self, context: &str) -> Result<(), String> {
+        for prefix in &self.require_tags_prefix {
+            if prefix.is_empty() || prefix.trim() != prefix {
+                return Err(format!(
+                    "invalid require_tags_prefix entry {prefix:?} in {context}: use a non-empty prefix without leading or trailing whitespace"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CollectionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +118,21 @@ pub struct CollectionConfig {
     pub root: Option<String>,
     #[serde(default)]
     pub access: CollectionAccess,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_user_id: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_tags_prefix: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, IsolationPolicy>,
+}
+
+impl CollectionConfig {
+    pub fn isolation_policy(&self) -> IsolationPolicy {
+        IsolationPolicy {
+            require_user_id: self.require_user_id,
+            require_tags_prefix: self.require_tags_prefix.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +141,8 @@ pub struct ResolvedCollectionConfig {
     pub default_project: Option<String>,
     pub root: Option<String>,
     pub access: CollectionAccess,
+    pub isolation: IsolationPolicy,
+    pub project_isolations: BTreeMap<String, IsolationPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -220,6 +284,15 @@ pub struct MemoryConfig {
     /// disable stats collection entirely; failures are always silent and non-blocking.
     #[serde(default = "default_track_savings")]
     pub track_savings: bool,
+    /// Require `user_id` on memory operations in the default collection (fail-closed).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_user_id: bool,
+    /// Require tag prefixes on writes and explicit guards in the default collection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_tags_prefix: Vec<String>,
+    /// Per-project isolation overrides for the default collection.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, IsolationPolicy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,6 +344,12 @@ struct MemoryConfigWire {
     pub track_access: bool,
     #[serde(default = "default_track_savings")]
     pub track_savings: bool,
+    #[serde(default)]
+    pub require_user_id: bool,
+    #[serde(default)]
+    pub require_tags_prefix: Vec<String>,
+    #[serde(default)]
+    pub projects: BTreeMap<String, IsolationPolicy>,
 }
 
 impl<'de> Deserialize<'de> for MemoryConfig {
@@ -310,6 +389,9 @@ impl<'de> Deserialize<'de> for MemoryConfig {
             semantic_cache: wire.semantic_cache,
             track_access: wire.track_access,
             track_savings: wire.track_savings,
+            require_user_id: wire.require_user_id,
+            require_tags_prefix: wire.require_tags_prefix,
+            projects: wire.projects,
         })
     }
 }
@@ -340,11 +422,48 @@ impl MemoryConfig {
             .get(&self.collection)
             .cloned()
             .unwrap_or_default();
+        let top_level_isolation = IsolationPolicy {
+            require_user_id: self.require_user_id,
+            require_tags_prefix: self.require_tags_prefix.clone(),
+        };
+        top_level_isolation.validate(&format!("memory ({})", self.collection))?;
+        for (project_name, policy) in &self.projects {
+            if project_name.is_empty() || project_name.trim() != project_name {
+                return Err(format!(
+                    "invalid memory project name {project_name:?}: use a non-empty name without leading or trailing whitespace"
+                ));
+            }
+            policy.validate(&format!("memory.projects.{project_name}"))?;
+        }
+        let default_collection_isolation = default.isolation_policy();
+        default_collection_isolation
+            .validate(&format!("memory.collections.{}", self.collection))?;
+        for (project_name, policy) in &default.projects {
+            if project_name.is_empty() || project_name.trim() != project_name {
+                return Err(format!(
+                    "invalid project name {project_name:?} in memory.collections.{}: use a non-empty name without leading or trailing whitespace",
+                    self.collection
+                ));
+            }
+            policy.validate(&format!(
+                "memory.collections.{}.projects.{project_name}",
+                self.collection
+            ))?;
+        }
+        let mut default_project_isolations = self.projects.clone();
+        for (project_name, policy) in &default.projects {
+            default_project_isolations
+                .entry(project_name.clone())
+                .and_modify(|existing| *existing = existing.merged_with(policy))
+                .or_insert_with(|| policy.clone());
+        }
         let mut resolved = vec![ResolvedCollectionConfig {
             name: self.collection.clone(),
             default_project: default.project.or_else(|| self.project.clone()),
             root: Some(default.root.unwrap_or_else(|| self.root.clone())),
             access: default.access,
+            isolation: top_level_isolation.merged_with(&default_collection_isolation),
+            project_isolations: default_project_isolations,
         }];
         for (name, config) in &self.collections {
             if name == &self.collection {
@@ -360,11 +479,25 @@ impl MemoryConfig {
                     "memory collection {name:?} requires an explicit, non-empty local root"
                 ));
             }
+            let collection_isolation = config.isolation_policy();
+            collection_isolation.validate(&format!("memory.collections.{name}"))?;
+            for (project_name, policy) in &config.projects {
+                if project_name.is_empty() || project_name.trim() != project_name {
+                    return Err(format!(
+                        "invalid project name {project_name:?} in memory.collections.{name}: use a non-empty name without leading or trailing whitespace"
+                    ));
+                }
+                policy.validate(&format!(
+                    "memory.collections.{name}.projects.{project_name}"
+                ))?;
+            }
             resolved.push(ResolvedCollectionConfig {
                 name: name.clone(),
                 default_project: config.project.clone(),
                 root: config.root.clone(),
                 access: config.access,
+                isolation: collection_isolation,
+                project_isolations: config.projects.clone(),
             });
         }
         if self.collections_discovery.enabled {
@@ -401,6 +534,9 @@ impl MemoryConfig {
             collections: BTreeMap::new(),
             collections_discovery: CollectionsDiscoveryConfig::default(),
             track_access: self.track_access && collection.access == CollectionAccess::ReadWrite,
+            require_user_id: collection.isolation.require_user_id,
+            require_tags_prefix: collection.isolation.require_tags_prefix.clone(),
+            projects: collection.project_isolations.clone(),
             ..self.clone()
         }
     }
@@ -780,6 +916,9 @@ impl ArtesianConfig {
                 semantic_cache: SemanticCacheConfig::default(),
                 track_access: default_track_access(),
                 track_savings: default_track_savings(),
+                require_user_id: false,
+                require_tags_prefix: Vec::new(),
+                projects: BTreeMap::new(),
             },
             agents,
             coordination: CoordinationConfig::default(),
@@ -1199,6 +1338,49 @@ exclude = ["tmp-*", "*-dev", "exact"]
             cfg.lane_lock_root(),
             Some(PathBuf::from("/var/lib/artesian/headwater"))
         );
+    }
+
+    #[test]
+    fn isolation_policy_toml_roundtrip_merges_and_validates() {
+        let config = ArtesianConfig::from_toml(
+            r#"
+mode = "memory"
+agents = []
+[memory]
+backend = "qdrant"
+collection = "tenant-default"
+root = ".artesian"
+require_user_id = true
+[memory.collections.multi]
+project = "agent-a"
+require_user_id = true
+require_tags_prefix = ["ring:"]
+[memory.collections.multi.projects.agent-b]
+require_tags_prefix = ["ring:", "owner:"]
+"#,
+        )
+        .unwrap();
+        let resolved = config.memory.resolved_collections().unwrap();
+        let default_entry = resolved
+            .iter()
+            .find(|entry| entry.name == "tenant-default")
+            .unwrap();
+        assert!(default_entry.isolation.require_user_id);
+
+        let multi = resolved.iter().find(|entry| entry.name == "multi").unwrap();
+        assert!(multi.isolation.require_user_id);
+        assert_eq!(multi.isolation.require_tags_prefix, vec!["ring:"]);
+        let project_b = multi.project_isolations.get("agent-b").unwrap();
+        let merged = multi.isolation.merged_with(project_b);
+        assert!(merged.require_user_id);
+        assert_eq!(merged.require_tags_prefix, vec!["ring:", "owner:"]);
+
+        let round_trip = ArtesianConfig::from_toml(&config.to_toml().unwrap()).unwrap();
+        assert_eq!(round_trip.memory, config.memory);
+
+        let mut bad = config.memory.clone();
+        bad.require_tags_prefix = vec![" ring:".to_string()];
+        assert!(bad.resolved_collections().is_err());
     }
 
     fn temp_dir(name: &str) -> PathBuf {
