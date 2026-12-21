@@ -408,29 +408,58 @@ impl OkfBackend {
             let records: Vec<_> = this.read()?.into_values().collect();
             let now = Utc::now();
             let decay = DecayConfig::default();
+            let sort_by = query.sort_by;
+            let limit = query.limit;
+            let session_id = query.session_id.clone();
             let mut hits: Vec<_> = records
                 .iter()
                 .filter(|r| {
                     !is_staged(r) && (query.include_archived || r.state == MemoryState::Active)
                 })
                 .filter(|r| {
-                    matches_node_filter(r, query.node_id.as_deref())
+                    matches_node_filter(r, query.node_id.as_deref(), &query.node_ids)
                         && query.matches_tags(&r.tags)
                         && query.matches_record_kind(r)
                         && matches_tenancy(r, &query)
                 })
                 .filter_map(|r| score(r.clone()))
                 .collect();
-            hits.sort_by(|a, b| {
-                let ranked =
-                    |hit: &SearchHit| hit.score * retrieval_strength(&hit.record, &decay, now);
-                ranked(b)
-                    .total_cmp(&ranked(a))
-                    .then_with(|| b.record.created_at.cmp(&a.record.created_at))
-                    .then_with(|| a.record.id.cmp(&b.record.id))
-            });
-            hits.truncate(query.limit);
-            annotate_session_distances(&mut hits, &records, query.session_id.as_deref());
+            match sort_by {
+                Some(crate::types::MemorySort::CreatedDesc) => {
+                    hits.sort_by(|a, b| {
+                        b.record
+                            .created_at
+                            .cmp(&a.record.created_at)
+                            .then_with(|| a.record.id.cmp(&b.record.id))
+                    });
+                }
+                Some(crate::types::MemorySort::UpdatedDesc) => {
+                    hits.sort_by(|a, b| {
+                        let au = a
+                            .record
+                            .last_access
+                            .map_or(a.record.created_at, |acc| acc.max(a.record.created_at));
+                        let bu = b
+                            .record
+                            .last_access
+                            .map_or(b.record.created_at, |acc| acc.max(b.record.created_at));
+                        bu.cmp(&au).then_with(|| a.record.id.cmp(&b.record.id))
+                    });
+                }
+                None | Some(crate::types::MemorySort::Relevance) => {
+                    hits.sort_by(|a, b| {
+                        let ranked = |hit: &SearchHit| {
+                            hit.score * retrieval_strength(&hit.record, &decay, now)
+                        };
+                        ranked(b)
+                            .total_cmp(&ranked(a))
+                            .then_with(|| b.record.created_at.cmp(&a.record.created_at))
+                            .then_with(|| a.record.id.cmp(&b.record.id))
+                    });
+                }
+            }
+            hits.truncate(limit);
+            annotate_session_distances(&mut hits, &records, session_id.as_deref());
             Ok(hits)
         })
         .boxed()
@@ -543,8 +572,8 @@ impl MemoryBackend for OkfBackend {
 
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         let terms = query_terms(&query.text);
-        // Ordinary tagged recall can browse records without text overlap.
-        let keep_zero = query.has_tag_filter();
+        // Ordinary tagged recall and filter-only lookups can browse records without text overlap.
+        let keep_zero = query.has_tag_filter() || query.is_filter_only();
         self.find_scored(query, move |record| score_record(record, &terms, keep_zero))
     }
 

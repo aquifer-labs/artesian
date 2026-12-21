@@ -193,7 +193,10 @@ impl<B, V> CachingMemoryBackend<B, V> {
 }
 
 fn is_cacheable(query: &MemoryQuery) -> bool {
-    query.node_id.is_none()
+    !query.text.trim().is_empty()
+        && query.node_id.is_none()
+        && query.node_ids.is_empty()
+        && query.sort_by.is_none()
         && query.scope.is_none()
         && query.agent_id.is_none()
         && query.session_id.is_none()

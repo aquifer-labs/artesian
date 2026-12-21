@@ -134,11 +134,25 @@ struct CollectionSlot {
     headwater_root: Option<PathBuf>,
     native_okf: bool,
     track_savings: bool,
+    isolation: artesian_core::IsolationPolicy,
+    project_isolations: BTreeMap<String, artesian_core::IsolationPolicy>,
     backend: Arc<dyn MemoryBackend>,
     anchor_store: Option<AnchorAnchorStore>,
 }
 
 impl CollectionSlot {
+    fn effective_isolation(&self, project: Option<&str>) -> artesian_core::IsolationPolicy {
+        match project.and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty())
+                .then(|| self.project_isolations.get(trimmed))
+                .flatten()
+        }) {
+            Some(override_policy) => self.isolation.merged_with(override_policy),
+            None => self.isolation.clone(),
+        }
+    }
+
     fn missing_root(&self) -> ErrorData {
         ErrorData::invalid_params(
             format!(
@@ -291,6 +305,8 @@ impl DiscoveryRuntime {
                 default_project: None,
                 root: None,
                 access: self.config.default_access,
+                isolation: Default::default(),
+                project_isolations: BTreeMap::new(),
             };
             let slot_config = self.base_memory_config.for_collection(&entry);
             let vec_config = vector_memory_config_from(&slot_config);
@@ -317,6 +333,8 @@ impl DiscoveryRuntime {
                                     headwater_root: None,
                                     native_okf: false,
                                     track_savings: slot_config.track_savings,
+                                    isolation: Default::default(),
+                                    project_isolations: BTreeMap::new(),
                                     backend,
                                     anchor_store: None,
                                 },
@@ -448,6 +466,8 @@ impl MemoryServer {
             headwater_root: None,
             native_okf: false,
             track_savings: true,
+            isolation: Default::default(),
+            project_isolations: BTreeMap::new(),
             backend,
             anchor_store,
         };
@@ -522,11 +542,24 @@ impl MemoryServer {
         self.default_collection
             .clone_from(&config.memory.collection);
         slot.name.clone_from(&self.default_collection);
+        let resolved = config
+            .memory
+            .resolved_collections()
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .into_iter()
+                    .find(|entry| entry.name == self.default_collection)
+            });
         let overrides = config.memory.collections.get(&self.default_collection);
         slot.default_project = overrides
             .and_then(|entry| entry.project.clone())
             .or_else(|| config.memory.project.clone());
         slot.track_savings = config.memory.track_savings;
+        if let Some(entry) = resolved {
+            slot.isolation = entry.isolation;
+            slot.project_isolations = entry.project_isolations;
+        }
         collections.insert(self.default_collection.clone(), slot);
         self
     }
@@ -778,6 +811,8 @@ impl MemoryServer {
                     headwater_root: entry.root.as_ref().map(PathBuf::from),
                     native_okf: slot_config.backend == MemoryBackendKind::Okf,
                     track_savings: slot_config.track_savings,
+                    isolation: entry.isolation,
+                    project_isolations: entry.project_isolations,
                     backend,
                     anchor_store: entry.root.as_ref().map(|_| open_anchor_store(&slot_config)),
                 },
@@ -845,6 +880,8 @@ impl MemoryServer {
                     headwater_root: entry.root.as_ref().map(PathBuf::from),
                     native_okf: false,
                     track_savings: slot_config.track_savings,
+                    isolation: entry.isolation,
+                    project_isolations: entry.project_isolations,
                     backend,
                     anchor_store: entry.root.as_ref().map(|_| open_anchor_store(&slot_config)),
                 },
@@ -1009,7 +1046,9 @@ impl MemoryServer {
 pub struct FindRequest {
     #[serde(default)]
     pub collection: Option<String>,
-    pub query: String,
+    /// Natural-language search text. Optional when filtering by `node_id`, `node_ids`, `tags_all`, `tags_any`, `user_id`, or other explicit filters.
+    #[serde(default)]
+    pub query: Option<String>,
     /// Require every listed tag exactly as it is stored.
     #[serde(default)]
     pub tags_all: Vec<String>,
@@ -1018,6 +1057,12 @@ pub struct FindRequest {
     pub tags_any: Vec<String>,
     pub limit: Option<usize>,
     pub node_id: Option<String>,
+    /// Batch lookup for multiple logical `node_id` (or record `id`) targets in one call.
+    #[serde(default)]
+    pub node_ids: Option<Vec<String>>,
+    /// Sort order (`relevance`, `created-desc`, `updated-desc`). Defaults to `created-desc` for filter-only queries.
+    #[serde(default)]
+    pub sort_by: Option<aquifer::MemorySort>,
     /// Require this exact knowledge layer.
     pub record_kind: Option<RecordKind>,
     pub expand: Option<bool>,
@@ -1090,6 +1135,22 @@ pub struct TagsResponse {
     pub scope_applied: ScopeApplied,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct HitOwnership {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct FindHit {
     /// OKF presentation, lifecycle and evidence signals when supplied by the concept.
@@ -1097,6 +1158,10 @@ pub struct FindHit {
     pub okf: Option<aquifer::OkfContext>,
     pub id: String,
     pub node_id: String,
+    /// Current revision head generation ID usable directly as `expected_generation_id` in `memory.revise`.
+    pub generation_id: String,
+    pub created_at: String,
+    pub ownership: HitOwnership,
     pub content: String,
     pub score: f32,
     pub tags: Vec<String>,
@@ -1323,9 +1388,25 @@ pub struct RevisionNodeRequest {
     pub session_id: Option<String>,
     pub task_id: Option<String>,
     pub user_id: Option<String>,
+    /// Fail-closed tag guard: require every listed exact tag on the current node head.
+    #[serde(default)]
+    pub tags_all: Option<Vec<String>>,
+    /// Fail-closed tag guard: when nonempty, require at least one listed exact tag on the current node head.
+    #[serde(default)]
+    pub tags_any: Option<Vec<String>>,
 }
 
 impl RevisionNodeRequest {
+    fn tag_guard(&self) -> Option<aquifer::revision::TagGuard> {
+        let tags_all = normalize_tags_vec(self.tags_all.clone().unwrap_or_default());
+        let tags_any = normalize_tags_vec(self.tags_any.clone().unwrap_or_default());
+        if tags_all.is_empty() && tags_any.is_empty() {
+            None
+        } else {
+            Some(aquifer::revision::TagGuard { tags_all, tags_any })
+        }
+    }
+
     fn resolve(self, default_project: Option<&str>) -> aquifer::revision::QualifiedNode {
         aquifer::revision::QualifiedNode {
             node_id: self.node_id,
@@ -1347,8 +1428,31 @@ pub struct ReviseMemoryRequest {
     pub node: RevisionNodeRequest,
     pub expected_generation_id: String,
     pub request_id: String,
-    pub content: String,
+    /// Replacement body text. Omit when updating metadata (`tags`, `add_tags`, `remove_tags`, `title`, `confidence`, `record_kind`, `evidence_ref`) without changing content.
+    #[serde(default)]
+    pub content: Option<String>,
     pub reason: Option<String>,
+    /// Replace full tag list (when set).
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Add exact tags to the node.
+    #[serde(default)]
+    pub add_tags: Option<Vec<String>>,
+    /// Remove exact tags from the node.
+    #[serde(default)]
+    pub remove_tags: Option<Vec<String>>,
+    /// Optional heading/title update. Empty string removes it.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional confidence update in [0.0, 1.0].
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    /// Optional knowledge layer update.
+    #[serde(default)]
+    pub record_kind: Option<RecordKind>,
+    /// Optional evidence reference update.
+    #[serde(default)]
+    pub evidence_ref: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1358,6 +1462,12 @@ pub struct MemoryHistoryRequest {
     #[serde(flatten)]
     pub node: RevisionNodeRequest,
     pub limit: Option<usize>,
+    /// Include full document body content (`false` omits `content` while keeping IDs/timestamps/tags).
+    #[serde(default)]
+    pub include_body: Option<bool>,
+    /// Compact metadata-only mode (equivalent to `include_body = false`).
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -2001,11 +2111,104 @@ fn project_union_labels(project: &str) -> Vec<String> {
     labels
 }
 
+fn normalize_tags_vec(tags: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for tag in tags {
+        let trimmed = tag.trim();
+        if !trimmed.is_empty() && !normalized.iter().any(|existing| existing == trimmed) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    normalized
+}
+
+fn enforce_isolation(
+    slot: &CollectionSlot,
+    project: Option<&str>,
+    user_id: Option<&str>,
+    tags: &[String],
+    operation: &str,
+    check_tags: bool,
+) -> Result<(), ErrorData> {
+    let policy = slot.effective_isolation(project);
+    if policy.require_user_id && user_id.map(str::trim).is_none_or(str::is_empty) {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "isolation policy on collection {:?}{} requires user_id for {operation}",
+                slot.name,
+                project
+                    .map(|p| format!(" (project {p:?})"))
+                    .unwrap_or_default(),
+            ),
+            None,
+        ));
+    }
+    if check_tags {
+        for prefix in &policy.require_tags_prefix {
+            if !tags.iter().any(|tag| tag.starts_with(prefix)) {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "isolation policy on collection {:?}{} requires a tag with prefix {prefix:?} for {operation}",
+                        slot.name,
+                        project
+                            .map(|p| format!(" (project {p:?})"))
+                            .unwrap_or_default(),
+                    ),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strip_history_body(value: &mut serde_json::Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(body) = obj
+        .get_mut("body")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        body.remove("content");
+        body.remove("relations");
+    }
+    if let Some(records) = obj
+        .get_mut("records")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for record in records {
+            if let Some(record_obj) = record.as_object_mut() {
+                record_obj.remove("content");
+                record_obj.remove("relations");
+            }
+        }
+    }
+}
+
 fn find_hit(hit: SearchHit, native_okf: bool) -> FindHit {
+    let generation_id = hit
+        .record
+        .metadata
+        .get("artesian_revision_group")
+        .cloned()
+        .unwrap_or_else(|| hit.record.id.to_string());
+    let created_at = hit.record.created_at.to_rfc3339();
+    let ownership = HitOwnership {
+        project: hit.record.project.clone(),
+        scope: hit.record.scope.map(|scope| scope.as_str().to_string()),
+        agent_id: hit.record.agent_id.clone(),
+        session_id: hit.record.session_id.clone(),
+        task_id: hit.record.task_id.clone(),
+        user_id: hit.record.user_id.clone(),
+    };
     FindHit {
         okf: aquifer::okf_context(&hit.record, native_okf),
         id: hit.record.id.to_string(),
         node_id: hit.record.node_id,
+        generation_id,
+        created_at,
+        ownership,
         content: hit.record.content,
         score: hit.score,
         tags: hit.record.tags,
@@ -2073,12 +2276,16 @@ async fn session_scoped_hits(
     key: &SessionKey,
     query_text: &str,
     limit: usize,
+    tags_all: &[String],
+    tags_any: &[String],
 ) -> Result<Vec<SearchHit>, ErrorData> {
     let mut query = MemoryQuery::new(query_text).with_limit(limit);
     query.scope = Some(MemoryScope::Session);
     query.user_id = Some(key.user_id.clone());
     query.session_id = Some(key.session_id.clone());
     query.task_id = Some(key.task_id.clone());
+    query.tags.extend(tags_all.iter().cloned());
+    query.tags_any.extend(tags_any.iter().cloned());
     let hits = backend
         .find(query)
         .await
@@ -2093,9 +2300,17 @@ async fn invariant_hits(
     backend: &dyn MemoryBackend,
     key: &SessionKey,
     query_text: &str,
+    tags_all: &[String],
+    tags_any: &[String],
 ) -> Result<Vec<SearchHit>, ErrorData> {
     let mut query = MemoryQuery::new(query_text).with_limit(GOAL_INVARIANT_LIMIT);
     query.tags = vec![INVARIANT_TAG.to_string()];
+    for tag in tags_all {
+        if !query.tags.contains(tag) {
+            query.tags.push(tag.clone());
+        }
+    }
+    query.tags_any.extend(tags_any.iter().cloned());
     if !key.is_default() {
         query.user_id = Some(key.user_id.clone());
     }
@@ -2272,6 +2487,11 @@ pub struct SessionCheckpointRequest {
     pub goal: Option<String>,
     pub last_failed_check: Option<String>,
     pub limit: Option<usize>,
+    /// Optional tag filter applied to recalled session/invariant hits and enforced against collection isolation policies.
+    #[serde(default)]
+    pub tags_all: Vec<String>,
+    #[serde(default)]
+    pub tags_any: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3304,10 +3524,12 @@ impl MemoryServer {
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
-        let mut query =
-            MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
+        let query_text = request.query.unwrap_or_default();
+        let mut query = MemoryQuery::new(query_text).with_tags(request.tags_all, request.tags_any);
         query.limit = request.limit.unwrap_or(10);
         query.node_id = request.node_id;
+        query.node_ids = normalize_tags_vec(request.node_ids.unwrap_or_default());
+        query.sort_by = request.sort_by;
         query.record_kind = request.record_kind;
         let expand = request.expand.unwrap_or(false);
         query.scope = request.scope.map(Into::into);
@@ -3318,6 +3540,20 @@ impl MemoryServer {
         query.user_id = request.user_id;
         let project = effective_project(request.project, slot.default_project.as_deref());
         apply_project_scope(&mut query, &project);
+        enforce_isolation(
+            &slot,
+            Some(&project),
+            user_id_for_scope.as_deref(),
+            &query.tags,
+            "memory.find",
+            true,
+        )?;
+        if query.text.trim().is_empty() && !query.has_explicit_filter() {
+            return Err(ErrorData::invalid_params(
+                "memory.find requires a non-empty query or an explicit filter (node_id, node_ids, tags_all, tags_any, user_id, scope, agent_id, session_id, task_id, or record_kind)",
+                None,
+            ));
+        }
         let expansion_filter = expand.then(|| query.clone());
         let mut hits = slot
             .backend
@@ -3422,6 +3658,14 @@ impl MemoryServer {
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
         let project = effective_project(request.project, slot.default_project.as_deref());
+        enforce_isolation(
+            &slot,
+            Some(&project),
+            request.user_id.as_deref(),
+            &[],
+            "memory.tags",
+            false,
+        )?;
         let mut query = MemoryQuery::new("");
         apply_project_scope(&mut query, &project);
         query.user_id.clone_from(&request.user_id);
@@ -3514,6 +3758,14 @@ impl MemoryServer {
         query.user_id = request.user_id;
         let project = effective_project(request.project, slot.default_project.as_deref());
         apply_project_scope(&mut query, &project);
+        enforce_isolation(
+            &slot,
+            Some(&project),
+            user_id_for_scope.as_deref(),
+            &query.tags,
+            "memory.context",
+            true,
+        )?;
         let invariant_query = request.goal.map(|goal| {
             let mut query = query.clone();
             query.text = goal;
@@ -3610,6 +3862,14 @@ impl MemoryServer {
             supersedes_id: request.supersedes_id,
         }
         .with_concept_fields(request.concept_type, request.title);
+        enforce_isolation(
+            &slot,
+            memory.project.as_deref(),
+            memory.user_id.as_deref(),
+            &memory.tags,
+            "memory.store",
+            true,
+        )?;
         memory
             .validate_record_semantics()
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
@@ -3640,16 +3900,70 @@ impl MemoryServer {
         let slot = self
             .resolve_collection(request.collection.as_deref(), true)
             .await?;
+        let tag_guard = request.node.tag_guard();
+        let caller_tags = tag_guard
+            .as_ref()
+            .map(|guard| guard.tags_all.as_slice())
+            .unwrap_or(&[]);
         let node = request.node.resolve(slot.default_project.as_deref());
+        enforce_isolation(
+            &slot,
+            node.project.as_deref(),
+            node.user_id.as_deref(),
+            caller_tags,
+            "memory.revise",
+            true,
+        )?;
+        let add_tags = normalize_tags_vec(request.add_tags.unwrap_or_default());
+        let remove_tags = normalize_tags_vec(request.remove_tags.unwrap_or_default());
+        if let Some(ref replacement_tags) = request.tags {
+            let normalized = normalize_tags_vec(replacement_tags.clone());
+            enforce_isolation(
+                &slot,
+                node.project.as_deref(),
+                node.user_id.as_deref(),
+                &normalized,
+                "memory.revise (tags)",
+                true,
+            )?;
+        }
+        let policy = slot.effective_isolation(node.project.as_deref());
+        for prefix in &policy.require_tags_prefix {
+            if remove_tags.iter().any(|tag| tag.starts_with(prefix))
+                && !add_tags.iter().any(|tag| tag.starts_with(prefix))
+            {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "isolation policy on collection {:?} forbids removing required tag prefix {prefix:?} in memory.revise",
+                        slot.name
+                    ),
+                    None,
+                ));
+            }
+        }
+        let confidence = validate_confidence(request.confidence)?;
+        let (content, preserve_content) = match request.content {
+            Some(content) => (content, false),
+            None => (String::new(), true),
+        };
         let receipt = revise_memory(
             slot.backend.as_ref(),
             aquifer::revision::RevisionIntent {
                 node,
                 expected_generation_id: aquifer::MemoryId::new(request.expected_generation_id),
                 request_id: request.request_id,
-                content: request.content,
+                content,
+                preserve_content,
                 reason: request.reason,
                 evidence: None,
+                tag_guard,
+                tags: request.tags,
+                add_tags,
+                remove_tags,
+                title: request.title,
+                confidence,
+                record_kind: request.record_kind,
+                evidence_ref: request.evidence_ref,
             },
         )
         .await
@@ -3676,14 +3990,39 @@ impl MemoryServer {
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
+        let tag_guard = request.node.tag_guard();
+        let caller_tags = tag_guard
+            .as_ref()
+            .map(|guard| guard.tags_all.as_slice())
+            .unwrap_or(&[]);
         let node = request.node.resolve(slot.default_project.as_deref());
-        let entries =
-            aquifer::revision::history(slot.backend.as_ref(), &node, request.limit.unwrap_or(20))
-                .await
-                .map_err(revision_error)?;
+        enforce_isolation(
+            &slot,
+            node.project.as_deref(),
+            node.user_id.as_deref(),
+            caller_tags,
+            "memory.history",
+            true,
+        )?;
+        let include_body =
+            request.include_body.unwrap_or(true) && !request.compact.unwrap_or(false);
+        let entries = aquifer::revision::history_guarded(
+            slot.backend.as_ref(),
+            &node,
+            request.limit.unwrap_or(20),
+            tag_guard.as_ref(),
+        )
+        .await
+        .map_err(revision_error)?;
         let versions = entries
             .into_iter()
-            .map(serde_json::to_value)
+            .map(|entry| {
+                let mut value = serde_json::to_value(entry)?;
+                if !include_body {
+                    strip_history_body(&mut value);
+                }
+                Ok::<_, serde_json::Error>(value)
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(Json(MemoryHistoryResponse { versions }))
@@ -3815,6 +4154,14 @@ stores the committed OCF snapshot for memory.session.resume."
                 .resolve_collection(request.checkpoint.collection.as_deref(), true)
                 .await?;
             let project = effective_project(None, slot.default_project.as_deref());
+            enforce_isolation(
+                &slot,
+                Some(&project),
+                request.checkpoint.user_id.as_deref(),
+                &request.checkpoint.tags_all,
+                "memory.session.checkpoint",
+                true,
+            )?;
             let outcome = governed_checkpoint(
                 slot.backend.as_ref(),
                 &project,
@@ -3838,6 +4185,16 @@ stores the committed OCF snapshot for memory.session.resume."
         let slot = self
             .resolve_collection(request.collection.as_deref(), true)
             .await?;
+        let tags_all = normalize_tags_vec(request.tags_all.clone());
+        let tags_any = normalize_tags_vec(request.tags_any.clone());
+        enforce_isolation(
+            &slot,
+            slot.default_project.as_deref(),
+            request.user_id.as_deref(),
+            &tags_all,
+            "memory.session.checkpoint",
+            true,
+        )?;
         let key = SessionKey::new(
             request.user_id.clone(),
             request.session_id.clone(),
@@ -3849,9 +4206,23 @@ stores the committed OCF snapshot for memory.session.resume."
             .clone()
             .unwrap_or_else(|| format!("{} {}", anchor.current_task, anchor.next_step));
         let limit = request.limit.unwrap_or(8);
-        let session_hits =
-            session_scoped_hits(slot.backend.as_ref(), &key, &query_text, limit).await?;
-        let invariant_hits = invariant_hits(slot.backend.as_ref(), &key, &query_text).await?;
+        let session_hits = session_scoped_hits(
+            slot.backend.as_ref(),
+            &key,
+            &query_text,
+            limit,
+            &tags_all,
+            &tags_any,
+        )
+        .await?;
+        let invariant_hits = invariant_hits(
+            slot.backend.as_ref(),
+            &key,
+            &query_text,
+            &tags_all,
+            &tags_any,
+        )
+        .await?;
         let bundle = build_session_bundle(
             Some(&anchor),
             &session_hits,
@@ -7742,6 +8113,9 @@ mod tests {
             semantic_cache: Default::default(),
             track_access: true,
             track_savings: true,
+            require_user_id: false,
+            require_tags_prefix: Vec::new(),
+            projects: BTreeMap::new(),
         }
     }
 
@@ -8037,6 +8411,7 @@ mod tests {
                 project: Some("bots-default".to_string()),
                 root: None,
                 access: CollectionAccess::ReadWrite,
+                ..Default::default()
             },
         );
         cfg.collections_discovery = artesian_core::CollectionsDiscoveryConfig {
@@ -8097,7 +8472,7 @@ mod tests {
             .memory_find(Parameters(FindRequest {
                 record_kind: None,
                 collection: Some("homelab".to_string()),
-                query: "homelab dns".to_string(),
+                query: Some("homelab dns".to_string()),
                 limit: Some(5),
                 project: None,
                 scope: None,
@@ -8109,6 +8484,8 @@ mod tests {
                 tags_any: Vec::new(),
                 expand: None,
                 node_id: None,
+                node_ids: None,
+                sort_by: None,
             }))
             .await
             .unwrap()
@@ -8208,7 +8585,7 @@ mod tests {
             .memory_find(Parameters(FindRequest {
                 record_kind: None,
                 collection: Some("tmp-scratch".to_string()),
-                query: "junk".to_string(),
+                query: Some("junk".to_string()),
                 limit: None,
                 project: None,
                 scope: None,
@@ -8220,6 +8597,8 @@ mod tests {
                 tags_any: Vec::new(),
                 expand: None,
                 node_id: None,
+                node_ids: None,
+                sort_by: None,
             }))
             .await
             .err()
@@ -8230,7 +8609,7 @@ mod tests {
             .memory_find(Parameters(FindRequest {
                 record_kind: None,
                 collection: Some("foreign-1536".to_string()),
-                query: "x".to_string(),
+                query: Some("x".to_string()),
                 limit: None,
                 project: None,
                 scope: None,
@@ -8242,6 +8621,8 @@ mod tests {
                 tags_any: Vec::new(),
                 expand: None,
                 node_id: None,
+                node_ids: None,
+                sort_by: None,
             }))
             .await
             .err()
@@ -8301,6 +8682,7 @@ mod tests {
                 project: None,
                 root: None,
                 access: CollectionAccess::ReadOnly,
+                ..Default::default()
             },
         );
         cfg.collections_discovery = artesian_core::CollectionsDiscoveryConfig {

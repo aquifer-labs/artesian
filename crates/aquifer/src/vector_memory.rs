@@ -803,6 +803,82 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(Vec::new())
     }
 
+    async fn find_node_ids_hits(
+        &self,
+        query: &MemoryQuery,
+        options: RrfOptions,
+    ) -> MemoryResult<Vec<SearchHit>> {
+        let mut seen_targets = std::collections::BTreeSet::new();
+        let mut targets = Vec::new();
+        for id in query.node_id.iter().chain(query.node_ids.iter()) {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen_targets.insert(trimmed.to_string()) {
+                targets.push(trimmed.to_string());
+            }
+        }
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut merged = Vec::new();
+        let mut seen_records = std::collections::HashSet::new();
+        for target in targets {
+            let mut single_query = query.clone();
+            single_query.node_id = Some(target.clone());
+            single_query.node_ids.clear();
+            let hits = self.find_node_hits(&target, &single_query, options).await?;
+            for hit in hits {
+                if seen_records.insert(hit.record.id.clone()) {
+                    merged.push(hit);
+                }
+            }
+        }
+        if let Some(sort_by) = query.sort_by {
+            sort_hits_by(&mut merged, sort_by);
+        }
+        merged.truncate(query.limit);
+        Ok(merged)
+    }
+
+    async fn find_filter_only_hits(&self, query: &MemoryQuery) -> MemoryResult<Vec<SearchHit>> {
+        if !self.prepare_read().await? {
+            return Ok(Vec::new());
+        }
+        let filter = scoped_recall_filter(query);
+        let scan_cap = 4096usize.max(query.limit.saturating_mul(4));
+        let mut hits = Vec::new();
+        let mut decode_error: Option<MemoryError> = None;
+        self.store
+            .visit_payloads(&self.config.collection, filter, &mut |point| {
+                if decode_error.is_some() || point.id == COMPAT_POINT_ID {
+                    return Ok(());
+                }
+                if hits.len() >= scan_cap {
+                    return Ok(());
+                }
+                match point_to_record(point) {
+                    Ok(record) => {
+                        if !is_staged(&record) && filtered_hit_is_eligible(query, &record) {
+                            hits.push(SearchHit::keyword(record, 1.0));
+                        }
+                    }
+                    Err(error) => decode_error = Some(error),
+                }
+                Ok(())
+            })
+            .await?;
+        if let Some(error) = decode_error {
+            return Err(error);
+        }
+        sort_hits_by(
+            &mut hits,
+            query
+                .sort_by
+                .unwrap_or(crate::types::MemorySort::CreatedDesc),
+        );
+        hits.truncate(query.limit);
+        Ok(hits)
+    }
+
     /// Expand hits by fetching episode-mate records up to `window` mates per hit.
     async fn expand_episode_context(
         &self,
@@ -1562,8 +1638,10 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 return Ok(Vec::new());
             }
             let rerank_active = self.rerank_active_for_limit(query.limit)
-                && (query.node_id.is_none() || !query.text.trim().is_empty());
-            let mmr_active = self.config.mmr;
+                && !query.text.trim().is_empty()
+                && !query.has_node_filter();
+            let mmr_active =
+                self.config.mmr && !query.text.trim().is_empty() && !query.has_node_filter();
             let mmr_pool_limit = if mmr_active {
                 query.limit.max(self.config.mmr_min_candidates)
             } else {
@@ -1586,8 +1664,16 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 || self.config.knowledge_update_supersession
                 || self.config.episode_context_window > 0;
 
-            let mut raw_hits = if let Some(node_id) = &query.node_id {
-                self.find_node_hits(node_id, &pool_query, options).await?
+            let mut raw_hits = if !query.node_ids.is_empty() {
+                self.find_node_ids_hits(&pool_query, options).await?
+            } else if let Some(node_id) = &query.node_id {
+                let mut hits = self.find_node_hits(node_id, &pool_query, options).await?;
+                if let Some(sort_by) = query.sort_by {
+                    sort_hits_by(&mut hits, sort_by);
+                }
+                hits
+            } else if query.is_filter_only() {
+                self.find_filter_only_hits(&pool_query).await?
             } else if !signals_active {
                 // Fast path: existing 2-channel hybrid RRF (uses server-side if available).
                 self.hybrid_rrf(pool_query.clone(), pool_query.clone(), options)
@@ -1696,6 +1782,13 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     self.config.mmr_lambda,
                     self.config.mmr_min_candidates,
                 );
+            }
+
+            if let Some(sort_by) = query.sort_by
+                && !matches!(sort_by, crate::types::MemorySort::Relevance)
+            {
+                sort_hits_by(&mut raw_hits, sort_by);
+                raw_hits.truncate(query.limit);
             }
 
             self.finish_search(raw_hits, &query, None).await
@@ -2630,6 +2723,47 @@ fn recall_filter(query: &MemoryQuery) -> Filter {
     filter
 }
 
+fn sort_hits_by(hits: &mut [SearchHit], sort_by: crate::types::MemorySort) {
+    match sort_by {
+        crate::types::MemorySort::Relevance => {
+            hits.sort_by(|left, right| {
+                right
+                    .score
+                    .partial_cmp(&left.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| right.record.created_at.cmp(&left.record.created_at))
+            });
+        }
+        crate::types::MemorySort::CreatedDesc => {
+            hits.sort_by(|left, right| {
+                right
+                    .record
+                    .created_at
+                    .cmp(&left.record.created_at)
+                    .then_with(|| left.record.id.as_str().cmp(right.record.id.as_str()))
+            });
+        }
+        crate::types::MemorySort::UpdatedDesc => {
+            hits.sort_by(|left, right| {
+                let lu = left
+                    .record
+                    .last_access
+                    .map_or(left.record.created_at, |acc| {
+                        acc.max(left.record.created_at)
+                    });
+                let ru = right
+                    .record
+                    .last_access
+                    .map_or(right.record.created_at, |acc| {
+                        acc.max(right.record.created_at)
+                    });
+                ru.cmp(&lu)
+                    .then_with(|| left.record.id.as_str().cmp(right.record.id.as_str()))
+            });
+        }
+    }
+}
+
 fn vector_hits_to_memory_hits(
     hits: Vec<VectorSearchHit>,
     source: SearchSource,
@@ -2960,6 +3094,123 @@ mod tests {
             .unwrap();
         assert_eq!(record.content, "lane lock follows configured root");
         assert!(dir.join("locks").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "qdrant-edge")]
+    #[tokio::test]
+    async fn filter_only_and_batch_find_skip_embedder_and_sort_deterministically() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingEmbedder {
+            passage_calls: AtomicUsize,
+            query_calls: AtomicUsize,
+        }
+
+        impl TextEmbedder for CountingEmbedder {
+            fn embed_query(&self, _text: &str) -> MemoryResult<Vec<f32>> {
+                self.query_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("filter-only or batch node_ids recall must never invoke embed_query");
+            }
+
+            fn embed_passage(&self, text: &str) -> MemoryResult<Vec<f32>> {
+                self.passage_calls.fetch_add(1, Ordering::SeqCst);
+                let mut vec = vec![0.0; PINNED_FASTEMBED_DIMENSIONS];
+                vec[0] = (text.len().max(1) as f32).recip();
+                Ok(vec)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-filter-only-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::QdrantEdgeVectorStore::new(crate::QdrantEdgeVectorStoreConfig::new(
+            dir.join("edge"),
+        ));
+        let embedder = Arc::new(CountingEmbedder {
+            passage_calls: AtomicUsize::new(0),
+            query_calls: AtomicUsize::new(0),
+        });
+        let config = VectorMemoryConfig::new("filter_only_test").with_track_access(false);
+        let backend = VectorMemoryBackend::with_embedder(store, config, embedder.clone())
+            .expect("vector backend");
+
+        let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = chrono::DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t3 = chrono::DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        for (node_id, body, tags, created_at) in [
+            (
+                "node:alpha",
+                "first entry",
+                vec!["ring:private", "day:2026-12-01"],
+                t1,
+            ),
+            (
+                "node:beta",
+                "second entry",
+                vec!["ring:private", "day:2026-12-02"],
+                t2,
+            ),
+            (
+                "node:gamma",
+                "third entry",
+                vec!["ring:private", "day:2026-12-03"],
+                t3,
+            ),
+        ] {
+            let mut m = StoreMemory::atom(body);
+            m.node_id = Some(node_id.into());
+            m.project = Some("proj-a".into());
+            m.user_id = Some("user-a".into());
+            m.tags = tags.into_iter().map(str::to_string).collect();
+            m.created_at = Some(created_at);
+            backend.store(m).await.unwrap();
+        }
+
+        let mut filter_query = MemoryQuery::new("")
+            .with_limit(2)
+            .with_project("proj-a")
+            .with_tags(vec!["ring:private".into()], Vec::new());
+        filter_query.user_id = Some("user-a".into());
+        filter_query.sort_by = Some(crate::MemorySort::CreatedDesc);
+
+        let hits = backend.find(filter_query).await.unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|h| h.record.node_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["node:gamma", "node:beta"]
+        );
+        assert_eq!(embedder.query_calls.load(Ordering::SeqCst), 0);
+
+        let mut batch_query = MemoryQuery::new("").with_limit(10).with_project("proj-a");
+        batch_query.user_id = Some("user-a".into());
+        batch_query.node_ids = vec![
+            "node:alpha".into(),
+            "node:gamma".into(),
+            "node:alpha".into(),
+        ];
+        batch_query.sort_by = Some(crate::MemorySort::CreatedDesc);
+
+        let batch_hits = backend.find(batch_query).await.unwrap();
+        assert_eq!(
+            batch_hits
+                .iter()
+                .map(|h| h.record.node_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["node:gamma", "node:alpha"]
+        );
+        assert_eq!(embedder.query_calls.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -425,6 +425,17 @@ pub struct RetractReport {
     pub supersede: MemoryRecord,
 }
 
+/// Explicit sort order for `memory.find` queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemorySort {
+    Relevance,
+    #[serde(alias = "created_desc")]
+    CreatedDesc,
+    #[serde(alias = "updated_desc")]
+    UpdatedDesc,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryQuery {
     pub text: String,
@@ -435,6 +446,9 @@ pub struct MemoryQuery {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags_any: Vec<String>,
     pub node_id: Option<String>,
+    /// Optional batch of logical `node_id` (or record `id`) targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_ids: Vec<String>,
     #[serde(default)]
     pub scope: Option<MemoryScope>,
     #[serde(default)]
@@ -453,6 +467,9 @@ pub struct MemoryQuery {
     /// When `true`, include `Archived` records in results. Default `false` (exclude archived).
     #[serde(default)]
     pub include_archived: bool,
+    /// Sort order override for returned hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_by: Option<MemorySort>,
 }
 
 impl MemoryQuery {
@@ -463,6 +480,7 @@ impl MemoryQuery {
             tags: Vec::new(),
             tags_any: Vec::new(),
             node_id: None,
+            node_ids: Vec::new(),
             scope: None,
             agent_id: None,
             session_id: None,
@@ -471,6 +489,7 @@ impl MemoryQuery {
             project: None,
             record_kind: None,
             include_archived: false,
+            sort_by: None,
         }
     }
 
@@ -508,6 +527,25 @@ impl MemoryQuery {
     pub(crate) fn matches_tags(&self, tags: &[String]) -> bool {
         self.tags.iter().all(|tag| tags.contains(tag))
             && (self.tags_any.is_empty() || self.tags_any.iter().any(|tag| tags.contains(tag)))
+    }
+
+    pub fn has_node_filter(&self) -> bool {
+        self.node_id.is_some() || !self.node_ids.is_empty()
+    }
+
+    pub fn has_explicit_filter(&self) -> bool {
+        self.has_node_filter()
+            || self.has_tag_filter()
+            || self.user_id.is_some()
+            || self.scope.is_some()
+            || self.agent_id.is_some()
+            || self.session_id.is_some()
+            || self.task_id.is_some()
+            || self.record_kind.is_some()
+    }
+
+    pub fn is_filter_only(&self) -> bool {
+        self.text.trim().is_empty() && self.has_explicit_filter()
     }
 
     pub fn effective_project(&self) -> &str {

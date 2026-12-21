@@ -10,8 +10,8 @@ use crate::{
 
 mod managed;
 pub use managed::{
-    HistoryValue, ProjectionChange, history, promote, replay_promotion, revise, revise_qualified,
-    store_canonical,
+    HistoryValue, ProjectionChange, history, history_guarded, promote, replay_promotion, revise,
+    revise_qualified, store_canonical,
 };
 
 pub(crate) const GROUP: &str = "artesian_revision_group";
@@ -150,16 +150,62 @@ impl PromotionEvidence {
         Ok(())
     }
 }
+/// Fail-closed tag guard checked against a node's active head before returning or mutating it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagGuard {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags_all: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags_any: Vec<String>,
+}
+
+impl TagGuard {
+    pub fn is_empty(&self) -> bool {
+        self.tags_all.is_empty() && self.tags_any.is_empty()
+    }
+
+    pub fn matches(&self, node_tags: &[String]) -> bool {
+        self.tags_all
+            .iter()
+            .all(|required| node_tags.iter().any(|tag| tag == required))
+            && (self.tags_any.is_empty()
+                || self
+                    .tags_any
+                    .iter()
+                    .any(|required| node_tags.iter().any(|tag| tag == required)))
+    }
+}
+
 /// A conditional revision of an existing long-term memory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RevisionIntent {
     pub node: QualifiedNode,
     pub expected_generation_id: MemoryId,
     pub request_id: String,
     pub content: String,
+    #[serde(default)]
+    pub preserve_content: bool,
     pub reason: Option<String>,
     pub evidence: Option<PromotionEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_guard: Option<TagGuard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_kind: Option<crate::RecordKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
 }
+
+impl Eq for RevisionIntent {}
 
 /// Stable response for an accepted revision or an idempotent retry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +217,16 @@ pub struct RevisionReceipt {
 }
 
 impl RevisionIntent {
+    pub(crate) fn has_metadata_update(&self) -> bool {
+        self.tags.is_some()
+            || !self.add_tags.is_empty()
+            || !self.remove_tags.is_empty()
+            || self.title.is_some()
+            || self.confidence.is_some()
+            || self.record_kind.is_some()
+            || self.evidence_ref.is_some()
+    }
+
     pub(crate) fn request_key(&self) -> MemoryResult<String> {
         if self.node.node_id.trim().is_empty() || self.request_id.trim().is_empty() {
             return Err(invalid("revision requires a node ID and a request ID"));
@@ -180,11 +236,20 @@ impl RevisionIntent {
 
     pub(crate) fn fingerprint(&self) -> MemoryResult<String> {
         self.request_key()?;
-        if self.expected_generation_id.as_str().trim().is_empty() || self.content.trim().is_empty()
+        let missing_content = !self.preserve_content && self.content.trim().is_empty();
+        let metadata_only_without_updates = self.preserve_content && !self.has_metadata_update();
+        if self.expected_generation_id.as_str().trim().is_empty()
+            || missing_content
+            || metadata_only_without_updates
         {
             return Err(invalid(
-                "revision requires an expected generation and replacement text",
+                "revision requires an expected generation and replacement text or metadata updates",
             ));
+        }
+        if let Some(confidence) = self.confidence
+            && (!(0.0..=1.0).contains(&confidence) || !confidence.is_finite())
+        {
+            return Err(MemoryError::InvalidConfidence(confidence));
         }
         if let Some(evidence) = &self.evidence {
             evidence.validate()?;
@@ -260,8 +325,17 @@ mod tests {
             expected_generation_id: current.id.clone(),
             request_id: "request".into(),
             content: stored.content,
+            preserve_content: false,
             reason: None,
             evidence: None,
+            tag_guard: None,
+            tags: None,
+            add_tags: Vec::new(),
+            remove_tags: Vec::new(),
+            title: None,
+            confidence: None,
+            record_kind: None,
+            evidence_ref: None,
         };
         let request = intent.request_key().unwrap();
         let fingerprint = intent.fingerprint().unwrap();
