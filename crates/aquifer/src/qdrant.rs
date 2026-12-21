@@ -12,11 +12,12 @@ use qdrant_client::{
     Payload, Qdrant, QdrantError,
     qdrant::{
         Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder, DeletePointsBuilder,
-        FieldType, Filter, GetPointsBuilder, HnswConfigDiffBuilder, PointId, PointStruct,
-        PointsIdsList, QuantizationType, QueryPointsBuilder, RetrievedPoint,
+        FacetCountsBuilder, FacetHit, FieldType, Filter, GetPointsBuilder, HnswConfigDiffBuilder,
+        PayloadIncludeSelector, PayloadSchemaType, PointId, PointStruct, PointsIdsList,
+        QuantizationType, QueryBatchPointsBuilder, QueryPointsBuilder, RetrievedPoint,
         ScalarQuantizationBuilder, ScoredPoint, ScrollPointsBuilder, ScrollResponse,
         SetPayloadPointsBuilder, UpdateMode, UpsertPointsBuilder, Value, VectorParamsBuilder,
-        VectorsOutput, WriteOrdering, WriteOrderingType, point_id::PointIdOptions,
+        VectorsOutput, WriteOrdering, WriteOrderingType, facet_value, point_id::PointIdOptions,
     },
 };
 use serde_json::Value as JsonValue;
@@ -45,6 +46,7 @@ const QDRANT_HNSW_EF_CONSTRUCT: u64 = 100;
 /// the int8 mapping so outliers do not compress the useful range.
 const QDRANT_QUANT_QUANTILE: f32 = 0.99;
 const QDRANT_KEYWORD_PAGE_SIZE: u32 = 128;
+const DISTINCT_FACET_LIMIT: usize = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct QdrantVectorStoreConfig {
@@ -242,6 +244,63 @@ impl QdrantVectorStore {
                 Err(error) => return Err(qdrant_error(error)),
             }
         }
+    }
+
+    async fn distinct_facets(
+        &self,
+        collection: &str,
+        field: &str,
+        projection: &PayloadIncludeSelector,
+    ) -> Option<BTreeSet<String>> {
+        let request = FacetCountsBuilder::new(collection, field)
+            .limit(DISTINCT_FACET_LIMIT as u64)
+            .exact(true);
+        let (info, response) = tokio::try_join!(
+            self.retry_request(|client| client.collection_info(collection)),
+            self.retry_request(|client| client.facet(request.clone())),
+        )
+        .ok()?;
+        // A UUID facet returns strings but omits stored strings that are not UUIDs.
+        if info.result?.payload_schema.get(field)?.data_type != PayloadSchemaType::Keyword as i32 {
+            return None;
+        }
+        let values = complete_string_facets(response.hits)?;
+
+        // Qdrant facets also count array members. Verify one scalar, non-control
+        // point per value; an ambiguous sample sends the whole read to the scroll.
+        let candidates: Vec<_> = values.iter().collect();
+        for batch in candidates.chunks(QDRANT_KEYWORD_PAGE_SIZE as usize) {
+            let queries = batch
+                .iter()
+                .map(|value| {
+                    QueryPointsBuilder::new(collection)
+                        .filter(Filter::must([Condition::matches(field, (*value).clone())]))
+                        .limit(1)
+                        .with_payload(projection.clone())
+                        .with_vectors(false)
+                        .build()
+                })
+                .collect::<Vec<_>>();
+            let request = QueryBatchPointsBuilder::new(collection, queries);
+            let response = self
+                .retry_request(|client| client.query_batch(request.clone()))
+                .await
+                .ok()?;
+            if response.result.len() != batch.len() {
+                return None;
+            }
+            for (result, value) in response.result.into_iter().zip(batch) {
+                let point = result.result.into_iter().next()?;
+                let payload = json_from_payload(point.payload).ok()?;
+                if is_control_point(point.id.as_ref(), &payload)
+                    || json_field_string(&payload, field) != Some(value.as_str())
+                {
+                    return None;
+                }
+            }
+        }
+
+        Some(values)
     }
 
     async fn search_keyword(
@@ -1137,33 +1196,51 @@ impl VectorStore for QdrantVectorStore {
         let collection = collection.to_string();
         let field = field.to_string();
         async move {
-            let mut values = BTreeSet::new();
-            let mut offset: Option<PointId> = None;
-            loop {
-                let mut builder = ScrollPointsBuilder::new(&collection)
-                    .limit(256)
-                    .with_payload(true)
-                    .with_vectors(false);
-                if let Some(off) = offset.clone() {
-                    builder = builder.offset(off);
+            let mut builder = ScrollPointsBuilder::new(&collection).with_vectors(false);
+            if let Some(projection) = distinct_payload_projection(&field) {
+                if field.split('.').all(|part| !part.is_empty())
+                    && is_safe_field_path(&field)
+                    && let Some(values) =
+                        self.distinct_facets(&collection, &field, &projection).await
+                {
+                    return Ok(values.into_iter().collect());
                 }
-                let response = self
-                    .retry_request(|client| client.scroll(builder.clone()))
-                    .await
-                    .map_err(qdrant_error)?;
-                let next = response.next_page_offset.clone();
-                for point in response.result {
-                    let Some(point) = retrieved_memory_point(point)? else {
-                        continue;
-                    };
-                    if let Some(value) = json_field_string(&point.payload, &field) {
-                        values.insert(value.to_string());
+                builder = builder.with_payload(projection);
+            } else {
+                // Qdrant's selector grammar cannot quote a quote or backslash in a key.
+                builder = builder.with_payload(true);
+            }
+
+            let mut values = BTreeSet::new();
+            let mut cursor: Option<PointId> = None;
+            let mut page_size = QDRANT_KEYWORD_PAGE_SIZE;
+            loop {
+                let mut request = builder.clone();
+                if let Some(cursor) = &cursor {
+                    request = request.offset(cursor.clone());
+                }
+                let page = self
+                    .bounded_scroll_page(&collection, request, page_size, &mut page_size)
+                    .await?;
+                let next = page.next_page_offset;
+                if next.as_ref().is_some_and(|next| {
+                    page.result.is_empty() || !scroll_cursor_advances(cursor.as_ref(), next)
+                }) {
+                    return Err(MemoryError::Backend(
+                        "Qdrant returned a non-advancing distinct payload scroll cursor".into(),
+                    ));
+                }
+                for point in page.result {
+                    if let Some(point) = retrieved_memory_point(point)?
+                        && let Some(value) = json_field_string(&point.payload, &field)
+                    {
+                        values.insert(value.to_owned());
                     }
                 }
-                match next {
-                    Some(next_offset) => offset = Some(next_offset),
-                    None => break,
+                if next.is_none() {
+                    break;
                 }
+                cursor = next;
             }
             Ok(values.into_iter().collect())
         }
@@ -1773,6 +1850,39 @@ fn payload_id(payload: &JsonValue) -> String {
         .to_string()
 }
 
+fn distinct_payload_projection(field: &str) -> Option<PayloadIncludeSelector> {
+    let first = field.split('.').next()?;
+    let mut fields = vec!["kind".to_owned(), "id".to_owned(), "node_id".to_owned()];
+    if !fields.iter().any(|key| key == first) {
+        let path = if !first.is_empty()
+            && first
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        {
+            first.to_owned()
+        } else if first.contains(['"', '\\']) {
+            return None;
+        } else {
+            format!("\"{first}\"")
+        };
+        fields.push(path);
+    }
+    Some(PayloadIncludeSelector { fields })
+}
+
+fn complete_string_facets(hits: Vec<FacetHit>) -> Option<BTreeSet<String>> {
+    // Empty or non-string facets can come from an index of a different type.
+    if hits.is_empty() || hits.len() >= DISTINCT_FACET_LIMIT {
+        return None;
+    }
+    hits.into_iter()
+        .map(|hit| match hit.value?.variant? {
+            facet_value::Variant::StringValue(value) => Some(value),
+            _ => None,
+        })
+        .collect()
+}
+
 fn json_field_string<'a>(payload: &'a JsonValue, field: &str) -> Option<&'a str> {
     let mut value = payload;
     for part in field.split('.') {
@@ -2035,6 +2145,33 @@ mod tests {
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn distinct_facets_require_a_complete_string_result() {
+        use super::{DISTINCT_FACET_LIMIT, FacetHit, complete_string_facets, facet_value::Variant};
+        use qdrant_client::qdrant::FacetValue;
+
+        let hit = |variant| FacetHit {
+            value: Some(FacetValue {
+                variant: Some(variant),
+            }),
+            count: 1,
+        };
+        let alpha = hit(Variant::StringValue("alpha".into()));
+        let empty = hit(Variant::StringValue(String::new()));
+        let values = complete_string_facets(vec![alpha.clone(), empty, alpha.clone()]).unwrap();
+        assert_eq!(values.into_iter().collect::<Vec<_>>(), ["", "alpha"]);
+        assert!(complete_string_facets(vec![hit(Variant::IntegerValue(42))]).is_none());
+        assert!(complete_string_facets(vec![alpha; DISTINCT_FACET_LIMIT]).is_none());
+    }
+
+    #[test]
+    fn distinct_scroll_projects_the_target_and_control_identity_only() {
+        let selector = super::distinct_payload_projection("project").unwrap();
+        assert_eq!(selector.fields, ["kind", "id", "node_id", "project"]);
+        let selector = super::distinct_payload_projection("metadata.parent").unwrap();
+        assert_eq!(selector.fields, ["kind", "id", "node_id", "metadata"]);
+    }
 
     #[test]
     fn derives_grpc_from_rest_qdrant_url() {
