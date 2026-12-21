@@ -12,7 +12,9 @@ use aquifer::{
     VectorSearch, VectorSearchSource, VectorStore, preflight_qdrant,
 };
 use chrono::Utc;
-use qdrant_client::qdrant::{StrictModeConfigBuilder, UpdateCollectionBuilder};
+use qdrant_client::qdrant::{
+    CreateFieldIndexCollectionBuilder, FieldType, StrictModeConfigBuilder, UpdateCollectionBuilder,
+};
 
 #[test]
 fn qdrant_vector_backend_pins_fastembed_model_and_dimensions() {
@@ -209,6 +211,158 @@ async fn live_qdrant_doctor_checks_access_without_writes() {
         access_error.contains("Unauthenticated (16)"),
         "{access_error}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Qdrant instance and QDRANT_URL"]
+async fn live_qdrant_distinct_payload_values_preserve_scalar_projects() {
+    let mut config =
+        QdrantVectorStoreConfig::new(env::var("QDRANT_URL").expect("disposable Qdrant URL"));
+    config.rest_url = env::var("QDRANT_REST_URL").ok();
+    let store = QdrantVectorStore::connect(config).expect("connect to Qdrant");
+    let collection = format!("artesian_test_projects_{}", Utc::now().timestamp_millis());
+    let backend = VectorMemoryBackend::with_embedder(
+        &store,
+        VectorMemoryConfig {
+            dimensions: 2,
+            ..VectorMemoryConfig::new(&collection)
+        },
+        Arc::new(KeywordFixtureEmbedder),
+    )
+    .unwrap();
+    assert!(backend.projects().await.unwrap().is_empty());
+    assert!(!store.collection_present(&collection).await.unwrap());
+
+    store
+        .ensure_collection(VectorCollection {
+            name: collection.clone(),
+            dimensions: 2,
+            distance: Distance::Cosine,
+            quantization: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    let uuid_project = "01234567-89ab-4def-8123-456789abcdef";
+    store
+        .upsert(
+            &collection,
+            ["zeta", "", "alpha", "zeta"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, project)| VectorPoint {
+                    id: format!("project-{index}"),
+                    vector: vec![1.0, 0.0],
+                    payload: serde_json::json!({
+                        "project": project,
+                        "typed_project": if index == 0 { uuid_project } else { "plain-project" },
+                    }),
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+
+    store
+        .client()
+        .update_collection(
+            UpdateCollectionBuilder::new(&collection).strict_mode_config(
+                StrictModeConfigBuilder::default()
+                    .enabled(true)
+                    .max_query_limit(2),
+            ),
+        )
+        .await
+        .unwrap();
+    let expected = ["", "alpha", "zeta"];
+    assert_eq!(
+        backend
+            .projects()
+            .await
+            .expect("unindexed fallback must paginate within the strict query limit"),
+        expected,
+    );
+
+    store
+        .client()
+        .update_collection(
+            UpdateCollectionBuilder::new(&collection)
+                .strict_mode_config(StrictModeConfigBuilder::default().enabled(false)),
+        )
+        .await
+        .unwrap();
+    store
+        .ensure_payload_index(
+            &collection,
+            PayloadIndex {
+                field: "project".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .distinct_payload_values(&collection, "project")
+            .await
+            .unwrap(),
+        expected,
+    );
+
+    let control_id =
+        "artesian-control-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    store
+        .upsert(
+            &collection,
+            [
+                ("array", serde_json::json!({"project": ["array-only"]})),
+                ("number", serde_json::json!({"project": 42})),
+                (
+                    "__artesian_compat",
+                    serde_json::json!({"id": "__artesian_compat", "kind": "artesian.compat"}),
+                ),
+                (
+                    control_id,
+                    serde_json::json!({
+                        "kind": "artesian.control.v1",
+                        "id": control_id,
+                        "node_id": control_id,
+                        "project": "control-only",
+                    }),
+                ),
+            ]
+            .into_iter()
+            .map(|(id, payload)| VectorPoint {
+                id: id.to_owned(),
+                vector: vec![1.0, 0.0],
+                payload,
+            })
+            .collect(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .distinct_payload_values(&collection, "project")
+            .await
+            .unwrap(),
+        expected,
+    );
+    store
+        .client()
+        .create_field_index(
+            CreateFieldIndexCollectionBuilder::new(&collection, "typed_project", FieldType::Uuid)
+                .wait(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .distinct_payload_values(&collection, "typed_project")
+            .await
+            .unwrap(),
+        [uuid_project, "plain-project"],
+    );
+    store.delete_collection(&collection).await.unwrap();
 }
 
 #[tokio::test]
