@@ -154,3 +154,49 @@ async fn simulated_compaction_replays_anchor_and_targeted_memory() {
         recovered.hits
     );
 }
+
+#[tokio::test]
+async fn repeated_anchor_updates_stay_bounded() {
+    let tempdir = TempDir::new("anchor-bounded");
+    let store = AnchorAnchorStore::new(tempdir.path());
+    let key = SessionKey::new(
+        Some("user-b".to_string()),
+        Some("session-b".to_string()),
+        Some("task-b".to_string()),
+    );
+
+    for i in 0..20 {
+        store
+            .set(SessionAnchor::new(format!("default task {i}"), format!("next {i}")))
+            .await
+            .expect("default anchor update should succeed");
+    }
+    for i in 0..5 {
+        store
+            .set_for_session(
+                &key,
+                SessionAnchor::new(format!("keyed task {i}"), format!("keyed next {i}")),
+            )
+            .await
+            .expect("keyed anchor update should succeed");
+    }
+
+    let default_anchor = store.get().await.unwrap().expect("default anchor should exist");
+    assert_eq!(default_anchor.current_task, "default task 19");
+    assert_eq!(default_anchor.next_step, "next 19");
+
+    let keyed_anchor = store
+        .get_for_session(&key)
+        .await
+        .unwrap()
+        .expect("keyed anchor should exist");
+    assert_eq!(keyed_anchor.current_task, "keyed task 4");
+    assert_eq!(keyed_anchor.next_step, "keyed next 4");
+
+    let text = std::fs::read_to_string(store.log_path()).expect("log.md should exist");
+    assert_eq!(
+        text.matches("<!-- artesian:anchor -->").count(),
+        2,
+        "expected exactly one anchor block per distinct SessionKey"
+    );
+}

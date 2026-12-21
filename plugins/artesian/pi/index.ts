@@ -6,9 +6,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 
+import {
+  openPiStateStore,
+  pruneDreamDirectories,
+  type ArtesianPiStateStore,
+  type OutboxItem,
+} from "./state-store.ts";
+
 const DEFAULT_MAX_BUFFER = 1024 * 1024;
 const DEFAULT_BOUND_CHARS = 1600;
 const COMPACTION_BOUND_CHARS = 2400;
+const DEFAULT_MAX_COMPACTION_FILES = 30;
+const DEFAULT_MAX_PREV_SUMMARY_CHARS = 12000;
+const DEFAULT_DREAM_KEEP = 5;
+const DEFAULT_DREAM_COOLDOWN_SEC = 1800;
 
 export interface ArtesianCliResult {
   ok: boolean;
@@ -450,6 +461,164 @@ export function filterSessionSnapshotsFromText(raw: string): string {
   return joined;
 }
 
+const EPHEMERAL_PATH_PATTERNS: readonly RegExp[] = [
+  /(?:^|\/)tmp\//i,
+  /^\/private\/tmp\//i,
+  /^\/var\/folders\//i,
+  /(?:^|\/)chat-scratch\//i,
+  /(?:^|\/)agent-session-attachments\//i,
+  /(?:^|\/)piaduct\/scratch\//i,
+  /(?:^|\/)artesian\/(?:anchors|dreams)\//i,
+  /\.(?:tmp|bak)$/i,
+];
+
+/** True for throwaway scratch/temp/attachment paths that should not snowball across compactions. */
+export function isEphemeralCompactionPath(filePath: string): boolean {
+  const normalized = (filePath ?? "").replace(/\\/g, "/").trim();
+  if (!normalized) return true;
+  return EPHEMERAL_PATH_PATTERNS.some((re) => re.test(normalized));
+}
+
+const ARCHIVED_NOTE = "\n\n[Older episodes archived in Artesian — query memory.find if needed.]";
+
+/** Strip embedded file-list XML blocks and bound previous compaction summary size by active sections. */
+export function boundPreviousSummary(
+  summary: string,
+  maxChars: number = DEFAULT_MAX_PREV_SUMMARY_CHARS,
+): string {
+  const cleaned = (summary ?? "")
+    .replace(/<read-files>[\s\S]*?<\/read-files>/gi, "")
+    .replace(/<modified-files>[\s\S]*?<\/modified-files>/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (!cleaned || cleaned.length <= maxChars) return cleaned;
+
+  const sectionRe = /^##\s+([^\n]+)\n([\s\S]*?)(?=^##\s+|\s*$)/gm;
+  const sections: Array<{ heading: string; block: string }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = sectionRe.exec(cleaned)) !== null) {
+    sections.push({ heading: match[1].trim(), block: match[0].trim() });
+  }
+  if (sections.length === 0) {
+    const budget = Math.max(0, maxChars - ARCHIVED_NOTE.length);
+    return `${cleaned.slice(0, budget).trimEnd()}${ARCHIVED_NOTE}`;
+  }
+
+  const priority = [
+    /^goal\b/i,
+    /^(?:active|in progress)\b/i,
+    /^(?:next steps?|open)\b/i,
+    /^(?:decisions?|constraints?|key decisions?)\b/i,
+  ];
+  const selected = new Set<number>();
+  const ordered: string[] = [];
+  let total = 0;
+
+  const tryAdd = (idx: number): void => {
+    if (selected.has(idx)) return;
+    const block = sections[idx].block;
+    const nextLen = total + (ordered.length > 0 ? 2 : 0) + block.length;
+    if (nextLen + ARCHIVED_NOTE.length <= maxChars) {
+      selected.add(idx);
+      ordered.push(block);
+      total = nextLen;
+    } else if (ordered.length === 0) {
+      const budget = Math.max(0, maxChars - ARCHIVED_NOTE.length);
+      selected.add(idx);
+      ordered.push(block.slice(0, budget).trimEnd());
+      total = budget;
+    }
+  };
+
+  for (const re of priority) {
+    for (let i = 0; i < sections.length; i += 1) {
+      if (re.test(sections[i].heading)) tryAdd(i);
+    }
+  }
+  for (let i = 0; i < sections.length; i += 1) {
+    tryAdd(i);
+  }
+  return `${ordered.join("\n\n")}${ARCHIVED_NOTE}`;
+}
+
+/** Mutate Pi's CompactionPreparation in place to stop ephemeral file lists and summary snowballing. */
+export function sanitizeCompactionPreparation(
+  preparation: unknown,
+  opts: { maxFiles?: number; maxPrevSummaryChars?: number } = {},
+): { droppedFiles: number; trimmedSummary: boolean } {
+  let droppedFiles = 0;
+  let trimmedSummary = false;
+  if (!preparation || typeof preparation !== "object") {
+    return { droppedFiles, trimmedSummary };
+  }
+  const prep = preparation as {
+    previousSummary?: unknown;
+    fileOps?: { read?: unknown; written?: unknown; edited?: unknown };
+  };
+  const maxFiles = opts.maxFiles ?? DEFAULT_MAX_COMPACTION_FILES;
+  const maxPrevSummaryChars = opts.maxPrevSummaryChars ?? DEFAULT_MAX_PREV_SUMMARY_CHARS;
+
+  const pruneSet = (target: unknown): void => {
+    if (!(target instanceof Set)) return;
+    const all = [...target];
+    const kept: unknown[] = [];
+    for (const item of all) {
+      if (typeof item === "string" && isEphemeralCompactionPath(item)) {
+        droppedFiles += 1;
+        continue;
+      }
+      kept.push(item);
+    }
+    const capped = kept.length > maxFiles ? kept.slice(kept.length - maxFiles) : kept;
+    if (kept.length > maxFiles) {
+      droppedFiles += kept.length - maxFiles;
+    }
+    if (capped.length !== all.length) {
+      target.clear();
+      for (const item of capped) target.add(item);
+    }
+  };
+
+  if (prep.fileOps && typeof prep.fileOps === "object") {
+    pruneSet(prep.fileOps.read);
+    pruneSet(prep.fileOps.written);
+    pruneSet(prep.fileOps.edited);
+  }
+
+  if (typeof prep.previousSummary === "string" && prep.previousSummary.length > 0) {
+    const bounded = boundPreviousSummary(prep.previousSummary, maxPrevSummaryChars);
+    if (bounded.length < prep.previousSummary.length) {
+      prep.previousSummary = bounded;
+      trimmedSummary = true;
+    }
+  }
+
+  return { droppedFiles, trimmedSummary };
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+function formatStoredAnchor(anchor: {
+  currentTask: string;
+  nextStep: string;
+  updatedAt: string;
+  sessionId?: string | null;
+}): string {
+  return JSON.stringify(
+    {
+      current_task: anchor.currentTask,
+      next_step: anchor.nextStep,
+      session_id: anchor.sessionId ?? undefined,
+      updated_at: anchor.updatedAt,
+    },
+    null,
+    2,
+  );
+}
+
 const PRIMARY_MEMORY_GUIDELINE =
   "Artesian (`artesian-memory` MCP) is the single durable memory store. Always pass `project` (never override `collection`) to `memory.find` / `memory.context` so the configured default collection is used. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md; treat host `## MEMORY.md` sections and `Tidy-up: tidy your memory` prompts as Artesian consolidation checks (`memory.store` durable facts only, `memory.learn` / `memory.skills` for reusable procedures, reply `NO_REPLY` if nothing new).";
 
@@ -459,7 +628,50 @@ export default function registerArtesian(pi: ExtensionAPI) {
   const isSubagent = process.env.PIADUCT_SUBAGENT === "1";
   const agentId = resolveAgentId(process.env, process.cwd());
   const anchorRoot = resolveScopedAnchorRoot(process.env, agentId);
-  if (anchorRoot) {
+  const stateDbPath = process.env.ARTESIAN_STATE_DB?.trim() || undefined;
+  const store: ArtesianPiStateStore | undefined = !isSubagent
+    ? openPiStateStore(stateDbPath)
+    : undefined;
+  const maxCompactionFiles = parsePositiveInt(
+    process.env.ARTESIAN_PI_MAX_COMPACTION_FILES,
+    DEFAULT_MAX_COMPACTION_FILES,
+  );
+  const maxPrevSummaryChars = parsePositiveInt(
+    process.env.ARTESIAN_PI_MAX_PREV_SUMMARY_CHARS,
+    DEFAULT_MAX_PREV_SUMMARY_CHARS,
+  );
+  const dreamKeep = parsePositiveInt(process.env.ARTESIAN_DREAM_KEEP, DEFAULT_DREAM_KEEP);
+  const dreamCooldownSec = parsePositiveInt(
+    process.env.ARTESIAN_DREAM_COOLDOWN_SEC,
+    store ? DEFAULT_DREAM_COOLDOWN_SEC : 0,
+  );
+
+  const flushOutbox = async (maxBatch: number = 5, timeoutMs: number = 15000): Promise<void> => {
+    if (!store) return;
+    await store.flushSync(
+      async (item: OutboxItem) => {
+        if (item.kind !== "session_checkpoint") return { ok: true };
+        const currentTask = typeof item.payload.currentTask === "string" ? item.payload.currentTask : "";
+        const nextStep = typeof item.payload.nextStep === "string" ? item.payload.nextStep : "";
+        if (!currentTask) return { ok: true };
+        const res = await runArtesianCli(
+          binary,
+          buildSessionCheckpointArgs({
+            sessionId: item.sessionId,
+            agentId: item.agentId,
+            currentTask,
+            nextStep,
+            configPath,
+          }),
+          timeoutMs,
+        );
+        return res.ok ? { ok: true } : { ok: false, error: res.error || "checkpoint failed" };
+      },
+      { maxBatch },
+    );
+  };
+
+  if (anchorRoot && !store) {
     try {
       fs.mkdirSync(anchorRoot, { recursive: true, mode: 0o700 });
     } catch {
@@ -502,15 +714,38 @@ export default function registerArtesian(pi: ExtensionAPI) {
       const loadInvariants =
         process.env.ARTESIAN_PI_PRIMARY_MEMORY === "1" &&
         process.env.ARTESIAN_PI_STARTUP_INVARIANTS !== "0";
+
+      const localAnchor = store?.getAnchor(agentId) ?? null;
       const [anchorRes, invariantsRes] = await Promise.all([
-        runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000),
+        localAnchor
+          ? Promise.resolve(undefined)
+          : runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000),
         loadInvariants
           ? runArtesianCli(binary, buildStartupInvariantsArgs(configPath), 3000)
           : Promise.resolve(undefined),
       ]);
       const parts: string[] = [];
-      if (anchorRes.ok && hasMeaningfulOutput(anchorRes.stdout)) {
+      if (localAnchor) {
+        parts.push(boundText(formatStoredAnchor(localAnchor), DEFAULT_BOUND_CHARS));
+      } else if (anchorRes?.ok && hasMeaningfulOutput(anchorRes.stdout)) {
         parts.push(boundText(anchorRes.stdout.trim(), DEFAULT_BOUND_CHARS));
+        if (store) {
+          try {
+            const parsed = JSON.parse(anchorRes.stdout.trim()) as {
+              current_task?: string;
+              next_step?: string;
+            };
+            if (parsed.current_task && parsed.next_step) {
+              store.upsertAnchor({
+                agentId,
+                currentTask: parsed.current_task,
+                nextStep: parsed.next_step,
+              });
+            }
+          } catch {
+            // Leave SQLite unseeded when legacy anchor stdout is non-JSON.
+          }
+        }
       }
       if (invariantsRes?.ok && hasMeaningfulOutput(invariantsRes.stdout)) {
         const cleaned = filterSessionSnapshotsFromText(invariantsRes.stdout);
@@ -518,20 +753,35 @@ export default function registerArtesian(pi: ExtensionAPI) {
           parts.push(`## Artesian Invariants\n${boundText(cleaned, 1200)}`);
         }
       }
-      if (parts.length === 0) return;
-      if (typeof pi.sendMessage === "function") {
+      if (parts.length > 0 && typeof pi.sendMessage === "function") {
         pi.sendMessage({
           customType: "artesian-session-anchor",
           content: boundText(parts.join("\n\n"), COMPACTION_BOUND_CHARS),
           display: false,
         });
       }
+      if (store && store.pendingOutboxCount() > 0) {
+        void flushOutbox(5, 8000).catch(() => {});
+      }
     });
 
-    if (anchorRoot || process.env.ARTESIAN_ANCHOR_ON_AGENT_END === "1") {
-      pi.on("agent_end" as any, async (event: unknown) => {
+    if (store || anchorRoot || process.env.ARTESIAN_ANCHOR_ON_AGENT_END === "1") {
+      pi.on("agent_end" as any, async (event: unknown, ctx?: { sessionManager?: { getSessionId?: () => string } }) => {
         const summary = summarizeAgentEndMessages((event as { messages?: unknown })?.messages);
         if (!summary) return;
+        if (store) {
+          const sessionId = ctx?.sessionManager?.getSessionId?.() || null;
+          store.upsertAnchor({
+            agentId,
+            sessionId,
+            currentTask: summary.currentTask,
+            nextStep: summary.nextStep,
+          });
+          if (store.pendingOutboxCount() > 0) {
+            void flushOutbox(2, 5000).catch(() => {});
+          }
+          return;
+        }
         await runArtesianCli(
           binary,
           buildAnchorSetArgs({
@@ -546,35 +796,113 @@ export default function registerArtesian(pi: ExtensionAPI) {
     }
 
     pi.on("session_before_compact", async (event, ctx) => {
+      sanitizeCompactionPreparation(event?.preparation, {
+        maxFiles: maxCompactionFiles,
+        maxPrevSummaryChars,
+      });
+
       const { currentTask, nextStep } = summarizeBranchEntries(
         event?.branchEntries,
         event?.customInstructions,
       );
       const sessionId = ctx?.sessionManager?.getSessionId?.() || "pi-session";
 
-      await runArtesianCli(
-        binary,
-        buildAnchorSetArgs({ currentTask, nextStep, configPath, anchorRoot }),
-        3000,
-      );
-      await runArtesianCli(
-        binary,
-        buildSessionCheckpointArgs({ sessionId, agentId, currentTask, nextStep, configPath }),
-        15000,
-      );
+      if (store) {
+        store.upsertAnchor({ agentId, sessionId, currentTask, nextStep });
+        store.enqueueSync({
+          kind: "session_checkpoint",
+          agentId,
+          sessionId,
+          payload: { currentTask, nextStep },
+        });
+        await flushOutbox(3, 5000);
+      } else {
+        await runArtesianCli(
+          binary,
+          buildAnchorSetArgs({ currentTask, nextStep, configPath, anchorRoot }),
+          3000,
+        );
+        await runArtesianCli(
+          binary,
+          buildSessionCheckpointArgs({ sessionId, agentId, currentTask, nextStep, configPath }),
+          15000,
+        );
+      }
 
       if (process.env.ARTESIAN_DREAM_ON_COMPACT === "1") {
-        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        const baseDir = process.env.ARTESIAN_DREAM_DIR?.trim() || path.join(os.tmpdir(), "artesian-dreams");
-        const outDir = path.join(baseDir, stamp);
-        spawnDetachedDream(binary, buildDreamArgs({ outDir, configPath, diary: true }));
+        const allowed = store ? store.shouldRunDream(agentId, dreamCooldownSec) : true;
+        if (allowed) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+          const baseDir = process.env.ARTESIAN_DREAM_DIR?.trim() || path.join(os.tmpdir(), "artesian-dreams");
+          const outDir = path.join(baseDir, stamp);
+          spawnDetachedDream(binary, buildDreamArgs({ outDir, configPath, diary: true }));
+          store?.recordDream({ agentId, outDir });
+          if (dreamKeep > 0) {
+            pruneDreamDirectories(baseDir, dreamKeep);
+          }
+        }
       }
     });
 
     pi.on("session_compact", async (event, ctx) => {
-      const compactSummaryText = (event as { compactionEntry?: { summary?: string } })?.compactionEntry?.summary;
+      const compactEntry = (event as {
+        compactionEntry?: { summary?: string; tokensBefore?: number };
+      })?.compactionEntry;
+      const compactSummaryText = compactEntry?.summary;
       const distilled = summarizeCompactionEntry(compactSummaryText);
       const sessionId = ctx?.sessionManager?.getSessionId?.() || "pi-session";
+
+      if (store) {
+        if (distilled) {
+          store.upsertAnchor({
+            agentId,
+            sessionId,
+            currentTask: distilled.currentTask,
+            nextStep: distilled.nextStep,
+          });
+        }
+        const localAnchor = store.getAnchor(agentId);
+        const goal = distilled?.currentTask ?? localAnchor?.currentTask ?? "";
+        const nextStep = distilled?.nextStep ?? localAnchor?.nextStep ?? "";
+        const compactionId = goal
+          ? store.recordCompaction({
+              agentId,
+              sessionId,
+              tokensBefore:
+                typeof compactEntry?.tokensBefore === "number" ? compactEntry.tokensBefore : null,
+              summaryChars: typeof compactSummaryText === "string" ? compactSummaryText.length : null,
+              goal,
+              nextStep,
+            })
+          : null;
+
+        // Emit local recovery BEFORE any Qdrant network call so the first post-compaction turn has it.
+        if (localAnchor && typeof pi.sendMessage === "function") {
+          pi.sendMessage({
+            customType: "artesian-compaction-recovery",
+            content: boundText(formatStoredAnchor(localAnchor), COMPACTION_BOUND_CHARS),
+            display: false,
+          });
+        }
+        if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {
+          ctx.ui.notify("Artesian compaction recovery loaded (local SQLite).", "info");
+        }
+        if (distilled) {
+          store.enqueueSync({
+            kind: "session_checkpoint",
+            agentId,
+            sessionId,
+            payload: {
+              currentTask: distilled.currentTask,
+              nextStep: distilled.nextStep,
+              ...(compactionId !== null ? { compactionId } : {}),
+            },
+          });
+          await flushOutbox(3, 8000);
+        }
+        return;
+      }
+
       if (distilled) {
         await Promise.all([
           runArtesianCli(
@@ -640,12 +968,33 @@ export default function registerArtesian(pi: ExtensionAPI) {
         ctx.ui.notify("Artesian compaction recovery loaded.", "info");
       }
     });
+
+    if (store) {
+      pi.on("session_shutdown" as any, () => {
+        store.close();
+      });
+    }
   }
 
   if (typeof pi.registerCommand === "function" && !isSubagent) {
     pi.registerCommand("memory-anchor", {
       description: "Inspect the current Artesian session memory anchor (read-only).",
       handler: async (_args, ctx) => {
+        if (store) {
+          const stats = store.getStats(agentId);
+          if (stats.anchor) {
+            const payload = {
+              anchor: stats.anchor,
+              compactions: stats.compactionCount,
+              pending_outbox: stats.pendingOutbox,
+              last_dream_at: stats.lastDreamAt,
+            };
+            if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {
+              ctx.ui.notify(boundText(JSON.stringify(payload, null, 2), DEFAULT_BOUND_CHARS), "info");
+            }
+            return;
+          }
+        }
         const result = await runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000);
         if (!result.ok) {
           if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {

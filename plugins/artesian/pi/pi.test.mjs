@@ -24,7 +24,12 @@ const {
   isTrivialAck,
   summarizeCompactionEntry,
   filterSessionSnapshotsFromText,
+  isEphemeralCompactionPath,
+  boundPreviousSummary,
+  sanitizeCompactionPreparation,
 } = mod;
+const stateMod = await import(new URL("./plugins/artesian/pi/state-store.ts", root));
+const { pruneDreamDirectories } = stateMod;
 
 function withEnv(overrides, fn) {
   const previous = {};
@@ -704,6 +709,219 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
           .split("\n")
           .map((l) => JSON.parse(l));
         assert.ok(callsAfterCompact.some((a) => a.includes("Ship feature X safely") && a.includes("Run integration gate")));
+      },
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("sanitizeCompactionPreparation prunes ephemeral paths and bounds previousSummary", () => {
+  assert.equal(isEphemeralCompactionPath("/tmp/cos-upa-123/report.md"), true);
+  assert.equal(isEphemeralCompactionPath("/private/tmp/foo.txt"), true);
+  assert.equal(
+    isEphemeralCompactionPath("/Users/demo/Library/Application Support/orca/chat-scratch/abc/plan.md"),
+    true,
+  );
+  assert.equal(
+    isEphemeralCompactionPath("/Users/demo/Library/Application Support/orca/agent-session-attachments/id/note.md"),
+    true,
+  );
+  assert.equal(isEphemeralCompactionPath("/Users/demo/.local/state/artesian/anchors/bot/log.md"), true);
+  assert.equal(isEphemeralCompactionPath("/Users/demo/repo/src/main.ts"), false);
+
+  const read = new Set([
+    "/tmp/throwaway-1.md",
+    "/Users/demo/chat-scratch/x/y.md",
+    "/Users/demo/repo/a.ts",
+    "/Users/demo/repo/b.ts",
+    "/Users/demo/repo/c.ts",
+    "/Users/demo/repo/d.ts",
+  ]);
+  const edited = new Set([
+    "/private/tmp/patch.diff",
+    "/Users/demo/repo/edited.ts",
+  ]);
+  const longHistory = "x".repeat(500);
+  const previousSummary = [
+    "## Goal",
+    "Keep production query latency under 5s.",
+    "",
+    "## Old Closed Notes",
+    longHistory,
+    "",
+    "## Next Steps",
+    "Verify sandbox copy B read plan.",
+    "",
+    "<read-files>",
+    "/tmp/throwaway-1.md",
+    "</read-files>",
+    "<modified-files>",
+    "/private/tmp/patch.diff",
+    "</modified-files>",
+  ].join("\n");
+
+  const prep = { fileOps: { read, written: new Set(), edited }, previousSummary };
+  const stats = sanitizeCompactionPreparation(prep, { maxFiles: 2, maxPrevSummaryChars: 240 });
+
+  assert.deepEqual([...prep.fileOps.read], ["/Users/demo/repo/c.ts", "/Users/demo/repo/d.ts"]);
+  assert.deepEqual([...prep.fileOps.edited], ["/Users/demo/repo/edited.ts"]);
+  assert.equal(stats.droppedFiles, 5);
+  assert.equal(stats.trimmedSummary, true);
+  assert.equal(prep.previousSummary.includes("<read-files>"), false);
+  assert.equal(prep.previousSummary.includes("<modified-files>"), false);
+  assert.match(prep.previousSummary, /## Goal/);
+  assert.match(prep.previousSummary, /## Next Steps/);
+  assert.match(prep.previousSummary, /archived in Artesian/);
+  assert.ok(prep.previousSummary.length <= 240);
+
+  const shortClean = boundPreviousSummary("## Goal\nTiny\n\n<read-files>\n/tmp/a\n</read-files>\n", 500);
+  assert.equal(shortClean, "## Goal\nTiny");
+});
+
+test("SQLite WAL state store handles zero-subprocess anchors, immediate recovery, outbox retry, and dream pruning", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-sqlite-"));
+  const dbPath = path.join(tmpDir, "pi-state.sqlite");
+  const dreamsDir = path.join(tmpDir, "dreams");
+  const callsLog = path.join(tmpDir, "calls.jsonl");
+  const failFlag = path.join(tmpDir, "fail-checkpoint");
+  const fakeBin = path.join(tmpDir, "fake-artesian.mjs");
+
+  await writeFile(
+    fakeBin,
+    `#!/usr/bin/env node
+import { appendFileSync, existsSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ args, ts: Date.now() }) + "\\n");
+if (args[0] === "session" && args[1] === "checkpoint" && existsSync(${JSON.stringify(failFlag)})) {
+  process.exit(1);
+}
+if (args[0] === "memory" && args[1] === "context") {
+  console.log("INVARIANT: stay concise");
+} else {
+  console.log("{}");
+}
+`,
+    "utf8",
+  );
+  await chmod(fakeBin, 0o755);
+  await mkdir(dreamsDir, { recursive: true });
+  for (const name of [
+    "audit-2026-12-15",
+    "2026-12-17T08-00-00-000Z",
+    "2026-12-18T08-00-00-000Z",
+    "2026-12-19T08-00-00-000Z",
+    "2026-12-20T08-00-00-000Z",
+    "2026-12-21T08-00-00-000Z",
+  ]) {
+    await mkdir(path.join(dreamsDir, name), { recursive: true });
+  }
+  await writeFile(failFlag, "1", "utf8");
+
+  try {
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_PI_PRIMARY_MEMORY: "1",
+        ARTESIAN_BIN: fakeBin,
+        ARTESIAN_CONFIG: "/tmp/demo.toml",
+        ARTESIAN_AGENT_ID: "pi:chief",
+        ARTESIAN_STATE_DB: dbPath,
+        ARTESIAN_DREAM_ON_COMPACT: "1",
+        ARTESIAN_DREAM_DIR: dreamsDir,
+        ARTESIAN_DREAM_KEEP: "3",
+        ARTESIAN_DREAM_COOLDOWN_SEC: "3600",
+      },
+      async () => {
+        const { pi, handlers, messages } = createMockPi();
+        register(pi);
+
+        // 1. agent_end updates SQLite in-process without spawning `artesian memory anchor set`
+        const [onAgentEnd] = handlers.get("agent_end");
+        await onAgentEnd(
+          {
+            messages: [
+              { role: "user", content: "Check pipeline parity" },
+              { role: "assistant", content: "Parity OK" },
+            ],
+          },
+          { sessionManager: { getSessionId: () => "sess-1" } },
+        );
+        await assert.rejects(() => readFile(callsLog, "utf8"));
+
+        // 2. session_before_compact sanitizes prep, fails Qdrant checkpoint cleanly (kept in outbox),
+        //    spawns dream once, and prunes old ISO dream dirs while preserving audit-2026-12-15.
+        const [onBeforeCompact] = handlers.get("session_before_compact");
+        const prep = {
+          fileOps: {
+            read: new Set(["/tmp/junk.md", "/Users/demo/repo/real.ts"]),
+            written: new Set(),
+            edited: new Set(),
+          },
+          previousSummary: "## Goal\nParity check\n<read-files>\n/tmp/junk.md\n</read-files>",
+        };
+        const ret = await onBeforeCompact(
+          { preparation: prep, branchEntries: [{ type: "message", message: { role: "user", content: "Check pipeline parity" } }] },
+          { sessionManager: { getSessionId: () => "sess-1" } },
+        );
+        assert.equal(ret, undefined);
+        assert.deepEqual([...prep.fileOps.read], ["/Users/demo/repo/real.ts"]);
+        assert.equal(prep.previousSummary.includes("<read-files>"), false);
+
+        const keptDirs = (await readdir(dreamsDir)).sort();
+        assert.ok(keptDirs.includes("audit-2026-12-15"));
+        const isoKept = keptDirs.filter((d) => /^\d{4}-\d{2}-\d{2}T/.test(d));
+        assert.equal(isoKept.length, 3);
+        assert.deepEqual(isoKept, [
+          "2026-12-19T08-00-00-000Z",
+          "2026-12-20T08-00-00-000Z",
+          "2026-12-21T08-00-00-000Z",
+        ]);
+
+        // 3. session_compact emits local recovery BEFORE outbox flush finishes (even while Qdrant is offline!)
+        const [onCompact] = handlers.get("session_compact");
+        await onCompact(
+          {
+            compactionEntry: {
+              tokensBefore: 123456,
+              summary: "## Goal\nShip parity fix\n## Next Steps\nRun unit tests\n",
+            },
+          },
+          { sessionManager: { getSessionId: () => "sess-1" } },
+        );
+        const recMsg = messages.find((m) => m.customType === "artesian-compaction-recovery");
+        assert.ok(recMsg, "expected immediate local artesian-compaction-recovery message");
+        assert.match(recMsg.content, /Ship parity fix/);
+        assert.match(recMsg.content, /Run unit tests/);
+
+        // 4. Restore Qdrant and verify next session_start drains pending outbox item
+        await rm(failFlag, { force: true });
+        const [onStart] = handlers.get("session_start");
+        await onStart({ reason: "resume" });
+        await new Promise((r) => setTimeout(r, 150));
+
+        const lines = (await readFile(callsLog, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        const checkpointCalls = lines.filter((c) => c.args[0] === "session" && c.args[1] === "checkpoint");
+        assert.ok(checkpointCalls.length >= 2, "expected failed checkpoint then successful drain");
+        assert.equal(
+          lines.some((c) => c.args[0] === "memory" && c.args[1] === "anchor" && c.args[2] === "set"),
+          false,
+          "SQLite WAL path must not spawn legacy anchor set CLI subprocesses",
+        );
+
+        // 5. Direct pruneDreamDirectories helper check
+        assert.deepEqual(pruneDreamDirectories(dreamsDir, 2), ["2026-12-19T08-00-00-000Z"]);
+        const remaining = (await readdir(dreamsDir)).sort();
+        assert.ok(remaining.includes("audit-2026-12-15"));
+
+        const [onShutdown] = handlers.get("session_shutdown");
+        await onShutdown();
       },
     );
   } finally {
