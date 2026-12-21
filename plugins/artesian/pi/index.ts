@@ -390,8 +390,68 @@ function spawnDetachedDream(binary: string, args: readonly string[]): void {
   }
 }
 
+function buildStartupInvariantsArgs(configPath?: string): string[] {
+  return [
+    "memory",
+    "context",
+    "--tags-all",
+    "invariant",
+    "--limit",
+    "5",
+    "--index-chars",
+    "1200",
+    ...(configPath ? ["--config", configPath] : []),
+    "invariant",
+  ];
+}
+
+/** Strip noisy `artesian-session` raw checkpoint hits from CLI text/JSON output. */
+export function filterSessionSnapshotsFromText(raw: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const obj = { ...(parsed as Record<string, unknown>) };
+        if (Array.isArray(obj.hits)) {
+          obj.hits = obj.hits.filter((hit) => {
+            if (!hit || typeof hit !== "object") return true;
+            const h = hit as Record<string, unknown>;
+            const tags = Array.isArray(h.tags) ? h.tags : [];
+            const src = typeof h.source === "string" ? h.source : "";
+            const nodeId = typeof h.node_id === "string" ? h.node_id : "";
+            return (
+              !tags.includes("artesian-session") &&
+              src !== "artesian-session" &&
+              !nodeId.startsWith("session:")
+            );
+          });
+        }
+        return JSON.stringify(obj, null, 2);
+      }
+    } catch {
+      // Fall through to line-based TSV filtering.
+    }
+  }
+  const kept = trimmed
+    .split(/\r?\n/)
+    .filter(
+      (line) =>
+        !line.includes("source=artesian-session") &&
+        !/\tsession:[0-9a-f-]+/i.test(line) &&
+        !line.startsWith("warning: stored metadata for collection"),
+    );
+  const joined = kept.join("\n").trim();
+  // Drop header-only output when all hits were filtered out.
+  if (!joined || /^(?:#\s*(?:scope_applied|memory\.find|index)\s*\n?|\{[^\n]*\}\s*\n?)+$/i.test(joined)) {
+    return "";
+  }
+  return joined;
+}
+
 const PRIMARY_MEMORY_GUIDELINE =
-  "Artesian (`artesian-memory` MCP) is the single durable memory store. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md files; use memory.find / memory.context to recall, memory.store for durable facts/decisions, and memory.skills / memory.learn for curated reusable procedures.";
+  "Artesian (`artesian-memory` MCP) is the single durable memory store. Always pass `project` (never override `collection`) to `memory.find` / `memory.context` so the configured default collection is used. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md; treat host `## MEMORY.md` sections and `Tidy-up: tidy your memory` prompts as Artesian consolidation checks (`memory.store` durable facts only, `memory.learn` / `memory.skills` for reusable procedures, reply `NO_REPLY` if nothing new).";
 
 export default function registerArtesian(pi: ExtensionAPI) {
   const binary = process.env.ARTESIAN_BIN?.trim() || "artesian";
@@ -439,12 +499,30 @@ export default function registerArtesian(pi: ExtensionAPI) {
   if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_LIFECYCLE !== "0") {
     pi.on("session_start", async (event) => {
       if (event?.reason !== "startup" && event?.reason !== "resume") return;
-      const result = await runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000);
-      if (!result.ok || !hasMeaningfulOutput(result.stdout)) return;
+      const loadInvariants =
+        process.env.ARTESIAN_PI_PRIMARY_MEMORY === "1" &&
+        process.env.ARTESIAN_PI_STARTUP_INVARIANTS !== "0";
+      const [anchorRes, invariantsRes] = await Promise.all([
+        runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000),
+        loadInvariants
+          ? runArtesianCli(binary, buildStartupInvariantsArgs(configPath), 3000)
+          : Promise.resolve(undefined),
+      ]);
+      const parts: string[] = [];
+      if (anchorRes.ok && hasMeaningfulOutput(anchorRes.stdout)) {
+        parts.push(boundText(anchorRes.stdout.trim(), DEFAULT_BOUND_CHARS));
+      }
+      if (invariantsRes?.ok && hasMeaningfulOutput(invariantsRes.stdout)) {
+        const cleaned = filterSessionSnapshotsFromText(invariantsRes.stdout);
+        if (cleaned) {
+          parts.push(`## Artesian Invariants\n${boundText(cleaned, 1200)}`);
+        }
+      }
+      if (parts.length === 0) return;
       if (typeof pi.sendMessage === "function") {
         pi.sendMessage({
           customType: "artesian-session-anchor",
-          content: boundText(result.stdout.trim(), DEFAULT_BOUND_CHARS),
+          content: boundText(parts.join("\n\n"), COMPACTION_BOUND_CHARS),
           display: false,
         });
       }
@@ -532,7 +610,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
         parts.push(localAnchorRes.stdout.trim());
       }
       if (recoverRes.ok && hasMeaningfulOutput(recoverRes.stdout)) {
-        let recoverText = recoverRes.stdout.trim();
+        let recoverText = filterSessionSnapshotsFromText(recoverRes.stdout.trim());
         try {
           const parsed = JSON.parse(recoverText) as { anchor?: { current_task?: string }; hits?: unknown[] };
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {

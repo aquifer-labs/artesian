@@ -23,6 +23,7 @@ const {
   stripHostPromptWrappers,
   isTrivialAck,
   summarizeCompactionEntry,
+  filterSessionSnapshotsFromText,
 } = mod;
 
 function withEnv(overrides, fn) {
@@ -516,6 +517,70 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         assert.equal(promptGuidelines.length, 1);
         assert.match(promptGuidelines[0], /memory\.store/);
         assert.match(promptGuidelines[0], /MEMORY\.md/);
+        assert.match(promptGuidelines[0], /never override `collection`/);
+        assert.match(promptGuidelines[0], /Tidy-up/);
+      },
+    );
+
+    // 4b. filterSessionSnapshotsFromText strips artesian-session checkpoints from TSV and JSON
+    const tsvWithNoise = [
+      'warning: stored metadata for collection "demo" contains deprecated key',
+      "# scope_applied",
+      '{"project":"shared"}',
+      "# memory.find",
+      '0.04\tabc\tsession:11111111\t{"snapshot":true}\tsource=artesian-session\tsession_distance=0',
+      "0.03\tdef\tnode:22222222\tINVARIANT: keep prod read-only\tsession_distance=2",
+    ].join("\n");
+    const cleanedTsv = filterSessionSnapshotsFromText(tsvWithNoise);
+    assert.equal(cleanedTsv.includes("artesian-session"), false);
+    assert.equal(cleanedTsv.includes("deprecated key"), false);
+    assert.match(cleanedTsv, /INVARIANT: keep prod read-only/);
+
+    const jsonWithNoise = JSON.stringify({
+      anchor: { current_task: "Ship PR" },
+      hits: [
+        { node_id: "session:aaa", tags: ["artesian-session"], content: "noise" },
+        { node_id: "node:bbb", tags: ["invariant"], content: "keep me" },
+      ],
+    });
+    const cleanedJson = JSON.parse(filterSessionSnapshotsFromText(jsonWithNoise));
+    assert.equal(cleanedJson.hits.length, 1);
+    assert.equal(cleanedJson.hits[0].node_id, "node:bbb");
+
+    // 4c. session_start loads filtered startup invariants when ARTESIAN_PI_PRIMARY_MEMORY=1
+    const invFakeBin = path.join(tmpDir, "fake-inv-artesian.mjs");
+    await writeFile(
+      invFakeBin,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
+  console.log("Task: Demo anchor");
+} else if (args[0] === "memory" && args[1] === "context") {
+  console.log("0.04\\tabc\\tsession:deadbeef\\tnoise\\tsource=artesian-session\\n0.03\\tdef\\tnode:abcd\\tINVARIANT: verify with tests");
+}
+`,
+      "utf8",
+    );
+    await chmod(invFakeBin, 0o755);
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_PI_PRIMARY_MEMORY: "1",
+        ARTESIAN_PI_STARTUP_INVARIANTS: undefined,
+        ARTESIAN_BIN: invFakeBin,
+        ARTESIAN_CONFIG: "/tmp/custom-artesian.toml",
+      },
+      async () => {
+        const { pi, handlers, messages } = createMockPi();
+        register(pi);
+        const [onSessionStart] = handlers.get("session_start");
+        await onSessionStart({ type: "session_start", reason: "startup" }, {});
+        assert.equal(messages.length, 1);
+        assert.match(messages[0].content, /Task: Demo anchor/);
+        assert.match(messages[0].content, /INVARIANT: verify with tests/);
+        assert.equal(messages[0].content.includes("artesian-session"), false);
       },
     );
     // 5. Scoped ARTESIAN_ANCHOR_ROOT updates on agent_end and skips NO_REPLY turns
