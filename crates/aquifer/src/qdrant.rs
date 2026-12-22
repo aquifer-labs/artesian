@@ -2064,6 +2064,7 @@ fn transient_connect_error_class(display: &str) -> Option<&'static str> {
 
 /// `true` if `display` (the `Display` rendering of a Qdrant/transport error) matches one of the
 /// known transient connect/DNS patterns and is therefore safe to retry.
+#[cfg(test)]
 pub(crate) fn is_transient_connect_error(display: &str) -> bool {
     transient_connect_error_class(display).is_some()
 }
@@ -2138,6 +2139,7 @@ fn is_fast_fail_connect_error(class: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 async fn retry_transient<T, E, F, Fut, F2, Fut2>(
     endpoint: &str,
     op: F,
@@ -2286,14 +2288,15 @@ impl std::fmt::Display for QdrantEndpoints {
 mod tests {
     use super::QdrantVectorStore;
     use super::{
-        QdrantEndpoints, QdrantVectorStoreConfig, RetryFailure, is_transient_connect_error,
-        retry_transient,
+        QdrantEndpoints, QdrantVectorStoreConfig, RetryFailure, build_rest_client,
+        is_transient_connect_error, retry_transient, should_bypass_proxy,
     };
     use qdrant_client::{Qdrant, QdrantError};
     use std::sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::time::Duration;
 
     #[test]
     fn distinct_facets_require_a_complete_string_result() {
