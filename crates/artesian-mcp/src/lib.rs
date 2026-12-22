@@ -6609,6 +6609,10 @@ impl MemoryServer {
             }
             let schema = Arc::make_mut(&mut tool.input_schema);
             *schema = normalize_input_schema(std::mem::take(schema));
+            if let Some(output_schema) = tool.output_schema.as_mut() {
+                let out = Arc::make_mut(output_schema);
+                *out = normalize_input_schema(std::mem::take(out));
+            }
         }
         tools
     }
@@ -7940,7 +7944,31 @@ mod tests {
                 assert_eq!(schema["type"], "object", "{}", tool.name);
                 assert!(schema["properties"].is_object(), "{}", tool.name);
                 assert_schema_keywords(&schema, &tool.name);
+                if let Some(output_schema) = &tool.output_schema {
+                    let out = Value::Object((**output_schema).clone());
+                    assert_no_boolean_true_schema(&out, &tool.name);
+                }
             }
+        }
+    }
+
+    fn assert_no_boolean_true_schema(value: &Value, tool_name: &str) {
+        match value {
+            Value::Bool(true) => panic!("{tool_name} output_schema contains boolean true"),
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "additionalProperties" || key == "default" {
+                        continue;
+                    }
+                    assert_no_boolean_true_schema(child, tool_name);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_no_boolean_true_schema(item, tool_name);
+                }
+            }
+            _ => {}
         }
     }
 

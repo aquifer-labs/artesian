@@ -179,6 +179,10 @@ fn schema_object(value: &Value) -> Option<Map<String, Value>> {
 }
 
 fn normalize_child<'a>(value: &mut Value, definitions: &'a Value, resolving: &mut Vec<&'a Value>) {
+    if matches!(value, Value::Bool(true)) {
+        *value = Value::Object(Map::new());
+        return;
+    }
     if let Some(schema) = value.as_object_mut() {
         *schema = normalize_object(std::mem::take(schema), definitions, resolving);
     }
@@ -258,6 +262,42 @@ mod tests {
         assert_eq!(
             Value::Object(normalize_input_schema(Map::new())),
             json!({"type": "object", "properties": {}})
+        );
+    }
+
+    #[test]
+    fn converts_boolean_true_subschemas_to_empty_objects_without_touching_false() {
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "node": true,
+                "versions": {"type": "array", "items": true},
+                "choice": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "object", "properties": {"qualification": true}}
+                    ]
+                }
+            }
+        });
+        let normalized = normalize_input_schema(schema.as_object().unwrap().clone());
+        assert_eq!(
+            Value::Object(normalized),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "node": {},
+                    "versions": {"type": "array", "items": {}},
+                    "choice": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "object", "properties": {"qualification": {}}}
+                        ]
+                    }
+                }
+            })
         );
     }
 }

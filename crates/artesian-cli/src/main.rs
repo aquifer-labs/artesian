@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Stdio,
     str::FromStr,
@@ -17,8 +17,9 @@ use anyhow::{Context, Result, bail};
 use aquifer::{
     AnchorAnchorStore, CollectionCompat, ConsolidationOptions, DecayConfig, EvictionPolicy,
     MemoryBackend, MemoryQuery, MemoryRecord, MemoryScope, MemoryState, MemoryTier, MigrationPlan,
-    ProcedureStep, SHARED_PROJECT, SearchHit, SessionAnchor, SessionKey, SessionListFilter,
-    SessionStore, StoreMemory, UNTAGGED_PROJECT_LABEL, VectorMemoryConfig, append_eviction_log,
+    ProcedureStep, SHARED_PROJECT, SearchHit, Session, SessionAnchor, SessionKey,
+    SessionListFilter, SessionStore, StoreMemory, UNTAGGED_PROJECT_LABEL, VectorMemoryConfig,
+    append_eviction_log,
     consolidation_pass, default_migration_collection, entity_timeline, evict,
     export_headwater_bundle, insert_skill_procedure_metadata, normalize_project,
     recover_after_compaction, verify_headwater_bundle,
@@ -74,6 +75,9 @@ const CLAUDE_SESSION_START_COMMAND: &str =
     "artesian hooks claude session-start --config artesian.toml --root .artesian";
 const CLAUDE_PRE_COMPACT_COMMAND: &str =
     "artesian hooks claude pre-compact --config artesian.toml --root .artesian";
+const HOOK_RECOVERY_MAX_CHARS: usize = 1200;
+const HOOK_TRANSCRIPT_TAIL_BYTES: u64 = 65_536;
+const HOOK_WORKSPACE_ANCHOR_MAX_AGE_SECS: i64 = 86_400;
 const CLAUDE_ARTESIAN_LOOP_SKILL: &str = r#"---
 name: artesian-loop
 description: Recall committed Artesian memory, act, verify, and checkpoint durable context with artesian-memory MCP tools.
@@ -603,21 +607,40 @@ enum RunsCommand {
 enum HooksCommand {
     /// Install native agent hooks and skills.
     Install {
-        /// Install Claude Code hooks. This is the default target today.
+        /// Install Claude Code hooks (default when no harness flag is given).
         #[arg(long)]
         claude: bool,
+        /// Install OpenAI Codex hooks (SessionStart[compact] + PreCompact).
+        #[arg(long)]
+        codex: bool,
+        /// Install Google Antigravity hooks (SessionStart + Stop).
+        #[arg(long)]
+        antigravity: bool,
         #[arg(long, value_enum, default_value_t = HookScope::Project)]
         scope: HookScope,
+        /// Explicit Artesian config path to embed in generated hook commands.
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     #[command(hide = true)]
     Claude {
         #[command(subcommand)]
-        command: ClaudeHookCommand,
+        command: HarnessHookCommand,
+    },
+    #[command(hide = true)]
+    Codex {
+        #[command(subcommand)]
+        command: HarnessHookCommand,
+    },
+    #[command(hide = true)]
+    Antigravity {
+        #[command(subcommand)]
+        command: AntigravityHookCommand,
     },
 }
 
 #[derive(Debug, Subcommand)]
-enum ClaudeHookCommand {
+enum HarnessHookCommand {
     SessionStart {
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
@@ -627,6 +650,26 @@ enum ClaudeHookCommand {
         backend: Option<BackendArg>,
     },
     PreCompact {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AntigravityHookCommand {
+    SessionStart {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+    Stop {
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -3296,23 +3339,71 @@ async fn agents(command: AgentsCommand) -> Result<()> {
 async fn hooks(command: HooksCommand) -> Result<()> {
     match command {
         HooksCommand::Install {
-            claude: _claude,
+            claude,
+            codex,
+            antigravity,
             scope,
+            config,
         } => {
-            let report = install_claude_hooks(scope)?;
-            print_claude_hooks_report(&report)?;
+            let install_claude = claude || (!codex && !antigravity);
+            if install_claude {
+                let report = install_claude_hooks(scope, config.as_deref())?;
+                print_claude_hooks_report(&report)?;
+            }
+            if codex {
+                let path = codex_hooks_path(scope)?;
+                let changed = install_codex_hooks_at(&path, config.as_deref())?;
+                println!(
+                    "Codex hooks {}: {}",
+                    if changed { "written" } else { "already present" },
+                    path.display()
+                );
+            }
+            if antigravity {
+                let path = antigravity_hooks_path(scope)?;
+                let changed = install_antigravity_hooks_at(&path, config.as_deref())?;
+                println!(
+                    "Antigravity hooks {}: {}",
+                    if changed { "written" } else { "already present" },
+                    path.display()
+                );
+            }
         }
         HooksCommand::Claude { command } => match command {
-            ClaudeHookCommand::SessionStart {
+            HarnessHookCommand::SessionStart {
                 config,
                 root,
                 backend,
-            } => claude_session_start(config, root, backend).await?,
-            ClaudeHookCommand::PreCompact {
+            } => harness_session_start("claude-code", config, root, backend).await?,
+            HarnessHookCommand::PreCompact {
                 config,
                 root,
                 backend,
-            } => claude_pre_compact(config, root, backend).await?,
+            } => harness_pre_compact("claude-code", config, root, backend).await?,
+        },
+        HooksCommand::Codex { command } => match command {
+            HarnessHookCommand::SessionStart {
+                config,
+                root,
+                backend,
+            } => harness_session_start("codex", config, root, backend).await?,
+            HarnessHookCommand::PreCompact {
+                config,
+                root,
+                backend,
+            } => harness_pre_compact("codex", config, root, backend).await?,
+        },
+        HooksCommand::Antigravity { command } => match command {
+            AntigravityHookCommand::SessionStart {
+                config,
+                root,
+                backend,
+            } => antigravity_session_start(config, root, backend).await?,
+            AntigravityHookCommand::Stop {
+                config,
+                root,
+                backend,
+            } => antigravity_stop(config, root, backend).await?,
         },
     }
     Ok(())
@@ -3326,23 +3417,56 @@ struct ClaudeHooksInstallReport {
     skill_created: bool,
 }
 
-fn install_claude_hooks(scope: HookScope) -> Result<ClaudeHooksInstallReport> {
-    let settings_path = claude_settings_path(scope)?;
-    let skill_path = claude_skill_path(scope)?;
-    install_claude_hooks_at(settings_path, skill_path)
+fn build_hook_command(harness: &str, event: &str, config: Option<&Path>) -> String {
+    let cfg = config
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
+    format!("artesian hooks {harness} {event} --config {cfg} --root .artesian")
 }
 
+fn install_claude_hooks(
+    scope: HookScope,
+    config: Option<&Path>,
+) -> Result<ClaudeHooksInstallReport> {
+    let settings_path = claude_settings_path(scope)?;
+    let skill_path = claude_skill_path(scope)?;
+    install_claude_hooks_with_config_at(settings_path, skill_path, config)
+}
+
+#[cfg(test)]
 fn install_claude_hooks_at(
     settings_path: PathBuf,
     skill_path: PathBuf,
+) -> Result<ClaudeHooksInstallReport> {
+    install_claude_hooks_with_config_at(settings_path, skill_path, None)
+}
+
+fn install_claude_hooks_with_config_at(
+    settings_path: PathBuf,
+    skill_path: PathBuf,
+    config: Option<&Path>,
 ) -> Result<ClaudeHooksInstallReport> {
     if let Some(parent) = settings_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut root = read_json_object(&settings_path)?;
     let original = root.clone();
-    ensure_hook_command(&mut root, "SessionStart", CLAUDE_SESSION_START_COMMAND)?;
-    ensure_hook_command(&mut root, "PreCompact", CLAUDE_PRE_COMPACT_COMMAND)?;
+    let start_cmd = build_hook_command("claude", "session-start", config);
+    let compact_cmd = build_hook_command("claude", "pre-compact", config);
+    ensure_hook_command_with_matcher(
+        &mut root,
+        "SessionStart",
+        Some("compact"),
+        "artesian hooks claude session-start",
+        &start_cmd,
+    )?;
+    ensure_hook_command_with_matcher(
+        &mut root,
+        "PreCompact",
+        None,
+        "artesian hooks claude pre-compact",
+        &compact_cmd,
+    )?;
     let settings_changed = root != original;
     if settings_changed {
         write_json(&settings_path, &root)?;
@@ -3355,6 +3479,89 @@ fn install_claude_hooks_at(
         settings_changed,
         skill_created,
     })
+}
+
+fn install_codex_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Result<bool> {
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut root = read_json_object(hooks_path)?;
+    let original = root.clone();
+    let start_cmd = build_hook_command("codex", "session-start", config);
+    let compact_cmd = build_hook_command("codex", "pre-compact", config);
+    ensure_hook_command_with_matcher(
+        &mut root,
+        "SessionStart",
+        Some("compact"),
+        "artesian hooks codex session-start",
+        &start_cmd,
+    )?;
+    ensure_hook_command_with_matcher(
+        &mut root,
+        "PreCompact",
+        None,
+        "artesian hooks codex pre-compact",
+        &compact_cmd,
+    )?;
+    let changed = root != original;
+    if changed {
+        write_json(hooks_path, &root)?;
+    }
+    Ok(changed)
+}
+
+fn install_antigravity_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Result<bool> {
+    if let Some(parent) = hooks_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut root = read_json_object(hooks_path)?;
+    let original = root.clone();
+    let start_cmd = build_hook_command("antigravity", "session-start", config);
+    let stop_cmd = build_hook_command("antigravity", "stop", config);
+    if !root.is_object() {
+        root = json!({});
+    }
+    let map = root
+        .as_object_mut()
+        .context("antigravity hooks.json must be a JSON object")?;
+    map.insert(
+        "artesian-memory".to_string(),
+        json!({
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": start_cmd,
+                    "timeout": 10
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": stop_cmd,
+                    "timeout": 10
+                }
+            ]
+        }),
+    );
+    let changed = root != original;
+    if changed {
+        write_json(hooks_path, &root)?;
+    }
+    Ok(changed)
+}
+
+fn codex_hooks_path(scope: HookScope) -> Result<PathBuf> {
+    match scope {
+        HookScope::User => Ok(home_dir()?.join(".codex").join("hooks.json")),
+        HookScope::Project => Ok(PathBuf::from(".codex").join("hooks.json")),
+    }
+}
+
+fn antigravity_hooks_path(scope: HookScope) -> Result<PathBuf> {
+    match scope {
+        HookScope::User => Ok(home_dir()?.join(".gemini").join("config").join("hooks.json")),
+        HookScope::Project => Ok(PathBuf::from(".agents").join("hooks.json")),
+    }
 }
 
 fn print_claude_hooks_report(report: &ClaudeHooksInstallReport) -> Result<()> {
@@ -3412,6 +3619,7 @@ fn claude_hooks_json() -> Value {
         "hooks": {
             "SessionStart": [
                 {
+                    "matcher": "compact",
                     "hooks": [
                         command_hook(CLAUDE_SESSION_START_COMMAND)
                     ]
@@ -3435,7 +3643,13 @@ fn command_hook(command: &str) -> Value {
     })
 }
 
-fn ensure_hook_command(root: &mut Value, event: &str, command: &str) -> Result<bool> {
+fn ensure_hook_command_with_matcher(
+    root: &mut Value,
+    event: &str,
+    matcher: Option<&str>,
+    replace_prefix: &str,
+    command: &str,
+) -> Result<bool> {
     if !root.is_object() {
         *root = json!({});
     }
@@ -3446,11 +3660,40 @@ fn ensure_hook_command(root: &mut Value, event: &str, command: &str) -> Result<b
     let event_groups = event_value
         .as_array_mut()
         .with_context(|| format!("hooks.{event} must be a JSON array"))?;
-    if event_groups
-        .iter()
-        .any(|group| hook_group_has_command(group, command))
-    {
-        return Ok(false);
+
+    let mut replaced = false;
+    let mut found_exact = false;
+    for group in event_groups.iter_mut() {
+        let group_matcher = group
+            .as_object()
+            .and_then(|object| object.get("matcher"))
+            .and_then(Value::as_str);
+        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+            for handler in handlers.iter_mut() {
+                let is_command = handler
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|hook_type| hook_type == "command");
+                if !is_command {
+                    continue;
+                }
+                let existing = handler
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if existing == command && group_matcher == matcher {
+                    found_exact = true;
+                } else if existing.starts_with(replace_prefix) && group_matcher == matcher {
+                    if let Some(obj) = handler.as_object_mut() {
+                        obj.insert("command".to_string(), Value::String(command.to_string()));
+                        replaced = true;
+                    }
+                }
+            }
+        }
+    }
+    if found_exact || replaced {
+        return Ok(replaced);
     }
 
     let handler = command_hook(command);
@@ -3458,7 +3701,8 @@ fn ensure_hook_command(root: &mut Value, event: &str, command: &str) -> Result<b
         group
             .as_object()
             .and_then(|object| object.get("matcher"))
-            .is_none()
+            .and_then(Value::as_str)
+            == matcher
     }) {
         let object = group
             .as_object_mut()
@@ -3469,28 +3713,12 @@ fn ensure_hook_command(root: &mut Value, event: &str, command: &str) -> Result<b
             .as_array_mut()
             .with_context(|| format!("hooks.{event}[].hooks must be a JSON array"))?;
         handlers.push(handler);
+    } else if let Some(matcher_value) = matcher {
+        event_groups.push(json!({ "matcher": matcher_value, "hooks": [handler] }));
     } else {
         event_groups.push(json!({ "hooks": [handler] }));
     }
     Ok(true)
-}
-
-fn hook_group_has_command(group: &Value, command: &str) -> bool {
-    group
-        .get("hooks")
-        .and_then(Value::as_array)
-        .is_some_and(|handlers| {
-            handlers.iter().any(|handler| {
-                handler
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|hook_type| hook_type == "command")
-                    && handler
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|existing| existing == command)
-            })
-        })
 }
 
 fn write_claude_artesian_loop_skill(path: &Path) -> Result<bool> {
@@ -4688,92 +4916,435 @@ async fn handoff(
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct ClaudeHookInput {
+struct HookInput {
+    #[serde(alias = "conversationId")]
     session_id: Option<String>,
+    #[serde(alias = "rootConversationId")]
+    root_session_id: Option<String>,
     cwd: Option<String>,
+    source: Option<String>,
+    #[allow(dead_code)]
+    trigger: Option<String>,
+    #[serde(alias = "transcriptPath")]
+    transcript_path: Option<String>,
+    #[serde(alias = "lastUserInput")]
+    last_user_input: Option<String>,
 }
 
-async fn claude_session_start(
+fn is_subagent_input(input: &HookInput) -> bool {
+    match (
+        input.session_id.as_deref().map(str::trim),
+        input.root_session_id.as_deref().map(str::trim),
+    ) {
+        (Some(sid), Some(rid)) if !sid.is_empty() && !rid.is_empty() => sid != rid,
+        _ => false,
+    }
+}
+
+fn is_non_anchor_prompt(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 4 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "ok" | "okay" | "yes" | "no" | "да" | "нет" | "no_reply" | "heartbeat" | "ping"
+    ) {
+        return true;
+    }
+    [
+        "tidy-up: tidy your memory",
+        "look around: find what is waiting on your owner",
+        "[orca sent this automation run.]",
+        "[orca: item ",
+        "[routine:",
+        "[automation:",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix) || lower.contains(prefix))
+}
+
+fn bound_hook_text(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = normalized.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn extract_user_text_from_json(value: &Value) -> Option<String> {
+    let role = value.get("role").and_then(Value::as_str);
+    let entry_type = value.get("type").and_then(Value::as_str);
+    let content = if role == Some("user") {
+        value.get("content")
+    } else if entry_type == Some("user") || entry_type == Some("userMessage") {
+        value
+            .get("content")
+            .or_else(|| value.get("message").and_then(|msg| msg.get("content")))
+            .or_else(|| value.get("text"))
+    } else if let Some(m) = value.get("message")
+        && m.get("role").and_then(Value::as_str) == Some("user")
+    {
+        m.get("content")
+    } else {
+        None
+    }?;
+    if let Some(s) = content.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(blocks) = content.as_array() {
+        let joined = blocks
+            .iter()
+            .filter_map(|block| {
+                let kind = block.get("type").and_then(Value::as_str);
+                if kind.is_none() || kind == Some("text") || kind == Some("input_text") {
+                    block.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !joined.trim().is_empty() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+fn extract_last_user_prompt_from_transcript(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(HOOK_TRANSCRIPT_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(candidate) = extract_user_text_from_json(&value)
+            && !is_non_anchor_prompt(&candidate)
+        {
+            return Some(bound_hook_text(&candidate, 240));
+        }
+    }
+    None
+}
+
+fn anchor_from_session(session: &Session) -> Option<SessionAnchor> {
+    let entries = session.snapshot.get("entries")?.as_array()?;
+    let find = |ids: &[&str]| -> Option<String> {
+        entries.iter().find_map(|entry| {
+            let id = entry.get("id").and_then(Value::as_str)?;
+            if ids.contains(&id) {
+                entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            }
+        })
+    };
+    let task = find(&["anchor-current-task", "anchor-task"])?;
+    let next = find(&["anchor-next-step", "anchor-next"])
+        .unwrap_or_else(|| "continue from current task".to_string());
+    let mut anchor = SessionAnchor::new(task, next);
+    anchor.plan_pointer = find(&["anchor-plan-pointer", "anchor-plan"]);
+    anchor.last_decisions = entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id").and_then(Value::as_str)?;
+            if id.starts_with("anchor-decision-") {
+                entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            }
+        })
+        .take(3)
+        .collect();
+    anchor.updated_at = session.updated_at;
+    Some(anchor)
+}
+
+fn is_fresh_anchor(anchor: &SessionAnchor) -> bool {
+    let age_secs = chrono::Utc::now()
+        .signed_duration_since(anchor.updated_at)
+        .num_seconds();
+    age_secs <= HOOK_WORKSPACE_ANCHOR_MAX_AGE_SECS
+}
+
+fn format_compact_recovery_markdown(anchor: &SessionAnchor, max_chars: usize) -> String {
+    let mut lines = vec!["[Artesian compaction recovery]".to_string()];
+    let task = bound_hook_text(&anchor.current_task, 320);
+    if !task.is_empty() {
+        lines.push(format!("- Task: {task}"));
+    }
+    let next = bound_hook_text(&anchor.next_step, 240);
+    if !next.is_empty() {
+        lines.push(format!("- Next: {next}"));
+    }
+    if let Some(plan) = anchor.plan_pointer.as_deref() {
+        let bounded = bound_hook_text(plan, 180);
+        if !bounded.is_empty() {
+            lines.push(format!("- Plan: {bounded}"));
+        }
+    }
+    let decisions: Vec<String> = anchor
+        .last_decisions
+        .iter()
+        .filter(|d| !d.trim().is_empty())
+        .take(3)
+        .map(|d| bound_hook_text(d, 140))
+        .collect();
+    if !decisions.is_empty() {
+        lines.push(format!("- Decisions: {}", decisions.join("; ")));
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = joined.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+async fn resolve_hook_recovery_anchor(
+    anchor_store: &AnchorAnchorStore,
+    backend: Option<&Arc<dyn MemoryBackend>>,
+    key: &SessionKey,
+    allow_workspace_fallback: bool,
+) -> Option<SessionAnchor> {
+    if !key.is_default() {
+        if let Ok(Some(anchor)) = anchor_store.get_for_session(key).await
+            && !is_non_anchor_prompt(&anchor.current_task)
+        {
+            return Some(anchor);
+        }
+        if let Some(backend) = backend {
+            let store = SessionStore::new(backend.clone());
+            if let Ok(Some(session)) = store.load(key).await
+                && let Some(anchor) = anchor_from_session(&session)
+                && !is_non_anchor_prompt(&anchor.current_task)
+            {
+                return Some(anchor);
+            }
+        }
+    }
+    if allow_workspace_fallback
+        && let Ok(Some(anchor)) = anchor_store.get().await
+        && is_fresh_anchor(&anchor)
+        && !is_non_anchor_prompt(&anchor.current_task)
+    {
+        return Some(anchor);
+    }
+    None
+}
+
+async fn harness_session_start(
+    _harness_name: &str,
     config: PathBuf,
     root: PathBuf,
     backend: Option<BackendArg>,
 ) -> Result<()> {
-    let input = read_claude_hook_input()?;
-    enter_hook_cwd(&input)?;
-    let memory = memory_config_for_command(&config, root, backend)?;
-    let backend = open_memory_backend(&memory)?;
-    let key = SessionKey::new(None, input.session_id.clone(), None);
-    let store = SessionStore::new(backend.clone());
-    if let Some(session) = store.load(&key).await? {
-        let packet = WorkingContextBundle::resume_packet_from_session(&session)?;
-        println!("{}", serde_json::to_string_pretty(&packet)?);
+    let input = read_hook_input()?;
+    let source = input.source.as_deref().unwrap_or("");
+    if source != "compact" && source != "clear" {
+        println!("{{}}");
         return Ok(());
     }
-
-    let anchor_store = open_anchor_store(&memory);
-    if let Some(recovered) = recover_after_compaction(&anchor_store, backend.as_ref(), 5).await? {
-        let bundle = hook_recovery_bundle(&recovered.anchor, &recovered.hits);
-        let session = bundle.to_ocf_session(&key, Some("artesian".to_string()))?;
-        let packet = WorkingContextBundle::resume_packet_from_session(&session)?;
-        println!("{}", serde_json::to_string_pretty(&packet)?);
+    let has_session_id = input
+        .session_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if source == "clear" && !has_session_id {
+        println!("{{}}");
+        return Ok(());
     }
+    enter_hook_cwd(&input)?;
+    let memory = memory_config_for_command(&config, root, backend)?;
+    let anchor_store = open_anchor_store(&memory);
+    let key = SessionKey::new(None, input.session_id.clone(), None);
+    let backend_handle = open_memory_backend(&memory).ok();
+    let allow_fallback = source == "compact";
+    let Some(anchor) = resolve_hook_recovery_anchor(
+        &anchor_store,
+        backend_handle.as_ref(),
+        &key,
+        allow_fallback,
+    )
+    .await
+    else {
+        println!("{{}}");
+        return Ok(());
+    };
+    let context = format_compact_recovery_markdown(&anchor, HOOK_RECOVERY_MAX_CHARS);
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": context
+            }
+        }))?
+    );
     Ok(())
 }
 
-async fn claude_pre_compact(
+async fn harness_pre_compact(
+    harness_name: &str,
     config: PathBuf,
     root: PathBuf,
     backend: Option<BackendArg>,
 ) -> Result<()> {
-    let input = read_claude_hook_input()?;
+    let input = read_hook_input()?;
     enter_hook_cwd(&input)?;
     let memory = memory_config_for_command(&config, root.clone(), backend)?;
-    let backend_handle = open_memory_backend(&memory)?;
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let anchor_store = open_anchor_store(&memory);
-    let anchor = anchor_store
-        .get_for_session(&key)
-        .await?
-        .or(anchor_store.get().await?)
-        .unwrap_or_else(|| {
-            SessionAnchor::new(
-                format!("Claude Code session {}", key.session_id),
-                "continue after compaction",
-            )
-        });
-    let query_text = format!("{} {}", anchor.current_task, anchor.next_step);
-    let hits = backend_handle
-        .find(MemoryQuery::new(query_text).with_limit(8))
-        .await
-        .unwrap_or_default();
-    let bundle = hook_recovery_bundle(&anchor, &hits);
-    let session = qualify_legacy_checkpoint(bundle, &key, "claude-code")?;
-    let packet = WorkingContextBundle::resume_packet_from_session(&session)?;
-    let summary = SessionStore::new(backend_handle).store(session).await?;
 
-    // ── PHASE 1 COMPLETE: synchronous checkpoint always runs first ──────────
-    // Print the recovery packet now, before any dream logic, so the compaction
-    // boundary always gets its data promptly regardless of what follows.
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "summary": summary,
-            "packet": packet
-        }))?
-    );
+    let existing = if !key.is_default() {
+        anchor_store.get_for_session(&key).await.ok().flatten()
+    } else {
+        None
+    };
+    let existing = match existing {
+        Some(anchor) => Some(anchor),
+        None => match anchor_store.get().await {
+            Ok(Some(anchor)) if is_fresh_anchor(&anchor) => Some(anchor),
+            _ => None,
+        },
+    };
 
-    // ── PHASE 2 (OPTIONAL): detached background dream ────────────────────────
-    // Gate: config flag `dream_on_compact = true` OR env var ARTESIAN_DREAM_ON_COMPACT=1.
-    // The dream is heavy (reads all records + optional LLM) and MUST NOT block the hook
-    // or delay the prompt return.  We spawn it fully detached (fire-and-forget) — the
-    // Child handle is intentionally dropped immediately.  A dream error never propagates
-    // here; the checkpoint already succeeded.
+    let anchor = if let Some(anchor) = existing {
+        if is_non_anchor_prompt(&anchor.current_task) {
+            println!("{{}}");
+            return Ok(());
+        }
+        anchor
+    } else {
+        let prompt = input
+            .last_user_input
+            .as_deref()
+            .filter(|s| !is_non_anchor_prompt(s))
+            .map(|s| bound_hook_text(s, 240))
+            .or_else(|| {
+                input
+                    .transcript_path
+                    .as_deref()
+                    .map(Path::new)
+                    .and_then(extract_last_user_prompt_from_transcript)
+            });
+        let Some(task) = prompt else {
+            println!("{{}}");
+            return Ok(());
+        };
+        SessionAnchor::new(task, "continue after compaction")
+    };
+
+    // Anchor-only snapshot: avoid burning tokens replaying 8 vector hits into compaction state.
+    let _ = anchor_store.set_for_session(&key, anchor.clone()).await;
+    if let Ok(backend_handle) = open_memory_backend(&memory) {
+        let bundle = hook_recovery_bundle(&anchor, &[]);
+        if let Ok(session) = qualify_legacy_checkpoint(bundle, &key, harness_name) {
+            let _ = SessionStore::new(backend_handle).store(session).await;
+        }
+    }
+
+    println!("{{}}");
+
     let env_override = env::var("ARTESIAN_DREAM_ON_COMPACT").ok();
-    let dream_enabled = pre_compact_dream_enabled(&config, env_override.as_deref());
-    if dream_enabled {
+    if pre_compact_dream_enabled(&config, env_override.as_deref()) {
         spawn_detached_dream(&config, &root);
     }
 
+    Ok(())
+}
+
+async fn antigravity_session_start(
+    config: PathBuf,
+    root: PathBuf,
+    backend: Option<BackendArg>,
+) -> Result<()> {
+    let input = read_hook_input()?;
+    let has_session_id = input
+        .session_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if is_subagent_input(&input) || !has_session_id {
+        println!("{{}}");
+        return Ok(());
+    }
+    enter_hook_cwd(&input)?;
+    let memory = memory_config_for_command(&config, root, backend)?;
+    let anchor_store = open_anchor_store(&memory);
+    let key = SessionKey::new(None, input.session_id.clone(), None);
+    let Some(anchor) = resolve_hook_recovery_anchor(&anchor_store, None, &key, false).await else {
+        println!("{{}}");
+        return Ok(());
+    };
+    let message = format_compact_recovery_markdown(&anchor, HOOK_RECOVERY_MAX_CHARS);
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": message
+                    }
+                }
+            ]
+        }))?
+    );
+    Ok(())
+}
+
+async fn antigravity_stop(
+    config: PathBuf,
+    root: PathBuf,
+    backend: Option<BackendArg>,
+) -> Result<()> {
+    let input = read_hook_input().unwrap_or_default();
+    let prompt = input.last_user_input.as_deref().unwrap_or("");
+    if is_subagent_input(&input) || is_non_anchor_prompt(prompt) {
+        println!("{{\"decision\":\"\"}}");
+        return Ok(());
+    }
+    let _ = enter_hook_cwd(&input);
+    if let Ok(memory) = memory_config_for_command(&config, root, backend) {
+        let anchor_store = open_anchor_store(&memory);
+        let key = SessionKey::new(None, input.session_id.clone(), None);
+        let mut anchor = anchor_store
+            .get_for_session(&key)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| SessionAnchor::new("", "continue from last user task"));
+        anchor.current_task = bound_hook_text(prompt, 240);
+        let _ = anchor_store.set_for_session(&key, anchor).await;
+    }
+    println!("{{\"decision\":\"\"}}");
     Ok(())
 }
 
@@ -4913,22 +5484,22 @@ fn dirs_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn read_claude_hook_input() -> Result<ClaudeHookInput> {
+fn read_hook_input() -> Result<HookInput> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
     if text.trim().is_empty() {
-        return Ok(ClaudeHookInput::default());
+        return Ok(HookInput::default());
     }
-    serde_json::from_str(&text).context("parse Claude Code hook input")
+    Ok(serde_json::from_str(&text).unwrap_or_default())
 }
 
-fn enter_hook_cwd(input: &ClaudeHookInput) -> Result<()> {
+fn enter_hook_cwd(input: &HookInput) -> Result<()> {
     let Some(cwd) = input.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty()) else {
         return Ok(());
     };
     let path = Path::new(cwd);
     if path.is_dir() {
-        env::set_current_dir(path).with_context(|| format!("enter Claude hook cwd {cwd}"))?;
+        env::set_current_dir(path).with_context(|| format!("enter hook cwd {cwd}"))?;
     }
     Ok(())
 }
@@ -7154,6 +7725,115 @@ mod tests {
             .collect();
         assert_eq!(learned.len(), 1);
         assert!(learned[0].record.content.contains("turn 1"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_compact_recovery_markdown_is_bounded_and_concise() {
+        let mut anchor = SessionAnchor::new("x".repeat(500), "y".repeat(400));
+        anchor.plan_pointer = Some("plan/path.md".to_string());
+        anchor.last_decisions = vec![
+            "decision one".to_string(),
+            "decision two".to_string(),
+            "decision three".to_string(),
+            "decision four".to_string(),
+        ];
+        let rendered = format_compact_recovery_markdown(&anchor, HOOK_RECOVERY_MAX_CHARS);
+        assert!(rendered.starts_with("[Artesian compaction recovery]"));
+        assert!(rendered.chars().count() <= HOOK_RECOVERY_MAX_CHARS);
+        assert!(rendered.contains("decision three"));
+        assert!(!rendered.contains("decision four"));
+    }
+
+    #[test]
+    fn is_non_anchor_prompt_filters_utility_and_orchestration_noise() {
+        assert!(is_non_anchor_prompt(""));
+        assert!(is_non_anchor_prompt("ok"));
+        assert!(is_non_anchor_prompt("NO_REPLY"));
+        assert!(is_non_anchor_prompt("Tidy-up: tidy your memory now"));
+        assert!(is_non_anchor_prompt("[Orca sent this automation run.] check"));
+        assert!(is_non_anchor_prompt("[Routine:api] daily check"));
+        assert!(!is_non_anchor_prompt("Fix boolean outputSchema in artesian-mcp"));
+    }
+
+    #[test]
+    fn extract_last_user_prompt_from_transcript_reads_tail_and_skips_noise() {
+        let tmp = temp_path("artesian-transcript-tail");
+        fs::create_dir_all(&tmp).expect("create tmp");
+        let transcript = tmp.join("session.jsonl");
+        let content = [
+            r#"{"role":"user","content":"Implement multi-harness compact hooks"}"#,
+            r#"{"role":"assistant","content":"working"}"#,
+            r#"{"role":"user","content":"ok"}"#,
+            r#"{"role":"user","content":"[Routine:codex] ignored"}"#,
+        ]
+        .join("\n");
+        fs::write(&transcript, content).expect("write transcript");
+        assert_eq!(
+            extract_last_user_prompt_from_transcript(&transcript).as_deref(),
+            Some("Implement multi-harness compact hooks")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_and_antigravity_hooks_install_merges_and_is_idempotent() {
+        let tmp = temp_path("artesian-multi-harness-hooks");
+        let codex_hooks = tmp.join(".codex").join("hooks.json");
+        let agy_hooks = tmp.join(".gemini").join("config").join("hooks.json");
+        fs::create_dir_all(codex_hooks.parent().unwrap()).expect("create codex dir");
+        fs::create_dir_all(agy_hooks.parent().unwrap()).expect("create agy dir");
+        fs::write(
+            &codex_hooks,
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": "guard"}]
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &agy_hooks,
+            serde_json::to_string_pretty(&json!({
+                "orca-status": {"Stop": [{"type": "command", "command": "orca-hook"}]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = Path::new("/tmp/test-artesian.toml");
+        assert!(install_codex_hooks_at(&codex_hooks, Some(cfg)).unwrap());
+        assert!(!install_codex_hooks_at(&codex_hooks, Some(cfg)).unwrap());
+        let codex_val: Value =
+            serde_json::from_str(&fs::read_to_string(&codex_hooks).unwrap()).unwrap();
+        assert_eq!(count_hook_command(&codex_val, "PreToolUse", "guard"), 1);
+        assert_eq!(
+            codex_val["hooks"]["SessionStart"][0]["matcher"],
+            "compact"
+        );
+        assert_eq!(
+            count_hook_command(
+                &codex_val,
+                "SessionStart",
+                "artesian hooks codex session-start --config /tmp/test-artesian.toml --root .artesian"
+            ),
+            1
+        );
+
+        assert!(install_antigravity_hooks_at(&agy_hooks, Some(cfg)).unwrap());
+        assert!(!install_antigravity_hooks_at(&agy_hooks, Some(cfg)).unwrap());
+        let agy_val: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_hooks).unwrap()).unwrap();
+        assert!(agy_val.get("orca-status").is_some());
+        assert!(agy_val.get("artesian-memory").is_some());
+        assert_eq!(
+            agy_val["artesian-memory"]["SessionStart"][0]["command"],
+            "artesian hooks antigravity session-start --config /tmp/test-artesian.toml --root .artesian"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
