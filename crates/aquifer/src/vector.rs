@@ -349,8 +349,7 @@ pub trait VectorStore: Send + Sync {
         .boxed()
     }
 
-    /// Upsert points without waiting for the index to finish building. Returns immediately after
-    /// the server accepts the batch. Call `flush_upsert` once after all batches are sent.
+    /// Upsert points without waiting for the index to finish building.
     ///
     /// The default implementation delegates to `upsert` (with wait), which is correct for all
     /// in-process backends (Files, SQLite-vec). Qdrant overrides this to use `wait=false`.
@@ -401,11 +400,24 @@ pub trait VectorStore: Send + Sync {
         .boxed()
     }
 
-    /// Issue a final synchronisation barrier after a series of `upsert_no_wait` calls. No-op
-    /// for backends that do not need it (Files, SQLite-vec). Qdrant overrides this to send an
-    /// empty `upsert_points(...).wait(true)` so all preceding async batches are indexed.
+    /// Compatibility no-op barrier retained for trait stability.
+    /// Callers that need durability send each batch with `upsert(..., wait=true)`.
     fn flush_upsert(&self, _collection: &str) -> BoxFuture<'_, MemoryResult<()>> {
         async { Ok(()) }.boxed()
+    }
+
+    /// Delete specific point IDs from `collection`, returning the number of requested/deleted IDs.
+    fn delete_points(
+        &self,
+        _collection: &str,
+        _ids: &[String],
+    ) -> BoxFuture<'_, MemoryResult<usize>> {
+        async {
+            Err(crate::MemoryError::Backend(
+                "point deletion is unavailable".into(),
+            ))
+        }
+        .boxed()
     }
 
     fn search(
@@ -601,6 +613,14 @@ impl<T: VectorStore + ?Sized> VectorStore for &T {
         (**self).flush_upsert(collection)
     }
 
+    fn delete_points(
+        &self,
+        collection: &str,
+        ids: &[String],
+    ) -> BoxFuture<'_, MemoryResult<usize>> {
+        (**self).delete_points(collection, ids)
+    }
+
     fn search(
         &self,
         collection: &str,
@@ -741,6 +761,14 @@ impl<T: VectorStore + ?Sized> VectorStore for Arc<T> {
         (**self).flush_upsert(collection)
     }
 
+    fn delete_points(
+        &self,
+        collection: &str,
+        ids: &[String],
+    ) -> BoxFuture<'_, MemoryResult<usize>> {
+        (**self).delete_points(collection, ids)
+    }
+
     fn search(
         &self,
         collection: &str,
@@ -812,31 +840,56 @@ pub(crate) fn payload_matches_filter(payload: &Value, filter: &Filter) -> bool {
 
 fn payload_matches_condition(payload: &Value, condition: &FilterCondition) -> bool {
     match condition {
-        FilterCondition::Eq { field, value } => {
-            field_value(payload, field).is_some_and(|candidate| value_matches(candidate, value))
-        }
+        FilterCondition::Eq { field, value } => field_values(payload, field)
+            .into_iter()
+            .any(|candidate| value_matches(candidate, value)),
         FilterCondition::In { field, values } => {
-            field_value(payload, field).is_some_and(|candidate| {
+            field_values(payload, field).into_iter().any(|candidate| {
                 values
                     .iter()
                     .any(|expected| value_matches(candidate, expected))
             })
         }
-        FilterCondition::Range(range) => field_value(payload, &range.field)
-            .and_then(Value::as_f64)
-            .is_some_and(|candidate| range_matches(candidate, range)),
+        FilterCondition::Range(range) => field_values(payload, &range.field)
+            .into_iter()
+            .filter_map(Value::as_f64)
+            .any(|candidate| range_matches(candidate, range)),
         // `Exists` is the historical adapter name for Qdrant's `is_empty` condition in this
         // filter model. Treat it as the absent/null arm so the Rust backstop matches Qdrant.
-        FilterCondition::Exists { field } => field_value(payload, field).is_none_or(Value::is_null),
+        FilterCondition::Exists { field } => {
+            let values = field_values(payload, field);
+            values.is_empty() || values.into_iter().all(Value::is_null)
+        }
     }
 }
 
-fn field_value<'a>(payload: &'a Value, field: &str) -> Option<&'a Value> {
-    let mut value = payload;
-    for part in field.split('.') {
-        value = value.get(part)?;
+fn field_values<'a>(payload: &'a Value, field: &str) -> Vec<&'a Value> {
+    let parts: Vec<&str> = field.split('.').collect();
+    let mut out = Vec::new();
+    collect_field_values(payload, &parts, &mut out);
+    out
+}
+
+/// Traverse dotted paths across both nested objects and arrays of objects (mirroring Qdrant
+/// payload path semantics for fields like `relations.subject` and `relations.object`).
+fn collect_field_values<'a>(value: &'a Value, parts: &[&str], out: &mut Vec<&'a Value>) {
+    let Some((&part, rest)) = parts.split_first() else {
+        out.push(value);
+        return;
+    };
+    if let Some(array) = value.as_array() {
+        for item in array {
+            collect_field_values(item, parts, out);
+        }
+        return;
     }
-    Some(value)
+    if let Some(next) = value.get(part) {
+        if rest.is_empty() {
+            out.push(next);
+        } else {
+            collect_field_values(next, rest, out);
+        }
+    }
 }
 
 /// Match a payload value against an expected scalar. When the payload value is an array
@@ -895,5 +948,36 @@ mod tests {
         assert!(!is_safe_field_path(""));
         assert!(!is_safe_field_path("a b"));
         assert!(!is_safe_field_path("x'; DROP TABLE y;--"));
+    }
+
+    #[test]
+    fn payload_matches_filter_traverses_arrays_of_objects() {
+        let payload = serde_json::json!({
+            "node_id": "node:a",
+            "relations": [
+                {"subject": "service:auth", "predicate": "uses", "object": "db:users"},
+                {"subject": "node:a", "predicate": "relates_to", "object": "node:b"}
+            ]
+        });
+        let mut eq_filter = Filter::default();
+        eq_filter.should.push(FilterCondition::Eq {
+            field: "relations.object".to_string(),
+            value: FilterValue::String("node:b".to_string()),
+        });
+        assert!(payload_matches_filter(&payload, &eq_filter));
+
+        let mut in_filter = Filter::default();
+        in_filter.should.push(FilterCondition::In {
+            field: "relations.subject".to_string(),
+            values: vec![
+                FilterValue::String("missing".to_string()),
+                FilterValue::String("service:auth".to_string()),
+            ],
+        });
+        assert!(payload_matches_filter(&payload, &in_filter));
+
+        let mut miss_filter = Filter::default();
+        miss_filter.must_eq("relations.object", "service:billing");
+        assert!(!payload_matches_filter(&payload, &miss_filter));
     }
 }

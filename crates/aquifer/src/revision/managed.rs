@@ -163,6 +163,9 @@ fn initial_write_fingerprint(
 ) -> MemoryResult<String> {
     let mut body = memory.clone();
     body.created_at = None;
+    // Server-derived write provenance carries a fresh write_id/written_at per attempt.
+    // An identical ordinary retry must keep the original accepted generation and provenance.
+    body.metadata.remove(crate::PROVENANCE_METADATA_KEY);
     // The admission receipt records this attempt's server-generated operation and time.
     // An identical ordinary store must keep the original receipt.
     if body.scope == Some(crate::MemoryScope::Session) {
@@ -282,6 +285,11 @@ async fn revise_request(
         (value.body, Predecessor::Managed(value.id), false)
     } else {
         let rows = active_legacy_records(backend, &intent.node).await?;
+        if intent.preserve_content && rows.len() > 1 {
+            return Err(invalid(
+                "cannot preserve_content while adopting a multi-chunk legacy generation; supply full content to revise",
+            ));
+        }
         let needs_adoption = !is_one_legacy_generation(&rows);
         if !needs_adoption && rows.len() > 1 && rows[0].id != intent.expected_generation_id {
             return replay()

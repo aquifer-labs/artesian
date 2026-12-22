@@ -16,9 +16,10 @@ pub use agent::{
 pub use config::{
     AccConfig, AccLlmConfig, AgentBinding, ArtesianConfig, CollectionAccess, CollectionConfig,
     CollectionsDiscoveryConfig, CoordinationConfig, DEFAULT_DISCOVERY_REFRESH_INTERVAL_SECS,
-    DEFAULT_RERANK_CANDIDATES, IsolationPolicy, MemoryBackendKind, MemoryConfig, Mode,
-    PluginToolset, ResolvedCollectionConfig, ResourceQuotaConfig, SemanticCacheConfig,
-    VerifierCommandConfig,
+    DEFAULT_RERANK_CANDIDATES, DegradedTextPolicyConfig, IsolationPolicy, MemoryBackendKind,
+    MemoryConfig, MemoryGuardsConfig, Mode, PluginToolset, ResolvedCollectionConfig,
+    ResourceQuotaConfig, SemanticCacheConfig, TagSchemaConfig, TagSchemaModeConfig,
+    TagSeparatorStyleConfig, UpkeepConfig, UpkeepEvictModeConfig, VerifierCommandConfig,
 };
 pub use coordination::{Barrier, ResourceQuota, TokenAccounting};
 pub use event::{EventEnvelope, EventSender, EventType};

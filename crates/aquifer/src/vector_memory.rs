@@ -26,8 +26,8 @@ use crate::{
     files::matches_tenancy,
     goal::GoalEvidence,
     graph::{
-        GRAPH_SCAN_LIMIT, by_entity_node_ids, extract_entity_relations, neighbor_node_ids,
-        normalize_relations, records_by_node_ids,
+        GRAPH_EXPANSION_LIMIT, MAX_GRAPH_HOPS, direct_target_candidates, extract_entity_relations,
+        node_link_endpoint, normalize_relations,
     },
     identity::{stable_memory_id, stable_memory_id_for},
     revision::{
@@ -558,6 +558,14 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(true)
     }
 
+    async fn prepare_read_for(&self, track_access: Option<bool>) -> MemoryResult<bool> {
+        if self.read_only_retrieval || track_access == Some(false) {
+            return self.prepare_existing_read().await;
+        }
+        self.ensure_ready().await?;
+        Ok(true)
+    }
+
     async fn prepare_existing_read(&self) -> MemoryResult<bool> {
         if !self
             .store
@@ -634,6 +642,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             // Indexed so small-to-big sibling lookups (filter by parent) hit an index
             // instead of scanning the whole collection.
             "metadata.parent_node",
+            // Indexed so graph entity/link expansion queries avoid full collection scans.
+            "relations.subject",
+            "relations.object",
         ] {
             self.store
                 .ensure_payload_index(
@@ -713,7 +724,12 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 },
             )
             .await?;
-        vector_hits_to_memory_hits(hits, SearchSource::Vector, query.include_archived)
+        vector_hits_to_memory_hits(
+            hits,
+            SearchSource::Vector,
+            query.include_archived,
+            query.include_retracted,
+        )
     }
 
     async fn keyword_hits(
@@ -737,7 +753,12 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 },
             )
             .await?;
-        vector_hits_to_memory_hits(hits, SearchSource::Keyword, query.include_archived)
+        vector_hits_to_memory_hits(
+            hits,
+            SearchSource::Keyword,
+            query.include_archived,
+            query.include_retracted,
+        )
     }
 
     fn fuse_hits(
@@ -778,7 +799,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         query: &MemoryQuery,
         options: RrfOptions,
     ) -> MemoryResult<Vec<SearchHit>> {
-        if !self.prepare_read().await? {
+        if !self.prepare_read_for(query.track_access).await? {
             return Ok(Vec::new());
         }
         // A literal ID takes precedence. Only stored parent links identify a chunk family.
@@ -787,8 +808,12 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             let mut filter = scope.clone();
             filter.must_eq(field, node_id);
             let hits = self.filter_hits(filter.clone(), query.limit).await?;
-            let hits =
-                vector_hits_to_memory_hits(hits, SearchSource::Keyword, query.include_archived)?;
+            let hits = vector_hits_to_memory_hits(
+                hits,
+                SearchSource::Keyword,
+                query.include_archived,
+                query.include_retracted,
+            )?;
             if hits.is_empty() {
                 continue;
             }
@@ -847,7 +872,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
     }
 
     async fn find_filter_only_hits(&self, query: &MemoryQuery) -> MemoryResult<Vec<SearchHit>> {
-        if !self.prepare_read().await? {
+        if !self.prepare_read_for(query.track_access).await? {
             return Ok(Vec::new());
         }
         let filter = scoped_recall_filter(query);
@@ -1004,49 +1029,108 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(record)
     }
 
-    async fn graph_records(&self) -> MemoryResult<Vec<MemoryRecord>> {
-        if !self.prepare_read().await? {
+    async fn graph_records_for_entities(
+        &self,
+        entities: &[String],
+    ) -> MemoryResult<Vec<MemoryRecord>> {
+        if entities.is_empty() || !self.prepare_existing_read().await? {
             return Ok(Vec::new());
         }
-        let hits = self
-            .store
-            .search(
-                &self.config.collection,
-                VectorSearch {
-                    vector: None,
-                    text: None,
-                    filter: filter_from_query(&MemoryQuery::new("")),
-                    limit: GRAPH_SCAN_LIMIT,
-                    source: VectorSearchSource::Keyword,
-                },
-            )
-            .await?;
+        let max_records = GRAPH_EXPANSION_LIMIT.saturating_mul(4);
         let mut records = Vec::new();
-        for hit in hits {
-            let record = point_to_record(hit.point)?;
-            if !is_staged(&record) && !record.relations.is_empty() {
-                records.push(record);
+        let mut seen = std::collections::BTreeSet::new();
+        for chunk in entities.chunks(64) {
+            if records.len() >= max_records {
+                break;
             }
+            let filter = entity_filter(chunk);
+            self.store
+                .visit_payloads(&self.config.collection, filter, &mut |point| {
+                    if records.len() >= max_records {
+                        return Ok(());
+                    }
+                    let record = point_to_record(point)?;
+                    if !is_staged(&record)
+                        && !is_session_record(&record)
+                        && record.state == MemoryState::Active
+                        && !record.relations.is_empty()
+                        && seen.insert(record.node_id.clone())
+                    {
+                        records.push(record);
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         Ok(records)
     }
 
-    async fn graph_records_for_node_ids(
+    async fn resolve_direct_node(&self, endpoint: &str) -> MemoryResult<Option<MemoryRecord>> {
+        for candidate in direct_target_candidates(endpoint) {
+            if let Some(record) = self.get_node(&candidate).await?
+                && record.state == MemoryState::Active
+            {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn neighbors_from_seed(
         &self,
-        records: &[MemoryRecord],
-        node_ids: Vec<String>,
+        seed: MemoryRecord,
+        hops: usize,
     ) -> MemoryResult<Vec<MemoryRecord>> {
+        let hops = hops.min(MAX_GRAPH_HOPS);
+        if hops == 0 {
+            return Ok(Vec::new());
+        }
+        let mut visited = std::collections::BTreeSet::from([seed.node_id.clone()]);
+        let mut frontier = vec![seed];
         let mut output = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for node_id in node_ids {
-            if !seen.insert(node_id.clone()) {
-                continue;
+        for _ in 0..hops {
+            let mut next = Vec::new();
+            let mut query_entities = Vec::new();
+            let mut seen_entities = std::collections::BTreeSet::new();
+            for record in &frontier {
+                let mut push_entity = |entity: String| {
+                    let trimmed = entity.trim();
+                    if !trimmed.is_empty() && seen_entities.insert(trimmed.to_string()) {
+                        query_entities.push(trimmed.to_string());
+                    }
+                };
+                // Include node identifiers so inbound `node:<id>` links are discovered.
+                push_entity(record.node_id.clone());
+                push_entity(node_link_endpoint(&record.node_id));
+                for relation in &record.relations {
+                    push_entity(relation.subject.clone());
+                    push_entity(relation.object.clone());
+                    for endpoint in [&relation.subject, &relation.object] {
+                        if let Some(target) = self.resolve_direct_node(endpoint).await?
+                            && visited.insert(target.node_id.clone())
+                        {
+                            output.push(target.clone());
+                            next.push(target);
+                            if output.len() >= GRAPH_EXPANSION_LIMIT {
+                                return Ok(output);
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(record) = self.get_node(&node_id).await? {
-                output.push(record);
-            } else {
-                output.extend(records_by_node_ids(records, vec![node_id]));
+            for candidate in self.graph_records_for_entities(&query_entities).await? {
+                if visited.insert(candidate.node_id.clone()) {
+                    output.push(candidate.clone());
+                    next.push(candidate);
+                    if output.len() >= GRAPH_EXPANSION_LIMIT {
+                        return Ok(output);
+                    }
+                }
             }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
         }
         Ok(output)
     }
@@ -1150,7 +1234,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         annotate_session_distances(&mut hits, &telemetry_corpus, query.session_id.as_deref());
 
         // Access tracking is best effort; a failed telemetry write must not fail the recall.
-        if self.config.track_access && !hits.is_empty() {
+        // Checking `self.config.track_access` first guarantees read-only collections never write
+        // even if a caller passes `track_access: Some(true)`.
+        if self.config.track_access && query.track_access.unwrap_or(true) && !hits.is_empty() {
             let _ = self
                 .store
                 .record_access(&self.config.collection, &hits, Utc::now())
@@ -1690,7 +1776,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     .await?
             } else {
                 // Signal path: client-side multi-channel RRF + post-processing.
-                if !self.prepare_read().await? {
+                if !self.prepare_read_for(pool_query.track_access).await? {
                     return Ok(Vec::new());
                 }
                 let filter = filter_from_query(&pool_query);
@@ -1824,8 +1910,12 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 .store
                 .search_goal_keywords(&self.config.collection, filter, &query.text, query.limit)
                 .await?;
-            let hits =
-                vector_hits_to_memory_hits(ranked, SearchSource::Keyword, query.include_archived)?;
+            let hits = vector_hits_to_memory_hits(
+                ranked,
+                SearchSource::Keyword,
+                query.include_archived,
+                query.include_retracted,
+            )?;
             self.finish_search(hits, &query, Some(&evidence)).await
         }
         .boxed()
@@ -1895,7 +1985,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     }
                     continue;
                 }
-                let relations = if single || chunk.index == 0 {
+                let relations = if single || chunk.index == 1 {
                     base_relations.clone()
                 } else {
                     Vec::new()
@@ -1972,7 +2062,10 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         options: RrfOptions,
     ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
-            if !self.prepare_read().await? {
+            if !self
+                .prepare_read_for(vector_query.track_access.or(keyword_query.track_access))
+                .await?
+            {
                 return Ok(Vec::new());
             }
             if self.store.capabilities().supports_server_side_hybrid {
@@ -1994,6 +2087,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     hits,
                     SearchSource::Hybrid,
                     vector_query.include_archived,
+                    vector_query.include_retracted,
                 );
             }
 
@@ -2066,6 +2160,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
     fn mark_used(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         let node_id = node_id.to_string();
         async move {
+            let _guard = SessionLaneLock::default_rooted()
+                .acquire(&self.config.collection, Some("__mutation"))
+                .await?;
             let points = self.points_for_node_or_parent(&node_id).await?;
             if points.is_empty() {
                 return Ok(None);
@@ -2096,14 +2193,36 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
     }
 
     fn retract(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
+        self.retract_with_details(node_id, None, None)
+    }
+
+    fn retract_with_details(
+        &self,
+        node_id: &str,
+        reason: Option<&str>,
+        superseded_by: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
         let node_id = node_id.to_string();
+        let reason = reason
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let superseded_by = superseded_by
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
         async move {
+            let _guard = SessionLaneLock::default_rooted()
+                .acquire(&self.config.collection, Some("__mutation"))
+                .await?;
             let points = self.points_for_node_or_parent(&node_id).await?;
             if points.is_empty() {
                 return Ok(None);
             }
             let now = Utc::now();
-            let supersede_node = format!("retract:{node_id}");
+            let supersede_node = superseded_by
+                .clone()
+                .unwrap_or_else(|| format!("retract:{node_id}"));
             let supersede_relation = Relation::new(
                 node_id.clone(),
                 "superseded_by",
@@ -2116,6 +2235,16 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     record
                         .metadata
                         .insert("retracted_at".to_string(), now.to_rfc3339());
+                    if let Some(ref reason) = reason {
+                        record
+                            .metadata
+                            .insert("retracted_reason".to_string(), reason.clone());
+                    }
+                    if let Some(ref target) = superseded_by {
+                        record
+                            .metadata
+                            .insert("superseded_by".to_string(), target.clone());
+                    }
                     record.relations = normalize_relations(
                         record
                             .relations
@@ -2130,17 +2259,28 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 return Ok(None);
             };
 
+            let mut meta = std::collections::BTreeMap::from([
+                ("retracted_node_id".to_string(), node_id.clone()),
+                ("retracted_record_id".to_string(), retracted.id.to_string()),
+                ("retracted_at".to_string(), now.to_rfc3339()),
+            ]);
+            if let Some(ref reason) = reason {
+                meta.insert("retracted_reason".to_string(), reason.clone());
+            }
+            if let Some(ref target) = superseded_by {
+                meta.insert("superseded_by".to_string(), target.clone());
+            }
+            let supersede_content = match &reason {
+                Some(reason) => format!("Memory {node_id} was retracted: {reason}"),
+                None => format!("Memory {node_id} was retracted."),
+            };
             let supersede = self
                 .store(StoreMemory {
-                    content: format!("Memory {node_id} was retracted."),
+                    content: supersede_content,
                     tags: vec!["retraction".to_string(), "supersede".to_string()],
-                    metadata: std::collections::BTreeMap::from([
-                        ("retracted_node_id".to_string(), node_id.clone()),
-                        ("retracted_record_id".to_string(), retracted.id.to_string()),
-                        ("retracted_at".to_string(), now.to_rfc3339()),
-                    ]),
+                    metadata: meta,
                     tier: retracted.tier,
-                    node_id: Some(supersede_node),
+                    node_id: Some(format!("retract:{node_id}")),
                     created_at: Some(now),
                     scope: retracted.scope,
                     agent_id: retracted.agent_id.clone(),
@@ -2166,6 +2306,115 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         .boxed()
     }
 
+    fn forget(
+        &self,
+        node_id: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, MemoryResult<crate::ForgetReport>> {
+        let node_id = node_id.trim().to_string();
+        let reason = reason.trim().to_string();
+        async move {
+            if node_id.is_empty() {
+                return Err(MemoryError::InvalidFile(
+                    "forget requires a non-empty node_id".into(),
+                ));
+            }
+            if node_id == COMPAT_POINT_ID || node_id.starts_with("__artesian") {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget reserved internal node {node_id:?}"
+                )));
+            }
+            let _guard = SessionLaneLock::default_rooted()
+                .acquire(&self.config.collection, Some("__mutation"))
+                .await?;
+            if !self.prepare_existing_read().await? {
+                return Ok(crate::ForgetReport {
+                    node_id,
+                    deleted_points: 0,
+                    scrubbed_artifacts: 0,
+                    audit_recorded: false,
+                });
+            }
+            let mut candidates = std::collections::BTreeMap::new();
+            if let Some(point) = self.store.get(&self.config.collection, &node_id).await? {
+                if point.id != COMPAT_POINT_ID && !point.id.starts_with("__artesian") {
+                    candidates.insert(point.id.clone(), point);
+                }
+            }
+            for filter in [Filter::node_id(node_id.clone()), {
+                let mut f = Filter::default();
+                f.must_eq("metadata.parent_node", &node_id);
+                f
+            }] {
+                self.store
+                    .visit_payloads(&self.config.collection, filter, &mut |point| {
+                        if point.id != COMPAT_POINT_ID && !point.id.starts_with("__artesian") {
+                            candidates.insert(point.id.clone(), point);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            let mut record_ids = Vec::with_capacity(candidates.len());
+            let mut id_list = Vec::with_capacity(candidates.len());
+            for (point_id, point) in candidates {
+                let record = point_to_record(point)?;
+                if record.metadata.contains_key(GROUP) {
+                    return Err(MemoryError::InvalidFile(
+                        "forget is not supported for revision-managed nodes yet because the revision journal retains historical bodies; use memory.retract instead".into(),
+                    ));
+                }
+                if record.node_id != node_id
+                    && record.metadata.get("parent_node").map(String::as_str)
+                        != Some(node_id.as_str())
+                    && record.id.as_str() != node_id.as_str()
+                {
+                    return Err(MemoryError::InvalidFile(format!(
+                        "refusing to forget point {point_id:?} whose identity does not match {node_id:?}"
+                    )));
+                }
+                record_ids.push(record.id.to_string());
+                id_list.push(point_id);
+            }
+            let deleted_points = if id_list.is_empty() {
+                0
+            } else {
+                self.store
+                    .delete_points(&self.config.collection, &id_list)
+                    .await?
+            };
+            let audit_recorded = if deleted_points > 0 {
+                let reason_text = if reason.is_empty() {
+                    "explicit forget".to_string()
+                } else {
+                    reason
+                };
+                let entries: Vec<_> = record_ids
+                    .into_iter()
+                    .map(|record_id| crate::eviction::EvictionLogEntry {
+                        ts: Utc::now(),
+                        record_id,
+                        node_id: node_id.clone(),
+                        action: crate::eviction::EvictionAction::Delete,
+                        reason: reason_text.clone(),
+                        retrieval_strength: 0.0,
+                    })
+                    .collect();
+                crate::eviction::append_eviction_log(&entries)?;
+                true
+            } else {
+                false
+            };
+            Ok(crate::ForgetReport {
+                node_id,
+                deleted_points,
+                scrubbed_artifacts: 0,
+                audit_recorded,
+            })
+        }
+        .boxed()
+    }
+
     fn neighbors(
         &self,
         node_id: &str,
@@ -2173,19 +2422,147 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         let node_id = node_id.to_string();
         async move {
-            let records = self.graph_records().await?;
-            let node_ids = neighbor_node_ids(&records, &node_id, hops);
-            self.graph_records_for_node_ids(&records, node_ids).await
+            let node_id = node_id.trim();
+            if node_id.is_empty() || hops == 0 {
+                return Ok(Vec::new());
+            }
+            if let Some(seed) = self.get_node(node_id).await? {
+                return self.neighbors_from_seed(seed, hops).await;
+            }
+            // Fall back to inbound relation lookup when the seed ID itself is virtual or absent.
+            let mut entities = vec![node_id.to_string()];
+            let endpoint = node_link_endpoint(node_id);
+            if endpoint != node_id {
+                entities.push(endpoint);
+            }
+            let mut records = self.graph_records_for_entities(&entities).await?;
+            records.truncate(GRAPH_EXPANSION_LIMIT);
+            Ok(records)
         }
         .boxed()
+    }
+
+    fn neighbors_for_record(
+        &self,
+        record: &MemoryRecord,
+        hops: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        let seed = record.clone();
+        async move { self.neighbors_from_seed(seed, hops).await }.boxed()
     }
 
     fn by_entity(&self, entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         let entity = entity.to_string();
         async move {
-            let records = self.graph_records().await?;
-            let node_ids = by_entity_node_ids(&records, &entity);
-            self.graph_records_for_node_ids(&records, node_ids).await
+            let trimmed = entity.trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut records = self
+                .graph_records_for_entities(&[trimmed.to_string()])
+                .await?;
+            records.truncate(GRAPH_EXPANSION_LIMIT);
+            Ok(records)
+        }
+        .boxed()
+    }
+
+    fn link(
+        &self,
+        from_node_id: &str,
+        predicate: &str,
+        to_node_id: &str,
+    ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+        let from_node_id = from_node_id.trim().to_string();
+        let predicate = predicate.trim().to_string();
+        let to_node_id = to_node_id.trim().to_string();
+        async move {
+            if from_node_id.is_empty() || predicate.is_empty() || to_node_id.is_empty() {
+                return Err(MemoryError::InvalidFile(
+                    "link requires non-empty from_node_id, predicate, and to_node_id".into(),
+                ));
+            }
+            let source_endpoint = node_link_endpoint(&from_node_id);
+            let target_endpoint_hint = node_link_endpoint(&to_node_id);
+            if source_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
+                || target_endpoint_hint.chars().count() > crate::graph::MAX_ENTITY_CHARS
+                || predicate.chars().count() > crate::graph::MAX_PREDICATE_CHARS
+            {
+                return Err(MemoryError::InvalidFile(
+                    "link endpoint or predicate exceeds maximum length".into(),
+                ));
+            }
+            let _guard = SessionLaneLock::default_rooted()
+                .acquire(&self.config.collection, Some("__mutation"))
+                .await?;
+            let points = self.points_for_node_or_parent(&from_node_id).await?;
+            if points.is_empty() {
+                return Err(MemoryError::InvalidFile(format!(
+                    "source node {from_node_id:?} not found"
+                )));
+            }
+            let Some(target) = self.get_node(&to_node_id).await? else {
+                return Err(MemoryError::InvalidFile(format!(
+                    "target node {to_node_id:?} not found"
+                )));
+            };
+            if target.state != MemoryState::Active {
+                return Err(MemoryError::InvalidFile(format!(
+                    "target node {to_node_id:?} is not active"
+                )));
+            }
+            // Attach the edge to the primary/head point without rewriting content or re-embedding.
+            let mut primary = points;
+            primary.sort_by_key(|point| {
+                point
+                    .payload
+                    .get("metadata")
+                    .and_then(|m| m.get("chunk_index"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+            });
+            let head = primary.into_iter().next().expect("points is non-empty");
+            let head_record = point_to_record(head.clone())?;
+            if head_record.state != MemoryState::Active {
+                return Err(MemoryError::InvalidFile(format!(
+                    "source node {from_node_id:?} is not active"
+                )));
+            }
+            let relation = Relation::new(
+                source_endpoint,
+                predicate.clone(),
+                node_link_endpoint(&target.node_id),
+                head_record.node_id.clone(),
+            );
+            if !head_record.relations.contains(&relation)
+                && head_record.relations.len() >= crate::graph::MAX_RELATIONS_PER_RECORD
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "node {:?} already has the maximum {} relations",
+                    head_record.node_id,
+                    crate::graph::MAX_RELATIONS_PER_RECORD
+                )));
+            }
+            let linked_at = Utc::now().to_rfc3339();
+            let mut updated = self
+                .rewrite_record_points(vec![head], |record| {
+                    record.relations = normalize_relations(
+                        record
+                            .relations
+                            .iter()
+                            .cloned()
+                            .chain(std::iter::once(relation.clone())),
+                        &record.node_id,
+                    );
+                    record
+                        .metadata
+                        .insert("linked_at".to_string(), linked_at.clone());
+                })
+                .await?;
+            updated
+                .pop()
+                .ok_or_else(|| MemoryError::Backend("failed to persist linked record".into()))
         }
         .boxed()
     }
@@ -2305,7 +2682,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         }
                     }
                     let id_str = id.to_string();
-                    let relations = if single || chunk.index == 0 {
+                    let relations = if single || chunk.index == 1 {
                         base_relations.clone()
                     } else {
                         Vec::new()
@@ -2361,28 +2738,20 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 }
             }
 
-            // Phase 2: bulk upsert in batches using no-wait where supported.
+            // Phase 2: bulk upsert in batches with `wait=true` so `stored` counts only durably
+            // indexed points across every batch and shard.
             let mut stored = 0usize;
             let collection = &self.config.collection;
             for batch in all_points.chunks(batch_size) {
                 let points: Vec<VectorPoint> = batch.iter().map(|(_, p)| p.clone()).collect();
                 let batch_ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
-                if let Err(error) = self.store.upsert_no_wait(collection, points).await {
+                if let Err(error) = self.store.upsert(collection, points).await {
                     for id in batch_ids {
                         failures.push((id, error.to_string()));
                     }
                 } else {
                     stored += batch.len();
                 }
-            }
-
-            // Phase 3: flush so all batches are indexed before returning.
-            if let Err(error) = self.store.flush_upsert(collection).await {
-                // Non-fatal: points were already accepted; log as a warning via a failure entry.
-                failures.push((
-                    "flush_upsert".to_string(),
-                    format!("flush after bulk import failed (data still accepted): {error}"),
-                ));
             }
 
             BulkStoreReport {
@@ -2655,7 +3024,36 @@ fn filtered_hit_is_eligible(query: &MemoryQuery, record: &MemoryRecord) -> bool 
     query.matches_tags(&record.tags)
         && query.matches_record_kind(record)
         && matches_tenancy(record, query)
-        && (query.include_archived || record.state == MemoryState::Active)
+        && state_visible(record.state, query)
+}
+
+fn entity_filter(entities: &[String]) -> Filter {
+    let mut filter = Filter::default();
+    if entities.is_empty() {
+        return filter;
+    }
+    if entities.len() == 1 {
+        let value = FilterValue::String(entities[0].clone());
+        filter.should.push(FilterCondition::Eq {
+            field: "relations.subject".to_string(),
+            value: value.clone(),
+        });
+        filter.should.push(FilterCondition::Eq {
+            field: "relations.object".to_string(),
+            value,
+        });
+    } else {
+        let values: Vec<FilterValue> = entities.iter().cloned().map(FilterValue::String).collect();
+        filter.should.push(FilterCondition::In {
+            field: "relations.subject".to_string(),
+            values: values.clone(),
+        });
+        filter.should.push(FilterCondition::In {
+            field: "relations.object".to_string(),
+            values,
+        });
+    }
+    filter
 }
 
 fn filter_from_query(query: &MemoryQuery) -> Filter {
@@ -2675,17 +3073,31 @@ fn scoped_recall_filter(query: &MemoryQuery) -> Filter {
     filter
 }
 
+fn state_visible(state: MemoryState, query: &MemoryQuery) -> bool {
+    match state {
+        MemoryState::Active => true,
+        MemoryState::Archived => query.include_archived,
+        MemoryState::Retracted => query.include_archived || query.include_retracted,
+    }
+}
+
 fn exclude_inactive(query: &MemoryQuery, filter: &mut Filter) {
+    let mut excluded = Vec::new();
     if !query.include_archived {
-        let condition = FilterCondition::In {
-            field: "state".to_string(),
-            values: ["archived", "retracted"]
-                .map(|state| FilterValue::String(state.to_string()))
-                .into(),
-        };
-        if !filter.must_not.contains(&condition) {
-            filter.must_not.push(condition);
-        }
+        excluded.push(FilterValue::String("archived".to_string()));
+    }
+    if !query.include_archived && !query.include_retracted {
+        excluded.push(FilterValue::String("retracted".to_string()));
+    }
+    if excluded.is_empty() {
+        return;
+    }
+    let condition = FilterCondition::In {
+        field: "state".to_string(),
+        values: excluded,
+    };
+    if !filter.must_not.contains(&condition) {
+        filter.must_not.push(condition);
     }
 }
 
@@ -2788,12 +3200,17 @@ fn vector_hits_to_memory_hits(
     hits: Vec<VectorSearchHit>,
     source: SearchSource,
     include_archived: bool,
+    include_retracted: bool,
 ) -> MemoryResult<Vec<SearchHit>> {
     hits.into_iter()
         .filter_map(|hit| match point_to_record(hit.point) {
             Ok(mut record)
                 if !is_staged(&record)
-                    && (include_archived || record.state == MemoryState::Active) =>
+                    && match record.state {
+                        MemoryState::Active => true,
+                        MemoryState::Archived => include_archived,
+                        MemoryState::Retracted => include_archived || include_retracted,
+                    } =>
             {
                 record.content.truncate(searchable_content(&record).len());
                 Some(Ok(SearchHit {
@@ -3232,5 +3649,278 @@ mod tests {
         );
         assert_eq!(embedder.query_calls.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn graph_traversal_exceeds_512_cap_and_links_without_reembedding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MemStore {
+            points: Mutex<std::collections::BTreeMap<String, VectorPoint>>,
+            order: Mutex<Vec<String>>,
+            indexes: Mutex<Vec<String>>,
+        }
+
+        impl VectorStore for MemStore {
+            fn ensure_collection(
+                &self,
+                _collection: VectorCollection,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_index(
+                &self,
+                _collection: &str,
+                index: PayloadIndex,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut indexes = self.indexes.lock().expect("lock");
+                if !indexes.contains(&index.field) {
+                    indexes.push(index.field);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn upsert(
+                &self,
+                _collection: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.points.lock().expect("lock");
+                let mut order = self.order.lock().expect("lock");
+                for point in points {
+                    if !map.contains_key(&point.id) {
+                        order.push(point.id.clone());
+                    }
+                    map.insert(point.id.clone(), point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn search(
+                &self,
+                _collection: &str,
+                search: VectorSearch,
+            ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+                let map = self.points.lock().expect("lock");
+                let order = self.order.lock().expect("lock");
+                let hits = order
+                    .iter()
+                    .rev()
+                    .filter_map(|id| map.get(id))
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &search.filter))
+                    .take(search.limit)
+                    .map(|p| VectorSearchHit {
+                        point: p.clone(),
+                        score: 1.0,
+                    })
+                    .collect();
+                async move { Ok(hits) }.boxed()
+            }
+            fn get(
+                &self,
+                _collection: &str,
+                point_id: &str,
+            ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+                let value = self.points.lock().expect("lock").get(point_id).cloned();
+                async move { Ok(value) }.boxed()
+            }
+            fn visit_payloads<'a>(
+                &'a self,
+                _collection: &str,
+                filter: Filter,
+                visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                let map = self.points.lock().expect("lock");
+                let order = self.order.lock().expect("lock");
+                let points: Vec<_> = order
+                    .iter()
+                    .filter_map(|id| map.get(id))
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &filter))
+                    .cloned()
+                    .collect();
+                drop(order);
+                drop(map);
+                async move {
+                    for point in points {
+                        visit(point)?;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                crate::VectorStoreCapabilities::default()
+            }
+            fn delete_points(
+                &self,
+                _collection: &str,
+                ids: &[String],
+            ) -> BoxFuture<'_, MemoryResult<usize>> {
+                let mut map = self.points.lock().expect("lock");
+                let mut deleted = 0usize;
+                for id in ids {
+                    if map.remove(id).is_some() {
+                        deleted += 1;
+                    }
+                }
+                async move { Ok(deleted) }.boxed()
+            }
+        }
+
+        struct CountingEmbedder {
+            passages: AtomicUsize,
+        }
+        impl TextEmbedder for CountingEmbedder {
+            fn embed_query(&self, _text: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+            fn embed_passage(&self, _text: &str) -> MemoryResult<Vec<f32>> {
+                self.passages.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        }
+
+        let store = Arc::new(MemStore::default());
+        let embedder = Arc::new(CountingEmbedder {
+            passages: AtomicUsize::new(0),
+        });
+        let mut config = VectorMemoryConfig::new("graph-test");
+        config.dimensions = 4;
+        config.relation_extraction = false;
+        let backend = VectorMemoryBackend::with_embedder(store.clone(), config, embedder.clone())
+            .expect("backend");
+
+        // Insert 600 unrelated records to blow past the old 512-point scan cap.
+        for i in 0..600 {
+            let mut m = StoreMemory::atom(format!("unrelated item {i}"));
+            m.node_id = Some(format!("filler-{i:04}"));
+            backend.store(m).await.expect("store filler");
+        }
+
+        let mut a = StoreMemory::atom("primary auth decision");
+        a.node_id = Some("node-a".into());
+        a.relations = vec![Relation::new("node-a", "uses", "service:auth", "node-a")];
+        backend.store(a).await.expect("store a");
+
+        let mut b = StoreMemory::atom("deep auth follow-up past 512");
+        b.node_id = Some("zzz-node-b".into());
+        b.relations = vec![Relation::new(
+            "zzz-node-b",
+            "depends_on",
+            "service:auth",
+            "zzz-node-b",
+        )];
+        backend.store(b).await.expect("store b");
+
+        let mut c = StoreMemory::atom("direct target record");
+        c.node_id = Some("custom-c".into());
+        backend.store(c).await.expect("store c");
+
+        let indexes = store.indexes.lock().expect("lock").clone();
+        assert!(indexes.contains(&"relations.subject".to_string()));
+        assert!(indexes.contains(&"relations.object".to_string()));
+
+        // Verify target positions are genuinely past the old 512-record scan cap.
+        let order = store.order.lock().expect("lock").clone();
+        let node_pos = |target: &str| {
+            let map = store.points.lock().expect("lock");
+            order
+                .iter()
+                .position(|id| {
+                    map.get(id)
+                        .and_then(|p| p.payload.get("node_id"))
+                        .and_then(|v| v.as_str())
+                        == Some(target)
+                })
+                .expect("target must exist")
+        };
+        assert!(node_pos("node-a") >= 512);
+        assert!(node_pos("zzz-node-b") >= 512);
+        assert!(node_pos("custom-c") >= 512);
+
+        // #91: by_entity finds both records beyond index 512.
+        let hits = backend.by_entity("service:auth").await.expect("by_entity");
+        let ids: std::collections::BTreeSet<_> = hits.iter().map(|r| r.node_id.as_str()).collect();
+        assert!(ids.contains("node-a"));
+        assert!(ids.contains("zzz-node-b"));
+
+        // #92: link() attaches a direct node:<id> edge without re-embedding.
+        let before_embeds = embedder.passages.load(Ordering::SeqCst);
+        let linked = backend
+            .link("node-a", "supersedes_context", "custom-c")
+            .await
+            .expect("link");
+        let after_embeds = embedder.passages.load(Ordering::SeqCst);
+        assert_eq!(before_embeds, after_embeds, "link must not re-embed");
+        assert!(
+            linked
+                .relations
+                .iter()
+                .any(|r| r.predicate == "supersedes_context" && r.object == "node:custom-c")
+        );
+
+        // Idempotent duplicate link.
+        let linked_again = backend
+            .link("node-a", "supersedes_context", "custom-c")
+            .await
+            .expect("duplicate link");
+        assert_eq!(linked_again.relations.len(), linked.relations.len());
+
+        // Outbound traversal from node-a reaches custom-c AND entity neighbor zzz-node-b.
+        let out_neighbors = backend.neighbors("node-a", 1).await.expect("outbound");
+        let out_ids: std::collections::BTreeSet<_> =
+            out_neighbors.iter().map(|r| r.node_id.as_str()).collect();
+        assert!(out_ids.contains("custom-c"));
+        assert!(out_ids.contains("zzz-node-b"));
+
+        // Inbound traversal from custom-c reaches node-a.
+        let in_neighbors = backend.neighbors("custom-c", 1).await.expect("inbound");
+        let in_ids: std::collections::BTreeSet<_> =
+            in_neighbors.iter().map(|r| r.node_id.as_str()).collect();
+        assert!(in_ids.contains("node-a"));
+
+        // Missing source/target return errors.
+        assert!(backend.link("missing", "rel", "custom-c").await.is_err());
+        assert!(backend.link("node-a", "rel", "missing").await.is_err());
+
+        // #25: per-call track_access = Some(false) must leave access_count untouched.
+        let mut ro_query = MemoryQuery::new("direct target").with_limit(5);
+        ro_query.track_access = Some(false);
+        let ro_hits = backend.find(ro_query).await.expect("ro find");
+        assert!(
+            ro_hits.iter().any(|h| h.record.node_id == "custom-c"),
+            "custom-c must be in ro_hits so tracking check is meaningful"
+        );
+        assert_eq!(
+            backend
+                .get_node("custom-c")
+                .await
+                .expect("get")
+                .expect("some")
+                .access_count,
+            0
+        );
+
+        // Positive control: track_access = Some(true) increments access_count.
+        let mut rw_query = MemoryQuery::new("direct target").with_limit(5);
+        rw_query.track_access = Some(true);
+        let rw_hits = backend.find(rw_query).await.expect("rw find");
+        assert!(rw_hits.iter().any(|h| h.record.node_id == "custom-c"));
+        assert_eq!(
+            backend
+                .get_node("custom-c")
+                .await
+                .expect("get")
+                .expect("some")
+                .access_count,
+            1
+        );
+
+        // #21: forget() hard-deletes the node and removes it from subsequent lookups.
+        let forget_report = backend
+            .forget("custom-c", "unit test cleanup")
+            .await
+            .expect("forget");
+        assert_eq!(forget_report.deleted_points, 1);
+        assert!(backend.get_node("custom-c").await.expect("get").is_none());
     }
 }

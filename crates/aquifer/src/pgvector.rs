@@ -339,6 +339,31 @@ impl VectorStore for PgVectorStore {
         .boxed()
     }
 
+    fn delete_points(
+        &self,
+        collection: &str,
+        ids: &[String],
+    ) -> BoxFuture<'_, MemoryResult<usize>> {
+        let collection = collection.to_string();
+        let ids = ids.to_vec();
+        async move {
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let (records, _) = collection_names(&collection);
+            let deleted = self
+                .client
+                .execute(
+                    &format!("DELETE FROM {records} WHERE id = ANY($1)"),
+                    &[&ids],
+                )
+                .await
+                .map_err(|e| MemoryError::Database(e.to_string()))?;
+            Ok(deleted as usize)
+        }
+        .boxed()
+    }
+
     fn visit_payloads<'a>(
         &'a self,
         collection: &str,

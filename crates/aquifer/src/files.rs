@@ -184,6 +184,7 @@ impl FilesBackend {
         async move {
             let now = Utc::now();
             let include_archived = query.include_archived;
+            let include_retracted = query.include_retracted;
             let include_sessions = crate::query_requests_session_records(&query);
             let sort_by = query.sort_by;
             let limit = query.limit;
@@ -195,7 +196,12 @@ impl FilesBackend {
                 .into_iter()
                 // Exclude Archived records unless --include-archived is set.
                 .filter(|record| {
-                    !is_staged(record) && (include_archived || record.state == MemoryState::Active)
+                    !is_staged(record)
+                        && match record.state {
+                            MemoryState::Active => true,
+                            MemoryState::Archived => include_archived,
+                            MemoryState::Retracted => include_archived || include_retracted,
+                        }
                 })
                 .filter(|record| include_sessions || !crate::is_session_record(record))
                 .filter(|record| matches_node_filter(record, query.node_id.as_deref(), &query.node_ids))
@@ -249,7 +255,7 @@ impl FilesBackend {
 
             // Access tracking: bump access_count / last_access on returned records.
             // Best-effort, non-blocking: a failed write must never fail the query result.
-            if self.track_access {
+            if self.track_access && query.track_access.unwrap_or(true) {
                 let now = Utc::now();
                 let memory_dir = self.memory_dir();
                 for hit in &hits {
@@ -490,7 +496,24 @@ impl MemoryBackend for FilesBackend {
     }
 
     fn retract(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
+        self.retract_with_details(node_id, None, None)
+    }
+
+    fn retract_with_details(
+        &self,
+        node_id: &str,
+        reason: Option<&str>,
+        superseded_by: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
         let node_id = node_id.to_string();
+        let reason = reason
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let superseded_by = superseded_by
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
         async move {
             if !self.memory_dir().exists() {
                 return Ok(None);
@@ -504,7 +527,19 @@ impl MemoryBackend for FilesBackend {
             record
                 .metadata
                 .insert("retracted_at".to_string(), now.to_rfc3339());
-            let supersede_node = format!("retract:{}", record.node_id);
+            if let Some(ref reason) = reason {
+                record
+                    .metadata
+                    .insert("retracted_reason".to_string(), reason.clone());
+            }
+            if let Some(ref target) = superseded_by {
+                record
+                    .metadata
+                    .insert("superseded_by".to_string(), target.clone());
+            }
+            let supersede_node = superseded_by
+                .clone()
+                .unwrap_or_else(|| format!("retract:{}", record.node_id));
             let supersede_relation = Relation::new(
                 record.node_id.clone(),
                 "superseded_by",
@@ -522,17 +557,28 @@ impl MemoryBackend for FilesBackend {
             write_record_atomically(&path, render_record(&record)?).await?;
             drop(guard);
 
+            let mut meta = BTreeMap::from([
+                ("retracted_node_id".to_string(), record.node_id.clone()),
+                ("retracted_record_id".to_string(), record.id.to_string()),
+                ("retracted_at".to_string(), now.to_rfc3339()),
+            ]);
+            if let Some(ref reason) = reason {
+                meta.insert("retracted_reason".to_string(), reason.clone());
+            }
+            if let Some(ref target) = superseded_by {
+                meta.insert("superseded_by".to_string(), target.clone());
+            }
+            let supersede_content = match &reason {
+                Some(reason) => format!("Memory {} was retracted: {reason}", record.node_id),
+                None => format!("Memory {} was retracted.", record.node_id),
+            };
             let supersede = self
                 .store(StoreMemory {
-                    content: format!("Memory {} was retracted.", record.node_id),
+                    content: supersede_content,
                     tags: vec!["retraction".to_string(), "supersede".to_string()],
-                    metadata: BTreeMap::from([
-                        ("retracted_node_id".to_string(), record.node_id.clone()),
-                        ("retracted_record_id".to_string(), record.id.to_string()),
-                        ("retracted_at".to_string(), now.to_rfc3339()),
-                    ]),
+                    metadata: meta,
                     tier: record.tier,
-                    node_id: Some(supersede_node),
+                    node_id: Some(format!("retract:{}", record.node_id)),
                     created_at: Some(now),
                     scope: record.scope,
                     agent_id: record.agent_id.clone(),
@@ -558,6 +604,93 @@ impl MemoryBackend for FilesBackend {
         .boxed()
     }
 
+    fn forget(
+        &self,
+        node_id: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, MemoryResult<crate::ForgetReport>> {
+        let node_id = node_id.trim().to_string();
+        let reason = reason.trim().to_string();
+        async move {
+            if node_id.is_empty() {
+                return Err(MemoryError::InvalidFile(
+                    "forget requires a non-empty node_id".into(),
+                ));
+            }
+            if node_id.starts_with("__artesian") {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget reserved internal node {node_id:?}"
+                )));
+            }
+            if !self.memory_dir().exists() {
+                return Ok(crate::ForgetReport {
+                    node_id,
+                    deleted_points: 0,
+                    scrubbed_artifacts: 0,
+                    audit_recorded: false,
+                });
+            }
+            let _guard = memory_write_lock(&self.memory_dir()).await?;
+            let Some((path, record)) = self.load_record_with_path(&node_id)? else {
+                return Ok(crate::ForgetReport {
+                    node_id,
+                    deleted_points: 0,
+                    scrubbed_artifacts: 0,
+                    audit_recorded: false,
+                });
+            };
+            if record.metadata.contains_key(crate::revision::GROUP) {
+                return Err(MemoryError::InvalidFile(
+                    "forget is not supported for revision-managed nodes yet because the revision journal retains historical bodies; use memory.retract instead".into(),
+                ));
+            }
+            let record_id = record.id.to_string();
+            let memory_dir = self.memory_dir();
+            let mut scrubbed = 0usize;
+            for name in ["index.md", "log.md"] {
+                let derived = memory_dir.join(name);
+                if derived.is_file() {
+                    let text = std::fs::read_to_string(&derived)?;
+                    let filtered: Vec<&str> = text
+                        .lines()
+                        .filter(|line| !line_references_exact_node(line, &node_id))
+                        .collect();
+                    if filtered.len() != text.lines().count() {
+                        let next = filtered.join("\n");
+                        let out = if text.ends_with('\n') && !next.is_empty() {
+                            format!("{next}\n")
+                        } else {
+                            next
+                        };
+                        write_record_atomically(&derived, out).await?;
+                        scrubbed += 1;
+                    }
+                }
+            }
+            std::fs::remove_file(&path)?;
+            let entry = crate::eviction::EvictionLogEntry {
+                ts: Utc::now(),
+                record_id,
+                node_id: node_id.clone(),
+                action: crate::eviction::EvictionAction::Delete,
+                reason: if reason.is_empty() {
+                    "explicit forget".to_string()
+                } else {
+                    reason
+                },
+                retrieval_strength: 0.0,
+            };
+            crate::eviction::append_eviction_log(&[entry])?;
+            Ok(crate::ForgetReport {
+                node_id,
+                deleted_points: 1,
+                scrubbed_artifacts: scrubbed,
+                audit_recorded: true,
+            })
+        }
+        .boxed()
+    }
+
     fn neighbors(
         &self,
         node_id: &str,
@@ -578,6 +711,78 @@ impl MemoryBackend for FilesBackend {
             let records = self.load_records()?;
             let node_ids = by_entity_node_ids(&records, &entity);
             Ok(records_by_node_ids(&records, node_ids))
+        }
+        .boxed()
+    }
+
+    fn link(
+        &self,
+        from_node_id: &str,
+        predicate: &str,
+        to_node_id: &str,
+    ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+        let from_node_id = from_node_id.trim().to_string();
+        let predicate = predicate.trim().to_string();
+        let to_node_id = to_node_id.trim().to_string();
+        async move {
+            if from_node_id.is_empty() || predicate.is_empty() || to_node_id.is_empty() {
+                return Err(MemoryError::InvalidFile(
+                    "link requires non-empty from_node_id, predicate, and to_node_id".into(),
+                ));
+            }
+            if !self.memory_dir().exists() {
+                return Err(MemoryError::InvalidFile(format!(
+                    "source node {from_node_id:?} not found"
+                )));
+            }
+            let _guard = memory_write_lock(&self.memory_dir()).await?;
+            let Some((path, mut record)) = self.load_record_with_path(&from_node_id)? else {
+                return Err(MemoryError::InvalidFile(format!(
+                    "source node {from_node_id:?} not found"
+                )));
+            };
+            if self.load_record_with_path(&to_node_id)?.is_none() {
+                return Err(MemoryError::InvalidFile(format!(
+                    "target node {to_node_id:?} not found"
+                )));
+            }
+            let target_endpoint = crate::graph::node_link_endpoint(&to_node_id);
+            let source_endpoint = crate::graph::node_link_endpoint(&record.node_id);
+            if source_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
+                || target_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
+                || predicate.chars().count() > crate::graph::MAX_PREDICATE_CHARS
+            {
+                return Err(MemoryError::InvalidFile(
+                    "link endpoint or predicate exceeds maximum length".into(),
+                ));
+            }
+            let relation = Relation::new(
+                source_endpoint,
+                predicate,
+                target_endpoint,
+                record.node_id.clone(),
+            );
+            let already_present = record.relations.contains(&relation);
+            if !already_present && record.relations.len() >= crate::graph::MAX_RELATIONS_PER_RECORD
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "node {:?} already has the maximum {} relations",
+                    record.node_id,
+                    crate::graph::MAX_RELATIONS_PER_RECORD
+                )));
+            }
+            record.relations = normalize_relations(
+                record
+                    .relations
+                    .into_iter()
+                    .chain(std::iter::once(relation)),
+                &record.node_id,
+            );
+            record
+                .metadata
+                .insert("linked_at".to_string(), Utc::now().to_rfc3339());
+            write_record_atomically(&path, render_record(&record)?).await?;
+            Ok(record)
         }
         .boxed()
     }
@@ -744,6 +949,42 @@ struct HeadwaterHeader {
 /// renaming makes the swap atomic — a reader sees either the previous record or
 /// the new one — and an interrupted write leaves the old file intact rather than
 /// a truncated one.
+fn line_references_exact_node(line: &str, node_id: &str) -> bool {
+    if node_id.is_empty() {
+        return false;
+    }
+    let trimmed = line.trim();
+    if trimmed == node_id {
+        return true;
+    }
+    let patterns = [
+        format!("`{node_id}`"),
+        format!("[[{node_id}]]"),
+        format!("({node_id})"),
+        format!("node_id={node_id}"),
+        format!("node_id: {node_id}"),
+        format!("node_id: \"{node_id}\""),
+        format!("node_id: '{node_id}'"),
+        format!("\"{node_id}\""),
+    ];
+    if patterns.iter().any(|pattern| line.contains(pattern)) {
+        return true;
+    }
+    // Markdown table cell or bullet prefix carrying a bare node identifier: `| node_id |` or `- node_id:`
+    for cell in line.split('|') {
+        if cell.trim() == node_id {
+            return true;
+        }
+    }
+    let after_bullet = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed);
+    after_bullet
+        .strip_prefix(node_id)
+        .is_some_and(|rest| rest.starts_with(':') || rest.is_empty())
+}
+
 async fn write_record_atomically(path: &Path, text: String) -> MemoryResult<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));

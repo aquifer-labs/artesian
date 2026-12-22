@@ -206,3 +206,75 @@ agent = "claude-code"
     );
     assert!(decoded.memory.qdrant_no_proxy);
 }
+
+#[test]
+fn v06_tag_schema_guards_text_quality_and_upkeep_round_trip() {
+    let toml = r#"
+mode = "memory"
+
+[memory]
+backend = "files"
+root = ".artesian"
+degraded_text_policy = "reject"
+
+[memory.guards]
+require_confirm_forget = true
+require_confirm_retract_invariant = true
+require_confirm_cross_agent_retract = true
+allow_forget = false
+
+[memory.tag_schema]
+allowed_namespaces = ["object:", "type:"]
+normalize_case = true
+normalize_separators = "kebab"
+mode = "warn"
+
+[memory.tag_schema.aliases]
+billing_service = "object:billing-service"
+
+[memory.tag_schema.patterns]
+"object:" = "^[a-z0-9-]+$"
+
+[memory.upkeep]
+enabled = true
+interval_secs = 7200
+cooldown_secs = 600
+idle_secs = 120
+collections = ["homelab"]
+evict_mode = "archive"
+session_ttl_days = 7
+
+[[agents]]
+role = "master"
+agent = "claude-code"
+"#;
+    let config = ArtesianConfig::from_toml(toml).expect("v0.6 config should parse");
+    assert_eq!(
+        config.memory.degraded_text_policy,
+        artesian_core::DegradedTextPolicyConfig::Reject
+    );
+    assert!(!config.memory.guards.allow_forget);
+    assert!(config.memory.guards.require_confirm_cross_agent_retract);
+    assert_eq!(
+        config.memory.tag_schema.allowed_namespaces,
+        vec!["object:", "type:"]
+    );
+    assert!(config.memory.upkeep.enabled);
+    assert_eq!(
+        config.memory.upkeep.evict_mode,
+        artesian_core::UpkeepEvictModeConfig::Archive
+    );
+
+    let encoded = config.to_toml().expect("encode");
+    let decoded = ArtesianConfig::from_toml(&encoded).expect("decode");
+    assert_eq!(decoded, config);
+
+    // Security invariant: permanent deletion defaults to disabled when omitted.
+    let defaults = artesian_core::MemoryGuardsConfig::default();
+    assert!(!defaults.allow_forget);
+    let mode_only = artesian_core::TagSchemaConfig {
+        mode: artesian_core::TagSchemaModeConfig::Reject,
+        ..Default::default()
+    };
+    assert!(!mode_only.is_empty());
+}

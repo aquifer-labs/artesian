@@ -425,6 +425,14 @@ pub struct RetractReport {
     pub supersede: MemoryRecord,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetReport {
+    pub node_id: String,
+    pub deleted_points: usize,
+    pub scrubbed_artifacts: usize,
+    pub audit_recorded: bool,
+}
+
 /// Explicit sort order for `memory.find` queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -467,6 +475,13 @@ pub struct MemoryQuery {
     /// When `true`, include `Archived` records in results. Default `false` (exclude archived).
     #[serde(default)]
     pub include_archived: bool,
+    /// When `true`, include `Retracted` records in results. Default `false` (exclude retracted).
+    #[serde(default)]
+    pub include_retracted: bool,
+    /// Per-call override for access-count write-back (`last_access` / `access_count`).
+    /// `Some(false)` makes this recall strictly read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_access: Option<bool>,
     /// Sort order override for returned hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_by: Option<MemorySort>,
@@ -489,6 +504,8 @@ impl MemoryQuery {
             project: None,
             record_kind: None,
             include_archived: false,
+            include_retracted: false,
+            track_access: None,
             sort_by: None,
         }
     }
@@ -545,7 +562,8 @@ impl MemoryQuery {
     }
 
     pub fn is_filter_only(&self) -> bool {
-        self.text.trim().is_empty() && self.has_explicit_filter()
+        self.text.trim().is_empty()
+            && (self.has_explicit_filter() || self.sort_by.is_some() || self.project.is_some())
     }
 
     pub fn effective_project(&self) -> &str {

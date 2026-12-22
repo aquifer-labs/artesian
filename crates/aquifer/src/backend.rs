@@ -3,8 +3,8 @@
 use futures_util::{FutureExt, future::BoxFuture};
 
 use crate::{
-    MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, RetractReport, RrfOptions,
-    SearchHit, StoreMemory, reciprocal_rank_fusion,
+    ForgetReport, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, RetractReport,
+    RrfOptions, SearchHit, StoreMemory, reciprocal_rank_fusion,
     revision::{ProjectionChange, QualifiedNode},
 };
 
@@ -190,6 +190,22 @@ pub trait MemoryBackend: Send + Sync {
         async { Ok(None) }.boxed()
     }
 
+    /// Retract a memory with optional audit reason and superseding record reference.
+    fn retract_with_details(
+        &self,
+        node_id: &str,
+        _reason: Option<&str>,
+        _superseded_by: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
+        self.retract(node_id)
+    }
+
+    /// Hard-delete a specific memory node (all chunks/revisions) and record a content-free audit
+    /// entry.
+    fn forget(&self, _node_id: &str, _reason: &str) -> BoxFuture<'_, MemoryResult<ForgetReport>> {
+        async { Err(MemoryError::BackendUnavailable("memory forget".into())) }.boxed()
+    }
+
     fn neighbors(
         &self,
         _node_id: &str,
@@ -209,6 +225,17 @@ pub trait MemoryBackend: Send + Sync {
 
     fn by_entity(&self, _entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         async { Ok(Vec::new()) }.boxed()
+    }
+
+    /// Add a direct `node:<from>` --(`predicate`)--> `node:<to>` relation without rewriting
+    /// content or re-embedding the record.
+    fn link(
+        &self,
+        _from_node_id: &str,
+        _predicate: &str,
+        _to_node_id: &str,
+    ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+        async { Err(MemoryError::BackendUnavailable("memory linking".into())) }.boxed()
     }
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
@@ -330,6 +357,19 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
         (**self).retract(node_id)
     }
 
+    fn retract_with_details(
+        &self,
+        node_id: &str,
+        reason: Option<&str>,
+        superseded_by: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
+        (**self).retract_with_details(node_id, reason, superseded_by)
+    }
+
+    fn forget(&self, node_id: &str, reason: &str) -> BoxFuture<'_, MemoryResult<ForgetReport>> {
+        (**self).forget(node_id, reason)
+    }
+
     fn neighbors(
         &self,
         node_id: &str,
@@ -348,6 +388,15 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
 
     fn by_entity(&self, entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         (**self).by_entity(entity)
+    }
+
+    fn link(
+        &self,
+        from_node_id: &str,
+        predicate: &str,
+        to_node_id: &str,
+    ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+        (**self).link(from_node_id, predicate, to_node_id)
     }
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {

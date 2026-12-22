@@ -568,6 +568,10 @@ mod tests {
             require_user_id: false,
             require_tags_prefix: Vec::new(),
             projects: std::collections::BTreeMap::new(),
+            tag_schema: Default::default(),
+            guards: Default::default(),
+            degraded_text_policy: Default::default(),
+            upkeep: Default::default(),
         }
     }
 

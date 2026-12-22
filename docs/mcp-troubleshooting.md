@@ -160,8 +160,8 @@ and that make the client-side resume issue diagnosable in isolation:
 ## Collection routing errors
 
 Use `memory.collections` (`memory_collections` in Antigravity) to see the configured names,
-default projects, and access policies. It is available in the `memory` (25 tools) and `full`
-(45 tools) toolsets. The `minimal` toolset has two tools, both with optional `collection` routing.
+default projects, and access policies. It is available in the `memory` (31 tools) and `full`
+(51 tools) toolsets. The `minimal` toolset has two tools, both with optional `collection` routing.
 
 An explicit collection name must exactly match `memory.collection` or an entry under
 `[memory.collections.<name>]`. An entry with `access = "read-only"` rejects mutations and
@@ -177,6 +177,59 @@ stdio mode, operators can explicitly start `artesian-mcp --allow-skill-execution
 client and backend. An execution request still needs `execute=true`. HTTP and plugin mode do not
 accept the server flag. The standalone `artesian memory skill-replay` command retains its own
 explicit execution flag.
+
+### Recommended Client Tool Approvals
+
+Pure read-only tools (`memory.projects`, `memory.collections`, `memory.tags`, `memory.history`,
+`memory.answer`, `memory.qualify`, `memory.savings`, `memory.skills`, `memory.kit.get`,
+`memory.anchor.get`, `memory.session.resume`, `memory.session.resume_by_task`, `memory.timeline`,
+`memory.upkeep.status`, `tools.find`) declare `readOnlyHint: true`. Recall calls (`memory.find`,
+`memory.context`) default to updating access telemetry unless `track_access: false` is passed, so
+their static annotation remains `readOnlyHint: false`.
+
+**Codex (`~/.codex/config.toml`):**
+
+```toml
+[mcp_servers.artesian-memory]
+default_tools_approval_mode = "approve"
+
+[mcp_servers.artesian-memory.tools."memory.forget"]
+approval_mode = "prompt"
+
+[mcp_servers.artesian-memory.tools."memory.skill.replay"]
+approval_mode = "prompt"
+
+[mcp_servers.artesian-memory.tools."memory.dream"]
+approval_mode = "prompt"
+```
+
+**Claude Code (`.claude/settings.json`):**
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "mcp__artesian-memory__memory_find",
+      "mcp__artesian-memory__memory_context",
+      "mcp__artesian-memory__memory_projects",
+      "mcp__artesian-memory__memory_collections",
+      "mcp__artesian-memory__memory_tags",
+      "mcp__artesian-memory__memory_history",
+      "mcp__artesian-memory__memory_timeline"
+    ],
+    "ask": [
+      "mcp__artesian-memory__memory_forget",
+      "mcp__artesian-memory__memory_retract",
+      "mcp__artesian-memory__memory_skill_replay"
+    ]
+  }
+}
+```
+
+> **Caveat (`codex-plugin-cc`):** When running Codex through `codex-plugin-cc` with
+> `approvalPolicy: "never"`, MCP tool prompts are auto-denied rather than asked interactively.
+> Either allowlist safe read/recall tools explicitly or use `track_access: false` with a read-only
+> collection profile.
 
 The plugin's `memory` and `full` toolsets support preview-only skill replay.
 See [plugin toolset settings](plugins.md#choose-the-plugin-toolset).

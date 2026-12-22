@@ -338,7 +338,8 @@ impl VectorStore for QdrantEdgeVectorStore {
         index: PayloadIndex,
     ) -> BoxFuture<'_, MemoryResult<()>> {
         self.write(collection, move |shard| {
-            let field_name: edge::JsonPath = index.field.parse().map_err(|()| {
+            let native_field = qdrant_payload_field(&index.field);
+            let field_name: edge::JsonPath = native_field.parse().map_err(|()| {
                 backend_error(format!("invalid Qdrant payload field: {:?}", index.field))
             })?;
             if shard
@@ -373,6 +374,28 @@ impl VectorStore for QdrantEdgeVectorStore {
         points: Vec<VectorPoint>,
     ) -> BoxFuture<'_, MemoryResult<()>> {
         self.write_points(collection, points, edge::UpdateMode::Upsert)
+    }
+
+    fn delete_points(
+        &self,
+        collection: &str,
+        ids: &[String],
+    ) -> BoxFuture<'_, MemoryResult<usize>> {
+        let compat_id = crate::COMPAT_POINT_ID;
+        let filtered: Vec<String> = ids
+            .iter()
+            .filter(|id| {
+                id.as_str() != compat_id && qdrant_point_id(id) != qdrant_point_id(compat_id)
+            })
+            .cloned()
+            .collect();
+        let count = filtered.len();
+        let fut = self.delete(collection, &filtered);
+        async move {
+            fut.await?;
+            Ok(count)
+        }
+        .boxed()
     }
 
     fn insert_revision_points(
@@ -678,11 +701,19 @@ fn native_filter(filter: &Filter) -> Option<edge::Filter> {
     })
 }
 
+fn qdrant_payload_field(field: &str) -> &str {
+    match field {
+        "relations.subject" => "relations[].subject",
+        "relations.object" => "relations[].object",
+        _ => field,
+    }
+}
+
 fn native_condition(condition: &FilterCondition) -> Option<edge::Condition> {
     use edge::{Condition, FieldCondition};
     fn path(field: &str) -> Option<edge::JsonPath> {
         is_safe_field_path(field)
-            .then(|| field.parse().ok())
+            .then(|| qdrant_payload_field(field).parse().ok())
             .flatten()
     }
     fn scalar(value: &FilterValue) -> Option<edge::Match> {

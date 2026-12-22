@@ -57,7 +57,7 @@ class MarketplaceTests(unittest.TestCase):
         fake_artesian = fake_bin / "artesian"
         fake_artesian.write_text(
             "#!/bin/sh\n"
-            'if [ "$1" = "--version" ]; then echo "artesian 0.5.99"; exit 0; fi\n'
+            'if [ "$1" = "--version" ]; then echo "artesian 0.6.99"; exit 0; fi\n'
             'echo "args:$*"\n',
             encoding="utf-8",
         )
@@ -72,7 +72,7 @@ class MarketplaceTests(unittest.TestCase):
             cwd=self.cwd, env=env, capture_output=True, encoding="utf-8", timeout=15,
         )
         self.assertEqual(prep.returncode, 0, prep.stderr)
-        self.assertEqual(prep.stdout.strip(), "artesian plugin runtime ready: 0.5.99")
+        self.assertEqual(prep.stdout.strip(), "artesian plugin runtime ready: 0.6.99")
         cli = subprocess.run(
             [str(PLUGIN / "bin/artesian"), "hooks", "claude", "session-start"],
             cwd=self.cwd, env=env, capture_output=True, encoding="utf-8", timeout=15,
