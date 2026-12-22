@@ -410,12 +410,14 @@ impl OkfBackend {
             let decay = DecayConfig::default();
             let sort_by = query.sort_by;
             let limit = query.limit;
+            let include_sessions = crate::query_requests_session_records(&query);
             let session_id = query.session_id.clone();
             let mut hits: Vec<_> = records
                 .iter()
                 .filter(|r| {
                     !is_staged(r) && (query.include_archived || r.state == MemoryState::Active)
                 })
+                .filter(|r| include_sessions || !crate::is_session_record(r))
                 .filter(|r| {
                     matches_node_filter(r, query.node_id.as_deref(), &query.node_ids)
                         && query.matches_tags(&r.tags)

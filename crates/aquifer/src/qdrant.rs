@@ -1693,7 +1693,7 @@ fn qdrant_keyword_filter(filter: &MemoryFilter) -> Option<Filter> {
             .iter()
             .filter_map(|condition| match condition {
                 // Only exact native exclusions are safe. The old schema needs no state index.
-                FilterCondition::Eq { field, .. } if field == "node_id" => {
+                FilterCondition::Eq { field, .. } if field == "node_id" || field == "tags" => {
                     qdrant_keyword_condition(condition)
                 }
                 _ => None,

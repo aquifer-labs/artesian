@@ -35,7 +35,10 @@ use crate::{
         validate_projection,
     },
     rrf::fuse_channels,
-    session::is_whole_checkpoint,
+    session::{
+        SESSION_RECORD_SOURCE, SESSION_RECORD_TAG, is_session_record, is_whole_checkpoint,
+        query_requests_session_records,
+    },
     temporal::{apply_knowledge_supersession, apply_recency_decay},
 };
 
@@ -1134,6 +1137,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             Some(budget) => self.expand_small_to_big(raw_hits, query, budget).await,
             None => Ok(raw_hits),
         }?;
+        if !query_requests_session_records(query) {
+            hits.retain(|hit| !is_session_record(&hit.record));
+        }
         if let Some(evidence) = goal {
             hits.retain(|hit| evidence.score(&hit.record.content).is_some());
         }
@@ -2689,6 +2695,16 @@ fn recall_filter(query: &MemoryQuery) -> Filter {
         field: "node_id".to_string(),
         value: FilterValue::String(COMPAT_POINT_ID.to_string()),
     });
+    if !query_requests_session_records(query) {
+        filter.must_not.push(FilterCondition::Eq {
+            field: "tags".to_string(),
+            value: FilterValue::String(SESSION_RECORD_TAG.to_string()),
+        });
+        filter.must_not.push(FilterCondition::Eq {
+            field: "source".to_string(),
+            value: FilterValue::String(SESSION_RECORD_SOURCE.to_string()),
+        });
+    }
     if let Some(scope) = query.scope {
         filter.must_eq("scope", scope.as_str());
     }

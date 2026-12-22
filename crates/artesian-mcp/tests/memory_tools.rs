@@ -3437,3 +3437,116 @@ async fn memory_find_filter_only_batch_and_compact_history_revise_flow() {
     assert_eq!(after.hits.len(), 1);
     assert_eq!(after.hits[0].generation_id, revised.generation_id);
 }
+
+#[tokio::test]
+async fn memory_find_excludes_session_checkpoints_by_default() {
+    let tempdir = TempDir::new("mcp-find-excludes-sessions");
+    let server = MemoryServer::new(tempdir.path());
+
+    server
+        .memory_store(Parameters(StoreRequest {
+            collection: None,
+            content: "Cloud benchmark query precedent uses SELECT grant".to_string(),
+            tags: vec!["precedent".to_string()],
+            metadata: BTreeMap::new(),
+            tier: None,
+            node_id: Some("node:bench-precedent".to_string()),
+            relations: Vec::new(),
+            source: None,
+            author_id: None,
+            confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
+            scope: None,
+            agent_id: None,
+            session_id: None,
+            task_id: None,
+            user_id: None,
+            project: Some("demo-analytics".to_string()),
+        }))
+        .await
+        .expect("durable fact should store");
+
+    server
+        .memory_session_checkpoint(Parameters(SessionCheckpointRequest {
+            collection: None,
+            agent_id: "pi:coordinator".to_string(),
+            session_id: Some("sess-bench".to_string()),
+            user_id: Some("default".to_string()),
+            task_id: Some("default".to_string()),
+            current_task: Some("Cloud benchmark query precedent uses SELECT grant".to_string()),
+            next_step: Some("Wait for benchmark receipt".to_string()),
+            plan_pointer: None,
+            last_decisions: None,
+            goal: None,
+            last_failed_check: None,
+            limit: Some(5),
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
+        }))
+        .await
+        .expect("session checkpoint should store");
+
+    // Default memory.find must exclude artesian-session checkpoints.
+    let default_hits = server
+        .memory_find(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "query": "Cloud benchmark query precedent",
+                "project": "demo-analytics",
+                "limit": 5
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("default find should succeed")
+        .0
+        .hits;
+    assert!(
+        default_hits.iter().any(|h| h.node_id == "node:bench-precedent"),
+        "expected durable node hit"
+    );
+    assert!(
+        default_hits.iter().all(|h| !h.node_id.starts_with("session:")),
+        "default find must exclude session checkpoints, got: {:?}",
+        default_hits.iter().map(|h| &h.node_id).collect::<Vec<_>>()
+    );
+
+    // Explicit scope=session still returns the checkpoint.
+    let by_scope = server
+        .memory_find(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "query": "Cloud benchmark query precedent",
+                "scope": "session",
+                "limit": 5
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("session-scoped find should succeed")
+        .0
+        .hits;
+    assert!(
+        by_scope.iter().any(|h| h.node_id.starts_with("session:")),
+        "scope=session must return session checkpoint"
+    );
+
+    // Explicit tags_all=["artesian-session"] still returns the checkpoint.
+    let by_tag = server
+        .memory_find(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "query": "Cloud benchmark query precedent",
+                "tags_all": ["artesian-session"],
+                "limit": 5
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("tag-scoped find should succeed")
+        .0
+        .hits;
+    assert!(
+        by_tag.iter().any(|h| h.node_id.starts_with("session:")),
+        "tags_all=artesian-session must return session checkpoint"
+    );
+}

@@ -184,6 +184,7 @@ impl FilesBackend {
         async move {
             let now = Utc::now();
             let include_archived = query.include_archived;
+            let include_sessions = crate::query_requests_session_records(&query);
             let sort_by = query.sort_by;
             let limit = query.limit;
             let session_id = query.session_id.clone();
@@ -196,6 +197,7 @@ impl FilesBackend {
                 .filter(|record| {
                     !is_staged(record) && (include_archived || record.state == MemoryState::Active)
                 })
+                .filter(|record| include_sessions || !crate::is_session_record(record))
                 .filter(|record| matches_node_filter(record, query.node_id.as_deref(), &query.node_ids))
                 .filter(|record| query.matches_tags(&record.tags) && query.matches_record_kind(record))
                 .filter(|record| matches_tenancy(record, &query))
