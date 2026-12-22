@@ -5228,8 +5228,8 @@ async fn harness_pre_compact(
 ) -> Result<()> {
     let input = read_hook_input()?;
     enter_hook_cwd(&input)?;
-    let memory =
-        memory_config_for_command(&resolve_hook_config_path(config), root.clone(), backend)?;
+    let config = resolve_hook_config_path(config);
+    let memory = memory_config_for_command(&config, root.clone(), backend)?;
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let anchor_store = open_anchor_store(&memory);
 

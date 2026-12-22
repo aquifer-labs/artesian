@@ -47,7 +47,6 @@ class MarketplaceTests(unittest.TestCase):
         self.assertTrue(os.access(executable, os.X_OK))
         cli_executable = PLUGIN / "bin/artesian"
         self.assertTrue(os.access(cli_executable, os.X_OK))
-        self.assertTrue((PLUGIN / "bin/runtime.py").is_file())
         self.assertEqual(native.get("hooks"), "./.claude-plugin/hooks.json")
         self.assertTrue((PLUGIN / ".claude-plugin/hooks.json").is_file())
         self.assertTrue((PLUGIN / "hooks.json").is_file())
@@ -73,7 +72,7 @@ class MarketplaceTests(unittest.TestCase):
             cwd=self.cwd, env=env, capture_output=True, encoding="utf-8", timeout=15,
         )
         self.assertEqual(prep.returncode, 0, prep.stderr)
-        self.assertIn("0.5.99 (system:", prep.stdout)
+        self.assertEqual(prep.stdout.strip(), "artesian plugin runtime ready: 0.5.99")
         cli = subprocess.run(
             [str(PLUGIN / "bin/artesian"), "hooks", "claude", "session-start"],
             cwd=self.cwd, env=env, capture_output=True, encoding="utf-8", timeout=15,
