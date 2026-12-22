@@ -47,7 +47,10 @@ use artesian_process_agent::{
     ProcessAgent, ProcessAgentConfig, ProcessSupervisor, fallback_agent_catalog,
     load_or_refresh_agent_catalog, validate_binding_model,
 };
-use compat::{ToolNames, normalize_input_schema, rewrite_tool_references, sanitize_name};
+use compat::{
+    ToolNames, normalize_input_schema, normalize_output_schema, rewrite_tool_references,
+    sanitize_name,
+};
 use flume::{
     AgentRoutingProfile, Lane, LaneBudget, LaneContract, ROUTING_TRACE_TAG, RoutingConfig,
     RoutingTier, TeamCreate, TeamGcOptions, TeamLaneAdd, TeamLaneAssignTask, TeamMessage,
@@ -6611,7 +6614,7 @@ impl MemoryServer {
             *schema = normalize_input_schema(std::mem::take(schema));
             if let Some(output_schema) = tool.output_schema.as_mut() {
                 let out = Arc::make_mut(output_schema);
-                *out = normalize_input_schema(std::mem::take(out));
+                *out = normalize_output_schema(std::mem::take(out));
             }
         }
         tools

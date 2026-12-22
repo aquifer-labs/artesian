@@ -178,6 +178,51 @@ fn schema_object(value: &Value) -> Option<Map<String, Value>> {
     }
 }
 
+pub(crate) fn normalize_output_schema(mut root: Map<String, Value>) -> Map<String, Value> {
+    normalize_boolean_subschemas(&mut root);
+    root
+}
+
+fn normalize_boolean_subschemas(schema: &mut Map<String, Value>) {
+    for (keyword, value) in schema {
+        match keyword.as_str() {
+            "properties" | "patternProperties" | "dependentSchemas" | "$defs" | "definitions" => {
+                if let Some(entries) = value.as_object_mut() {
+                    for sub in entries.values_mut() {
+                        normalize_boolean_value(sub);
+                    }
+                }
+            }
+            "anyOf" | "allOf" | "oneOf" | "prefixItems" => {
+                if let Some(schemas) = value.as_array_mut() {
+                    for sub in schemas {
+                        normalize_boolean_value(sub);
+                    }
+                }
+            }
+            "items"
+            | "contains"
+            | "additionalProperties"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "unevaluatedItems"
+            | "unevaluatedProperties" => normalize_boolean_value(value),
+            _ => {}
+        }
+    }
+}
+
+fn normalize_boolean_value(value: &mut Value) {
+    match value {
+        Value::Bool(true) => *value = Value::Object(Map::new()),
+        Value::Object(map) => normalize_boolean_subschemas(map),
+        _ => {}
+    }
+}
+
 fn normalize_child<'a>(value: &mut Value, definitions: &'a Value, resolving: &mut Vec<&'a Value>) {
     if matches!(value, Value::Bool(true)) {
         *value = Value::Object(Map::new());
@@ -297,6 +342,48 @@ mod tests {
                         ]
                     }
                 }
+            })
+        );
+    }
+
+    #[test]
+    fn normalize_output_schema_preserves_refs_and_formats() {
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "$defs": {
+                "Entry": {
+                    "type": "object",
+                    "properties": {
+                        "at": {"type": "string", "format": "date-time"},
+                        "meta": true
+                    }
+                }
+            },
+            "anyOf": [
+                {"$ref": "#/$defs/Entry"},
+                {"type": "object", "properties": {"extra": true}}
+            ]
+        });
+        let normalized = normalize_output_schema(schema.as_object().unwrap().clone());
+        assert_eq!(
+            Value::Object(normalized),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "$defs": {
+                    "Entry": {
+                        "type": "object",
+                        "properties": {
+                            "at": {"type": "string", "format": "date-time"},
+                            "meta": {}
+                        }
+                    }
+                },
+                "anyOf": [
+                    {"$ref": "#/$defs/Entry"},
+                    {"type": "object", "properties": {"extra": {}}}
+                ]
             })
         );
     }
