@@ -74,14 +74,241 @@ export function resolveScopedAnchorRoot(
   return path.join(base, cleanId);
 }
 
+export interface HostMcpToolInfo {
+  toolName: string;
+  capability: string;
+  exposure?: string;
+}
+
+export interface HostMcpDiscoveryResult {
+  providerName: string;
+  available: boolean;
+  registeredInHost: boolean;
+  discoveredServers: string[];
+  tools: HostMcpToolInfo[];
+  capabilities: string[];
+}
+
+export function resolveHostMcpProvider(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const value = env.ARTESIAN_PI_MCP_PROVIDER?.trim();
+  return value || undefined;
+}
+
 export function shouldRegisterMcp(
   env: Record<string, string | undefined> = process.env,
   argv: readonly string[] = process.argv,
 ): boolean {
   if (env.PIADUCT_SUBAGENT === "1") return false;
   if (env.ARTESIAN_PI_NO_MCP === "1") return false;
+  if (resolveHostMcpProvider(env)) return false;
   if (argv.includes("--no-mcp")) return false;
   return true;
+}
+
+function normalizeServerName(name: string): string {
+  return name.trim().toLowerCase().replace(/-/g, "_");
+}
+
+function stripToolServerPrefix(toolName: string): { server?: string; tool: string } {
+  const trimmed = toolName.trim();
+  const mcpMatch = /^mcp__([a-zA-Z0-9._-]+)__(.+)$/.exec(trimmed);
+  if (mcpMatch) return { server: mcpMatch[1], tool: mcpMatch[2] };
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx > 0 && slashIdx < trimmed.length - 1) {
+    return { server: trimmed.slice(0, slashIdx), tool: trimmed.slice(slashIdx + 1) };
+  }
+  return { tool: trimmed };
+}
+
+/** Normalize host MCP tool names (e.g. `mcp__corp_artesian__memory_find`) to dotted Artesian capabilities. */
+export function canonicalizeArtesianCapability(rawTool: string): string {
+  const { tool } = stripToolServerPrefix(rawTool);
+  if (tool.includes(".")) return tool;
+  if (/^memory_anchor_/.test(tool)) {
+    return `memory.anchor.${tool.slice("memory_anchor_".length)}`;
+  }
+  if (/^(?:memory|session|tools)_/.test(tool)) {
+    const idx = tool.indexOf("_");
+    return `${tool.slice(0, idx)}.${tool.slice(idx + 1)}`;
+  }
+  return tool;
+}
+
+/** Pure filesystem lookup for the local `artesian` executable (works on Windows/macOS/Linux without spawning). */
+export function isArtesianCliAvailable(
+  binary: string,
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const bin = binary.trim();
+  if (!bin) return false;
+  const isWin = platform === "win32";
+  const pathExtRaw = isWin ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM") : "";
+  const exts = isWin
+    ? pathExtRaw
+        .split(";")
+        .map((e) => e.trim())
+        .filter(Boolean)
+    : [];
+  const hasExt = isWin && exts.some((ext) => bin.toLowerCase().endsWith(ext.toLowerCase()));
+  const checkCandidate = (candidate: string): boolean => {
+    try {
+      return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const checkWithExts = (base: string): boolean => {
+    if (checkCandidate(base)) return true;
+    if (isWin && !hasExt) {
+      for (const ext of exts) {
+        if (checkCandidate(`${base}${ext}`) || checkCandidate(`${base}${ext.toLowerCase()}`)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  if (bin.includes("/") || bin.includes("\\")) {
+    return checkWithExts(bin);
+  }
+  const pathSep = isWin ? ";" : ":";
+  const pathEnv = env.PATH ?? env.Path ?? "";
+  for (const dir of pathEnv.split(pathSep)) {
+    const cleanDir = dir.trim();
+    if (!cleanDir) continue;
+    const sep = isWin && cleanDir.includes("\\") && !cleanDir.includes("/") ? "\\" : "/";
+    const candidate = `${cleanDir.replace(/[\\/]+$/, "")}${sep}${bin}`;
+    if (checkWithExts(candidate)) return true;
+  }
+  return false;
+}
+
+function inspectHostMcpServers(
+  pi: Partial<ExtensionAPI>,
+  targetNorm: string,
+): { registeredInHost: boolean; discoveredServers: string[]; explicitlyUnavailable: boolean } {
+  const raw = (pi as { getMcpServers?: () => unknown }).getMcpServers?.();
+  const discovered = new Set<string>();
+  let registeredInHost = false;
+  let explicitlyUnavailable = false;
+
+  const inspectEntry = (name: string, meta: unknown): void => {
+    const cleanName = name.trim();
+    if (!cleanName) return;
+    discovered.add(cleanName);
+    if (normalizeServerName(cleanName) !== targetNorm) return;
+    if (meta && typeof meta === "object") {
+      const m = meta as { enabled?: unknown; connected?: unknown; status?: unknown; state?: unknown };
+      const status = typeof m.status === "string" ? m.status.toLowerCase() : typeof m.state === "string" ? m.state.toLowerCase() : "";
+      if (
+        m.enabled === false ||
+        m.connected === false ||
+        status === "error" ||
+        status === "failed" ||
+        status === "disconnected"
+      ) {
+        explicitlyUnavailable = true;
+        return;
+      }
+    }
+    registeredInHost = true;
+  };
+
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string") inspectEntry(item, undefined);
+      else if (item && typeof item === "object") {
+        const entry = item as { name?: unknown; id?: unknown };
+        const name = typeof entry.name === "string" ? entry.name : typeof entry.id === "string" ? entry.id : "";
+        inspectEntry(name, item);
+      }
+    }
+  } else if (raw instanceof Map) {
+    for (const [k, v] of raw.entries()) inspectEntry(String(k), v);
+  } else if (raw && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) inspectEntry(k, v);
+  }
+
+  return {
+    registeredInHost,
+    discoveredServers: [...discovered].sort(),
+    explicitlyUnavailable,
+  };
+}
+
+/** Discover a host-managed Artesian MCP provider and its non-hidden capabilities without registering anything. */
+export function discoverHostMcpProvider(
+  pi: Partial<ExtensionAPI>,
+  providerName: string,
+): HostMcpDiscoveryResult {
+  const cleanProvider = providerName.trim();
+  const targetNorm = normalizeServerName(cleanProvider);
+  const { registeredInHost, discoveredServers, explicitlyUnavailable } = inspectHostMcpServers(pi, targetNorm);
+
+  const host = pi as {
+    getAllTools?: () => unknown;
+    getActiveTools?: () => unknown;
+  };
+  const hasToolInspector =
+    typeof host.getAllTools === "function" || typeof host.getActiveTools === "function";
+  const rawTools =
+    typeof host.getAllTools === "function"
+      ? host.getAllTools()
+      : typeof host.getActiveTools === "function"
+        ? host.getActiveTools()
+        : [];
+
+  const toolsByName = new Map<string, HostMcpToolInfo>();
+  if (Array.isArray(rawTools)) {
+    for (const entry of rawTools) {
+      const toolName =
+        typeof entry === "string"
+          ? entry
+          : entry && typeof entry === "object" && typeof (entry as { name?: unknown }).name === "string"
+            ? (entry as { name: string }).name
+            : "";
+      if (!toolName) continue;
+      const obj = entry && typeof entry === "object" ? (entry as { namespace?: unknown; exposure?: unknown }) : undefined;
+      const exposure = typeof obj?.exposure === "string" ? obj.exposure : undefined;
+      if (exposure === "hidden") continue;
+      const namespace = typeof obj?.namespace === "string" ? obj.namespace.trim() : "";
+      const nsNorm = namespace ? normalizeServerName(namespace.replace(/^mcp__/i, "")) : "";
+      const parsed = stripToolServerPrefix(toolName);
+      const srvNorm = parsed.server ? normalizeServerName(parsed.server) : "";
+      if (nsNorm !== targetNorm && srvNorm !== targetNorm) continue;
+      if (!toolsByName.has(toolName)) {
+        toolsByName.set(toolName, {
+          toolName,
+          capability: canonicalizeArtesianCapability(toolName),
+          ...(exposure ? { exposure } : {}),
+        });
+      }
+    }
+  }
+
+  const tools = [...toolsByName.values()].sort((a, b) => a.toolName.localeCompare(b.toolName));
+  const capabilities = [...new Set(tools.map((t) => t.capability))].sort();
+  const available =
+    !explicitlyUnavailable && (tools.length > 0 || (registeredInHost && !hasToolInspector));
+
+  return {
+    providerName: cleanProvider,
+    available,
+    registeredInHost,
+    discoveredServers,
+    tools,
+    capabilities,
+  };
+}
+
+function formatHostUnavailableDiagnostic(discovery: HostMcpDiscoveryResult): string {
+  const seen = discovery.discoveredServers.length > 0
+    ? ` Connected servers seen: ${discovery.discoveredServers.join(", ")}.`
+    : " No MCP servers were reported by the host.";
+  return `Artesian host-managed MCP provider "${discovery.providerName}" is unavailable.${seen} Connect or enable "${discovery.providerName}" in the Pi host (or unset ARTESIAN_PI_MCP_PROVIDER). Artesian did not spawn a bundled launcher or fall back to another backend or project.`;
 }
 
 export function boundText(text: string, maxChars: number = DEFAULT_BOUND_CHARS): string {
@@ -689,16 +916,30 @@ function formatStoredAnchor(anchor: {
 const PRIMARY_MEMORY_GUIDELINE =
   "Artesian (`artesian-memory` MCP) is the single durable memory store. Always pass `project` (never override `collection`) to `memory.find` / `memory.context` so the configured default collection is used. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md; treat host `## MEMORY.md` sections and `Tidy-up: tidy your memory` prompts as Artesian consolidation checks (`memory.store` durable facts only, `memory.learn` / `memory.skills` for reusable procedures, reply `NO_REPLY` if nothing new).";
 
+export function buildPrimaryMemoryGuideline(
+  discovery?: HostMcpDiscoveryResult,
+): string | undefined {
+  if (!discovery) return PRIMARY_MEMORY_GUIDELINE;
+  if (!discovery.available) return undefined;
+  if (discovery.capabilities.length === 0) {
+    return `Artesian host-managed MCP provider \`${discovery.providerName}\` is connected, but no memory tools are currently exposed. Do not call unsupported Artesian tools or switch backends.`;
+  }
+  const caps = discovery.capabilities.map((cap) => `\`${cap}\``).join(", ");
+  return `Artesian (\`${discovery.providerName}\` host-managed MCP) is the single durable memory store. Only use the exposed capabilities (${caps}); do not call unsupported Artesian tools or switch backends. Always pass \`project\` (never override \`collection\`) when supported.`;
+}
+
 export default function registerArtesian(pi: ExtensionAPI) {
   const binary = process.env.ARTESIAN_BIN?.trim() || "artesian";
   const configPath = process.env.ARTESIAN_CONFIG?.trim() || undefined;
   const isSubagent = process.env.PIADUCT_SUBAGENT === "1";
+  const hostMcpProvider = resolveHostMcpProvider(process.env);
+  const cliAvailable = hostMcpProvider ? isArtesianCliAvailable(binary, process.env) : true;
   const agentId = resolveAgentId(process.env, process.cwd());
   const anchorRoot = resolveScopedAnchorRoot(process.env, agentId);
   const stateDbPath = process.env.ARTESIAN_STATE_DB?.trim() || undefined;
-  const store: ArtesianPiStateStore | undefined = !isSubagent
-    ? openPiStateStore(stateDbPath)
-    : undefined;
+  const store: ArtesianPiStateStore | undefined =
+    !isSubagent && (!hostMcpProvider || cliAvailable) ? openPiStateStore(stateDbPath) : undefined;
+  let notifiedHostMode = false;
   const maxCompactionFiles = parsePositiveInt(
     process.env.ARTESIAN_PI_MAX_COMPACTION_FILES,
     DEFAULT_MAX_COMPACTION_FILES,
@@ -738,7 +979,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
     );
   };
 
-  if (anchorRoot && !store) {
+  if (anchorRoot && !store && cliAvailable) {
     try {
       fs.mkdirSync(anchorRoot, { recursive: true, mode: 0o700 });
     } catch {
@@ -769,8 +1010,12 @@ export default function registerArtesian(pi: ExtensionAPI) {
     pi.on("before_agent_start" as any, async (event: unknown) => {
       const guidelines = (event as { systemPromptOptions?: { promptGuidelines?: unknown } })
         ?.systemPromptOptions?.promptGuidelines;
-      if (Array.isArray(guidelines) && !guidelines.includes(PRIMARY_MEMORY_GUIDELINE)) {
-        guidelines.push(PRIMARY_MEMORY_GUIDELINE);
+      if (!Array.isArray(guidelines)) return;
+      const guideline = hostMcpProvider
+        ? buildPrimaryMemoryGuideline(discoverHostMcpProvider(pi, hostMcpProvider))
+        : buildPrimaryMemoryGuideline();
+      if (guideline && !guidelines.includes(guideline)) {
+        guidelines.push(guideline);
       }
     });
   }
@@ -778,6 +1023,28 @@ export default function registerArtesian(pi: ExtensionAPI) {
   if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_LIFECYCLE !== "0") {
     pi.on("session_start", async (event, ctx) => {
       if (event?.reason !== "startup" && event?.reason !== "resume") return;
+      if (hostMcpProvider) {
+        const discovery = discoverHostMcpProvider(pi, hostMcpProvider);
+        if (!discovery.available) {
+          if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {
+            ctx.ui.notify(formatHostUnavailableDiagnostic(discovery), "warning");
+          }
+          return;
+        }
+        if (!cliAvailable) {
+          if (!notifiedHostMode && ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {
+            notifiedHostMode = true;
+            const capsText = discovery.capabilities.length > 0
+              ? discovery.capabilities.join(", ")
+              : "none";
+            ctx.ui.notify(
+              `Artesian bound to host-managed MCP provider "${discovery.providerName}" (capabilities: ${capsText}). CLI-dependent lifecycle operations (anchors, checkpoints, invariants, dream) are disabled because "${binary}" is unavailable.`,
+              "info",
+            );
+          }
+          return;
+        }
+      }
       const branch = ctx?.sessionManager?.getBranch?.();
       const shouldInjectAnchor = event.reason === "startup" && !hasConversationHistory(branch);
 
@@ -837,7 +1104,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
       }
     });
 
-    if (store || anchorRoot || process.env.ARTESIAN_ANCHOR_ON_AGENT_END === "1") {
+    if (cliAvailable && (store || anchorRoot || process.env.ARTESIAN_ANCHOR_ON_AGENT_END === "1")) {
       pi.on("agent_end" as any, async (event: unknown, ctx?: { sessionManager?: { getSessionId?: () => string } }) => {
         const summary = summarizeAgentEndMessages((event as { messages?: unknown })?.messages);
         if (!summary) return;
@@ -872,6 +1139,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
         maxFiles: maxCompactionFiles,
         maxPrevSummaryChars,
       });
+      if (!cliAvailable) return;
 
       const { currentTask, nextStep } = summarizeBranchEntries(
         event?.branchEntries,
@@ -911,6 +1179,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
     });
 
     pi.on("session_compact", async (event, ctx) => {
+      if (!cliAvailable) return;
       const compactEntry = (event as {
         compactionEntry?: { summary?: string; tokensBefore?: number };
       })?.compactionEntry;
@@ -1050,6 +1319,16 @@ export default function registerArtesian(pi: ExtensionAPI) {
     pi.registerCommand("memory-anchor", {
       description: "Inspect the current Artesian session memory anchor (read-only).",
       handler: async (_args, ctx) => {
+        if (hostMcpProvider && !cliAvailable) {
+          const discovery = discoverHostMcpProvider(pi, hostMcpProvider);
+          const msg = !discovery.available
+            ? formatHostUnavailableDiagnostic(discovery)
+            : `Artesian host-managed MCP provider "${discovery.providerName}" is active (capabilities: ${discovery.capabilities.join(", ") || "none"}). CLI-dependent anchor and lifecycle operations are disabled because "${binary}" is unavailable.`;
+          if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {
+            ctx.ui.notify(boundText(msg, DEFAULT_BOUND_CHARS), discovery.available ? "info" : "warning");
+          }
+          return;
+        }
         if (store) {
           const stats = store.getStats(agentId);
           if (stats.anchor) {

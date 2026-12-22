@@ -29,6 +29,11 @@ const {
   isEphemeralCompactionPath,
   boundPreviousSummary,
   sanitizeCompactionPreparation,
+  resolveHostMcpProvider,
+  canonicalizeArtesianCapability,
+  isArtesianCliAvailable,
+  discoverHostMcpProvider,
+  buildPrimaryMemoryGuideline,
 } = mod;
 const stateMod = await import(new URL("./plugins/artesian/pi/state-store.ts", root));
 const { pruneDreamDirectories } = stateMod;
@@ -991,4 +996,163 @@ test("isNonAnchorPrompt, hasConversationHistory, and sanitizeCompactionPreparati
   assert.ok(prep.previousSummary.length <= 6000);
   assert.match(prep.previousSummary, /Exclude session records by default/);
   assert.doesNotMatch(prep.previousSummary, /## Blocked/);
+});
+
+test("host-managed MCP mode binds an existing two-tool provider without spawning CLI or Unix launcher", async () => {
+  assert.equal(resolveHostMcpProvider({}), undefined);
+  assert.equal(resolveHostMcpProvider({ ARTESIAN_PI_MCP_PROVIDER: "  " }), undefined);
+  assert.equal(resolveHostMcpProvider({ ARTESIAN_PI_MCP_PROVIDER: "corp-artesian" }), "corp-artesian");
+  assert.equal(shouldRegisterMcp({ ARTESIAN_PI_MCP_PROVIDER: "corp-artesian" }, ["node", "pi"]), false);
+
+  assert.equal(canonicalizeArtesianCapability("mcp__corp_artesian__memory_find"), "memory.find");
+  assert.equal(canonicalizeArtesianCapability("corp-artesian/memory.store"), "memory.store");
+  assert.equal(canonicalizeArtesianCapability("mcp__corp_artesian__memory_anchor_get"), "memory.anchor.get");
+  assert.equal(canonicalizeArtesianCapability("mcp__corp_artesian__tools_find"), "tools.find");
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "artesian-win-mcp-"));
+  try {
+    const winBin = path.join(tmpDir, "artesian.exe");
+    await writeFile(winBin, "", "utf8");
+    assert.equal(
+      isArtesianCliAvailable("artesian", { PATH: `${tmpDir};C:\\Windows`, PATHEXT: ".EXE;.CMD" }, "win32"),
+      true,
+    );
+    assert.equal(
+      isArtesianCliAvailable("artesian", { PATH: "" }, "win32"),
+      false,
+    );
+    assert.equal(
+      isArtesianCliAvailable(path.join(tmpDir, "missing.exe"), { PATH: tmpDir }, "win32"),
+      false,
+    );
+
+    await withEnv(
+      {
+        PIADUCT_SUBAGENT: undefined,
+        ARTESIAN_PI_NO_MCP: undefined,
+        ARTESIAN_PI_LIFECYCLE: undefined,
+        ARTESIAN_PI_PRIMARY_MEMORY: "1",
+        ARTESIAN_PI_MCP_PROVIDER: "corp-artesian",
+        ARTESIAN_BIN: path.join(tmpDir, "no-artesian-here"),
+        PATH: "",
+        Path: "",
+      },
+      async () => {
+        const { pi, mcpServers, handlers, commands, messages } = createMockPi();
+        pi.getMcpServers = () => [
+          { name: "corp-artesian", status: "connected" },
+          { name: "unrelated-server", status: "connected" },
+        ];
+        pi.getAllTools = () => [
+          { name: "mcp__corp_artesian__memory_find", namespace: "corp-artesian", exposure: "direct" },
+          { name: "corp-artesian/memory.store", namespace: "corp-artesian", exposure: "deferred" },
+          { name: "mcp__corp_artesian__memory_delete", namespace: "corp-artesian", exposure: "hidden" },
+          { name: "mcp__unrelated_server__memory_context", namespace: "unrelated-server", exposure: "direct" },
+        ];
+
+        const discovery = discoverHostMcpProvider(pi, "corp-artesian");
+        assert.equal(discovery.available, true);
+        assert.equal(discovery.registeredInHost, true);
+        assert.deepEqual(discovery.capabilities, ["memory.find", "memory.store"]);
+
+        register(pi);
+        assert.equal(mcpServers.length, 0, "must not register duplicate bundled MCP server");
+        assert.equal(handlers.has("agent_end"), false, "must skip CLI-backed agent_end when CLI is absent");
+
+        const notifications = [];
+        const uiCtx = { hasUI: true, ui: { notify: (msg, level) => notifications.push({ msg, level }) } };
+        const [onStart] = handlers.get("session_start");
+        await onStart({ reason: "startup" }, uiCtx);
+        assert.equal(messages.length, 0, "must not inject CLI anchor when CLI is absent");
+        assert.equal(notifications.length, 1);
+        assert.equal(notifications[0].level, "info");
+        assert.match(notifications[0].msg, /corp-artesian/);
+        assert.match(notifications[0].msg, /memory\.find, memory\.store/);
+        assert.match(notifications[0].msg, /disabled/);
+
+        // Dynamic primary-memory guideline lists ONLY exposed capabilities
+        const promptGuidelines = [];
+        const [onBeforeAgentStart] = handlers.get("before_agent_start");
+        await onBeforeAgentStart({ systemPromptOptions: { promptGuidelines } });
+        assert.equal(promptGuidelines.length, 1);
+        assert.match(promptGuidelines[0], /corp-artesian/);
+        assert.match(promptGuidelines[0], /memory\.find/);
+        assert.match(promptGuidelines[0], /memory\.store/);
+        assert.doesNotMatch(promptGuidelines[0], /memory\.context/);
+        assert.doesNotMatch(promptGuidelines[0], /memory\.skills/);
+        assert.doesNotMatch(promptGuidelines[0], /memory\.learn/);
+        assert.doesNotMatch(promptGuidelines[0], /memory\.delete/);
+
+        // Compaction hooks run in-memory sanitization without spawning CLI
+        const prep = {
+          messagesToSummarize: [{ role: "custom", customType: "artesian-session-anchor", content: "old" }],
+          fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+        };
+        const [onBeforeCompact] = handlers.get("session_before_compact");
+        await onBeforeCompact({ preparation: prep, branchEntries: [] }, {});
+        assert.equal(prep.messagesToSummarize.length, 0);
+
+        const [onCompact] = handlers.get("session_compact");
+        await onCompact({ compactionEntry: { summary: "## Goal\nNo CLI" } }, {});
+
+        // /memory-anchor reports host binding and disabled CLI lifecycle cleanly
+        await commands.get("memory-anchor").handler("", uiCtx);
+        assert.equal(notifications.length, 2);
+        assert.equal(notifications[1].level, "info");
+        assert.match(notifications[1].msg, /disabled/);
+      },
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("host-managed MCP mode reports an actionable diagnostic when named provider is unavailable", async () => {
+  await withEnv(
+    {
+      PIADUCT_SUBAGENT: undefined,
+      ARTESIAN_PI_NO_MCP: undefined,
+      ARTESIAN_PI_LIFECYCLE: undefined,
+      ARTESIAN_PI_PRIMARY_MEMORY: "1",
+      ARTESIAN_PI_MCP_PROVIDER: "missing-artesian",
+      ARTESIAN_BIN: "/nonexistent/artesian",
+      PATH: "",
+      Path: "",
+    },
+    async () => {
+      const { pi, mcpServers, handlers, commands } = createMockPi();
+      pi.getMcpServers = () => ({
+        "other-server": { enabled: true, status: "connected" },
+        "missing-artesian": { enabled: true, status: "error" },
+      });
+      pi.getAllTools = () => [
+        { name: "mcp__missing_artesian__memory_find", namespace: "missing-artesian", exposure: "direct" },
+      ];
+
+      const discovery = discoverHostMcpProvider(pi, "missing-artesian");
+      assert.equal(discovery.available, false);
+      assert.equal(buildPrimaryMemoryGuideline(discovery), undefined);
+
+      register(pi);
+      assert.equal(mcpServers.length, 0);
+
+      const notifications = [];
+      const uiCtx = { hasUI: true, ui: { notify: (msg, level) => notifications.push({ msg, level }) } };
+      await handlers.get("session_start")[0]({ reason: "startup" }, uiCtx);
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0].level, "warning");
+      assert.match(notifications[0].msg, /missing-artesian/);
+      assert.match(notifications[0].msg, /other-server/);
+      assert.match(notifications[0].msg, /fall back/i);
+
+      const promptGuidelines = [];
+      await handlers.get("before_agent_start")[0]({ systemPromptOptions: { promptGuidelines } });
+      assert.equal(promptGuidelines.length, 0, "must not advertise unavailable provider tools");
+
+      await commands.get("memory-anchor").handler("", uiCtx);
+      assert.equal(notifications.length, 2);
+      assert.equal(notifications[1].level, "warning");
+      assert.match(notifications[1].msg, /missing-artesian/);
+    },
+  );
 });
