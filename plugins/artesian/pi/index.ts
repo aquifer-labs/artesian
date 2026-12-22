@@ -17,7 +17,7 @@ const DEFAULT_MAX_BUFFER = 1024 * 1024;
 const DEFAULT_BOUND_CHARS = 1600;
 const COMPACTION_BOUND_CHARS = 2400;
 const DEFAULT_MAX_COMPACTION_FILES = 30;
-const DEFAULT_MAX_PREV_SUMMARY_CHARS = 12000;
+const DEFAULT_MAX_PREV_SUMMARY_CHARS = 6000;
 const DEFAULT_DREAM_KEEP = 5;
 const DEFAULT_DREAM_COOLDOWN_SEC = 1800;
 
@@ -243,6 +243,8 @@ const HOST_CONTEXT_CARRYOVER_RE =
 const HOST_ORCA_FIRST_RUN_RE =
   /^\[Orca:\s*you are in your first run\b[^\]]*\]\s*(?:##\s*First run[^\n]*(?:\n+- [^\n]*)+)?\s*/i;
 const HOST_ORCA_HEADER_RE = /^\[(?:Orca|Host|System):[^\]]+\]\s*(?:<<<[\s\S]*?>>>\s*)?/i;
+const HOST_SOUL_UPDATE_RE = /^\[Your SOUL\.md was updated;[^\]]*\]\s*/i;
+const HOST_ORCA_AUTOMATION_RE = /^\[Orca sent this automation run\.[^\]]*\]\s*/i;
 const HOST_FILE_CHANGE_RE =
   /^\[Your [^\]]+ changed outside this chat[^\]]*\](?:\n+(?:Added|Removed|Changed|Updated):\n<<<[\s\S]*?>>>|\n+(?:New|Changed|Removed|Updated):[^\n]*)*\s*/i;
 const HOST_OPENBOT_TAG_RE = /^<openbot_[a-z_]+>[\s\S]*?<\/openbot_[a-z_]+>\s*/i;
@@ -268,6 +270,35 @@ export function isTrivialAck(text: string): boolean {
   return tokens.length >= 1 && tokens.length <= 3 && tokens.every((w) => TRIVIAL_ACK_WORDS.has(w));
 }
 
+/** True for host background/routine/watchdog envelopes that should never overwrite the task anchor. */
+export function isNonAnchorPrompt(rawText: string): boolean {
+  const clean = (rawText ?? "").trim();
+  if (!clean) return true;
+  if (/^NO_REPLY$/i.test(clean)) return true;
+  return (
+    /^Tidy-up:\s*tidy your memory\b/i.test(clean) ||
+    /^Look around:\s*find what is waiting on your owner\b/i.test(clean) ||
+    /^\[Orca sent this automation run\b/i.test(clean) ||
+    /^\[Orca:\s*Item\b[^\]\n]*\bis\s+In progress\b/i.test(clean) ||
+    /^\[Orca:\s*if you asked your owner a question\b/i.test(clean) ||
+    /^\[(?:Routine|Automation):/i.test(clean)
+  );
+}
+
+/** True when a session branch already has conversation messages or compactions loaded. */
+export function hasConversationHistory(entries: readonly SessionEntry[] | undefined): boolean {
+  if (!Array.isArray(entries) || entries.length === 0) return false;
+  return entries.some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    if (entry.type === "compaction") return true;
+    if (entry.type === "message" && entry.message && "role" in entry.message) {
+      const role = String(entry.message.role);
+      return role === "user" || role === "assistant";
+    }
+    return false;
+  });
+}
+
 /** Strip leading host-injected prompt wrappers and agent-mail headers so anchors hold the real task. */
 export function stripHostPromptWrappers(rawText: string): string {
   const trimmed = (rawText ?? "").trim();
@@ -286,6 +317,8 @@ export function stripHostPromptWrappers(rawText: string): string {
     out = out
       .replace(HOST_CONTEXT_CARRYOVER_RE, "")
       .replace(HOST_ORCA_FIRST_RUN_RE, "")
+      .replace(HOST_SOUL_UPDATE_RE, "")
+      .replace(HOST_ORCA_AUTOMATION_RE, "")
       .replace(HOST_FILE_CHANGE_RE, "")
       .replace(HOST_ORCA_HEADER_RE, "")
       .replace(HOST_OPENBOT_TAG_RE, "")
@@ -340,6 +373,7 @@ function summarizeBranchEntries(
       const role = "role" in entry.message ? String(entry.message.role) : "";
       if (role === "toolResult") continue;
       const raw = extractContentText(entry.message.content);
+      if (role === "user" && isNonAnchorPrompt(raw)) continue;
       const text = normalizeSnippet(role === "user" ? stripHostPromptWrappers(raw) : raw);
       if (!text) continue;
       lastAny = text;
@@ -375,6 +409,7 @@ function summarizeAgentEndMessages(
     if (!msg || typeof msg !== "object") continue;
     const role = "role" in msg ? String((msg as { role?: unknown }).role) : "";
     const rawText = extractContentText((msg as { content?: unknown }).content);
+    if (role === "user" && isNonAnchorPrompt(rawText)) continue;
     const snippet = normalizeSnippet(role === "user" ? stripHostPromptWrappers(rawText) : rawText);
     if (!snippet) continue;
     if (role === "user" && !isTrivialAck(snippet)) lastUser = snippet;
@@ -507,9 +542,10 @@ export function boundPreviousSummary(
   const priority = [
     /^goal\b/i,
     /^(?:active|in progress)\b/i,
-    /^(?:next steps?|open)\b/i,
     /^(?:decisions?|constraints?|key decisions?)\b/i,
+    /^(?:next steps?|open)\b/i,
   ];
+  const staleSectionRe = /^blocked\b/i;
   const selected = new Set<number>();
   const ordered: string[] = [];
   let total = 0;
@@ -536,27 +572,58 @@ export function boundPreviousSummary(
     }
   }
   for (let i = 0; i < sections.length; i += 1) {
-    tryAdd(i);
+    if (!staleSectionRe.test(sections[i].heading)) tryAdd(i);
+  }
+  if (ordered.length === 0) {
+    for (let i = 0; i < sections.length; i += 1) {
+      tryAdd(i);
+    }
   }
   return `${ordered.join("\n\n")}${ARCHIVED_NOTE}`;
 }
 
-/** Mutate Pi's CompactionPreparation in place to stop ephemeral file lists and summary snowballing. */
+const SYNTHETIC_CUSTOM_TYPES = new Set([
+  "artesian-session-anchor",
+  "artesian-compaction-recovery",
+]);
+
+function isSyntheticCustomMessage(msg: unknown): boolean {
+  if (!msg || typeof msg !== "object") return false;
+  const customType = (msg as { customType?: unknown }).customType;
+  return typeof customType === "string" && SYNTHETIC_CUSTOM_TYPES.has(customType);
+}
+
+/** Mutate Pi's CompactionPreparation in place to stop ephemeral file lists, self-echo, and summary snowballing. */
 export function sanitizeCompactionPreparation(
   preparation: unknown,
   opts: { maxFiles?: number; maxPrevSummaryChars?: number } = {},
-): { droppedFiles: number; trimmedSummary: boolean } {
+): { droppedFiles: number; droppedMessages: number; trimmedSummary: boolean } {
   let droppedFiles = 0;
+  let droppedMessages = 0;
   let trimmedSummary = false;
   if (!preparation || typeof preparation !== "object") {
-    return { droppedFiles, trimmedSummary };
+    return { droppedFiles, droppedMessages, trimmedSummary };
   }
   const prep = preparation as {
     previousSummary?: unknown;
+    messagesToSummarize?: unknown;
+    turnPrefixMessages?: unknown;
     fileOps?: { read?: unknown; written?: unknown; edited?: unknown };
   };
   const maxFiles = opts.maxFiles ?? DEFAULT_MAX_COMPACTION_FILES;
   const maxPrevSummaryChars = opts.maxPrevSummaryChars ?? DEFAULT_MAX_PREV_SUMMARY_CHARS;
+
+  const pruneMessages = (list: unknown): void => {
+    if (!Array.isArray(list)) return;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (isSyntheticCustomMessage(list[i])) {
+        list.splice(i, 1);
+        droppedMessages += 1;
+      }
+    }
+  };
+  pruneMessages(prep.messagesToSummarize);
+  pruneMessages(prep.turnPrefixMessages);
 
   const pruneSet = (target: unknown): void => {
     if (!(target instanceof Set)) return;
@@ -593,7 +660,7 @@ export function sanitizeCompactionPreparation(
     }
   }
 
-  return { droppedFiles, trimmedSummary };
+  return { droppedFiles, droppedMessages, trimmedSummary };
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -709,8 +776,16 @@ export default function registerArtesian(pi: ExtensionAPI) {
   }
 
   if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_LIFECYCLE !== "0") {
-    pi.on("session_start", async (event) => {
+    pi.on("session_start", async (event, ctx) => {
       if (event?.reason !== "startup" && event?.reason !== "resume") return;
+      const branch = ctx?.sessionManager?.getBranch?.();
+      const shouldInjectAnchor = event.reason === "startup" && !hasConversationHistory(branch);
+
+      if (store && store.pendingOutboxCount() > 0) {
+        void flushOutbox(5, 8000).catch(() => {});
+      }
+      if (!shouldInjectAnchor) return;
+
       const loadInvariants =
         process.env.ARTESIAN_PI_PRIMARY_MEMORY === "1" &&
         process.env.ARTESIAN_PI_STARTUP_INVARIANTS !== "0";
@@ -760,9 +835,6 @@ export default function registerArtesian(pi: ExtensionAPI) {
           display: false,
         });
       }
-      if (store && store.pendingOutboxCount() > 0) {
-        void flushOutbox(5, 8000).catch(() => {});
-      }
     });
 
     if (store || anchorRoot || process.env.ARTESIAN_ANCHOR_ON_AGENT_END === "1") {
@@ -808,14 +880,8 @@ export default function registerArtesian(pi: ExtensionAPI) {
       const sessionId = ctx?.sessionManager?.getSessionId?.() || "pi-session";
 
       if (store) {
+        // Save the hot local anchor for crash safety; Qdrant checkpoint syncs once in session_compact after distillation.
         store.upsertAnchor({ agentId, sessionId, currentTask, nextStep });
-        store.enqueueSync({
-          kind: "session_checkpoint",
-          agentId,
-          sessionId,
-          payload: { currentTask, nextStep },
-        });
-        await flushOutbox(3, 5000);
       } else {
         await runArtesianCli(
           binary,
@@ -876,8 +942,12 @@ export default function registerArtesian(pi: ExtensionAPI) {
             })
           : null;
 
-        // Emit local recovery BEFORE any Qdrant network call so the first post-compaction turn has it.
-        if (localAnchor && typeof pi.sendMessage === "function") {
+        // Pi already injects the compacted summary; echo only when explicitly opted in.
+        if (
+          process.env.ARTESIAN_PI_EMIT_COMPACTION_ECHO === "1" &&
+          localAnchor &&
+          typeof pi.sendMessage === "function"
+        ) {
           pi.sendMessage({
             customType: "artesian-compaction-recovery",
             content: boundText(formatStoredAnchor(localAnchor), COMPACTION_BOUND_CHARS),
@@ -885,7 +955,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
           });
         }
         if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {
-          ctx.ui.notify("Artesian compaction recovery loaded (local SQLite).", "info");
+          ctx.ui.notify("Artesian compaction saved (local SQLite).", "info");
         }
         if (distilled) {
           store.enqueueSync({

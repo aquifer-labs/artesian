@@ -373,6 +373,24 @@ impl SessionStore {
     }
 }
 
+pub fn is_session_record(record: &MemoryRecord) -> bool {
+    record.source.as_deref() == Some(SESSION_RECORD_SOURCE)
+        || record.tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
+        || record.node_id.starts_with("session:")
+}
+
+pub fn query_requests_session_records(query: &MemoryQuery) -> bool {
+    query.scope == Some(MemoryScope::Session)
+        || query.session_id.is_some()
+        || query.tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
+        || query.tags_any.iter().any(|tag| tag == SESSION_RECORD_TAG)
+        || query
+            .node_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("session:"))
+        || query.node_ids.iter().any(|id| id.starts_with("session:"))
+}
+
 pub(crate) fn matches_checkpoint_record(record: &MemoryRecord, query: &MemoryQuery) -> bool {
     record.state == MemoryState::Active
         && record.scope == Some(MemoryScope::Session)

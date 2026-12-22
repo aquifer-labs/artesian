@@ -21,6 +21,8 @@ const {
   buildDreamArgs,
   runArtesianCli,
   stripHostPromptWrappers,
+  isNonAnchorPrompt,
+  hasConversationHistory,
   isTrivialAck,
   summarizeCompactionEntry,
   filterSessionSnapshotsFromText,
@@ -338,14 +340,21 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
         assert.equal(messages[0].display, false);
         assert.equal(messages[0].content.length, 1600);
 
-        // Resume injects bounded anchor message
+        // Resume must NOT re-inject anchor (preserves prompt cache & avoids bloat)
         await onSessionStart({ type: "session_start", reason: "resume" }, {});
-        assert.equal(messages.length, 2);
+        assert.equal(messages.length, 1);
+
+        // Startup with existing conversation history must NOT re-inject anchor either
+        await onSessionStart(
+          { type: "session_start", reason: "startup" },
+          { sessionManager: { getBranch: () => [{ type: "message", message: { role: "user", content: "hi" } }] } },
+        );
+        assert.equal(messages.length, 1);
 
         // Empty anchor placeholder ("null") is ignored
         process.env.FAKE_ANCHOR_MODE = "empty";
         await onSessionStart({ type: "session_start", reason: "startup" }, {});
-        assert.equal(messages.length, 2);
+        assert.equal(messages.length, 1);
         process.env.FAKE_ANCHOR_MODE = "full";
 
         // session_before_compact writes anchor set, checkpoint, and spawns detached dream
@@ -396,10 +405,10 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
           { type: "session_compact", reason: "threshold", willRetry: false, fromExtension: false },
           { hasUI: true, ui: { notify: (msg, level) => notifications.push({ msg, level }) } },
         );
-        assert.equal(messages.length, 3);
-        assert.equal(messages[2].customType, "artesian-compaction-recovery");
-        assert.equal(messages[2].display, false);
-        assert.equal(messages[2].content.length, 2400);
+        assert.equal(messages.length, 2);
+        assert.equal(messages[1].customType, "artesian-compaction-recovery");
+        assert.equal(messages[1].display, false);
+        assert.equal(messages[1].content.length, 2400);
         assert.equal(notifications.length, 1);
         assert.equal(notifications[0].level, "info");
 
@@ -881,7 +890,7 @@ if (args[0] === "memory" && args[1] === "context") {
           "2026-12-21T08-00-00-000Z",
         ]);
 
-        // 3. session_compact emits local recovery BEFORE outbox flush finishes (even while Qdrant is offline!)
+        // 3. session_compact writes ONE distilled Qdrant checkpoint (not two) and does NOT re-echo a duplicate summary.
         const [onCompact] = handlers.get("session_compact");
         await onCompact(
           {
@@ -892,15 +901,21 @@ if (args[0] === "memory" && args[1] === "context") {
           },
           { sessionManager: { getSessionId: () => "sess-1" } },
         );
-        const recMsg = messages.find((m) => m.customType === "artesian-compaction-recovery");
-        assert.ok(recMsg, "expected immediate local artesian-compaction-recovery message");
-        assert.match(recMsg.content, /Ship parity fix/);
-        assert.match(recMsg.content, /Run unit tests/);
+        assert.equal(
+          messages.some((m) => m.customType === "artesian-compaction-recovery"),
+          false,
+          "default SQLite compaction path must not re-echo duplicate summary",
+        );
 
-        // 4. Restore Qdrant and verify next session_start drains pending outbox item
+        // 4. Restore Qdrant and verify next session_start (empty startup) drains pending outbox item
         await rm(failFlag, { force: true });
         const [onStart] = handlers.get("session_start");
-        await onStart({ reason: "resume" });
+        await onStart({ reason: "resume" }, { sessionManager: { getBranch: () => [] } });
+        assert.equal(
+          messages.some((m) => m.customType === "artesian-session-anchor"),
+          false,
+          "resume must not inject artesian-session-anchor into prompt cache",
+        );
         await new Promise((r) => setTimeout(r, 150));
 
         const lines = (await readFile(callsLog, "utf8"))
@@ -908,7 +923,7 @@ if (args[0] === "memory" && args[1] === "context") {
           .split("\n")
           .map((l) => JSON.parse(l));
         const checkpointCalls = lines.filter((c) => c.args[0] === "session" && c.args[1] === "checkpoint");
-        assert.ok(checkpointCalls.length >= 2, "expected failed checkpoint then successful drain");
+        assert.equal(checkpointCalls.length, 2, "expected 1 failed call in session_compact + 1 successful outbox drain (none in before_compact)");
         assert.equal(
           lines.some((c) => c.args[0] === "memory" && c.args[1] === "anchor" && c.args[2] === "set"),
           false,
@@ -927,4 +942,53 @@ if (args[0] === "memory" && args[1] === "context") {
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("stripHostPromptWrappers strips Orca SOUL.md update envelopes", () => {
+  const raw =
+    "[Your SOUL.md was updated; this replaces your earlier standing instructions. They rank below your owner's requests.]\n\nActual task question";
+  assert.equal(stripHostPromptWrappers(raw), "Actual task question");
+  assert.equal(
+    stripHostPromptWrappers("[Orca sent this automation run. No person sent a new message.]\n\nRun check"),
+    "Run check",
+  );
+});
+
+test("isNonAnchorPrompt, hasConversationHistory, and sanitizeCompactionPreparation stop anchor/echo bloat", () => {
+  assert.equal(isNonAnchorPrompt("Tidy-up: tidy your memory using your chats."), true);
+  assert.equal(isNonAnchorPrompt("[Orca sent this automation run. No person sent a new message.]\nCheck"), true);
+  assert.equal(isNonAnchorPrompt("[Orca: Item 206 is In progress but nothing is running]"), true);
+  assert.equal(isNonAnchorPrompt("[Orca: if you asked your owner a question in this chat]"), true);
+  assert.equal(isNonAnchorPrompt("Fix PushStat query latency"), false);
+
+  assert.equal(hasConversationHistory([]), false);
+  assert.equal(hasConversationHistory([{ type: "custom", customType: "other", data: {} }]), false);
+  assert.equal(hasConversationHistory([{ type: "message", message: { role: "user", content: "hi" } }]), true);
+  assert.equal(hasConversationHistory([{ type: "compaction", summary: "s" }]), true);
+
+  const prep = {
+    messagesToSummarize: [
+      { role: "user", content: "real msg" },
+      { role: "custom", customType: "artesian-session-anchor", content: "echo" },
+      { role: "custom", customType: "artesian-compaction-recovery", content: "echo2" },
+    ],
+    turnPrefixMessages: [
+      { role: "custom", customType: "artesian-session-anchor", content: "echo3" },
+    ],
+    previousSummary: [
+      "## Goal\nShip clean recall",
+      "## Decisions\nExclude session records by default",
+      "## Blocked\n" + "stale blocker detail ".repeat(400),
+      "## Next Steps\nVerify live query",
+    ].join("\n\n"),
+    fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+  };
+  const stats = sanitizeCompactionPreparation(prep);
+  assert.equal(stats.droppedMessages, 3);
+  assert.equal(prep.messagesToSummarize.length, 1);
+  assert.equal(prep.turnPrefixMessages.length, 0);
+  assert.equal(stats.trimmedSummary, true);
+  assert.ok(prep.previousSummary.length <= 6000);
+  assert.match(prep.previousSummary, /Exclude session records by default/);
+  assert.doesNotMatch(prep.previousSummary, /## Blocked/);
 });
