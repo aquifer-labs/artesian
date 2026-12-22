@@ -3503,11 +3503,15 @@ async fn memory_find_excludes_session_checkpoints_by_default() {
         .0
         .hits;
     assert!(
-        default_hits.iter().any(|h| h.node_id == "node:bench-precedent"),
+        default_hits
+            .iter()
+            .any(|h| h.node_id == "node:bench-precedent"),
         "expected durable node hit"
     );
     assert!(
-        default_hits.iter().all(|h| !h.node_id.starts_with("session:")),
+        default_hits
+            .iter()
+            .all(|h| !h.node_id.starts_with("session:")),
         "default find must exclude session checkpoints, got: {:?}",
         default_hits.iter().map(|h| &h.node_id).collect::<Vec<_>>()
     );
