@@ -28,6 +28,10 @@ mod mmr;
 mod okf;
 #[cfg(feature = "qdrant")]
 pub mod okf_exchange;
+pub mod provenance;
+pub mod tag_schema;
+pub mod text_quality;
+pub mod upkeep;
 pub use okf::{OkfBackend, OkfContext, okf_context, publication as okf_publication};
 #[cfg(feature = "pgvector")]
 mod pgvector;
@@ -74,6 +78,7 @@ pub use eviction::{
 pub use files::{
     FilesBackend, parse_record as files_parse_record, render_record as files_render_record,
 };
+#[allow(deprecated)]
 pub use graph::{
     DEFAULT_GRAPH_HOPS, GRAPH_EXPANSION_LIMIT, GRAPH_SCAN_LIMIT, MAX_GRAPH_HOPS, Relation,
     expand_hits_with_neighbors, expand_scoped_neighbors,
@@ -90,6 +95,7 @@ pub use lane_lock::{SessionLaneGuard, SessionLaneLock};
 pub use mmr::{MMR_DEFAULT_LAMBDA, MMR_MIN_CANDIDATES, mmr_diversify, mmr_diversify_when_large};
 #[cfg(feature = "pgvector")]
 pub use pgvector::{PgVectorBackend, PgVectorStore};
+pub use provenance::{PROVENANCE_METADATA_KEY, WriteProvenance, stamp_provenance};
 #[cfg(feature = "qdrant")]
 pub use qdrant::{
     QdrantBackend, QdrantCollectionPreflight, QdrantEndpoints, QdrantPreflightReport,
@@ -114,8 +120,14 @@ pub use session::{
 #[cfg(feature = "sqlite-vec")]
 pub use sqlite_vec::{SqliteVecBackend, SqliteVecVectorStore, SqliteVecVectorStoreConfig};
 pub use tag_counts::TagCount;
+pub use tag_schema::{
+    TagSchema, TagSchemaMode, TagSeparatorStyle, TagValidationOutcome, apply_tag_schema,
+};
 pub use temporal::{
     apply_knowledge_supersession, apply_recency_decay, entity_timeline, sort_hits_by_event_time,
+};
+pub use text_quality::{
+    DegradedTextPolicy, TextQualityFinding, enforce_text_quality, inspect_text_quality,
 };
 #[allow(deprecated)]
 pub use txn::sync_okf_directory;
@@ -123,9 +135,9 @@ pub use txn::{
     CommitLog, SyncReport, TransactionalMemory, TxnError, TxnSeq, sync_headwater_directory,
 };
 pub use types::{
-    MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope, MemorySort,
-    MemoryState, MemoryTier, ProcedureStep, RecallTelemetry, RecordKind, RetractReport, RrfOptions,
-    SHARED_PROJECT, SKILL_PROCEDURE_METADATA_KEY, SearchHit, SearchSource, StoreMemory,
+    ForgetReport, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope,
+    MemorySort, MemoryState, MemoryTier, ProcedureStep, RecallTelemetry, RecordKind, RetractReport,
+    RrfOptions, SHARED_PROJECT, SKILL_PROCEDURE_METADATA_KEY, SearchHit, SearchSource, StoreMemory,
     UNTAGGED_PROJECT_LABEL, annotate_session_distances, insert_skill_procedure_metadata,
     normalize_project, skill_procedure_from_metadata,
 };
@@ -144,6 +156,11 @@ pub use upgrade::{
 pub use upgrade::{OkfExportReport, OkfVerifyReport, export_okf_bundle, verify_okf_bundle};
 #[cfg(feature = "sqlite-vec")]
 pub use upgrade::{RechunkReport, rechunk_oversized_sqlite};
+pub use upkeep::{
+    UPKEEP_STATE_FILE, UpkeepEvictMode, UpkeepOutcome, UpkeepPolicy, UpkeepReport,
+    UpkeepRunOptions, UpkeepSkipReason, UpkeepState, default_upkeep_state_path, load_upkeep_state,
+    run_upkeep, save_upkeep_state, upkeep_state_path_for,
+};
 #[cfg(feature = "vector")]
 pub use vector::{
     Distance, Filter, FilterCondition, FilterValue, PayloadIndex, RangeFilter, VectorCollection,

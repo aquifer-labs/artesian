@@ -429,6 +429,9 @@ async fn memory_tools_store_and_find_with_files_backend() {
             node_id: Some("node:mcp".to_string()),
             node_ids: None,
             sort_by: None,
+            include_archived: None,
+            include_retracted: None,
+            track_access: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -510,6 +513,9 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
             node_id: None,
             node_ids: None,
             sort_by: None,
+            include_archived: None,
+            include_retracted: None,
+            track_access: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -619,6 +625,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             node_id: None,
             node_ids: None,
             sort_by: None,
+            include_archived: None,
+            include_retracted: None,
+            track_access: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -644,6 +653,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             node_id: None,
             node_ids: None,
             sort_by: None,
+            include_archived: None,
+            include_retracted: None,
+            track_access: None,
             expand: Some(true),
             scope: None,
             agent_id: None,
@@ -2223,6 +2235,9 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
             node_id: Some("node:mcp-sqlite".to_string()),
             node_ids: None,
             sort_by: None,
+            include_archived: None,
+            include_retracted: None,
+            track_access: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -2985,6 +3000,9 @@ async fn memory_learn_and_skills_list() {
             node_id: Some(alpha.node_id.clone()),
             node_ids: None,
             sort_by: None,
+            include_archived: None,
+            include_retracted: None,
+            track_access: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -3553,4 +3571,407 @@ async fn memory_find_excludes_session_checkpoints_by_default() {
         by_tag.iter().any(|h| h.node_id.starts_with("session:")),
         "tags_all=artesian-session must return session checkpoint"
     );
+}
+
+#[tokio::test]
+async fn v06_lifecycle_link_guards_timeline_and_provenance_work() {
+    let dir = std::env::temp_dir().join(format!(
+        "artesian-v06-lifecycle-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let server = MemoryServer::new(&dir);
+
+    let first = server
+        .memory_store(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "content": "Primary architectural invariant for Mac Studio Qdrant server mode.",
+                "node_id": "inv-qdrant",
+                "tags": ["invariant", "infra"]
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("store invariant")
+        .0;
+    assert_eq!(first.node_id, "inv-qdrant");
+
+    // Provenance must be stamped server-side even without initialize clientInfo.
+    let raw_node = server
+        .memory_find(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "node_id": "inv-qdrant",
+                "track_access": false
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("ro find")
+        .0;
+    assert_eq!(raw_node.hits.len(), 1);
+    assert!(raw_node.hits[0].content.contains("Qdrant server mode"));
+
+    let second = server
+        .memory_store(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "content": "Follow-up operational note linked to the Qdrant server invariant.",
+                "node_id": "ops-note",
+                "tags": ["ops"]
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("store note")
+        .0;
+    assert_eq!(second.node_id, "ops-note");
+
+    // Degraded text warning surfaces on store.
+    let degraded = server
+        .memory_store(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "content": "ThisisalongcollapsedparagraphwheremanyEnglishwordsgotgluedtogetherwithoutanyspacesaftercopyingfromaPDFdocument",
+                "node_id": "bad-text"
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("warn mode still stores")
+        .0;
+    assert!(!degraded.warnings.is_empty());
+
+    // Direct record-to-record link.
+    let linked = server
+        .memory_link(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "from_node_id": "ops-note",
+                "predicate": "follows",
+                "to_node_id": "inv-qdrant"
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("link")
+        .0;
+    assert_eq!(linked.node_id, "ops-note");
+    assert!(!linked.relations.is_empty());
+
+    // mark_used increments useful_count.
+    let used = server
+        .memory_mark_used(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "node_id": "ops-note"
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("mark_used")
+        .0;
+    assert!(used.useful_count >= 1);
+
+    // timeline returns chronological entries without failing on empty text.
+    let timeline = server
+        .memory_timeline(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "limit": 10
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("timeline")
+        .0;
+    assert!(timeline.hits.len() >= 2);
+
+    // upkeep status is read-only and reports configured state.
+    let upkeep = server
+        .memory_upkeep_status(Parameters(Default::default()))
+        .await
+        .expect("upkeep status")
+        .0;
+    assert!(!upkeep.enabled);
+
+    // Invariant guard blocks unconfirmed retract.
+    assert!(
+        server
+            .memory_retract(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "inv-qdrant",
+                    "reason": "test guard"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+
+    // Confirmed retract succeeds and hides node from default find unless include_retracted=true.
+    let retracted = server
+        .memory_retract(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "node_id": "inv-qdrant",
+                "reason": "superseded in test",
+                "confirm": true
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("confirmed retract")
+        .0;
+    assert_eq!(retracted.state, "retracted");
+
+    let hidden = server
+        .memory_find(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "query": "Qdrant server mode",
+                "track_access": false
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("default find")
+        .0;
+    assert!(!hidden.hits.iter().any(|h| h.node_id == "inv-qdrant"));
+
+    let visible = server
+        .memory_find(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "query": "Qdrant server mode",
+                "include_retracted": true,
+                "track_access": false
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("include_retracted find")
+        .0;
+    assert!(visible.hits.iter().any(|h| h.node_id == "inv-qdrant"));
+
+    // Forget is disabled by default (`allow_forget = false`).
+    assert!(
+        server
+            .memory_forget(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "bad-text",
+                    "reason": "cleanup",
+                    "confirm": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+
+    // With allow_forget explicitly enabled, unconfirmed forget still fails and confirmed succeeds.
+    let toml = format!(
+        "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = {:?}\ncollection = \"test\"\n[memory.guards]\nallow_forget = true\n",
+        dir.display().to_string()
+    );
+    let cfg = artesian_core::ArtesianConfig::from_toml(&toml)
+        .expect("parse cfg")
+        .memory;
+    let forget_server = MemoryServer::from_config(&cfg).expect("forget server");
+    assert!(
+        forget_server
+            .memory_forget(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "bad-text",
+                    "reason": "cleanup"
+                }))
+                .unwrap(),
+            ))
+            .await
+            .is_err()
+    );
+    // Revision-managed nodes created by memory.store cannot be hard-forgotten yet (Astra P0 #2).
+    let managed_err = forget_server
+        .memory_forget(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "node_id": "bad-text",
+                "reason": "cleanup",
+                "confirm": true
+            }))
+            .unwrap(),
+        ))
+        .await
+        .err()
+        .expect("managed forget must be rejected");
+    assert!(managed_err.message.contains("memory.retract"));
+
+    // An unmanaged legacy record stored directly on the FilesBackend can be forgotten cleanly.
+    let mut legacy = aquifer::StoreMemory::atom("Legacy unmanaged record for forget test.");
+    legacy.node_id = Some("legacy-forget".to_string());
+    FilesBackend::new(&dir)
+        .store(legacy)
+        .await
+        .expect("store legacy");
+    let forgot = forget_server
+        .memory_forget(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "node_id": "legacy-forget",
+                "reason": "cleanup",
+                "confirm": true
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("confirmed forget on unmanaged node")
+        .0;
+    assert_eq!(forgot.deleted_points, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn v06_mcp_tenant_isolation_and_timeline_bounds() {
+    let dir = TempDir::new("v06-tenant-isolation");
+    let toml = format!(
+        "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = {:?}\ncollection = \"test\"\nrequire_user_id = true\nrequire_tags_prefix = [\"tenant:\"]\n[memory.guards]\nallow_forget = true\n",
+        dir.path().display().to_string()
+    );
+    let cfg = artesian_core::ArtesianConfig::from_toml(&toml)
+        .expect("parse cfg")
+        .memory;
+    let server = MemoryServer::from_config(&cfg).expect("isolated server");
+
+    // Store two distinct nodes owned by tenant alice vs tenant bob.
+    server
+        .memory_store(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "content": "Alice private preference note.",
+                "node_id": "alice-note",
+                "user_id": "alice",
+                "tags": ["tenant:alice"]
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("store alice");
+    server
+        .memory_store(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "content": "Bob private preference note.",
+                "node_id": "bob-note",
+                "user_id": "bob",
+                "tags": ["tenant:bob"]
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("store bob");
+
+    // Missing user_id is rejected on every new tool.
+    assert!(
+        server
+            .memory_timeline(Parameters(
+                serde_json::from_value(serde_json::json!({})).unwrap()
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_mark_used(Parameters(
+                serde_json::from_value(serde_json::json!({ "node_id": "alice-note" })).unwrap()
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_retract(Parameters(
+                serde_json::from_value(serde_json::json!({ "node_id": "alice-note" })).unwrap()
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_forget(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "alice-note",
+                    "reason": "test",
+                    "confirm": true
+                }))
+                .unwrap()
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_link(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "from_node_id": "alice-note",
+                    "predicate": "rel",
+                    "to_node_id": "bob-note"
+                }))
+                .unwrap()
+            ))
+            .await
+            .is_err()
+    );
+
+    // Cross-tenant mutations are rejected even when caller supplies their own user_id.
+    assert!(
+        server
+            .memory_forget(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "node_id": "bob-note",
+                    "user_id": "alice",
+                    "reason": "cross-tenant",
+                    "confirm": true
+                }))
+                .unwrap()
+            ))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .memory_link(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "from_node_id": "alice-note",
+                    "predicate": "cross",
+                    "to_node_id": "bob-note",
+                    "user_id": "alice"
+                }))
+                .unwrap()
+            ))
+            .await
+            .is_err()
+    );
+
+    // Inverted timeline window is rejected.
+    assert!(
+        server
+            .memory_timeline(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "user_id": "alice",
+                    "since": "2026-12-20T00:00:00Z",
+                    "until": "2026-12-01T00:00:00Z"
+                }))
+                .unwrap()
+            ))
+            .await
+            .is_err()
+    );
+
+    // Valid scoped timeline sees only alice's note.
+    let tl = server
+        .memory_timeline(Parameters(
+            serde_json::from_value(serde_json::json!({
+                "user_id": "alice",
+                "limit": 10
+            }))
+            .unwrap(),
+        ))
+        .await
+        .expect("alice timeline")
+        .0;
+    assert_eq!(tl.hits.len(), 1);
+    assert_eq!(tl.hits[0].node_id, "alice-note");
 }

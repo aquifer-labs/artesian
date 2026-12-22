@@ -99,11 +99,37 @@ jobs:
                   PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
                   PR_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
               run: |
+                  SYNC_ERR=$(mktemp)
+                  trap 'rm -f -- "$SYNC_ERR"' EXIT
                   sync_with_token() {
                     GH_TOKEN="$1" gh api repos/${{ github.repository }}/pulls/${PR_NUMBER}/update-branch \
                       --method PUT \
                       -f expected_head_sha="${PR_HEAD_SHA}" \
-                      >/dev/null
+                      >/dev/null 2>"$SYNC_ERR"
+                  }
+
+                  is_workflow_scope_403() {
+                    grep -Eqi 'HTTP 403|403 Forbidden' "$SYNC_ERR" &&
+                      grep -Eqi 'refusing to allow.*workflow|without `workflow` permission|workflow scope' "$SYNC_ERR"
+                  }
+
+                  emit_workflow_handoff() {
+                    local cmd="gh api repos/${{ github.repository }}/pulls/${PR_NUMBER}/update-branch -X PUT -f expected_head_sha=${PR_HEAD_SHA}"
+                    echo "::warning::PR #${PR_NUMBER} could not be synced automatically (HTTP 403: missing workflow scope for workflow-editing PR)."
+                    echo "Maintainer handoff command:"
+                    echo "  ${cmd}"
+                    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                      {
+                        echo "### Manual branch sync required (HTTP 403 workflow scope)"
+                        echo ""
+                        echo "PR #${PR_NUMBER} (expected head \`${PR_HEAD_SHA}\`) edits workflow files, so the automation token cannot call \`update-branch\`."
+                        echo ""
+                        echo "Run with a maintainer token carrying \`workflow\` scope:"
+                        echo "\`\`\`sh"
+                        echo "${cmd}"
+                        echo "\`\`\`"
+                      } >> "$GITHUB_STEP_SUMMARY"
+                    fi
                   }
 
                   echo "PR #${PR_NUMBER} is behind main. Syncing branch before approval."
@@ -112,11 +138,24 @@ jobs:
                       echo "Branch sync requested via BOT_GITHUB_TOKEN."
                       exit 0
                     fi
-                    echo "BOT_GITHUB_TOKEN branch sync failed, retrying with GITHUB_TOKEN."
+                    cat "$SYNC_ERR" >&2
+                    if is_workflow_scope_403; then
+                      echo "BOT_GITHUB_TOKEN hit HTTP 403 (workflow scope); trying GITHUB_TOKEN."
+                    else
+                      echo "BOT_GITHUB_TOKEN branch sync failed, retrying with GITHUB_TOKEN."
+                    fi
                   fi
 
-                  sync_with_token "${GH_FALLBACK_TOKEN}"
-                  echo "Branch sync requested via GITHUB_TOKEN."
+                  if sync_with_token "${GH_FALLBACK_TOKEN}"; then
+                    echo "Branch sync requested via GITHUB_TOKEN."
+                    exit 0
+                  fi
+                  cat "$SYNC_ERR" >&2
+                  if is_workflow_scope_403; then
+                    emit_workflow_handoff
+                    exit 0
+                  fi
+                  exit 1
 
             - name: Approve PR
               if: |

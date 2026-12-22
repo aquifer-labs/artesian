@@ -12,11 +12,12 @@ use crate::{
 pub const DEFAULT_GRAPH_HOPS: usize = 1;
 pub const MAX_GRAPH_HOPS: usize = 3;
 pub const MAX_RELATIONS_PER_RECORD: usize = 16;
+#[deprecated(note = "graph traversal now uses indexed entity queries without a 512-point scan cap")]
 pub const GRAPH_SCAN_LIMIT: usize = 512;
 pub const GRAPH_EXPANSION_LIMIT: usize = 64;
-
-const MAX_ENTITY_CHARS: usize = 128;
-const MAX_PREDICATE_CHARS: usize = 64;
+pub const NODE_LINK_PREFIX: &str = "node:";
+pub const MAX_ENTITY_CHARS: usize = 128;
+pub const MAX_PREDICATE_CHARS: usize = 64;
 const EXTRACTED_RELATION_LIMIT: usize = 8;
 
 /// Explicit entity-relation edge attached to the record that asserted it.
@@ -82,6 +83,39 @@ pub fn extract_entity_relations(
     )
 }
 
+/// Return the referenced node identifier when a relation endpoint explicitly targets a record
+/// using the `node:<id>` prefix.
+pub fn direct_target_node_id(endpoint: &str) -> Option<&str> {
+    let target = endpoint.trim().strip_prefix(NODE_LINK_PREFIX)?;
+    (!target.is_empty()).then_some(target)
+}
+
+/// Format a node identifier as a direct `node:<id>` relation endpoint without double-prefixing
+/// node IDs that already start with `node:`.
+pub fn node_link_endpoint(node_id: &str) -> String {
+    let trimmed = node_id.trim();
+    if trimmed.starts_with(NODE_LINK_PREFIX) {
+        trimmed.to_string()
+    } else {
+        format!("{NODE_LINK_PREFIX}{trimmed}")
+    }
+}
+
+/// Return both candidate `node_id` lookups for a direct `node:<id>` relation endpoint:
+/// the full `node:<id>` form (used by default auto-generated IDs) and the bare `<id>` form
+/// (used when a caller assigned a custom node ID).
+pub fn direct_target_candidates(endpoint: &str) -> Vec<String> {
+    let Some(stripped) = direct_target_node_id(endpoint) else {
+        return Vec::new();
+    };
+    let full = endpoint.trim().to_string();
+    if full == stripped {
+        vec![full]
+    } else {
+        vec![full, stripped.to_string()]
+    }
+}
+
 pub fn by_entity_node_ids(records: &[MemoryRecord], entity: &str) -> Vec<String> {
     let entity = entity.trim();
     if entity.is_empty() {
@@ -113,6 +147,8 @@ pub fn neighbor_node_ids(records: &[MemoryRecord], node_id: &str, hops: usize) -
     let hops = hops.min(MAX_GRAPH_HOPS);
     let mut source_to_entities: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut entity_to_sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut direct_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let known_nodes: BTreeSet<String> = records.iter().map(|r| r.node_id.clone()).collect();
     for record in records {
         for relation in &record.relations {
             for entity in relation_entities(relation) {
@@ -123,9 +159,23 @@ pub fn neighbor_node_ids(records: &[MemoryRecord], node_id: &str, hops: usize) -
                     entity.clone(),
                 );
                 push_unique(
-                    entity_to_sources.entry(entity).or_default(),
+                    entity_to_sources.entry(entity.clone()).or_default(),
                     relation.source_node_id.clone(),
                 );
+                for target in direct_target_candidates(&entity) {
+                    if known_nodes.contains(&target) && target != relation.source_node_id {
+                        push_unique(
+                            direct_edges
+                                .entry(relation.source_node_id.clone())
+                                .or_default(),
+                            target.clone(),
+                        );
+                        push_unique(
+                            direct_edges.entry(target).or_default(),
+                            relation.source_node_id.clone(),
+                        );
+                    }
+                }
             }
         }
     }
@@ -136,6 +186,17 @@ pub fn neighbor_node_ids(records: &[MemoryRecord], node_id: &str, hops: usize) -
     for _ in 0..hops {
         let mut next = Vec::new();
         for source in frontier {
+            if let Some(targets) = direct_edges.get(&source) {
+                for candidate in targets {
+                    if visited.insert(candidate.clone()) {
+                        output.push(candidate.clone());
+                        next.push(candidate.clone());
+                        if output.len() >= GRAPH_EXPANSION_LIMIT {
+                            return output;
+                        }
+                    }
+                }
+            }
             let Some(entities) = source_to_entities.get(&source) else {
                 continue;
             };
@@ -190,7 +251,15 @@ pub fn expand_scoped_neighbors<'a, B: MemoryBackend + ?Sized>(
     query: &'a crate::MemoryQuery,
 ) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
     expand_matching_neighbors(backend, hits, hops, |record| {
-        (query.include_archived || record.state == crate::MemoryState::Active)
+        let state_ok = match record.state {
+            crate::MemoryState::Active => true,
+            crate::MemoryState::Archived => query.include_archived,
+            crate::MemoryState::Retracted => query.include_archived || query.include_retracted,
+        };
+        let session_ok =
+            crate::query_requests_session_records(query) || !crate::is_session_record(record);
+        state_ok
+            && session_ok
             && crate::files::matches_tenancy(record, query)
             && query.matches_tags(&record.tags)
             && query.matches_record_kind(record)

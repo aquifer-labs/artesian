@@ -205,6 +205,8 @@ fn is_cacheable(query: &MemoryQuery) -> bool {
         && query.project.is_none()
         && !query.has_tag_filter()
         && query.record_kind.is_none()
+        && !query.include_archived
+        && !query.include_retracted
 }
 
 impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBackend<B, V> {
@@ -322,6 +324,94 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
 
     fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
         self.inner.tag_counts(query)
+    }
+
+    fn mark_used(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+        let node_id = node_id.to_string();
+        async move {
+            let result = self.inner.mark_used(&node_id).await?;
+            self.cache.clear();
+            Ok(result)
+        }
+        .boxed()
+    }
+
+    fn retract(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<crate::RetractReport>>> {
+        let node_id = node_id.to_string();
+        async move {
+            let result = self.inner.retract(&node_id).await?;
+            self.cache.clear();
+            Ok(result)
+        }
+        .boxed()
+    }
+
+    fn retract_with_details(
+        &self,
+        node_id: &str,
+        reason: Option<&str>,
+        superseded_by: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::RetractReport>>> {
+        let node_id = node_id.to_string();
+        let reason = reason.map(str::to_string);
+        let superseded_by = superseded_by.map(str::to_string);
+        async move {
+            let result = self
+                .inner
+                .retract_with_details(&node_id, reason.as_deref(), superseded_by.as_deref())
+                .await?;
+            self.cache.clear();
+            Ok(result)
+        }
+        .boxed()
+    }
+
+    fn forget(
+        &self,
+        node_id: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, MemoryResult<crate::ForgetReport>> {
+        let node_id = node_id.to_string();
+        let reason = reason.to_string();
+        async move {
+            let result = self.inner.forget(&node_id, &reason).await?;
+            self.cache.clear();
+            Ok(result)
+        }
+        .boxed()
+    }
+
+    fn link(
+        &self,
+        from_node_id: &str,
+        predicate: &str,
+        to_node_id: &str,
+    ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+        let from_node_id = from_node_id.to_string();
+        let predicate = predicate.to_string();
+        let to_node_id = to_node_id.to_string();
+        async move {
+            let result = self
+                .inner
+                .link(&from_node_id, &predicate, &to_node_id)
+                .await?;
+            self.cache.clear();
+            Ok(result)
+        }
+        .boxed()
+    }
+
+    fn bulk_store<'a>(
+        &'a self,
+        memories: Vec<StoreMemory>,
+        batch_size: usize,
+    ) -> BoxFuture<'a, crate::BulkStoreReport> {
+        async move {
+            let report = self.inner.bulk_store(memories, batch_size).await;
+            self.cache.clear();
+            report
+        }
+        .boxed()
     }
 }
 

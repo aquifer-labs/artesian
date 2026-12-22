@@ -824,8 +824,9 @@ impl VectorStore for QdrantVectorStore {
         let collection = collection.to_string();
         async move {
             let field_type = payload_index_field_type(&index.field);
+            let native_field = ensure_qdrant_field_name(&index.field);
             let builder =
-                CreateFieldIndexCollectionBuilder::new(collection, index.field, field_type)
+                CreateFieldIndexCollectionBuilder::new(collection, native_field, field_type)
                     .wait(true);
             let result = self
                 .retry_request(|client| client.create_field_index(builder.clone()))
@@ -1049,16 +1050,30 @@ impl VectorStore for QdrantVectorStore {
         .boxed()
     }
 
-    fn flush_upsert(&self, collection: &str) -> BoxFuture<'_, MemoryResult<()>> {
+    fn flush_upsert(&self, _collection: &str) -> BoxFuture<'_, MemoryResult<()>> {
+        // Qdrant rejects empty `upsert_points` requests with `Bad request: Empty update request`.
+        // Callers send the final batch with `upsert(..., wait=true)` instead.
+        async { Ok(()) }.boxed()
+    }
+
+    fn delete_points(
+        &self,
+        collection: &str,
+        ids: &[String],
+    ) -> BoxFuture<'_, MemoryResult<usize>> {
         let collection = collection.to_string();
+        let compat_point = qdrant_point_id(crate::COMPAT_POINT_ID);
+        let ids: Vec<String> = ids
+            .iter()
+            .filter(|id| id.as_str() != crate::COMPAT_POINT_ID)
+            .map(|id| qdrant_point_id(id))
+            .filter(|pid| *pid != compat_point)
+            .collect();
         async move {
-            // Send an empty batch with wait=true so Qdrant indexes all preceding no-wait batches.
-            let builder =
-                UpsertPointsBuilder::new(&collection, Vec::<PointStruct>::new()).wait(true);
-            self.retry_request(|client| client.upsert_points(builder.clone()))
-                .await
-                .map_err(qdrant_error)?;
-            Ok(())
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            self.delete_ids(&collection, ids, 256).await
         }
         .boxed()
     }
@@ -1535,6 +1550,18 @@ pub async fn replicate_collection_incremental(
 /// Choose the Qdrant payload index type for a field so filters use the right index:
 /// full-text for `content`, datetime for RFC 3339 timestamp fields (range/recency filtering),
 /// integer for token counts, keyword for everything else (the equality-filter default).
+fn qdrant_payload_field(field: &str) -> std::borrow::Cow<'_, str> {
+    match field {
+        "relations.subject" => std::borrow::Cow::Borrowed("relations[].subject"),
+        "relations.object" => std::borrow::Cow::Borrowed("relations[].object"),
+        _ => std::borrow::Cow::Borrowed(field),
+    }
+}
+
+fn ensure_qdrant_field_name(field: &str) -> String {
+    qdrant_payload_field(field).into_owned()
+}
+
 fn payload_index_field_type(field: &str) -> FieldType {
     match field {
         "content" => FieldType::Text,
@@ -1781,9 +1808,8 @@ fn qdrant_keyword_condition(condition: &FilterCondition) -> Option<Condition> {
 
 fn qdrant_condition(condition: &FilterCondition) -> Option<Condition> {
     match condition {
-        FilterCondition::Eq { field, value } => {
-            value_to_match(value).map(|value| Condition::matches(field.to_string(), value))
-        }
+        FilterCondition::Eq { field, value } => value_to_match(value)
+            .map(|value| Condition::matches(ensure_qdrant_field_name(field), value)),
         FilterCondition::In { field, values } => {
             let values = values
                 .iter()
@@ -1795,11 +1821,13 @@ fn qdrant_condition(condition: &FilterCondition) -> Option<Condition> {
             if values.is_empty() {
                 None
             } else {
-                Some(Condition::matches(field.to_string(), values))
+                Some(Condition::matches(ensure_qdrant_field_name(field), values))
             }
         }
         FilterCondition::Range(range) => qdrant_range_condition(range),
-        FilterCondition::Exists { field } => Some(Condition::is_empty(field.to_string())),
+        FilterCondition::Exists { field } => {
+            Some(Condition::is_empty(ensure_qdrant_field_name(field)))
+        }
     }
 }
 

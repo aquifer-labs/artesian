@@ -62,6 +62,7 @@ pub fn parse_harness_candidates(
         let facts = match source.kind {
             SourceKind::Markdown => parse_sectioned_markdown(&text),
             SourceKind::CodexSession => parse_codex_session_text(&text),
+            SourceKind::ClaudeSession => parse_claude_session_text(&text),
         };
         let relative_path = relative_display(root, &source.path);
         report
@@ -78,6 +79,7 @@ pub fn parse_harness_candidates(
 enum SourceKind {
     Markdown,
     CodexSession,
+    ClaudeSession,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,12 +112,13 @@ fn collect_harness_sources(harness: HarnessKind, root: &Path) -> MemoryResult<Ve
 }
 
 fn source_kind_for_file(harness: HarnessKind, path: &Path) -> SourceKind {
-    if harness == HarnessKind::Codex
-        && path.extension().is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("json") || extension.eq_ignore_ascii_case("jsonl")
-        })
-    {
+    let is_json = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("json") || extension.eq_ignore_ascii_case("jsonl")
+    });
+    if harness == HarnessKind::Codex && is_json {
         SourceKind::CodexSession
+    } else if harness == HarnessKind::ClaudeCode && is_json {
+        SourceKind::ClaudeSession
     } else {
         SourceKind::Markdown
     }
@@ -158,11 +161,91 @@ fn collect_claude_code_markdown(root: &Path) -> MemoryResult<Vec<HarnessSource>>
                     .and_then(Path::file_name)
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.eq_ignore_ascii_case("memory"));
-            (is_memory_file || is_memory_dir_note).then_some(SourceKind::Markdown)
+            if is_memory_file || is_memory_dir_note {
+                return Some(SourceKind::Markdown);
+            }
+            // Only scan Claude Code JSONL session transcripts under a `projects` directory.
+            let is_jsonl = path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+                && path.ancestors().any(|ancestor| {
+                    ancestor
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("projects"))
+                });
+            is_jsonl.then_some(SourceKind::ClaudeSession)
         },
         &mut paths,
     )?;
     Ok(paths)
+}
+
+fn parse_claude_session_text(text: &str) -> Vec<ParsedFact> {
+    let mut facts = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (line_idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let role = value
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                value
+                    .get("message")
+                    .and_then(|m| m.get("role"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or("");
+        if !matches!(role, "user" | "assistant") {
+            continue;
+        }
+        let content = value
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .or_else(|| value.get("content"));
+        let Some(extracted) = content.and_then(extract_claude_message_text) else {
+            continue;
+        };
+        let normalized = extracted.trim();
+        if normalized.len() < 24 || !seen.insert(normalized.to_string()) {
+            continue;
+        }
+        facts.push(ParsedFact {
+            section: format!("claude-session:{role}"),
+            line: line_idx + 1,
+            text: normalized.to_string(),
+        });
+    }
+    facts
+}
+
+fn extract_claude_message_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                let kind = item
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if kind == "text"
+                    && let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    parts.push(text.trim());
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
+    }
 }
 
 fn collect_codex_sources(root: &Path) -> MemoryResult<Vec<HarnessSource>> {
@@ -176,7 +259,10 @@ fn collect_codex_sources(root: &Path) -> MemoryResult<Vec<HarnessSource>> {
         root.join("memories")
     };
     if memories.exists() {
-        return collect_codex_markdown(&memories);
+        let found = collect_codex_markdown(&memories)?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
     }
 
     let sessions = if root
@@ -189,10 +275,31 @@ fn collect_codex_sources(root: &Path) -> MemoryResult<Vec<HarnessSource>> {
         root.join("sessions")
     };
     if sessions.exists() {
-        return collect_codex_sessions(&sessions);
+        let found = collect_codex_sessions(&sessions)?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
     }
 
-    Ok(Vec::new())
+    // Fall back to scanning `root` directly for recognized Codex rollout/memory files
+    // (never scanning arbitrary unrelated .txt/.json files).
+    let mut paths = Vec::new();
+    collect_files(
+        root,
+        &mut |path| {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("jsonl") {
+                Some(SourceKind::CodexSession)
+            } else if name.eq_ignore_ascii_case("MEMORY.md") {
+                Some(SourceKind::Markdown)
+            } else {
+                None
+            }
+        },
+        &mut paths,
+    )?;
+    Ok(paths)
 }
 
 fn collect_codex_markdown(root: &Path) -> MemoryResult<Vec<HarnessSource>> {
@@ -244,12 +351,18 @@ fn collect_files(
 ) -> MemoryResult<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             if !is_skippable_harness_dir(&path) {
                 collect_files(&path, accept, paths)?;
             }
-        } else if let Some(kind) = accept(&path) {
+        } else if file_type.is_file()
+            && let Some(kind) = accept(&path)
+        {
             paths.push(HarnessSource { path, kind });
         }
     }
@@ -882,6 +995,56 @@ mod tests {
         let second_report =
             parse_harness_candidates(HarnessKind::Hermes, &temp, "artesian", None).unwrap();
         assert_eq!(first, stable_memory_id(&second_report.candidates[0].memory));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn codex_flat_dir_fallback_and_claude_jsonl_transcripts_are_scanned() {
+        let temp = std::env::temp_dir().join(format!(
+            "artesian-harness-flat-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let codex_flat = temp.join("codex-flat");
+        let claude_proj = temp.join("claude").join("projects").join("demo");
+        std::fs::create_dir_all(&codex_flat).expect("mkdir codex");
+        std::fs::create_dir_all(&claude_proj).expect("mkdir claude");
+
+        std::fs::write(
+            codex_flat.join("rollout-2026.jsonl"),
+            "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Remember to run cargo test with external target dir.\"}\n",
+        )
+        .expect("write codex");
+        std::fs::write(
+            claude_proj.join("session.jsonl"),
+            concat!(
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Always keep Qdrant server mode on Mac Studio.\"}]}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Always keep Qdrant server mode on Mac Studio.\"}]}}\n",
+                "{\"type\":\"tool_result\",\"content\":\"noisy tool output ignored\"}\n"
+            ),
+        )
+        .expect("write claude");
+
+        let codex_report =
+            parse_harness_candidates(HarnessKind::Codex, &codex_flat, "homelab", None)
+                .expect("codex flat scan");
+        assert_eq!(codex_report.scanned, 1);
+
+        let claude_report = parse_harness_candidates(
+            HarnessKind::ClaudeCode,
+            temp.join("claude"),
+            "homelab",
+            None,
+        )
+        .expect("claude jsonl scan");
+        assert_eq!(claude_report.scanned, 1);
+        assert_eq!(claude_report.candidates.len(), 1);
+        assert!(
+            claude_report.candidates[0]
+                .memory
+                .content
+                .contains("Always keep Qdrant server mode on Mac Studio")
+        );
+
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

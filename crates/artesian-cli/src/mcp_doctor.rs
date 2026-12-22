@@ -50,9 +50,40 @@ type HandshakeDedupKey = (String, Vec<String>, Vec<(String, String)>);
 pub(crate) enum RegistrationKind {
     ClaudeProject,
     ClaudeUser,
+    ClaudeDesktop,
     Codex,
     Zed,
     Antigravity,
+}
+
+pub(crate) fn claude_desktop_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        home_dir().ok().map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|appdata| {
+                PathBuf::from(appdata)
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir().ok().map(|home| home.join(".config")))
+            .map(|cfg| cfg.join("Claude").join("claude_desktop_config.json"))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +121,15 @@ pub(crate) fn registration_sources() -> Vec<RegistrationSource> {
             });
         }
     }
+    if let Some(path) = claude_desktop_config_path()
+        && (path.is_file() || path.parent().is_some_and(Path::is_dir))
+    {
+        sources.push(RegistrationSource {
+            label: "Claude Desktop",
+            path,
+            kind: RegistrationKind::ClaudeDesktop,
+        });
+    }
     if let Ok(path) = zed_settings_path() {
         sources.push(RegistrationSource {
             label: "Zed",
@@ -114,6 +154,7 @@ fn read_entries(source: &RegistrationSource) -> BTreeMap<String, RawServerEntry>
     match source.kind {
         RegistrationKind::ClaudeProject
         | RegistrationKind::ClaudeUser
+        | RegistrationKind::ClaudeDesktop
         | RegistrationKind::Antigravity => read_claude_style_json(&source.path),
         RegistrationKind::Codex => read_codex_toml(&source.path),
         RegistrationKind::Zed => read_zed_json(&source.path),
@@ -1628,6 +1669,32 @@ mod tests {
             entry.env.get("ARTESIAN_MCP_TOOL_HINT"),
             Some(&"hint".to_string())
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_desktop_config_path_and_json_reader_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-claude-desktop-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude_desktop_config.json");
+        fs::write(
+            &path,
+            r#"{"mcpServers":{"artesian-memory":{"command":"/opt/homebrew/opt/artesian/bin/artesian-mcp","args":["--config","/tmp/artesian.toml"]}}}"#,
+        )
+        .unwrap();
+        let source = RegistrationSource {
+            label: "Claude Desktop",
+            path: path.clone(),
+            kind: RegistrationKind::ClaudeDesktop,
+        };
+        let entries = read_entries(&source);
+        let entry = entries.get("artesian-memory").expect("entry present");
+        assert_eq!(entry.command, "/opt/homebrew/opt/artesian/bin/artesian-mcp");
+        assert_eq!(entry.args, vec!["--config", "/tmp/artesian.toml"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

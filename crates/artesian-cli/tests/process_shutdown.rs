@@ -64,6 +64,10 @@ async fn sigterm_to_orchestrator_kills_tracked_worker_process_group() {
             require_user_id: false,
             require_tags_prefix: Vec::new(),
             projects: std::collections::BTreeMap::new(),
+            tag_schema: Default::default(),
+            guards: Default::default(),
+            degraded_text_policy: Default::default(),
+            upkeep: Default::default(),
         },
         agents: vec![AgentBinding {
             role: Role::Worker,

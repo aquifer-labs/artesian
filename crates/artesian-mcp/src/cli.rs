@@ -140,7 +140,7 @@ pub async fn run() -> anyhow::Result<()> {
             let toolset = resolve_plugin_toolset(args.plugin_toolset, config.plugin_toolset)?;
             let mut server = crate::plugin_server(&config, routing, toolset).await?;
             server.tool_names = args.tool_names;
-            crate::stdio::serve_stdio(server).await
+            crate::serve_stdio_with_upkeep(server).await
         }
         TransportArg::Http if args.plugin_memory => {
             let toolset = resolve_plugin_toolset(args.plugin_toolset, config.plugin_toolset)?;
@@ -297,6 +297,10 @@ fn load_runtime_config(args: &Args) -> anyhow::Result<(ArtesianConfig, flume::Ro
                 require_user_id: false,
                 require_tags_prefix: Vec::new(),
                 projects: std::collections::BTreeMap::new(),
+                tag_schema: Default::default(),
+                guards: Default::default(),
+                degraded_text_policy: Default::default(),
+                upkeep: Default::default(),
             },
             agents: Vec::new(),
             coordination: Default::default(),

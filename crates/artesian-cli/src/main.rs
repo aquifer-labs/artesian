@@ -132,6 +132,8 @@ struct InitOptions {
     qdrant_api_key_env: String,
     qdrant_api_key_file: Option<String>,
     register_mcp: bool,
+    claude_desktop: bool,
+    force: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -163,6 +165,31 @@ enum Command {
         /// Configure Artesian without writing MCP client registrations.
         #[arg(long, conflicts_with = "register_mcp")]
         no_register_mcp: bool,
+        /// Opt-in: merge `artesian-memory` into Claude Desktop's `claude_desktop_config.json`.
+        #[arg(long, default_value_t = false)]
+        claude_desktop: bool,
+        /// Proceed with `--claude-desktop` even if Claude Desktop appears to be running.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Run one bounded, single-flight autonomous memory upkeep cycle (dream -> consolidate -> TTL prune).
+    Upkeep {
+        #[arg(long)]
+        collection: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
     },
     Spawn {
         role: String,
@@ -1187,6 +1214,12 @@ enum MemoryCommand {
         /// Include Archived records in results (excluded by default).
         #[arg(long, default_value_t = false)]
         include_archived: bool,
+        /// Include Retracted records in results (excluded by default).
+        #[arg(long, default_value_t = false)]
+        include_retracted: bool,
+        /// Perform a strictly read-only recall without updating access_count/last_access.
+        #[arg(long, default_value_t = false)]
+        no_track_access: bool,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1204,9 +1237,75 @@ enum MemoryCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    /// Add a direct node:<from> -(predicate)-> node:<to> link without re-embedding.
+    Link {
+        from_node_id: String,
+        predicate: String,
+        to_node_id: String,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+    /// Update tags on an exact logical memory without changing content or re-embedding.
+    Retag {
+        #[command(flatten)]
+        target: RevisionTargetArgs,
+        /// Currently accepted generation ID.
+        #[arg(long)]
+        expected: String,
+        /// Stable operation ID for idempotent retries.
+        #[arg(long)]
+        request_id: String,
+        #[arg(long = "add")]
+        add_tags: Vec<String>,
+        #[arg(long = "remove")]
+        remove_tags: Vec<String>,
+        #[arg(long = "set")]
+        set_tags: Option<Vec<String>>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Permanently delete a specific memory node (all chunks/revisions) with a content-free audit log entry.
+    Forget {
+        node_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+    /// Read-only lint scan for degraded text and tag schema violations on active records.
+    Lint {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
     /// Retract a memory without hard-deleting it; emits an auditable supersede record.
     Retract {
         node_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        superseded_by: Option<String>,
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1229,6 +1328,9 @@ enum MemoryCommand {
         /// Expand memory hits one hop through explicit entity-relation links.
         #[arg(long)]
         expand: bool,
+        /// Perform a strictly read-only recall without updating access_count/last_access.
+        #[arg(long, default_value_t = false)]
+        no_track_access: bool,
         #[arg(long)]
         project: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
@@ -1674,6 +1776,8 @@ async fn main() -> Result<()> {
             non_interactive,
             register_mcp,
             no_register_mcp,
+            claude_desktop,
+            force,
         } => {
             let explicit_project = project.is_some();
             let project = project_or_shared(project);
@@ -1693,9 +1797,33 @@ async fn main() -> Result<()> {
                     qdrant_api_key_env,
                     qdrant_api_key_file,
                     register_mcp: register_mcp && !no_register_mcp,
+                    claude_desktop,
+                    force,
                 },
                 non_interactive,
             )
+            .await
+        }
+        Command::Upkeep {
+            collection,
+            project,
+            dry_run,
+            force,
+            json,
+            config,
+            root,
+            backend,
+        } => {
+            upkeep_command(UpkeepCommandArgs {
+                collection,
+                project,
+                dry_run,
+                force,
+                as_json: json,
+                config_path: config,
+                root,
+                backend_override: backend,
+            })
             .await
         }
         Command::Spawn {
@@ -1819,6 +1947,8 @@ async fn main() -> Result<()> {
                     qdrant_api_key_env,
                     qdrant_api_key_file,
                     register_mcp: true,
+                    claude_desktop: false,
+                    force: false,
                     project: target.project,
                     explicit_project: true,
                     projects,
@@ -2734,6 +2864,23 @@ async fn doctor(
     println!(
         "           hint: run `artesian doctor --mcp` for full MCP registration, path, version, and handshake diagnostics"
     );
+    if let Some(state_path) = aquifer::default_upkeep_state_path() {
+        let state = aquifer::load_upkeep_state(&state_path);
+        if state.last_run_at.is_some() || state.last_error.is_some() || memory_config.upkeep.enabled
+        {
+            println!(
+                "  upkeep:  enabled={} last_run={} last_success={} last_error={}",
+                memory_config.upkeep.enabled,
+                state
+                    .last_run_at
+                    .map_or_else(|| "never".to_string(), |dt| dt.to_rfc3339()),
+                state
+                    .last_success_at
+                    .map_or_else(|| "never".to_string(), |dt| dt.to_rfc3339()),
+                state.last_error.as_deref().unwrap_or("none"),
+            );
+        }
+    }
 
     println!();
     if problems == 0 {
@@ -3121,6 +3268,10 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
             require_user_id: false,
             require_tags_prefix: Vec::new(),
             projects: std::collections::BTreeMap::new(),
+            tag_schema: Default::default(),
+            guards: Default::default(),
+            degraded_text_policy: Default::default(),
+            upkeep: Default::default(),
         },
         agents,
         coordination: Default::default(),
@@ -3131,19 +3282,32 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
         preflight_qdrant_memory(&config.memory).await?;
     }
     let config_path = Path::new(DEFAULT_CONFIG);
-    if !config_path.exists() || options.explicit_project {
+    let effective_config = if !config_path.exists() || options.explicit_project {
         fs::write(config_path, config.to_toml()?)?;
-    }
-    ensure_memory_collection(&config.memory).await?;
+        config
+    } else {
+        ArtesianConfig::from_toml(&fs::read_to_string(config_path)?)?
+    };
+    ensure_memory_collection(&effective_config.memory).await?;
     if options.register_mcp {
         write_mcp_registrations(
             &env::current_dir()?.join(config_path),
-            config.memory.backend,
+            &effective_config.memory,
+        )?;
+        println!(
+            "           tip: see docs/mcp-troubleshooting.md#recommended-client-tool-approvals for Codex/Claude approval presets"
+        );
+    }
+    if options.claude_desktop {
+        register_claude_desktop(
+            &env::current_dir()?.join(config_path),
+            &effective_config.memory,
+            options.force,
         )?;
     }
     let cwd = env::current_dir()?;
     write_memory_routing_snippets(&cwd, &options.project, &options.projects)?;
-    if claude_code_detected(&config.agents) {
+    if claude_code_detected(&effective_config.agents) {
         let report = install_claude_hooks(HookScope::Project, None)?;
         print_claude_hooks_report(&report)?;
     }
@@ -3151,7 +3315,7 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
     println!(
         "initialized Artesian memory mode at {} collection={} project={}",
         options.memory_root.display(),
-        config.memory.collection,
+        effective_config.memory.collection,
         options.project
     );
     println!(
@@ -3963,11 +4127,31 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let project = effective_project(project, &memory_config);
             let backend = open_memory_backend(&memory_config)?;
+            let mut tags = tags;
+            if let Some(schema) = effective_cli_tag_schema(&memory_config, &project) {
+                let outcome = aquifer::apply_tag_schema(&tags, &schema)?;
+                for warning in outcome.warnings {
+                    eprintln!("warning: {warning}");
+                }
+                tags = outcome.tags;
+            }
+            let text_warnings = aquifer::enforce_text_quality(
+                &content,
+                to_cli_text_policy(memory_config.degraded_text_policy),
+            )?;
+            for warning in text_warnings {
+                eprintln!("warning: {warning}");
+            }
+            let mut metadata = std::collections::BTreeMap::new();
+            aquifer::stamp_provenance(
+                &mut metadata,
+                aquifer::WriteProvenance::new("cli:memory.store", None, None),
+            );
             let memory = qualify_session_store(
                 StoreMemory {
                     content,
                     tags,
-                    metadata: Default::default(),
+                    metadata,
                     tier: MemoryTier::L1Atom,
                     node_id,
                     created_at: None,
@@ -3998,6 +4182,13 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             reason,
         } => {
             let (node, config) = target.resolve()?;
+            let text_warnings = aquifer::enforce_text_quality(
+                &content,
+                to_cli_text_policy(config.degraded_text_policy),
+            )?;
+            for warning in text_warnings {
+                eprintln!("warning: {warning}");
+            }
             let backend = open_memory_backend(&config)?;
             let receipt = revise_memory(
                 backend.as_ref(),
@@ -4080,6 +4271,8 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             mmr_lambda,
             mmr_min_candidates,
             include_archived,
+            include_retracted,
+            no_track_access,
             config,
             root,
             backend,
@@ -4107,7 +4300,11 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             memory_query.user_id = user_id;
             let project = effective_project(project, &memory_config);
             apply_project_scope(&mut memory_query, &project);
+            if no_track_access {
+                memory_query.track_access = Some(false);
+            }
             memory_query.include_archived = include_archived;
+            memory_query.include_retracted = include_retracted;
             let expansion_filter = expand.then(|| memory_query.clone());
             let mut hits = backend.find(memory_query).await?;
             if diversify {
@@ -4147,13 +4344,15 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                     format_memory_hit(hit, memory_config.backend == MemoryBackendKind::Okf)
                 );
             }
-            record_savings(
-                "memory.find",
-                &memory_config.collection,
-                baseline_tokens,
-                baseline_tokens,
-                memory_config.track_savings,
-            );
+            if !no_track_access {
+                record_savings(
+                    "memory.find",
+                    &memory_config.collection,
+                    baseline_tokens,
+                    baseline_tokens,
+                    memory_config.track_savings,
+                );
+            }
         }
         MemoryCommand::MarkUsed {
             node_id,
@@ -4171,15 +4370,219 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 None => bail!("memory node not found: {node_id}"),
             }
         }
-        MemoryCommand::Retract {
-            node_id,
+        MemoryCommand::Link {
+            from_node_id,
+            predicate,
+            to_node_id,
             config,
             root,
             backend,
         } => {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let backend = open_memory_backend(&memory_config)?;
-            match backend.retract(&node_id).await? {
+            let record = backend.link(&from_node_id, &predicate, &to_node_id).await?;
+            println!(
+                "linked node_id={} predicate={} target={}",
+                record.node_id, predicate, to_node_id
+            );
+        }
+        MemoryCommand::Retag {
+            target,
+            expected,
+            request_id,
+            add_tags,
+            remove_tags,
+            set_tags,
+            reason,
+        } => {
+            let (node, config) = target.resolve()?;
+            let project_name = node
+                .project
+                .clone()
+                .unwrap_or_else(|| SHARED_PROJECT.to_string());
+            let (add_tags, remove_tags, set_tags) =
+                if let Some(schema) = effective_cli_tag_schema(&config, &project_name) {
+                    let add = aquifer::apply_tag_schema(&add_tags, &schema)?;
+                    for warning in add.warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                    let mut remove_schema = schema.clone();
+                    remove_schema.mode = aquifer::TagSchemaMode::Warn;
+                    let rem = aquifer::apply_tag_schema(&remove_tags, &remove_schema)?;
+                    let set = if let Some(tags) = set_tags {
+                        let applied = aquifer::apply_tag_schema(&tags, &schema)?;
+                        for warning in applied.warnings {
+                            eprintln!("warning: {warning}");
+                        }
+                        Some(applied.tags)
+                    } else {
+                        None
+                    };
+                    (add.tags, rem.tags, set)
+                } else {
+                    (add_tags, remove_tags, set_tags)
+                };
+            if !config.require_tags_prefix.is_empty() {
+                if let Some(ref tags) = set_tags {
+                    for prefix in &config.require_tags_prefix {
+                        if !tags.iter().any(|t| t.starts_with(prefix)) {
+                            bail!("retag set_tags must retain a tag with prefix {prefix:?}");
+                        }
+                    }
+                } else {
+                    for prefix in &config.require_tags_prefix {
+                        let removes_prefix = remove_tags.iter().any(|t| t.starts_with(prefix));
+                        let adds_prefix = add_tags.iter().any(|t| t.starts_with(prefix));
+                        if removes_prefix && !adds_prefix {
+                            bail!(
+                                "retag remove_tags must not drop required prefix {prefix:?} without a replacement"
+                            );
+                        }
+                    }
+                }
+            }
+            let backend = open_memory_backend(&config)?;
+            let receipt = revise_memory(
+                backend.as_ref(),
+                aquifer::revision::RevisionIntent {
+                    node,
+                    expected_generation_id: aquifer::MemoryId::new(expected),
+                    request_id,
+                    content: String::new(),
+                    preserve_content: true,
+                    reason,
+                    evidence: None,
+                    tag_guard: None,
+                    tags: set_tags,
+                    add_tags,
+                    remove_tags,
+                    title: None,
+                    confidence: None,
+                    record_kind: None,
+                    evidence_ref: None,
+                },
+            )
+            .await?;
+            println!(
+                "retagged node_id={} generation_id={} request_id={}",
+                receipt.node.node_id, receipt.generation_id, receipt.request_id
+            );
+        }
+        MemoryCommand::Forget {
+            node_id,
+            reason,
+            confirm,
+            config,
+            root,
+            backend,
+        } => {
+            let memory_config = memory_config_for_command(&config, root, backend)?;
+            if !memory_config.guards.allow_forget {
+                bail!("forget is disabled by [memory.guards].allow_forget = false");
+            }
+            if memory_config.guards.require_confirm_forget && !confirm {
+                bail!("forget on {node_id} requires --confirm");
+            }
+            let backend = open_memory_backend(&memory_config)?;
+            let report = backend.forget(&node_id, &reason).await?;
+            println!(
+                "forgot node_id={} deleted_points={} scrubbed_artifacts={} audit_recorded={}",
+                report.node_id,
+                report.deleted_points,
+                report.scrubbed_artifacts,
+                report.audit_recorded
+            );
+        }
+        MemoryCommand::Lint {
+            project,
+            limit,
+            json: as_json,
+            config,
+            root,
+            backend,
+        } => {
+            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let project = effective_project(project, &memory_config);
+            let backend = open_memory_backend(&memory_config)?;
+            let mut query = MemoryQuery::new("").with_limit(limit);
+            query.track_access = Some(false);
+            apply_project_scope(&mut query, &project);
+            let hits = backend.find(query).await?;
+            let schema = effective_cli_tag_schema(&memory_config, &project);
+            let mut issues = Vec::new();
+            for hit in hits {
+                let mut reasons: Vec<String> = aquifer::inspect_text_quality(&hit.record.content)
+                    .into_iter()
+                    .map(|f| f.reason)
+                    .collect();
+                if let Some(ref schema) = schema {
+                    let mut warn_schema = schema.clone();
+                    warn_schema.mode = aquifer::TagSchemaMode::Warn;
+                    if let Ok(outcome) = aquifer::apply_tag_schema(&hit.record.tags, &warn_schema) {
+                        reasons.extend(outcome.warnings);
+                    }
+                }
+                if !reasons.is_empty() {
+                    issues.push(json!({
+                        "node_id": hit.record.node_id,
+                        "project": hit.record.project,
+                        "reasons": reasons,
+                        "preview": hit.record.content.chars().take(120).collect::<String>(),
+                    }));
+                }
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&issues)?);
+            } else if issues.is_empty() {
+                println!("lint: no issues found (project={project})");
+            } else {
+                for issue in &issues {
+                    println!(
+                        "lint: node_id={} reasons={}",
+                        issue["node_id"].as_str().unwrap_or(""),
+                        issue["reasons"]
+                            .as_array()
+                            .map(|arr| arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("; "))
+                            .unwrap_or_default()
+                    );
+                }
+                println!("lint: {} record(s) flagged", issues.len());
+            }
+        }
+        MemoryCommand::Retract {
+            node_id,
+            reason,
+            superseded_by,
+            confirm,
+            config,
+            root,
+            backend,
+        } => {
+            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let backend = open_memory_backend(&memory_config)?;
+            let Some(existing) = backend.get_node(&node_id).await? else {
+                bail!("memory node not found: {node_id}");
+            };
+            if memory_config.guards.require_confirm_retract_invariant
+                && existing.tags.iter().any(|t| t == "invariant")
+                && !confirm
+            {
+                bail!("retracting invariant-tagged node {node_id} requires --confirm");
+            }
+            if memory_config.guards.require_confirm_cross_agent_retract
+                && let Some(owner) = existing.agent_id.as_deref()
+                && !confirm
+            {
+                bail!("retracting node {node_id} owned by agent {owner:?} requires --confirm");
+            }
+            match backend
+                .retract_with_details(&node_id, reason.as_deref(), superseded_by.as_deref())
+                .await?
+            {
                 Some(report) => println!(
                     "retracted node_id={} state={:?} supersede_node_id={}",
                     report.retracted.node_id, report.retracted.state, report.supersede.node_id
@@ -4194,6 +4597,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             index_chars,
             goal,
             expand,
+            no_track_access,
             project,
             config,
             root,
@@ -4211,6 +4615,9 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 .with_limit(limit)
                 .with_tags(tags.all, tags.any);
             apply_project_scope(&mut memory_query, &project);
+            if no_track_access {
+                memory_query.track_access = Some(false);
+            }
             // `--goal` returns the bounded goal packet (goal + invariants + relevant memory);
             // otherwise the flat index + hit list.
             if let Some(goal) = goal {
@@ -4282,13 +4689,15 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                     format_memory_hit(hit, memory_config.backend == MemoryBackendKind::Okf)
                 );
             }
-            record_savings(
-                "memory.context",
-                &memory_config.collection,
-                index_returned_tokens + hits_baseline,
-                index_baseline_tokens + hits_baseline,
-                memory_config.track_savings,
-            );
+            if !no_track_access {
+                record_savings(
+                    "memory.context",
+                    &memory_config.collection,
+                    index_returned_tokens + hits_baseline,
+                    index_baseline_tokens + hits_baseline,
+                    memory_config.track_savings,
+                );
+            }
         }
         MemoryCommand::Distill {
             text,
@@ -6268,7 +6677,7 @@ async fn import_harness_command(
     let report = import_harness(
         HarnessImportOptions {
             harness: harness.into(),
-            path,
+            path: path.clone(),
             project,
             user_id,
             gate: HeadgateConfig::from(&acc),
@@ -6276,6 +6685,12 @@ async fn import_harness_command(
         backend.as_ref(),
     )
     .await?;
+    if report.scanned == 0 {
+        eprintln!(
+            "warning: import-harness scanned 0 files under {} — check the path and layout (Codex: memories/ or sessions/ or flat *.jsonl/*.md; Claude Code: MEMORY.md, memory/*.md, or projects/**/*.jsonl)",
+            path.display()
+        );
+    }
     println!(
         "import-harness harness={} project={} scanned={} candidates={} admitted={} rejected={} imported={} skipped_duplicates={} failed={}",
         report.harness,
@@ -6711,6 +7126,8 @@ async fn preflight_qdrant_memory(memory: &MemoryConfig) -> Result<()> {
             "Qdrant preflight ok: grpc={} rest={} version={}",
             report.grpc_url, report.rest_url, report.grpc_version
         );
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         Ok(())
     }
     #[cfg(not(feature = "qdrant"))]
@@ -6799,6 +7216,10 @@ fn resolve_command_memory_config(
             require_user_id: false,
             require_tags_prefix: Vec::new(),
             projects: std::collections::BTreeMap::new(),
+            tag_schema: Default::default(),
+            guards: Default::default(),
+            degraded_text_policy: Default::default(),
+            upkeep: Default::default(),
         }
     };
     let config = if let Some(backend) = backend {
@@ -6855,24 +7276,198 @@ async fn projects(config: PathBuf, root: PathBuf, backend: Option<BackendArg>) -
     Ok(())
 }
 
-fn write_mcp_registrations(config_path: &Path, backend: MemoryBackendKind) -> Result<()> {
-    let config_path = config_path
-        .canonicalize()
-        .unwrap_or_else(|_| config_path.to_path_buf());
-    // Qdrant needs QDRANT_API_KEY, which MCP clients do not load from the login
-    // shell (they exec the server directly). Register a tiny wrapper that sources
-    // the shell rc when the key is absent — the secret never enters an MCP config.
-    let command = if backend == MemoryBackendKind::Qdrant {
-        write_mcp_wrapper(&home_dir()?)?.display().to_string()
+fn to_cli_text_policy(
+    policy: artesian_core::DegradedTextPolicyConfig,
+) -> aquifer::DegradedTextPolicy {
+    match policy {
+        artesian_core::DegradedTextPolicyConfig::Off => aquifer::DegradedTextPolicy::Off,
+        artesian_core::DegradedTextPolicyConfig::Warn => aquifer::DegradedTextPolicy::Warn,
+        artesian_core::DegradedTextPolicyConfig::Reject => aquifer::DegradedTextPolicy::Reject,
+    }
+}
+
+fn effective_cli_tag_schema(config: &MemoryConfig, project: &str) -> Option<aquifer::TagSchema> {
+    let mut merged = config.tag_schema.clone();
+    if let Some(proj) = config.projects.get(project) {
+        merged = merged.merged_with(&proj.tag_schema);
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    Some(aquifer::TagSchema {
+        allowed_namespaces: merged.allowed_namespaces,
+        normalize_case: merged.normalize_case,
+        normalize_separators: merged.normalize_separators.map(|style| match style {
+            artesian_core::TagSeparatorStyleConfig::Kebab => aquifer::TagSeparatorStyle::Kebab,
+            artesian_core::TagSeparatorStyleConfig::Snake => aquifer::TagSeparatorStyle::Snake,
+        }),
+        trim_whitespace: merged.trim_whitespace,
+        aliases: merged.aliases,
+        patterns: merged.patterns,
+        mode: match merged.mode {
+            artesian_core::TagSchemaModeConfig::Warn => aquifer::TagSchemaMode::Warn,
+            artesian_core::TagSchemaModeConfig::Reject => aquifer::TagSchemaMode::Reject,
+        },
+    })
+}
+
+struct UpkeepCommandArgs {
+    collection: Option<String>,
+    project: Option<String>,
+    dry_run: bool,
+    force: bool,
+    as_json: bool,
+    config_path: PathBuf,
+    root: PathBuf,
+    backend_override: Option<BackendArg>,
+}
+
+async fn upkeep_command(args: UpkeepCommandArgs) -> Result<()> {
+    let UpkeepCommandArgs {
+        collection,
+        project,
+        dry_run,
+        force,
+        as_json,
+        config_path,
+        root,
+        backend_override,
+    } = args;
+    let mut memory_config = memory_config_for_command(&config_path, root, backend_override)?;
+    let requested_collection = collection.unwrap_or_else(|| memory_config.collection.clone());
+    let resolved = memory_config
+        .resolved_collections()
+        .map_err(|e| anyhow::anyhow!(e))?
+        .into_iter()
+        .find(|c| c.name == requested_collection)
+        .ok_or_else(|| anyhow::anyhow!("unknown collection: {requested_collection}"))?;
+    if !dry_run && resolved.access == artesian_core::CollectionAccess::ReadOnly {
+        bail!(
+            "collection {:?} is read-only; run upkeep with --dry-run",
+            resolved.name
+        );
+    }
+    memory_config.collection = resolved.name.clone();
+    if let Some(ref resolved_root) = resolved.root {
+        memory_config.root = resolved_root.clone();
+    }
+    let effective_project = project.or(resolved.default_project.clone());
+    let backend = open_memory_backend(&memory_config)?;
+    let base_state_path = aquifer::default_upkeep_state_path()
+        .ok_or_else(|| anyhow::anyhow!("could not determine upkeep state path"))?;
+    let state_path = aquifer::upkeep_state_path_for(
+        &base_state_path,
+        &resolved.name,
+        effective_project.as_deref(),
+    );
+    let policy = artesian_mcp::to_aquifer_upkeep_policy(&memory_config.upkeep);
+    let headwater_root =
+        (!memory_config.root.trim().is_empty()).then(|| PathBuf::from(&memory_config.root));
+    let outcome = aquifer::run_upkeep(
+        backend.as_ref(),
+        &policy,
+        &state_path,
+        aquifer::UpkeepRunOptions {
+            collection: resolved.name,
+            project: effective_project,
+            headwater_root,
+            dry_run,
+            force,
+            lock_root: None,
+        },
+    )
+    .await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else if outcome.ran {
+        let report = outcome.state.last_report.unwrap_or_default();
+        println!(
+            "upkeep ran: dream_entries={} consolidated={} evicted_candidates={} session_expired={}",
+            report.dream_entries,
+            report.consolidated_count,
+            report.evicted_candidates,
+            report.session_expired_candidates
+        );
+    } else {
+        println!("upkeep skipped: {:?}", outcome.skipped);
+    }
+    Ok(())
+}
+
+fn resolve_mcp_registration_command(memory: &MemoryConfig) -> Result<String> {
+    // Register the binary directly when embedded qdrant-edge is used or when Qdrant reads its key
+    // from a file; only generate the rc-sourcing wrapper when remote Qdrant relies on a shell env.
+    let needs_env_wrapper = memory.backend == MemoryBackendKind::Qdrant
+        && memory.resolve_qdrant_url().is_some()
+        && memory
+            .qdrant_api_key_file
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty());
+    let command = if needs_env_wrapper {
+        return Ok(write_mcp_wrapper(&home_dir()?)?.display().to_string());
     } else {
         "artesian-mcp".to_string()
     };
-    // If this `artesian` binary is itself a version-pinned Homebrew Cellar copy, prefer the
-    // version-stable `opt` symlink so the registration survives the next `brew upgrade`.
-    let command = mcp_doctor::resolve_registration_command(&command);
+    Ok(mcp_doctor::resolve_registration_command(&command))
+}
+
+fn register_claude_desktop(config_path: &Path, memory: &MemoryConfig, force: bool) -> Result<()> {
+    let desktop_path = mcp_doctor::claude_desktop_config_path()
+        .ok_or_else(|| anyhow::anyhow!("unable to determine Claude Desktop config path"))?;
+    #[cfg(unix)]
+    if !force
+        && std::process::Command::new("pgrep")
+            .args(["-x", "Claude"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    {
+        bail!(
+            "Claude Desktop appears to be running; quit it before updating {} (or pass --force)",
+            desktop_path.display()
+        );
+    }
+    let config_path = config_path
+        .canonicalize()
+        .unwrap_or_else(|_| config_path.to_path_buf());
+    let command = resolve_mcp_registration_command(memory)?;
+    let source = mcp_doctor::RegistrationSource {
+        kind: mcp_doctor::RegistrationKind::ClaudeDesktop,
+        label: "Claude Desktop",
+        path: desktop_path.clone(),
+    };
+    if !force {
+        let existing = mcp_doctor::existing_command_for(&source, MCP_SERVER_NAME);
+        if let mcp_doctor::RegistrationAction::Skip { existing_command } =
+            mcp_doctor::plan_registration(existing.as_deref(), &command)
+        {
+            println!(
+                "mcp: Claude Desktop: existing registration ({existing_command}) differs from resolved command ({command}); leaving it in place (pass --force to overwrite)"
+            );
+            return Ok(());
+        }
+    }
+    write_mcp_servers_json(&desktop_path, &command, &config_path)?;
+    println!(
+        "mcp: Claude Desktop: registered {MCP_SERVER_NAME} in {}",
+        desktop_path.display()
+    );
+    Ok(())
+}
+
+fn write_mcp_registrations(config_path: &Path, memory: &MemoryConfig) -> Result<()> {
+    let config_path = config_path
+        .canonicalize()
+        .unwrap_or_else(|_| config_path.to_path_buf());
+    let command = resolve_mcp_registration_command(memory)?;
     // Project-scoped .mcp.json is not auto-loaded by Claude Code; user scope (among the sources
     // below) is what makes the server available without copying .mcp.json per project.
+    // Claude Desktop is opt-in via `--claude-desktop` and never touched silently.
     for source in mcp_doctor::registration_sources() {
+        if source.kind == mcp_doctor::RegistrationKind::ClaudeDesktop {
+            continue;
+        }
         apply_registration_hygiene(&source, &command, config_path.as_path())?;
     }
     Ok(())
@@ -6917,7 +7512,9 @@ fn write_registration(
     config_path: &Path,
 ) -> Result<()> {
     match source.kind {
-        mcp_doctor::RegistrationKind::ClaudeProject | mcp_doctor::RegistrationKind::Antigravity => {
+        mcp_doctor::RegistrationKind::ClaudeProject
+        | mcp_doctor::RegistrationKind::ClaudeDesktop
+        | mcp_doctor::RegistrationKind::Antigravity => {
             write_mcp_servers_json(&source.path, command, config_path)
         }
         mcp_doctor::RegistrationKind::Codex => write_codex_mcp(config_path, command),
@@ -6936,15 +7533,26 @@ fn write_mcp_wrapper(home: &Path) -> Result<PathBuf> {
     let dir = home.join("artesian");
     fs::create_dir_all(&dir)?;
     let path = dir.join("run-artesian-mcp.sh");
-    let script = "#!/bin/sh\n\
+    let target_bin = mcp_doctor::resolve_registration_command("artesian-mcp");
+    let exec_bin = if target_bin
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'-'))
+    {
+        target_bin
+    } else {
+        format!("'{}'", target_bin.replace('\'', "'\\''"))
+    };
+    let script = format!(
+        "#!/bin/sh\n\
 # Generated by `artesian init`. MCP clients launch this server directly, without\n\
 # the user's login shell, so QDRANT_API_KEY may be missing. Load the shell rc when\n\
 # absent, then exec the real server. The API key is never stored in this file.\n\
-if [ -z \"${QDRANT_API_KEY:-}\" ]; then\n\
+if [ -z \"${{QDRANT_API_KEY:-}}\" ]; then\n\
   [ -r \"$HOME/.zshrc\" ] && . \"$HOME/.zshrc\" >/dev/null 2>&1 || true\n\
   [ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\" >/dev/null 2>&1 || true\n\
 fi\n\
-exec artesian-mcp \"$@\"\n";
+exec {exec_bin} \"$@\"\n"
+    );
     fs::write(&path, script)?;
     #[cfg(unix)]
     {
@@ -7053,12 +7661,22 @@ fn write_mcp_servers_json(path: &Path, command: &str, config_path: &Path) -> Res
     }
     let mut root = read_json_object(path)?;
     anyhow::ensure!(root.is_object(), "{} must be a JSON object", path.display());
-    let server = json!({
-        "command": command,
-        "args": mcp_args(config_path),
-        "env": { "ARTESIAN_MCP_TOOL_HINT": MCP_TOOL_HINT }
-    });
-    ensure_object(&mut root, "mcpServers")?.insert(MCP_SERVER_NAME.to_string(), server);
+    let servers = ensure_object(&mut root, "mcpServers")?;
+    let mut entry = servers
+        .get(MCP_SERVER_NAME)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("command".to_string(), json!(command));
+    entry.insert("args".to_string(), json!(mcp_args(config_path)));
+    let mut env_map = entry
+        .get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    env_map.insert("ARTESIAN_MCP_TOOL_HINT".to_string(), json!(MCP_TOOL_HINT));
+    entry.insert("env".to_string(), Value::Object(env_map));
+    servers.insert(MCP_SERVER_NAME.to_string(), Value::Object(entry));
     write_json(path, &root)
 }
 
@@ -7197,7 +7815,29 @@ fn read_json_object(path: &Path) -> Result<Value> {
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<()> {
-    fs::write(path, serde_json::to_string_pretty(value)? + "\n")?;
+    use std::io::Write;
+    let payload = serde_json::to_string_pretty(value)? + "\n";
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let write_res = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -7522,6 +8162,10 @@ mod tests {
             require_user_id: false,
             require_tags_prefix: Vec::new(),
             projects: std::collections::BTreeMap::new(),
+            tag_schema: Default::default(),
+            guards: Default::default(),
+            degraded_text_policy: Default::default(),
+            upkeep: Default::default(),
         };
 
         let diagnostic = qdrant_backend_diagnostic_with_key_state(
@@ -8120,5 +8764,41 @@ agent = "claude-code"
         // silently swallowed.
         // Just call the function; the test passes if it does not panic.
         spawn_detached_dream(&config, &root);
+    }
+
+    #[test]
+    fn write_mcp_servers_json_preserves_existing_env_and_unknown_fields() {
+        let tmp = temp_path("desktop-preserve");
+        fs::create_dir_all(&tmp).expect("create tmp");
+        let target = tmp.join("claude_desktop_config.json");
+        let initial = json!({
+            "mcpServers": {
+                MCP_SERVER_NAME: {
+                    "command": "/old/artesian-mcp",
+                    "args": ["--old"],
+                    "customField": "keep-me",
+                    "env": {
+                        "QDRANT_API_KEY": "from-env",
+                        "CUSTOM_VAR": "123"
+                    }
+                }
+            }
+        });
+        write_json(&target, &initial).expect("seed json");
+        write_mcp_servers_json(
+            &target,
+            "/new/artesian-mcp",
+            Path::new("/cfg/artesian.toml"),
+        )
+        .expect("update json");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&target).expect("read json")).expect("parse");
+        let entry = &parsed["mcpServers"][MCP_SERVER_NAME];
+        assert_eq!(entry["command"], "/new/artesian-mcp");
+        assert_eq!(entry["customField"], "keep-me");
+        assert_eq!(entry["env"]["QDRANT_API_KEY"], "from-env");
+        assert_eq!(entry["env"]["CUSTOM_VAR"], "123");
+        assert_eq!(entry["env"]["ARTESIAN_MCP_TOOL_HINT"], MCP_TOOL_HINT);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

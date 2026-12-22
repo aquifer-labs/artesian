@@ -380,6 +380,11 @@ pub struct MemoryServer {
     repo_root: PathBuf,
     process_defaults: ProcessDefaults,
     acc: AccConfig,
+    guards: artesian_core::MemoryGuardsConfig,
+    degraded_text_policy: artesian_core::DegradedTextPolicyConfig,
+    upkeep: artesian_core::UpkeepConfig,
+    client_info: Arc<std::sync::RwLock<Option<(String, String)>>>,
+    last_activity_secs: Arc<std::sync::atomic::AtomicU64>,
     tool_router: ToolRouter<Self>,
     tool_names: ToolNames,
     allow_skill_execution: bool,
@@ -499,6 +504,11 @@ impl MemoryServer {
             repo_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             process_defaults: ProcessDefaults::default(),
             acc: AccConfig::default(),
+            guards: artesian_core::MemoryGuardsConfig::default(),
+            degraded_text_policy: artesian_core::DegradedTextPolicyConfig::default(),
+            upkeep: artesian_core::UpkeepConfig::default(),
+            client_info: Arc::new(std::sync::RwLock::new(None)),
+            last_activity_secs: Arc::new(std::sync::atomic::AtomicU64::new(current_unix_secs())),
             tool_router: Self::mode_tool_router(Mode::Memory),
             tool_names: ToolNames::Auto,
             allow_skill_execution: false,
@@ -823,6 +833,9 @@ impl MemoryServer {
         }
         #[allow(unused_mut)]
         let mut server = Self::with_collections(config.collection.clone(), collections);
+        server.guards = config.guards.clone();
+        server.degraded_text_policy = config.degraded_text_policy;
+        server.upkeep = config.upkeep.clone();
         if !config.root.trim().is_empty() {
             let task_root = PathBuf::from(&config.root).join("tasks");
             server.task_root = task_root.clone();
@@ -891,6 +904,9 @@ impl MemoryServer {
             );
         }
         let mut server = Self::with_collections(resolved_cfg.collection.clone(), collections);
+        server.guards = resolved_cfg.guards.clone();
+        server.degraded_text_policy = resolved_cfg.degraded_text_policy;
+        server.upkeep = resolved_cfg.upkeep.clone();
         if resolved_cfg.collections_discovery.enabled {
             let static_names: BTreeSet<String> = server.collections.keys().cloned().collect();
             server.discovery = Some(Arc::new(DiscoveryRuntime::new(
@@ -1068,6 +1084,15 @@ pub struct FindRequest {
     pub sort_by: Option<aquifer::MemorySort>,
     /// Require this exact knowledge layer.
     pub record_kind: Option<RecordKind>,
+    /// When `true`, include `Archived` records. Default `false`.
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+    /// When `true`, include `Retracted` records. Default `false`.
+    #[serde(default)]
+    pub include_retracted: Option<bool>,
+    /// Per-call override for access-count write-back. `false` makes recall strictly read-only.
+    #[serde(default)]
+    pub track_access: Option<bool>,
     pub expand: Option<bool>,
     pub scope: Option<ScopeRequest>,
     pub agent_id: Option<String>,
@@ -1184,6 +1209,8 @@ pub struct FindHit {
     pub evidence_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supersedes_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1223,6 +1250,9 @@ pub struct ContextRequest {
     pub project: Option<String>,
     /// When set, also return invariant-tagged records with whole-word evidence for this goal.
     pub goal: Option<String>,
+    /// Per-call override for access-count write-back. `false` makes recall strictly read-only.
+    #[serde(default)]
+    pub track_access: Option<bool>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1380,6 +1410,134 @@ impl From<ScopeRequest> for MemoryScope {
 pub struct StoreResponse {
     pub id: String,
     pub node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LinkRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    pub from_node_id: String,
+    pub predicate: String,
+    pub to_node_id: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct LinkResponse {
+    pub node_id: String,
+    pub relations: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RetractRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    pub node_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub confirm: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct RetractResponse {
+    pub retracted_node_id: String,
+    pub supersede_node_id: String,
+    pub state: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ForgetRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    pub node_id: String,
+    pub reason: String,
+    #[serde(default)]
+    pub confirm: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ForgetResponse {
+    pub node_id: String,
+    pub deleted_points: usize,
+    pub scrubbed_artifacts: usize,
+    pub audit_recorded: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MarkUsedRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    pub node_id: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MarkUsedResponse {
+    pub node_id: String,
+    pub useful_count: u32,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TimelineRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+    #[serde(default)]
+    pub include_retracted: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TimelineResponse {
+    pub hits: Vec<FindHit>,
+    pub collection: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct UpkeepStatusResponse {
+    pub enabled: bool,
+    pub collection: String,
+    pub interval_secs: u64,
+    pub evict_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1479,6 +1637,8 @@ pub struct ReviseMemoryResponse {
     pub generation_id: String,
     pub predecessor_id: Option<String>,
     pub node: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1529,6 +1689,8 @@ pub struct LearnResponse {
     pub id: String,
     /// Stable node_id (`skill:<hash>`); use this to retrieve the skill by node_id.
     pub node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1643,9 +1805,9 @@ pub async fn answer_memory(
     question: &str,
     limit: usize,
 ) -> anyhow::Result<AnswerResponse> {
-    let hits = backend
-        .find(MemoryQuery::new(question).with_limit(limit.max(1)))
-        .await?;
+    let mut query = MemoryQuery::new(question).with_limit(limit.max(1));
+    query.track_access = Some(false);
+    let hits = backend.find(query).await?;
     let sources = answer_sources(&hits);
     if let Some(answer) = maybe_llm_answer(acc, question, &hits).await? {
         return Ok(AnswerResponse {
@@ -1672,9 +1834,9 @@ pub async fn qualify_memory_candidate(
         .map(str::trim)
         .filter(|goal| !goal.is_empty())
         .unwrap_or(candidate);
-    let hits = backend
-        .find(MemoryQuery::new(query).with_limit(config.recall_limit.max(1)))
-        .await?;
+    let mut mq = MemoryQuery::new(query).with_limit(config.recall_limit.max(1));
+    mq.track_access = Some(false);
+    let hits = backend.find(mq).await?;
     let ccs = committed_state_from_hits(hits, config.budget_tokens);
     let score = candidate_relevance_score(candidate, goal);
     let item = RecallItem::new("qualify:candidate", candidate, score);
@@ -2189,7 +2351,67 @@ fn strip_history_body(value: &mut serde_json::Value) {
     }
 }
 
+fn enforce_record_tenancy(
+    slot: &CollectionSlot,
+    record: &MemoryRecord,
+    requested_project: Option<&str>,
+    requested_user_id: Option<&str>,
+    operation: &str,
+) -> Result<(), ErrorData> {
+    let policy = slot.effective_isolation(record.project.as_deref().or(requested_project));
+    if let Some(expected_project) = requested_project {
+        if record.project.as_deref() != Some(expected_project) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "node {:?} does not belong to project {expected_project:?} for {operation}",
+                    record.node_id
+                ),
+                None,
+            ));
+        }
+    }
+    if let Some(expected_user) = requested_user_id {
+        if record.user_id.as_deref() != Some(expected_user) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "node {:?} does not belong to user_id {expected_user:?} for {operation}",
+                    record.node_id
+                ),
+                None,
+            ));
+        }
+    }
+    if policy.require_user_id
+        && record
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "isolation policy on collection {:?} requires record user_id for {operation}",
+                slot.name
+            ),
+            None,
+        ));
+    }
+    enforce_isolation(
+        slot,
+        record.project.as_deref().or(requested_project),
+        record.user_id.as_deref().or(requested_user_id),
+        &record.tags,
+        operation,
+        true,
+    )
+}
+
 fn find_hit(hit: SearchHit, native_okf: bool) -> FindHit {
+    let state = match hit.record.state {
+        aquifer::MemoryState::Active => None,
+        aquifer::MemoryState::Archived => Some("archived".to_string()),
+        aquifer::MemoryState::Retracted => Some("retracted".to_string()),
+    };
     let generation_id = hit
         .record
         .metadata
@@ -2223,6 +2445,7 @@ fn find_hit(hit: SearchHit, native_okf: bool) -> FindHit {
         record_kind: hit.record.record_kind,
         evidence_ref: hit.record.evidence_ref,
         supersedes_id: hit.record.supersedes_id,
+        state,
     }
 }
 
@@ -3534,6 +3757,9 @@ impl MemoryServer {
         query.node_ids = normalize_tags_vec(request.node_ids.unwrap_or_default());
         query.sort_by = request.sort_by;
         query.record_kind = request.record_kind;
+        query.include_archived = request.include_archived.unwrap_or(false);
+        query.include_retracted = request.include_retracted.unwrap_or(false);
+        query.track_access = request.track_access;
         let expand = request.expand.unwrap_or(false);
         query.scope = request.scope.map(Into::into);
         query.agent_id = request.agent_id;
@@ -3577,7 +3803,9 @@ impl MemoryServer {
             .into_iter()
             .map(|hit| find_hit(hit, slot.native_okf))
             .collect();
-        self.record_recall_savings(&slot, "memory.find", &hits, None);
+        if request.track_access != Some(false) {
+            self.record_recall_savings(&slot, "memory.find", &hits, None);
+        }
         Ok(Json(FindResponse {
             hits,
             scope_applied: scope_applied(&project, user_id_for_scope, &slot.name),
@@ -3628,6 +3856,7 @@ impl MemoryServer {
 
     #[tool(
         name = "memory.projects",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "List distinct project partition values present in the memory collection."
     )]
     async fn memory_projects_tool(
@@ -3650,7 +3879,7 @@ impl MemoryServer {
 
     #[tool(
         name = "memory.tags",
-        annotations(read_only_hint = true),
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "List exact stored tags and counts of active logical memories within the project and user scope."
     )]
     pub async fn memory_tags(
@@ -3685,6 +3914,7 @@ impl MemoryServer {
 
     #[tool(
         name = "memory.answer",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Answer one question from committed project memory. Uses retrieved chunks as grounding and cites source node_ids; without a configured LLM it returns an extractive answer."
     )]
     pub async fn memory_answer(
@@ -3707,6 +3937,7 @@ impl MemoryServer {
 
     #[tool(
         name = "memory.qualify",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Run the ACC qualify-gate on one candidate without storing it. Returns admitted/rejected plus audited deterministic signals, raw agreement, kappa/alpha chance-corrected agreement, confidence, and reason for use as a PreToolUse-style gate."
     )]
     pub async fn memory_qualify(
@@ -3752,6 +3983,7 @@ impl MemoryServer {
         let mut query =
             MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
         query.limit = request.limit.unwrap_or(10);
+        query.track_access = request.track_access;
         let expand = request.expand.unwrap_or(false);
         query.scope = request.scope.map(Into::into);
         query.agent_id = request.agent_id;
@@ -3796,12 +4028,14 @@ impl MemoryServer {
             .into_iter()
             .map(|hit| find_hit(hit, slot.native_okf))
             .collect();
-        self.record_recall_savings(
-            &slot,
-            "memory.context",
-            &hits,
-            full_index.as_deref().zip(index.as_deref()),
-        );
+        if request.track_access != Some(false) {
+            self.record_recall_savings(
+                &slot,
+                "memory.context",
+                &hits,
+                full_index.as_deref().zip(index.as_deref()),
+            );
+        }
 
         // A rank alone can reflect a dense neighbor or a substring with no goal evidence.
         let mut invariants = Vec::new();
@@ -3825,6 +4059,11 @@ impl MemoryServer {
 
     #[tool(
         name = "memory.store",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "Store durable, reusable learnings in project memory."
     )]
     pub async fn memory_store(
@@ -3835,10 +4074,19 @@ impl MemoryServer {
             .resolve_collection(request.collection.as_deref(), true)
             .await?;
         let confidence = validate_confidence(request.confidence)?;
+        let project = effective_project(request.project, slot.default_project.as_deref());
+        let (tags, mut warnings) = self.apply_effective_tag_schema(
+            &slot,
+            Some(&project),
+            &request.tags.unwrap_or_default(),
+        )?;
+        warnings.extend(self.check_text_quality(&request.content)?);
+        let mut metadata = std::collections::BTreeMap::new();
+        self.stamp_server_provenance("mcp:memory.store", &mut metadata);
         let memory = StoreMemory {
             content: request.content,
-            tags: request.tags.unwrap_or_default(),
-            metadata: Default::default(),
+            tags,
+            metadata,
             tier: MemoryTier::L1Atom,
             node_id: request.node_id,
             created_at: None,
@@ -3847,10 +4095,7 @@ impl MemoryServer {
             session_id: request.session_id,
             task_id: request.task_id,
             user_id: request.user_id,
-            project: Some(effective_project(
-                request.project,
-                slot.default_project.as_deref(),
-            )),
+            project: Some(project),
             source: request.source,
             author_id: request.author_id,
             confidence,
@@ -3884,6 +4129,7 @@ impl MemoryServer {
         Ok(Json(StoreResponse {
             id: record.id.to_string(),
             node_id: record.node_id,
+            warnings,
         }))
     }
 
@@ -3917,10 +4163,19 @@ impl MemoryServer {
             "memory.revise",
             true,
         )?;
-        let add_tags = normalize_tags_vec(request.add_tags.unwrap_or_default());
+        let (add_tags, mut warnings) = self.apply_effective_tag_schema(
+            &slot,
+            node.project.as_deref(),
+            &normalize_tags_vec(request.add_tags.unwrap_or_default()),
+        )?;
         let remove_tags = normalize_tags_vec(request.remove_tags.unwrap_or_default());
-        if let Some(ref replacement_tags) = request.tags {
-            let normalized = normalize_tags_vec(replacement_tags.clone());
+        let replacement_tags = if let Some(ref replacement_tags) = request.tags {
+            let (normalized, tag_warnings) = self.apply_effective_tag_schema(
+                &slot,
+                node.project.as_deref(),
+                &normalize_tags_vec(replacement_tags.clone()),
+            )?;
+            warnings.extend(tag_warnings);
             enforce_isolation(
                 &slot,
                 node.project.as_deref(),
@@ -3929,7 +4184,10 @@ impl MemoryServer {
                 "memory.revise (tags)",
                 true,
             )?;
-        }
+            Some(normalized)
+        } else {
+            None
+        };
         let policy = slot.effective_isolation(node.project.as_deref());
         for prefix in &policy.require_tags_prefix {
             if remove_tags.iter().any(|tag| tag.starts_with(prefix))
@@ -3946,7 +4204,10 @@ impl MemoryServer {
         }
         let confidence = validate_confidence(request.confidence)?;
         let (content, preserve_content) = match request.content {
-            Some(content) => (content, false),
+            Some(content) => {
+                warnings.extend(self.check_text_quality(&content)?);
+                (content, false)
+            }
             None => (String::new(), true),
         };
         let receipt = revise_memory(
@@ -3960,7 +4221,7 @@ impl MemoryServer {
                 reason: request.reason,
                 evidence: None,
                 tag_guard,
-                tags: request.tags,
+                tags: replacement_tags,
                 add_tags,
                 remove_tags,
                 title: request.title,
@@ -3978,6 +4239,7 @@ impl MemoryServer {
             generation_id: receipt.generation_id.to_string(),
             predecessor_id: receipt.predecessor_id.map(|id| id.to_string()),
             node,
+            warnings,
         }))
     }
 
@@ -4033,6 +4295,11 @@ impl MemoryServer {
 
     #[tool(
         name = "memory.commit",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "Run one ACC commit-loop cycle: recall, qualify-gate, and admit relevant \
 non-redundant knowledge into a bounded, schema-governed committed context. Returns the committed \
 context to read plus per-cycle control metrics (admitted, rejected, footprint)."
@@ -4094,6 +4361,7 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
 
     #[tool(
         name = "memory.anchor.get",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Read the current session anchor from local storage before resuming work."
     )]
     async fn memory_anchor_get_tool(
@@ -4117,6 +4385,11 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
 
     #[tool(
         name = "memory.anchor.set",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "Save the current task, plan pointer, decisions, and next step as a session anchor."
     )]
     pub async fn memory_anchor_set(
@@ -4144,6 +4417,11 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
 
     #[tool(
         name = "memory.session.checkpoint",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "Checkpoint the current resumable session before yielding to another agent. \
 Addresses the bundle by user_id/session_id/task_id, records this producer as handed_off_from, and \
 stores the committed OCF snapshot for memory.session.resume."
@@ -4276,6 +4554,7 @@ stores the committed OCF snapshot for memory.session.resume."
 
     #[tool(
         name = "memory.session.resume",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Resume a committed cross-agent session by session_id plus optional user_id \
 and task_id. Restores the OCF snapshot without re-qualifying and never matches on agent_id."
     )]
@@ -4347,6 +4626,7 @@ and task_id. Restores the OCF snapshot without re-qualifying and never matches o
 
     #[tool(
         name = "memory.session.resume_by_task",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Resume a cross-agent session by fuzzy task query (case-insensitive substring \
 match on task_id, most recent checkpoint first). The operator says 'continue the DPT-4477 work' and the \
 agent resumes the right session WITHOUT knowing the session_id. Returns the full resume packet plus \
@@ -4473,6 +4753,7 @@ rollups when available. Pass `since` (ISO 8601) for a time-windowed view."
 
     #[tool(
         name = "memory.kit.get",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Return the loop memory kit: vision.md, agents.md, and last session anchor. \
 Load at session start so the agent has immediate context without re-reading all memory."
     )]
@@ -4513,6 +4794,11 @@ Load at session start so the agent has immediate context without re-reading all 
 
     #[tool(
         name = "memory.kit.set",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "Update the loop memory kit vision (writes kit/vision.md). \
 Call when the project vision or current phase changes."
     )]
@@ -4554,6 +4840,7 @@ Call when the project vision or current phase changes."
 
     #[tool(
         name = "tools.find",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "Opt-in router: return only MCP tools relevant to a task and estimate prompt-token savings."
     )]
     pub async fn tools_find(
@@ -6224,6 +6511,11 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
 
     #[tool(
         name = "memory.dream",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "Bundle-to-bundle OCF memory consolidation: read all committed records, \
 score by access signals (access_count / last_access / recency / richness), and write a new \
 OCF bundle to `out` without mutating the source collection. Every admit/reject/merge/supersede/\
@@ -6289,6 +6581,11 @@ decay decision is logged in qualify.jsonl. Opt-in — run on a schedule or at co
 
     #[tool(
         name = "memory.learn",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
         description = "Commit a curated GOVERNED SKILL memory record with provenance tracking. \
 Unlike flat-file skill stores (Hermes /learn, deepagents Skills), Artesian skill records carry \
 provenance (sources), usage signals (access_count), and participate in the normal decay/eviction \
@@ -6336,15 +6633,22 @@ Optional procedure steps enable guarded replay without per-step model calls."
         if sources.len() > 1 {
             metadata.insert("sources".to_string(), sources.join(", "));
         }
+        self.stamp_server_provenance("mcp:memory.learn", &mut metadata);
+        let mut warnings = self.check_text_quality(&body)?;
         insert_skill_procedure_metadata(&mut metadata, &procedure)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
 
         // Tags: always include "skill"; append caller-supplied extras without duplicates.
-        let mut tags = vec![loop_core::LOOP_SKILL_TAG.to_string()];
+        let mut raw_tags = vec![loop_core::LOOP_SKILL_TAG.to_string()];
         for t in request.tags.unwrap_or_default() {
             if t != loop_core::LOOP_SKILL_TAG {
-                tags.push(t);
+                raw_tags.push(t);
             }
+        }
+        let (mut tags, tag_warnings) = self.apply_effective_tag_schema(&slot, None, &raw_tags)?;
+        warnings.extend(tag_warnings);
+        if !tags.iter().any(|t| t == loop_core::LOOP_SKILL_TAG) {
+            tags.insert(0, loop_core::LOOP_SKILL_TAG.to_string());
         }
 
         let record = slot
@@ -6376,11 +6680,13 @@ Optional procedure steps enable guarded replay without per-step model calls."
         Ok(Json(LearnResponse {
             id: record.id.to_string(),
             node_id: record.node_id,
+            warnings,
         }))
     }
 
     #[tool(
         name = "memory.skills",
+        annotations(read_only_hint = true, open_world_hint = false),
         description = "List all learned skill records (memories tagged `skill`) with title, \
 usage count (access_count), provenance (source), and last retrieval timestamp. Includes both \
 manually committed skills (`memory.learn`) and skills auto-committed by the loop on verified \
@@ -6399,6 +6705,7 @@ goal success. Pass by_usage=true to sort by most-used first."
         // Tag-only query: empty text + non-empty tag filter returns all tag-matched records.
         let mut query = MemoryQuery::new("").with_limit(limit);
         query.tags = vec![loop_core::LOOP_SKILL_TAG.to_string()];
+        query.track_access = Some(false);
         let mut hits = slot
             .backend
             .find(query)
@@ -6470,9 +6777,466 @@ guard stops replay."
         .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(Json(response))
     }
+
+    #[tool(
+        name = "memory.link",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Add a direct node:<from> -(predicate)-> node:<to> relation between two active records without rewriting content or re-embedding."
+    )]
+    pub async fn memory_link(
+        &self,
+        Parameters(request): Parameters<LinkRequest>,
+    ) -> Result<Json<LinkResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
+        let req_project = request
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_user = request
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        enforce_isolation(&slot, req_project, req_user, &[], "memory.link", false)?;
+        let from_record = slot
+            .backend
+            .get_node(&request.from_node_id)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("source node {:?} not found", request.from_node_id),
+                    None,
+                )
+            })?;
+        let to_record = slot
+            .backend
+            .get_node(&request.to_node_id)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("target node {:?} not found", request.to_node_id),
+                    None,
+                )
+            })?;
+        enforce_record_tenancy(&slot, &from_record, req_project, req_user, "memory.link")?;
+        enforce_record_tenancy(&slot, &to_record, req_project, req_user, "memory.link")?;
+        let record = slot
+            .backend
+            .link(
+                &request.from_node_id,
+                &request.predicate,
+                &request.to_node_id,
+            )
+            .await
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let relations = record
+            .relations
+            .into_iter()
+            .filter_map(|rel| serde_json::to_value(rel).ok())
+            .collect();
+        Ok(Json(LinkResponse {
+            node_id: record.node_id,
+            relations,
+        }))
+    }
+
+    #[tool(
+        name = "memory.retract",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        ),
+        description = "Retract a memory node (marking it retracted with optional reason and superseded_by reference). Invariant-tagged records require confirm=true when guard is enabled."
+    )]
+    pub async fn memory_retract(
+        &self,
+        Parameters(request): Parameters<RetractRequest>,
+    ) -> Result<Json<RetractResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
+        let req_project = request
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_user = request
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        enforce_isolation(&slot, req_project, req_user, &[], "memory.retract", false)?;
+        let existing = slot
+            .backend
+            .get_node(&request.node_id)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("memory node {:?} not found", request.node_id),
+                    None,
+                )
+            })?;
+        enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.retract")?;
+        let confirmed = request.confirm.unwrap_or(false);
+        if self.guards.require_confirm_retract_invariant
+            && existing.tags.iter().any(|t| t == INVARIANT_TAG)
+            && !confirmed
+        {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "retracting invariant-tagged node {:?} requires confirm=true",
+                    request.node_id
+                ),
+                None,
+            ));
+        }
+        if self.guards.require_confirm_cross_agent_retract
+            && let Some(owner) = existing.agent_id.as_deref()
+            && !confirmed
+        {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "retracting node {:?} owned by agent {owner:?} requires confirm=true",
+                    request.node_id
+                ),
+                None,
+            ));
+        }
+        let report = slot
+            .backend
+            .retract_with_details(
+                &request.node_id,
+                request.reason.as_deref(),
+                request.superseded_by.as_deref(),
+            )
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("memory node {:?} not found", request.node_id),
+                    None,
+                )
+            })?;
+        Ok(Json(RetractResponse {
+            retracted_node_id: report.retracted.node_id,
+            supersede_node_id: report.supersede.node_id,
+            state: "retracted".to_string(),
+        }))
+    }
+
+    #[tool(
+        name = "memory.forget",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        ),
+        description = "Permanently delete a specific memory node (all chunks/revisions) and record a content-free audit entry. Requires confirm=true when guard is enabled."
+    )]
+    pub async fn memory_forget(
+        &self,
+        Parameters(request): Parameters<ForgetRequest>,
+    ) -> Result<Json<ForgetResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
+        let req_project = request
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_user = request
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        enforce_isolation(&slot, req_project, req_user, &[], "memory.forget", false)?;
+        if !self.guards.allow_forget {
+            return Err(ErrorData::invalid_params(
+                "memory.forget is disabled by [memory.guards].allow_forget = false",
+                None,
+            ));
+        }
+        if self.guards.require_confirm_forget && !request.confirm.unwrap_or(false) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "memory.forget on node {:?} requires confirm=true",
+                    request.node_id
+                ),
+                None,
+            ));
+        }
+        if let Some(existing) = slot
+            .backend
+            .get_node(&request.node_id)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+        {
+            enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.forget")?;
+        } else {
+            return Ok(Json(ForgetResponse {
+                node_id: request.node_id,
+                deleted_points: 0,
+                scrubbed_artifacts: 0,
+                audit_recorded: false,
+            }));
+        }
+        let report = slot
+            .backend
+            .forget(&request.node_id, &request.reason)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(Json(ForgetResponse {
+            node_id: report.node_id,
+            deleted_points: report.deleted_points,
+            scrubbed_artifacts: report.scrubbed_artifacts,
+            audit_recorded: report.audit_recorded,
+        }))
+    }
+
+    #[tool(
+        name = "memory.mark_used",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "Increment useful_count for a recalled memory node that proved helpful downstream."
+    )]
+    pub async fn memory_mark_used(
+        &self,
+        Parameters(request): Parameters<MarkUsedRequest>,
+    ) -> Result<Json<MarkUsedResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), true)
+            .await?;
+        let req_project = request
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_user = request
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        enforce_isolation(&slot, req_project, req_user, &[], "memory.mark_used", false)?;
+        let existing = slot
+            .backend
+            .get_node(&request.node_id)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("memory node {:?} not found", request.node_id),
+                    None,
+                )
+            })?;
+        enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.mark_used")?;
+        let record = slot
+            .backend
+            .mark_used(&request.node_id)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("memory node {:?} not found", request.node_id),
+                    None,
+                )
+            })?;
+        Ok(Json(MarkUsedResponse {
+            node_id: record.node_id,
+            useful_count: record.useful_count,
+        }))
+    }
+
+    #[tool(
+        name = "memory.timeline",
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "List memories ordered chronologically (newest first) within an optional project and time window."
+    )]
+    pub async fn memory_timeline(
+        &self,
+        Parameters(request): Parameters<TimelineRequest>,
+    ) -> Result<Json<TimelineResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
+        let project = effective_project(request.project, slot.default_project.as_deref());
+        let tags = request.tags.unwrap_or_default();
+        enforce_isolation(
+            &slot,
+            Some(project.as_str()),
+            request.user_id.as_deref(),
+            &tags,
+            "memory.timeline",
+            false,
+        )?;
+        let since = request
+            .since
+            .as_deref()
+            .map(chrono::DateTime::parse_from_rfc3339)
+            .transpose()
+            .map_err(|error| {
+                ErrorData::invalid_params(format!("invalid since timestamp: {error}"), None)
+            })?
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        let until = request
+            .until
+            .as_deref()
+            .map(chrono::DateTime::parse_from_rfc3339)
+            .transpose()
+            .map_err(|error| {
+                ErrorData::invalid_params(format!("invalid until timestamp: {error}"), None)
+            })?
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        if let (Some(s), Some(u)) = (since, until)
+            && s > u
+        {
+            return Err(ErrorData::invalid_params(
+                "invalid timeline range: since must be <= until",
+                None,
+            ));
+        }
+        let requested_limit = request.limit.unwrap_or(50);
+        let fetch_limit = if since.is_some() || until.is_some() {
+            requested_limit.clamp(500, 4_096)
+        } else {
+            requested_limit
+        };
+        let mut query = MemoryQuery::new("").with_limit(fetch_limit);
+        query.sort_by = Some(aquifer::MemorySort::CreatedDesc);
+        query.include_archived = request.include_archived.unwrap_or(false);
+        query.include_retracted = request.include_retracted.unwrap_or(false);
+        query.track_access = Some(false);
+        query.user_id = request.user_id;
+        if !tags.is_empty() {
+            query.tags = tags;
+        }
+        apply_project_scope(&mut query, &project);
+        let hits = slot
+            .backend
+            .find(query)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .into_iter()
+            .filter(|hit| since.is_none_or(|dt| hit.record.created_at >= dt))
+            .filter(|hit| until.is_none_or(|dt| hit.record.created_at <= dt))
+            .take(requested_limit)
+            .map(|hit| find_hit(hit, slot.native_okf))
+            .collect();
+        Ok(Json(TimelineResponse {
+            hits,
+            collection: slot.name,
+        }))
+    }
+
+    #[tool(
+        name = "memory.upkeep.status",
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "Inspect autonomous memory upkeep configuration and last persisted run status."
+    )]
+    pub async fn memory_upkeep_status(
+        &self,
+        Parameters(request): Parameters<CollectionRequest>,
+    ) -> Result<Json<UpkeepStatusResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
+        let state = aquifer::default_upkeep_state_path()
+            .map(|base| {
+                let path = aquifer::upkeep_state_path_for(
+                    &base,
+                    &slot.name,
+                    slot.default_project.as_deref(),
+                );
+                aquifer::load_upkeep_state(&path)
+            })
+            .unwrap_or_default();
+        let evict_mode = match self.upkeep.evict_mode {
+            artesian_core::UpkeepEvictModeConfig::DryRun => "dryrun",
+            artesian_core::UpkeepEvictModeConfig::Archive => "archive",
+            artesian_core::UpkeepEvictModeConfig::Quarantine => "quarantine",
+        };
+        Ok(Json(UpkeepStatusResponse {
+            enabled: self.upkeep.enabled,
+            collection: slot.name,
+            interval_secs: self.upkeep.interval_secs,
+            evict_mode: evict_mode.to_string(),
+            last_run_at: state.last_run_at.map(|dt| dt.to_rfc3339()),
+            last_success_at: state.last_success_at.map(|dt| dt.to_rfc3339()),
+            last_error: state.last_error,
+        }))
+    }
 }
 
 impl MemoryServer {
+    #[cfg(feature = "http")]
+    fn for_session(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.client_info = Arc::new(std::sync::RwLock::new(None));
+        cloned
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_secs
+            .store(current_unix_secs(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn capture_client_info(&self, name: &str, version: &str) {
+        if let Ok(mut guard) = self.client_info.write() {
+            *guard = Some((name.to_string(), version.to_string()));
+        }
+    }
+
+    fn stamp_server_provenance(
+        &self,
+        entrypoint: &str,
+        metadata: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        let (client_name, client_version) = self
+            .client_info
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .map(|(n, v)| (Some(n), Some(v)))
+            .unwrap_or((None, None));
+        let provenance = aquifer::WriteProvenance::new(entrypoint, client_name, client_version);
+        aquifer::stamp_provenance(metadata, provenance);
+    }
+
+    fn apply_effective_tag_schema(
+        &self,
+        slot: &CollectionSlot,
+        project: Option<&str>,
+        tags: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), ErrorData> {
+        let policy = slot.effective_isolation(project);
+        if policy.tag_schema.is_empty() {
+            return Ok((tags.to_vec(), Vec::new()));
+        }
+        let schema = to_aquifer_tag_schema(&policy.tag_schema);
+        let outcome = aquifer::apply_tag_schema(tags, &schema)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        Ok((outcome.tags, outcome.warnings))
+    }
+
+    fn check_text_quality(&self, content: &str) -> Result<Vec<String>, ErrorData> {
+        let policy = to_aquifer_text_policy(self.degraded_text_policy);
+        aquifer::enforce_text_quality(content, policy)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+    }
     fn canonical_tool_name<'a>(&self, name: &'a str) -> &'a str {
         if self.tool_router.has_route(name) {
             return name;
@@ -6544,6 +7308,8 @@ impl ServerHandler for MemoryServer {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
+        self.capture_client_info(&request.client_info.name, &request.client_info.version);
+        self.touch_activity();
         if context.peer.peer_info().is_none() {
             context.peer.set_peer_info(request);
         }
@@ -6572,6 +7338,7 @@ impl ServerHandler for MemoryServer {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.touch_activity();
         let canonical = self.canonical_tool_name(&request.name);
         if canonical != request.name {
             request.name = canonical.to_owned().into();
@@ -6748,7 +7515,143 @@ async fn serve_artesian_stdio(
         .with_router_enabled(router_enabled);
     server.allow_skill_execution = allow_skill_execution;
     server.tool_names = tool_names;
-    stdio::serve_stdio(server).await
+    serve_stdio_with_upkeep(server).await
+}
+
+pub(crate) async fn serve_stdio_with_upkeep(server: MemoryServer) -> anyhow::Result<()> {
+    let cancel = CancellationToken::new();
+    let upkeep_task = spawn_idle_upkeep_task(&server, cancel.clone());
+    let result = stdio::serve_stdio(server).await;
+    cancel.cancel();
+    if let Some(task) = upkeep_task {
+        let _ = task.await;
+    }
+    result
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn to_aquifer_tag_schema(schema: &artesian_core::TagSchemaConfig) -> aquifer::TagSchema {
+    aquifer::TagSchema {
+        allowed_namespaces: schema.allowed_namespaces.clone(),
+        normalize_case: schema.normalize_case,
+        normalize_separators: schema.normalize_separators.map(|style| match style {
+            artesian_core::TagSeparatorStyleConfig::Kebab => aquifer::TagSeparatorStyle::Kebab,
+            artesian_core::TagSeparatorStyleConfig::Snake => aquifer::TagSeparatorStyle::Snake,
+        }),
+        trim_whitespace: schema.trim_whitespace,
+        aliases: schema.aliases.clone(),
+        patterns: schema.patterns.clone(),
+        mode: match schema.mode {
+            artesian_core::TagSchemaModeConfig::Warn => aquifer::TagSchemaMode::Warn,
+            artesian_core::TagSchemaModeConfig::Reject => aquifer::TagSchemaMode::Reject,
+        },
+    }
+}
+
+fn to_aquifer_text_policy(
+    policy: artesian_core::DegradedTextPolicyConfig,
+) -> aquifer::DegradedTextPolicy {
+    match policy {
+        artesian_core::DegradedTextPolicyConfig::Off => aquifer::DegradedTextPolicy::Off,
+        artesian_core::DegradedTextPolicyConfig::Warn => aquifer::DegradedTextPolicy::Warn,
+        artesian_core::DegradedTextPolicyConfig::Reject => aquifer::DegradedTextPolicy::Reject,
+    }
+}
+
+pub fn to_aquifer_upkeep_policy(cfg: &artesian_core::UpkeepConfig) -> aquifer::UpkeepPolicy {
+    aquifer::UpkeepPolicy {
+        enabled: cfg.enabled,
+        interval_secs: cfg.interval_secs,
+        cooldown_secs: cfg.cooldown_secs,
+        idle_secs: cfg.idle_secs,
+        collections: cfg.collections.clone(),
+        projects: cfg.projects.clone(),
+        run_dream: cfg.run_dream,
+        run_consolidate: cfg.run_consolidate,
+        run_evict: cfg.run_evict,
+        evict_mode: match cfg.evict_mode {
+            artesian_core::UpkeepEvictModeConfig::DryRun => aquifer::UpkeepEvictMode::DryRun,
+            artesian_core::UpkeepEvictModeConfig::Archive => aquifer::UpkeepEvictMode::Archive,
+            artesian_core::UpkeepEvictModeConfig::Quarantine => {
+                aquifer::UpkeepEvictMode::Quarantine
+            }
+        },
+        session_ttl_days: cfg.session_ttl_days,
+    }
+}
+
+fn spawn_idle_upkeep_task(
+    server: &MemoryServer,
+    cancel: CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !server.upkeep.enabled {
+        return None;
+    }
+    let base_state_path = aquifer::default_upkeep_state_path()?;
+    let policy = to_aquifer_upkeep_policy(&server.upkeep);
+    let last_activity = Arc::clone(&server.last_activity_secs);
+    let collections = Arc::clone(&server.collections);
+    let default_collection = server.default_collection.clone();
+    Some(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    let idle = current_unix_secs()
+                        .saturating_sub(last_activity.load(std::sync::atomic::Ordering::Relaxed));
+                    if idle < policy.idle_secs {
+                        continue;
+                    }
+                    let targets: Vec<String> = if policy.collections.is_empty() {
+                        vec![default_collection.clone()]
+                    } else {
+                        policy.collections.clone()
+                    };
+                    for name in targets {
+                        let Some(slot) = collections.get(&name) else {
+                            continue;
+                        };
+                        if slot.access != CollectionAccess::ReadWrite {
+                            continue;
+                        }
+                        let projects: Vec<Option<String>> = if policy.projects.is_empty() {
+                            vec![slot.default_project.clone()]
+                        } else {
+                            policy.projects.iter().cloned().map(Some).collect()
+                        };
+                        for project in projects {
+                            let state_path = aquifer::upkeep_state_path_for(
+                                &base_state_path,
+                                &slot.name,
+                                project.as_deref(),
+                            );
+                            let _ = aquifer::run_upkeep(
+                                slot.backend.as_ref(),
+                                &policy,
+                                &state_path,
+                                aquifer::UpkeepRunOptions {
+                                    collection: slot.name.clone(),
+                                    project,
+                                    headwater_root: slot.headwater_root.clone(),
+                                    dry_run: false,
+                                    force: false,
+                                    lock_root: None,
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+    }))
 }
 
 async fn plugin_server(
@@ -6827,15 +7730,22 @@ async fn serve_artesian_http_server(
     use rmcp::transport::streamable_http_server::{
         StreamableHttpService, session::local::LocalSessionManager,
     };
+    let cancel = CancellationToken::new();
+    let upkeep_task = spawn_idle_upkeep_task(&server, cancel.clone());
     let service = StreamableHttpService::new(
-        move || Ok(server.clone()),
+        move || Ok(server.for_session()),
         std::sync::Arc::new(LocalSessionManager::default()),
         Default::default(),
     );
     let app = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     eprintln!("artesian-mcp serving MCP over HTTP at http://{bind}/mcp");
-    axum::serve(listener, app).await?;
+    let res = axum::serve(listener, app).await;
+    cancel.cancel();
+    if let Some(task) = upkeep_task {
+        let _ = task.await;
+    }
+    res?;
     Ok(())
 }
 
@@ -7091,6 +8001,30 @@ fn tool_registry() -> &'static [RegisteredTool] {
         RegisteredTool {
             name: "memory.session.resume",
             description: "Resume a committed OCF session by user_id/session_id/task_id without matching agent_id.",
+        },
+        RegisteredTool {
+            name: "memory.link",
+            description: "Add a direct node:<from> -(predicate)-> node:<to> relation between two active records.",
+        },
+        RegisteredTool {
+            name: "memory.retract",
+            description: "Retract a memory node with optional reason and superseded_by reference.",
+        },
+        RegisteredTool {
+            name: "memory.forget",
+            description: "Permanently delete a non-managed memory node when allow_forget is enabled.",
+        },
+        RegisteredTool {
+            name: "memory.mark_used",
+            description: "Increment useful_count for a recalled memory node that proved helpful.",
+        },
+        RegisteredTool {
+            name: "memory.timeline",
+            description: "List memories ordered chronologically (newest first) within a project and time window.",
+        },
+        RegisteredTool {
+            name: "memory.upkeep.status",
+            description: "Inspect autonomous memory upkeep configuration and last persisted run status.",
         },
         RegisteredTool {
             name: "agents.list",
@@ -8159,6 +9093,10 @@ mod tests {
             require_user_id: false,
             require_tags_prefix: Vec::new(),
             projects: BTreeMap::new(),
+            tag_schema: Default::default(),
+            guards: Default::default(),
+            degraded_text_policy: Default::default(),
+            upkeep: Default::default(),
         }
     }
 
@@ -8529,6 +9467,9 @@ mod tests {
                 node_id: None,
                 node_ids: None,
                 sort_by: None,
+                include_archived: None,
+                include_retracted: None,
+                track_access: None,
             }))
             .await
             .unwrap()
@@ -8642,6 +9583,9 @@ mod tests {
                 node_id: None,
                 node_ids: None,
                 sort_by: None,
+                include_archived: None,
+                include_retracted: None,
+                track_access: None,
             }))
             .await
             .err()
@@ -8666,6 +9610,9 @@ mod tests {
                 node_id: None,
                 node_ids: None,
                 sort_by: None,
+                include_archived: None,
+                include_retracted: None,
+                track_access: None,
             }))
             .await
             .err()

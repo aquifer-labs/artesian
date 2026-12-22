@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Race-free cross-process lane locks backed by persistent OS advisory locks (`fs2`).
+
+#![forbid(unsafe_code)]
+
 use std::{
     env,
     ffi::OsString,
-    fs::{self, OpenOptions},
-    io::ErrorKind,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
+use fs2::FileExt;
 use tokio::time;
 
 use crate::{MemoryError, MemoryResult};
@@ -48,83 +51,75 @@ impl SessionLaneLock {
         self
     }
 
+    /// Attempt to acquire `lane` immediately without waiting.
+    ///
+    /// Lock files are persistent and never unlinked on release so concurrent contenders always
+    /// contend on the exact same inode via the OS kernel advisory lock (`fs2::FileExt`).
+    pub fn try_acquire_lane(&self, lane: &str) -> MemoryResult<Option<SessionLaneGuard>> {
+        let lane = sanitize_lane_part(lane);
+        fs::create_dir_all(&self.root)?;
+        let path = self.root.join(format!("{lane}.lock"));
+        try_lock_file(&path)
+    }
+
     pub async fn acquire(
         &self,
         collection: &str,
         session_id: Option<&str>,
     ) -> MemoryResult<SessionLaneGuard> {
         let lane = lane_name(collection, session_id);
-        let path = self.root.join(format!("{lane}.lock"));
         fs::create_dir_all(&self.root)?;
+        let path = self.root.join(format!("{lane}.lock"));
         let started = Instant::now();
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    serde_json::to_writer_pretty(
-                        file,
-                        &LaneLockFile {
-                            version: 1,
-                            owner_pid: std::process::id(),
-                            lane: lane.clone(),
-                            created_at_unix_ms: now_unix_ms(),
-                        },
-                    )?;
-                    return Ok(SessionLaneGuard { path, active: true });
-                }
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    remove_stale_lock(&path)?;
-                    if started.elapsed() >= self.timeout {
-                        return Err(MemoryError::LaneLockTimeout {
-                            lane,
-                            timeout_millis: self.timeout.as_millis(),
-                        });
-                    }
-                    time::sleep(POLL_INTERVAL).await;
-                }
-                Err(error) => return Err(error.into()),
+            if let Some(guard) = try_lock_file(&path)? {
+                return Ok(guard);
             }
+            if started.elapsed() >= self.timeout {
+                return Err(MemoryError::LaneLockTimeout {
+                    lane,
+                    timeout_millis: self.timeout.as_millis(),
+                });
+            }
+            time::sleep(POLL_INTERVAL).await;
         }
+    }
+}
+
+fn try_lock_file(path: &Path) -> MemoryResult<Option<SessionLaneGuard>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(SessionLaneGuard { file: Some(file) })),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
 #[derive(Debug)]
 pub struct SessionLaneGuard {
-    path: PathBuf,
-    active: bool,
+    file: Option<File>,
 }
 
 impl SessionLaneGuard {
     pub fn release(mut self) -> MemoryResult<()> {
-        self.release_inner()?;
-        Ok(())
-    }
-
-    fn release_inner(&mut self) -> std::io::Result<()> {
-        if !self.active {
-            return Ok(());
+        if let Some(file) = self.file.take() {
+            FileExt::unlock(&file)?;
         }
-        match fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        self.active = false;
         Ok(())
     }
 }
 
 impl Drop for SessionLaneGuard {
     fn drop(&mut self) {
-        let _ = self.release_inner();
+        if let Some(file) = self.file.take() {
+            let _ = FileExt::unlock(&file);
+        }
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct LaneLockFile {
-    version: u32,
-    owner_pid: u32,
-    lane: String,
-    created_at_unix_ms: u128,
 }
 
 fn lane_name(collection: &str, session_id: Option<&str>) -> String {
@@ -154,44 +149,6 @@ fn sanitize_lane_part(input: &str) -> String {
     } else {
         output
     }
-}
-
-fn remove_stale_lock(path: &Path) -> std::io::Result<()> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let Ok(lock) = serde_json::from_str::<LaneLockFile>(&text) else {
-        return Ok(());
-    };
-    if !process_alive(lock.owner_pid) {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(not(unix))]
-fn process_alive(pid: u32) -> bool {
-    pid == std::process::id()
-}
-
-fn now_unix_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis())
 }
 
 fn resolve_lock_dir(root: Option<&Path>) -> PathBuf {
@@ -317,5 +274,29 @@ mod tests {
             temp_fallback,
             PathBuf::from("/tmp/artesian-test-tmp").join(user_scoped_temp_locks_dir())
         );
+    }
+
+    #[test]
+    fn try_acquire_lane_blocks_reentrant_contention_and_releases() {
+        let dir =
+            std::env::temp_dir().join(format!("artesian-lane-lock-test-{}", std::process::id(),));
+        let _ = fs::remove_dir_all(&dir);
+        let lock = SessionLaneLock::new(&dir);
+        let first = lock
+            .try_acquire_lane("upkeep__homelab")
+            .expect("first try")
+            .expect("acquired");
+        assert!(
+            lock.try_acquire_lane("upkeep__homelab")
+                .expect("second try")
+                .is_none()
+        );
+        drop(first);
+        assert!(
+            lock.try_acquire_lane("upkeep__homelab")
+                .expect("reacquire")
+                .is_some()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

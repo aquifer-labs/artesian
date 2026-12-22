@@ -63,6 +63,239 @@ impl CollectionAccess {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TagSchemaModeConfig {
+    #[default]
+    Warn,
+    Reject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TagSeparatorStyleConfig {
+    Kebab,
+    Snake,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TagSchemaConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_namespaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub normalize_case: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalize_separators: Option<TagSeparatorStyleConfig>,
+    #[serde(default = "default_true")]
+    pub trim_whitespace: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patterns: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mode: TagSchemaModeConfig,
+}
+
+impl Default for TagSchemaConfig {
+    fn default() -> Self {
+        Self {
+            allowed_namespaces: Vec::new(),
+            normalize_case: false,
+            normalize_separators: None,
+            trim_whitespace: true,
+            aliases: BTreeMap::new(),
+            patterns: BTreeMap::new(),
+            mode: TagSchemaModeConfig::Warn,
+        }
+    }
+}
+
+impl TagSchemaConfig {
+    pub fn is_empty(&self) -> bool {
+        self.allowed_namespaces.is_empty()
+            && !self.normalize_case
+            && self.normalize_separators.is_none()
+            && self.trim_whitespace
+            && self.aliases.is_empty()
+            && self.patterns.is_empty()
+            && self.mode == TagSchemaModeConfig::Warn
+    }
+
+    pub fn validate(&self, context: &str) -> Result<(), String> {
+        for ns in &self.allowed_namespaces {
+            if ns.trim().is_empty() {
+                return Err(format!(
+                    "invalid allowed_namespaces entry {ns:?} in {context}: must be non-empty"
+                ));
+            }
+        }
+        for (alias, target) in &self.aliases {
+            if alias.trim().is_empty() || target.trim().is_empty() {
+                return Err(format!(
+                    "invalid tag alias {alias:?} -> {target:?} in {context}: keys and targets must be non-empty"
+                ));
+            }
+        }
+        for (name, pattern) in &self.patterns {
+            if name.trim().is_empty() || pattern.trim().is_empty() {
+                return Err(format!(
+                    "invalid tag pattern {name:?} = {pattern:?} in {context}: keys and patterns must be non-empty"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn merged_with(&self, override_schema: &Self) -> Self {
+        let mut aliases = self.aliases.clone();
+        aliases.extend(override_schema.aliases.clone());
+        let mut patterns = self.patterns.clone();
+        patterns.extend(override_schema.patterns.clone());
+        Self {
+            allowed_namespaces: if override_schema.allowed_namespaces.is_empty() {
+                self.allowed_namespaces.clone()
+            } else {
+                override_schema.allowed_namespaces.clone()
+            },
+            normalize_case: self.normalize_case || override_schema.normalize_case,
+            normalize_separators: override_schema
+                .normalize_separators
+                .or(self.normalize_separators),
+            trim_whitespace: self.trim_whitespace && override_schema.trim_whitespace,
+            aliases,
+            patterns,
+            mode: if override_schema.mode == TagSchemaModeConfig::Reject {
+                TagSchemaModeConfig::Reject
+            } else {
+                self.mode
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryGuardsConfig {
+    #[serde(default = "default_true")]
+    pub require_confirm_forget: bool,
+    #[serde(default = "default_true")]
+    pub require_confirm_retract_invariant: bool,
+    #[serde(default)]
+    pub require_confirm_cross_agent_retract: bool,
+    #[serde(default)]
+    pub allow_forget: bool,
+}
+
+impl Default for MemoryGuardsConfig {
+    fn default() -> Self {
+        Self {
+            require_confirm_forget: true,
+            require_confirm_retract_invariant: true,
+            require_confirm_cross_agent_retract: false,
+            allow_forget: false,
+        }
+    }
+}
+
+impl MemoryGuardsConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DegradedTextPolicyConfig {
+    Off,
+    #[default]
+    Warn,
+    Reject,
+}
+
+impl DegradedTextPolicyConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Warn
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UpkeepEvictModeConfig {
+    #[default]
+    DryRun,
+    Archive,
+    Quarantine,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpkeepConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_upkeep_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default = "default_upkeep_cooldown_secs")]
+    pub cooldown_secs: u64,
+    #[serde(default = "default_upkeep_idle_secs")]
+    pub idle_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    #[serde(default = "default_true")]
+    pub run_dream: bool,
+    #[serde(default = "default_true")]
+    pub run_consolidate: bool,
+    #[serde(default = "default_true")]
+    pub run_evict: bool,
+    #[serde(default)]
+    pub evict_mode: UpkeepEvictModeConfig,
+    #[serde(default = "default_upkeep_session_ttl_days")]
+    pub session_ttl_days: u64,
+}
+
+impl Default for UpkeepConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: default_upkeep_interval_secs(),
+            cooldown_secs: default_upkeep_cooldown_secs(),
+            idle_secs: default_upkeep_idle_secs(),
+            collections: Vec::new(),
+            projects: Vec::new(),
+            run_dream: true,
+            run_consolidate: true,
+            run_evict: true,
+            evict_mode: UpkeepEvictModeConfig::DryRun,
+            session_ttl_days: default_upkeep_session_ttl_days(),
+        }
+    }
+}
+
+impl UpkeepConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_upkeep_interval_secs() -> u64 {
+    21_600
+}
+
+fn default_upkeep_cooldown_secs() -> u64 {
+    3_600
+}
+
+fn default_upkeep_idle_secs() -> u64 {
+    300
+}
+
+fn default_upkeep_session_ttl_days() -> u64 {
+    14
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -75,11 +308,14 @@ pub struct IsolationPolicy {
     /// Require written records and explicit tag guards to include at least one tag per prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub require_tags_prefix: Vec<String>,
+    /// Optional tag normalization and validation schema applied to writes.
+    #[serde(default, skip_serializing_if = "TagSchemaConfig::is_empty")]
+    pub tag_schema: TagSchemaConfig,
 }
 
 impl IsolationPolicy {
     pub fn is_empty(&self) -> bool {
-        !self.require_user_id && self.require_tags_prefix.is_empty()
+        !self.require_user_id && self.require_tags_prefix.is_empty() && self.tag_schema.is_empty()
     }
 
     pub fn merged_with(&self, override_policy: &Self) -> Self {
@@ -95,6 +331,7 @@ impl IsolationPolicy {
         Self {
             require_user_id: self.require_user_id || override_policy.require_user_id,
             require_tags_prefix,
+            tag_schema: self.tag_schema.merged_with(&override_policy.tag_schema),
         }
     }
 
@@ -106,6 +343,7 @@ impl IsolationPolicy {
                 ));
             }
         }
+        self.tag_schema.validate(&format!("{context}.tag_schema"))?;
         Ok(())
     }
 }
@@ -122,6 +360,8 @@ pub struct CollectionConfig {
     pub require_user_id: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub require_tags_prefix: Vec<String>,
+    #[serde(default, skip_serializing_if = "TagSchemaConfig::is_empty")]
+    pub tag_schema: TagSchemaConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, IsolationPolicy>,
 }
@@ -131,6 +371,7 @@ impl CollectionConfig {
         IsolationPolicy {
             require_user_id: self.require_user_id,
             require_tags_prefix: self.require_tags_prefix.clone(),
+            tag_schema: self.tag_schema.clone(),
         }
     }
 }
@@ -297,6 +538,18 @@ pub struct MemoryConfig {
     /// Per-project isolation overrides for the default collection.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, IsolationPolicy>,
+    /// Optional global tag normalization and validation schema.
+    #[serde(default, skip_serializing_if = "TagSchemaConfig::is_empty")]
+    pub tag_schema: TagSchemaConfig,
+    /// Safety guards for `memory.retract` and `memory.forget`.
+    #[serde(default, skip_serializing_if = "MemoryGuardsConfig::is_default")]
+    pub guards: MemoryGuardsConfig,
+    /// Policy for degraded / collapsed-whitespace text detected on write.
+    #[serde(default, skip_serializing_if = "DegradedTextPolicyConfig::is_default")]
+    pub degraded_text_policy: DegradedTextPolicyConfig,
+    /// Opt-in autonomous background memory upkeep configuration.
+    #[serde(default, skip_serializing_if = "UpkeepConfig::is_default")]
+    pub upkeep: UpkeepConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -356,6 +609,14 @@ struct MemoryConfigWire {
     pub require_tags_prefix: Vec<String>,
     #[serde(default)]
     pub projects: BTreeMap<String, IsolationPolicy>,
+    #[serde(default)]
+    pub tag_schema: TagSchemaConfig,
+    #[serde(default)]
+    pub guards: MemoryGuardsConfig,
+    #[serde(default)]
+    pub degraded_text_policy: DegradedTextPolicyConfig,
+    #[serde(default)]
+    pub upkeep: UpkeepConfig,
 }
 
 impl<'de> Deserialize<'de> for MemoryConfig {
@@ -399,6 +660,10 @@ impl<'de> Deserialize<'de> for MemoryConfig {
             require_user_id: wire.require_user_id,
             require_tags_prefix: wire.require_tags_prefix,
             projects: wire.projects,
+            tag_schema: wire.tag_schema,
+            guards: wire.guards,
+            degraded_text_policy: wire.degraded_text_policy,
+            upkeep: wire.upkeep,
         })
     }
 }
@@ -432,6 +697,7 @@ impl MemoryConfig {
         let top_level_isolation = IsolationPolicy {
             require_user_id: self.require_user_id,
             require_tags_prefix: self.require_tags_prefix.clone(),
+            tag_schema: self.tag_schema.clone(),
         };
         top_level_isolation.validate(&format!("memory ({})", self.collection))?;
         for (project_name, policy) in &self.projects {
@@ -503,7 +769,13 @@ impl MemoryConfig {
                 default_project: config.project.clone(),
                 root: config.root.clone(),
                 access: config.access,
-                isolation: collection_isolation,
+                isolation: IsolationPolicy {
+                    require_user_id: collection_isolation.require_user_id,
+                    require_tags_prefix: collection_isolation.require_tags_prefix,
+                    tag_schema: self
+                        .tag_schema
+                        .merged_with(&collection_isolation.tag_schema),
+                },
                 project_isolations: config.projects.clone(),
             });
         }
@@ -927,6 +1199,10 @@ impl ArtesianConfig {
                 require_user_id: false,
                 require_tags_prefix: Vec::new(),
                 projects: BTreeMap::new(),
+                tag_schema: TagSchemaConfig::default(),
+                guards: MemoryGuardsConfig::default(),
+                degraded_text_policy: DegradedTextPolicyConfig::default(),
+                upkeep: UpkeepConfig::default(),
             },
             agents,
             coordination: CoordinationConfig::default(),

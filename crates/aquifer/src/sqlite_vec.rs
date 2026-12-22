@@ -374,6 +374,24 @@ impl VectorStore for SqliteVecVectorStore {
         .boxed()
     }
 
+    fn delete_points(
+        &self,
+        collection: &str,
+        ids: &[String],
+    ) -> BoxFuture<'_, MemoryResult<usize>> {
+        let collection = collection.to_string();
+        let ids = ids.to_vec();
+        async move {
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            self.delete_records(&collection, &refs)?;
+            Ok(refs.len())
+        }
+        .boxed()
+    }
+
     fn visit_payloads<'a>(
         &'a self,
         collection: &str,

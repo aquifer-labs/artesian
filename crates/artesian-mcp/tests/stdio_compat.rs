@@ -210,7 +210,20 @@ fn antigravity_plugin_defaults_to_local_memory_tools_with_normalized_schemas() {
             .contains("memory_context")
     );
     let names = assert_listing(&mut mcp, '_');
-    assert_eq!(names.len(), 25);
+    assert_eq!(names.len(), 31);
+    for expected in [
+        "memory_link",
+        "memory_forget",
+        "memory_retract",
+        "memory_mark_used",
+        "memory_timeline",
+        "memory_upkeep_status",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "missing {expected}"
+        );
+    }
     assert!(names.iter().any(|name| name == "memory_collections"));
     store_and_find(
         &mut mcp,
@@ -385,7 +398,7 @@ access = "read-write"
         );
         optional_selectors += 1;
     }
-    assert_eq!(optional_selectors, 23);
+    assert_eq!(optional_selectors, 29);
 
     for (name, project) in [
         ("personal", "private"),
@@ -609,7 +622,20 @@ fn plugin_defaults_to_dotted_local_memory_even_with_full_runtime_config() {
             .contains("memory.context")
     );
     let names = assert_listing(&mut mcp, '.');
-    assert_eq!(names.len(), 25);
+    assert_eq!(names.len(), 31);
+    for expected in [
+        "memory.link",
+        "memory.forget",
+        "memory.retract",
+        "memory.mark_used",
+        "memory.timeline",
+        "memory.upkeep.status",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "missing {expected}"
+        );
+    }
     assert!(names.iter().any(|name| name == "memory.context"));
     assert!(!names.iter().any(|name| name == "agents.list"));
     assert!(!catalog.exists(), "memory mode refreshed the agent catalog");
@@ -631,7 +657,7 @@ fn full_plugin_lists_orchestration_and_denies_skill_execution() {
         let info = mcp.initialize(client);
         let instructions = info["instructions"].as_str().unwrap();
         let names = assert_listing(&mut mcp, separator);
-        assert_eq!(names.len(), 45);
+        assert_eq!(names.len(), 51);
         assert!(names.contains(&["memory", "collections"].join(&separator.to_string())));
         for name in ["agents.list", "orchestrate.delegate", "team.run"] {
             let name = name.replace('.', &separator.to_string());
@@ -654,10 +680,10 @@ fn full_plugin_lists_orchestration_and_denies_skill_execution() {
 fn plugin_toolset_uses_flag_env_config_preference_then_default() {
     for (flag, env, config, preference, expected) in [
         (Some("minimal"), Some("full"), Some("memory"), "full", 2),
-        (None, Some("full"), Some("minimal"), "memory", 45),
-        (None, None, Some("memory"), "minimal", 25),
+        (None, Some("full"), Some("minimal"), "memory", 51),
+        (None, None, Some("memory"), "minimal", 31),
         (None, None, None, "  minimal\n", 2),
-        (None, None, None, " \n", 25),
+        (None, None, None, " \n", 31),
     ] {
         let temp = TempDir::new("mcp-plugin-precedence");
         fs::create_dir_all(temp.join("settings/artesian")).unwrap();
@@ -730,7 +756,7 @@ fn standalone_server_ignores_plugin_toolset_environment() {
         .args(["--config", "artesian.toml"]);
     let mut mcp = Mcp::spawn(command, temp);
     mcp.initialize("zed");
-    assert_eq!(assert_listing(&mut mcp, '.').len(), 25);
+    assert_eq!(assert_listing(&mut mcp, '.').len(), 31);
 }
 
 #[test]
