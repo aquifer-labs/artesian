@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Write,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use nix::unistd::geteuid;
+use serde_json::Value;
+
+use super::{
+    VersionProbe, discover_running_mcp_processes, probe_binary_version, processes,
+    releases::{Release, ReleaseCatalog},
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const EMBEDDED_PLUGIN_FILES: &[(&str, &str, bool)] = &[
+    (
+        ".claude-plugin/hooks.json",
+        include_str!("../../../../plugins/artesian/.claude-plugin/hooks.json"),
+        false,
+    ),
+    (
+        ".claude-plugin/plugin.json",
+        include_str!("../../../../plugins/artesian/.claude-plugin/plugin.json"),
+        false,
+    ),
+    (
+        ".codex-plugin/plugin.json",
+        include_str!("../../../../plugins/artesian/.codex-plugin/plugin.json"),
+        false,
+    ),
+    (
+        "bin/artesian",
+        include_str!("../../../../plugins/artesian/bin/artesian"),
+        true,
+    ),
+    (
+        "bin/artesian-mcp",
+        include_str!("../../../../plugins/artesian/bin/artesian-mcp"),
+        true,
+    ),
+    (
+        "hooks.json",
+        include_str!("../../../../plugins/artesian/hooks.json"),
+        false,
+    ),
+    (
+        "mcp.json",
+        include_str!("../../../../plugins/artesian/mcp.json"),
+        false,
+    ),
+    (
+        "mcp_config.json",
+        include_str!("../../../../plugins/artesian/mcp_config.json"),
+        false,
+    ),
+    (
+        "mcp_config.json.license",
+        include_str!("../../../../plugins/artesian/mcp_config.json.license"),
+        false,
+    ),
+    (
+        "pi/index.ts",
+        include_str!("../../../../plugins/artesian/pi/index.ts"),
+        false,
+    ),
+    (
+        "pi/state-store.ts",
+        include_str!("../../../../plugins/artesian/pi/state-store.ts"),
+        false,
+    ),
+    (
+        "plugin.json",
+        include_str!("../../../../plugins/artesian/plugin.json"),
+        false,
+    ),
+];
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artesian");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn atomic_write_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = unique_tmp_path(path);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let write_res = file.write_all(content).and_then(|()| file.sync_all());
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn atomic_replace_symlink(path: &Path, target: &Path) -> std::io::Result<()> {
+    let tmp = unique_tmp_path(path);
+    symlink(target, &tmp)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn is_shebang_script(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 2];
+    matches!(file.read_exact(&mut header), Ok(()) if header == *b"#!")
+}
+
+pub(super) fn reconcile_shadowed_binaries(
+    home: &Path,
+    canonical_bin: &Path,
+    report_only: bool,
+) -> Vec<String> {
+    let dirs = [PathBuf::from("/usr/local/bin"), home.join(".local/bin")];
+    reconcile_shadowed_binaries_in(&dirs, canonical_bin, report_only)
+}
+
+pub(super) fn reconcile_shadowed_binaries_in(
+    dirs: &[PathBuf],
+    canonical_bin: &Path,
+    report_only: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let canonical_real = fs::canonicalize(canonical_bin).ok();
+    for dir in dirs {
+        for name in ["artesian", "artesian-mcp", "artesiand"] {
+            let candidate = dir.join(name);
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            let is_shadow = if meta.file_type().is_symlink() {
+                let Ok(link_target) = fs::read_link(&candidate) else {
+                    continue;
+                };
+                if link_target == canonical_bin {
+                    continue;
+                }
+                let target_is_artesian = link_target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("artesian"));
+                let target_is_wrapper =
+                    candidate.is_file() && !meta.is_dir() && is_shebang_script(&candidate);
+                target_is_artesian && !target_is_wrapper
+            } else if meta.is_file() {
+                if is_shebang_script(&candidate) {
+                    continue;
+                }
+                let same_real = canonical_real
+                    .as_ref()
+                    .is_some_and(|c| fs::canonicalize(&candidate).ok().as_ref() == Some(c));
+                if same_real {
+                    continue;
+                }
+                matches!(
+                    probe_binary_version(&candidate),
+                    VersionProbe::Found(v) if v.starts_with("artesian ")
+                )
+            } else {
+                continue;
+            };
+
+            if !is_shadow {
+                continue;
+            }
+            if report_only {
+                lines.push(format!(
+                    "  shadowed (would relink): {} -> {}",
+                    candidate.display(),
+                    canonical_bin.display()
+                ));
+            } else {
+                match atomic_replace_symlink(&candidate, canonical_bin) {
+                    Ok(()) => lines.push(format!(
+                        "  relinked: {} -> {}",
+                        candidate.display(),
+                        canonical_bin.display()
+                    )),
+                    Err(err) => lines.push(format!(
+                        "  warning: could not relink {} ({err})",
+                        candidate.display()
+                    )),
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn sync_embedded_plugin(dir: &Path, report_only: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return lines;
+    };
+    if meta.file_type().is_symlink() || dir.join(".git").exists() {
+        lines.push(format!(
+            "  Antigravity: skipped {} (symlink or git checkout)",
+            dir.display()
+        ));
+        return lines;
+    }
+    let mut updated = 0usize;
+    for &(rel, body, executable) in EMBEDDED_PLUGIN_FILES {
+        let dest = dir.join(rel);
+        let unchanged = fs::read(&dest).ok().as_deref() == Some(body.as_bytes());
+        if unchanged {
+            continue;
+        }
+        updated += 1;
+        if !report_only {
+            let mode = if executable { 0o755 } else { 0o644 };
+            if let Err(err) = atomic_write_file(&dest, body.as_bytes(), mode) {
+                lines.push(format!(
+                    "  Antigravity: failed to update {} ({err})",
+                    dest.display()
+                ));
+                return lines;
+            }
+        }
+    }
+    // Remove empty stray `.artesian/locks` created by older plugin invocations.
+    let stray_locks = dir.join(".artesian/locks");
+    let stray_root = dir.join(".artesian");
+    let stray_empty = stray_locks.is_dir().then(|| {
+        fs::read_dir(&stray_locks)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_none()
+    }) == Some(true)
+        && fs::read_dir(&stray_root)
+            .ok()
+            .is_some_and(|it| it.count() == 1);
+    if stray_empty {
+        if report_only {
+            lines.push(format!(
+                "  Antigravity: stray empty directory {} (would remove)",
+                stray_root.display()
+            ));
+        } else {
+            let _ = fs::remove_dir(&stray_locks);
+            let _ = fs::remove_dir(&stray_root);
+        }
+    }
+    if report_only {
+        if updated > 0 {
+            lines.push(format!(
+                "  Antigravity: {updated} plugin file(s) out of date in {}",
+                dir.display()
+            ));
+        } else {
+            lines.push(format!("  Antigravity: up to date ({})", dir.display()));
+        }
+    } else {
+        lines.push(format!(
+            "  Antigravity: synced ({updated} file(s) updated) in {}",
+            dir.display()
+        ));
+        let launcher = dir.join("bin/artesian-mcp");
+        if launcher.is_file() {
+            lines.push(verify_plugin_launcher("Antigravity", &launcher));
+        }
+    }
+    lines
+}
+
+fn verify_plugin_launcher(label: &str, launcher: &Path) -> String {
+    match Command::new("python3")
+        .arg(launcher)
+        .arg("--prepare")
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            format!("  {label}: {msg}")
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            format!("  {label}: launcher verify failed ({err})")
+        }
+        Err(err) => format!("  {label}: launcher verify skipped ({err})"),
+    }
+}
+
+fn is_clean_git_repo(dir: &Path) -> bool {
+    if !dir.join(".git").exists() {
+        return false;
+    }
+    Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii().is_empty())
+}
+
+fn pull_git_ff_only(label: &str, dir: &Path) -> String {
+    if !is_clean_git_repo(dir) {
+        return format!("  {label}: skipped {} (dirty or non-git)", dir.display());
+    }
+    match Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "pull", "--ff-only"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let summary = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("updated")
+                .trim()
+                .to_string();
+            format!("  {label}: {} ({summary})", dir.display())
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .next()
+                .unwrap_or("git pull failed")
+                .trim()
+                .to_string();
+            format!("  {label}: warning updating {} ({err})", dir.display())
+        }
+        Err(err) => format!("  {label}: skipped {} ({err})", dir.display()),
+    }
+}
+
+pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    // Antigravity
+    let agy_dir = home.join(".gemini/config/plugins/artesian");
+    if agy_dir.join("plugin.json").is_file() {
+        lines.extend(sync_embedded_plugin(&agy_dir, report_only));
+    }
+
+    // Claude Code
+    let claude_installed = fs::read_to_string(home.join(".claude/plugins/installed_plugins.json"))
+        .ok()
+        .is_some_and(|text| text.contains("artesian@aquifer-labs"));
+    if claude_installed {
+        if report_only {
+            lines.push("  Claude Code: native plugin artesian@aquifer-labs installed".to_string());
+        } else if super::command_success("claude", ["--version"]) {
+            let mp = Command::new("claude")
+                .args(["plugin", "marketplace", "update", "aquifer-labs"])
+                .output();
+            let up = Command::new("claude")
+                .args(["plugin", "update", "artesian@aquifer-labs"])
+                .output();
+            match (mp, up) {
+                (Ok(m), Ok(u)) if m.status.success() && u.status.success() => {
+                    let msg = String::from_utf8_lossy(&u.stdout)
+                        .lines()
+                        .last()
+                        .unwrap_or("updated")
+                        .trim()
+                        .to_string();
+                    lines.push(format!("  Claude Code: {msg}"));
+                }
+                (m, u) => {
+                    let m_err = m
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                        .unwrap_or_default();
+                    let u_err = u
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "  Claude Code: warning updating plugin ({m_err} {u_err})"
+                    ));
+                }
+            }
+        } else {
+            lines.push("  Claude Code: `claude` CLI not found; skipped plugin update".to_string());
+        }
+    }
+
+    // Codex
+    let codex_cache = home.join(".codex/plugins/cache/aquifer-labs/artesian");
+    if codex_cache.is_dir() {
+        let marketplace = home.join(".codex/.tmp/marketplaces/aquifer-labs");
+        if report_only {
+            lines.push(format!(
+                "  Codex: native plugin cache present at {}",
+                codex_cache.display()
+            ));
+        } else {
+            if marketplace.join(".git").exists() {
+                lines.push(pull_git_ff_only("Codex marketplace", &marketplace));
+            }
+            let latest_launcher = fs::read_dir(&codex_cache)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let ver = e.file_name().to_str().and_then(Release::parse)?;
+                    let launcher = e.path().join("bin/artesian-mcp");
+                    launcher.is_file().then_some((ver, launcher))
+                })
+                .max_by_key(|(ver, _)| *ver)
+                .map(|(_, path)| path);
+            if let Some(launcher) = latest_launcher {
+                lines.push(verify_plugin_launcher("Codex", &launcher));
+            }
+        }
+    }
+
+    // Pi profiles
+    let pi_profiles = home.join(".pi/profiles");
+    if pi_profiles.is_dir() {
+        let mut repos = BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(&pi_profiles) {
+            for entry in entries.flatten() {
+                let settings = entry.path().join("settings.json");
+                let Ok(text) = fs::read_to_string(&settings) else {
+                    continue;
+                };
+                let Ok(json) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(pkgs) = json.get("packages").and_then(Value::as_array) else {
+                    continue;
+                };
+                for pkg in pkgs.iter().filter_map(Value::as_str) {
+                    let p = PathBuf::from(pkg);
+                    if p.file_name().and_then(|s| s.to_str()) == Some("artesian")
+                        && p.join(".git").exists()
+                    {
+                        repos.insert(fs::canonicalize(&p).unwrap_or(p));
+                    }
+                }
+            }
+        }
+        for repo in repos {
+            if report_only {
+                lines.push(format!("  Pi: local artesian package {}", repo.display()));
+            } else {
+                lines.push(pull_git_ff_only("Pi", &repo));
+            }
+        }
+    }
+
+    lines
+}
+
+fn deduplicate_json_mcp_servers(
+    label: &str,
+    path: &Path,
+    keys: &[&str],
+    report_only: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return lines;
+    };
+    let Ok(mut root) = serde_json::from_str::<Value>(&text) else {
+        return lines;
+    };
+    let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return lines;
+    };
+    let found: Vec<String> = keys
+        .iter()
+        .filter(|k| servers.contains_key(**k))
+        .map(|k| (*k).to_string())
+        .collect();
+    if found.is_empty() {
+        return lines;
+    }
+    if report_only {
+        lines.push(format!(
+            "  {label}: duplicate manual mcpServers entry ({}) overlaps native plugin (would remove)",
+            found.join(", ")
+        ));
+        return lines;
+    }
+    for k in &found {
+        servers.remove(k);
+    }
+    let mode = fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    let Ok(mut out) = serde_json::to_vec_pretty(&root) else {
+        return lines;
+    };
+    out.push(b'\n');
+    match atomic_write_file(path, &out, mode) {
+        Ok(()) => lines.push(format!(
+            "  {label}: removed duplicate manual mcpServers entry ({}) from {}",
+            found.join(", "),
+            path.display()
+        )),
+        Err(err) => lines.push(format!(
+            "  {label}: failed to deduplicate {} ({err})",
+            path.display()
+        )),
+    }
+    lines
+}
+
+fn deduplicate_codex_toml(path: &Path, keys: &[&str], report_only: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return lines;
+    };
+    let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return lines;
+    };
+    let Some(servers) = doc.get_mut("mcp_servers").and_then(|i| i.as_table_mut()) else {
+        return lines;
+    };
+    let found: Vec<String> = keys
+        .iter()
+        .filter(|k| {
+            servers.get(k).is_some_and(|item| {
+                item.as_table_like()
+                    .and_then(|t| t.get("enabled"))
+                    .and_then(|v| v.as_bool())
+                    != Some(false)
+            })
+        })
+        .map(|k| (*k).to_string())
+        .collect();
+    if found.is_empty() {
+        return lines;
+    }
+    if report_only {
+        lines.push(format!(
+            "  Codex: duplicate enabled [mcp_servers] entry ({}) overlaps native plugin (would remove)",
+            found.join(", ")
+        ));
+        return lines;
+    }
+    for k in &found {
+        servers.remove(k);
+    }
+    let mode = fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    match atomic_write_file(path, doc.to_string().as_bytes(), mode) {
+        Ok(()) => lines.push(format!(
+            "  Codex: removed duplicate manual [mcp_servers] entry ({}) from {}",
+            found.join(", "),
+            path.display()
+        )),
+        Err(err) => lines.push(format!(
+            "  Codex: failed to deduplicate {} ({err})",
+            path.display()
+        )),
+    }
+    lines
+}
+
+pub(super) fn deduplicate_mcp_registrations(home: &Path, report_only: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let agy_plugin = home
+        .join(".gemini/config/plugins/artesian/plugin.json")
+        .is_file();
+    let claude_plugin = fs::read_to_string(home.join(".claude/plugins/installed_plugins.json"))
+        .ok()
+        .is_some_and(|text| text.contains("artesian@aquifer-labs"));
+    let codex_plugin = home
+        .join(".codex/plugins/cache/aquifer-labs/artesian")
+        .is_dir();
+
+    const OVERLAP_KEYS: &[&str] = &["artesian-memory", "artesian"];
+    if claude_plugin {
+        lines.extend(deduplicate_json_mcp_servers(
+            "Claude Code",
+            &home.join(".claude.json"),
+            OVERLAP_KEYS,
+            report_only,
+        ));
+    }
+    if agy_plugin {
+        lines.extend(deduplicate_json_mcp_servers(
+            "Antigravity",
+            &home.join(".gemini/config/mcp_config.json"),
+            OVERLAP_KEYS,
+            report_only,
+        ));
+    }
+    if codex_plugin {
+        lines.extend(deduplicate_codex_toml(
+            &home.join(".codex/config.toml"),
+            OVERLAP_KEYS,
+            report_only,
+        ));
+    }
+    lines
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn restart_loaded_launch_agents(home: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    let agents_dir = home.join("Library/LaunchAgents");
+    let Ok(entries) = fs::read_dir(&agents_dir) else {
+        return lines;
+    };
+    let uid = geteuid().as_raw();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.contains("artesian") || !name.ends_with(".plist") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(label) = extract_plist_label(&text) else {
+            continue;
+        };
+        let service = format!("gui/{uid}/{label}");
+        let loaded = Command::new("launchctl")
+            .args(["print", &service])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !loaded {
+            continue;
+        }
+        match Command::new("launchctl")
+            .args(["kickstart", "-k", &service])
+            .status()
+        {
+            Ok(s) if s.success() => lines.push(format!("  restarted LaunchAgent: {label}")),
+            Ok(_) => lines.push(format!(
+                "  warning: launchctl kickstart returned non-zero for {label}"
+            )),
+            Err(err) => lines.push(format!(
+                "  warning: failed to restart LaunchAgent {label} ({err})"
+            )),
+        }
+    }
+    lines
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn restart_loaded_launch_agents(_home: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+fn extract_plist_label(xml: &str) -> Option<String> {
+    let after_key = xml.split_once("<key>Label</key>")?.1;
+    let after_open = after_key.split_once("<string>")?.1;
+    let label = after_open.split_once("</string>")?.0.trim();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+pub(super) fn prune_stale_plugin_cache(
+    cache_root: &Path,
+    catalog: &ReleaseCatalog,
+    report_only: bool,
+) -> Vec<String> {
+    let plugin_dir = cache_root.join("artesian/plugin");
+    let live_exes: Vec<PathBuf> = discover_running_mcp_processes(true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            processes::observe(p.pid, None)
+                .ok()
+                .map(|img| img.path)
+                .or(p.exe)
+                .and_then(|exe| fs::canonicalize(exe).ok())
+        })
+        .collect();
+    prune_stale_plugin_cache_with_live(
+        &plugin_dir,
+        catalog.active_homebrew,
+        catalog.reference,
+        &live_exes,
+        report_only,
+    )
+}
+
+fn prune_stale_plugin_cache_with_live(
+    plugin_dir: &Path,
+    active_homebrew: Option<Release>,
+    reference: Option<Release>,
+    live_exes: &[PathBuf],
+    report_only: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(entries) = fs::read_dir(plugin_dir) else {
+        return lines;
+    };
+    let my_uid = geteuid().as_raw();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.uid() != my_uid {
+            continue;
+        }
+        let Some(ver) = entry.file_name().to_str().and_then(Release::parse) else {
+            continue;
+        };
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if live_exes.iter().any(|exe| exe.starts_with(&canon)) {
+            lines.push(format!("  keep cache {ver} (in use by running process)"));
+            continue;
+        }
+        let eligible = active_homebrew.is_some_and(|hb| hb >= ver)
+            || reference.is_some_and(|ref_ver| ver < ref_ver);
+        if !eligible {
+            continue;
+        }
+        if report_only {
+            lines.push(format!(
+                "  stale cache {ver} (would remove {})",
+                path.display()
+            ));
+        } else {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => lines.push(format!("  removed unused cache {ver}")),
+                Err(err) => lines.push(format!(
+                    "  warning: could not remove cache {} ({err})",
+                    path.display()
+                )),
+            }
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artesian_test_support::TempDir;
+
+    #[test]
+    fn reconcile_shadowed_binaries_relinks_copies_and_keeps_wrappers() {
+        let dir = TempDir::new("update-reconcile-bins");
+        let brew_bin = dir.path().join("brew/bin/artesian");
+        fs::create_dir_all(brew_bin.parent().unwrap()).unwrap();
+        fs::write(&brew_bin, "#!/bin/sh\necho 'artesian 0.6.1'\n").unwrap();
+        fs::set_permissions(&brew_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let local_bin = dir.path().join("local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        // Old symlink to different artesian binary should be relinked.
+        let old_target = dir.path().join("old/artesian");
+        fs::create_dir_all(old_target.parent().unwrap()).unwrap();
+        fs::write(&old_target, "").unwrap();
+        symlink(&old_target, local_bin.join("artesian")).unwrap();
+        // Shell wrapper named artesian-mcp must be preserved.
+        let wrapper = local_bin.join("artesian-mcp");
+        fs::write(&wrapper, "#!/bin/sh\nexec custom\n").unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report =
+            reconcile_shadowed_binaries_in(std::slice::from_ref(&local_bin), &brew_bin, false);
+        assert!(report.iter().any(|l| l.contains("relinked:")), "{report:?}");
+        assert_eq!(fs::read_link(local_bin.join("artesian")).unwrap(), brew_bin);
+        assert!(
+            fs::symlink_metadata(&wrapper).unwrap().is_file(),
+            "shebang wrapper must not be replaced"
+        );
+    }
+
+    #[test]
+    fn deduplicate_json_and_toml_preserve_unrelated_and_disabled_entries() {
+        let dir = TempDir::new("update-dedup");
+        let claude = dir.path().join(".claude.json");
+        fs::write(
+            &claude,
+            r#"{"mcpServers":{"artesian-memory":{"command":"old"},"other":{"command":"keep"}}}"#,
+        )
+        .unwrap();
+        let json_out =
+            deduplicate_json_mcp_servers("Claude Code", &claude, &["artesian-memory"], false);
+        assert!(
+            json_out.iter().any(|l| l.contains("removed duplicate")),
+            "{json_out:?}"
+        );
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&claude).unwrap()).unwrap();
+        assert!(parsed["mcpServers"].get("artesian-memory").is_none());
+        assert!(parsed["mcpServers"].get("other").is_some());
+
+        let codex = dir.path().join("config.toml");
+        fs::write(
+            &codex,
+            "[mcp_servers.artesian-memory]\ncommand = \"old\"\n\n[mcp_servers.openbot_artesian-memory]\ncommand = \"openbot-mcp\"\nenabled = false\n",
+        )
+        .unwrap();
+        let toml_out = deduplicate_codex_toml(&codex, &["artesian-memory"], false);
+        assert!(
+            toml_out.iter().any(|l| l.contains("removed duplicate")),
+            "{toml_out:?}"
+        );
+        let text = fs::read_to_string(&codex).unwrap();
+        assert!(!text.contains("[mcp_servers.artesian-memory]"));
+        assert!(text.contains("[mcp_servers.openbot_artesian-memory]"));
+    }
+
+    #[test]
+    fn sync_embedded_plugin_updates_files_and_cleans_empty_stray_dir() {
+        let dir = TempDir::new("update-agy-sync");
+        let plugin = dir.path().join("artesian");
+        fs::create_dir_all(plugin.join(".artesian/locks")).unwrap();
+        fs::write(plugin.join("plugin.json"), r#"{"version":"0.0.1"}"#).unwrap();
+
+        let out = sync_embedded_plugin(&plugin, false);
+        assert!(out.iter().any(|l| l.contains("synced")), "{out:?}");
+        assert!(!plugin.join(".artesian").exists());
+        let updated: Value =
+            serde_json::from_str(&fs::read_to_string(plugin.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(updated["version"], env!("CARGO_PKG_VERSION"));
+        let launcher_mode = fs::metadata(plugin.join("bin/artesian-mcp"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(launcher_mode & 0o111, 0);
+    }
+
+    #[test]
+    fn prune_cache_keeps_active_process_and_removes_unused() {
+        let dir = TempDir::new("update-prune-cache");
+        let plugin = dir.path().join("artesian/plugin");
+        let v_old = plugin.join("0.5.24");
+        let v_live = plugin.join("0.5.25");
+        let v_same = plugin.join("0.6.1");
+        for d in [&v_old, &v_live, &v_same] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let live_exe = fs::canonicalize(&v_live).unwrap().join("artesian-mcp");
+        let out = prune_stale_plugin_cache_with_live(
+            &plugin,
+            Release::parse("0.6.1"),
+            Release::parse("0.6.1"),
+            &[live_exe],
+            false,
+        );
+        assert!(!v_old.exists(), "{out:?}");
+        assert!(v_live.exists(), "{out:?}");
+        assert!(!v_same.exists(), "{out:?}");
+    }
+}
