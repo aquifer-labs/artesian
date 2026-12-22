@@ -19,8 +19,7 @@ use aquifer::{
     MemoryBackend, MemoryQuery, MemoryRecord, MemoryScope, MemoryState, MemoryTier, MigrationPlan,
     ProcedureStep, SHARED_PROJECT, SearchHit, Session, SessionAnchor, SessionKey,
     SessionListFilter, SessionStore, StoreMemory, UNTAGGED_PROJECT_LABEL, VectorMemoryConfig,
-    append_eviction_log,
-    consolidation_pass, default_migration_collection, entity_timeline, evict,
+    append_eviction_log, consolidation_pass, default_migration_collection, entity_timeline, evict,
     export_headwater_bundle, insert_skill_procedure_metadata, normalize_project,
     recover_after_compaction, verify_headwater_bundle,
 };
@@ -3355,7 +3354,11 @@ async fn hooks(command: HooksCommand) -> Result<()> {
                 let changed = install_codex_hooks_at(&path, config.as_deref())?;
                 println!(
                     "Codex hooks {}: {}",
-                    if changed { "written" } else { "already present" },
+                    if changed {
+                        "written"
+                    } else {
+                        "already present"
+                    },
                     path.display()
                 );
             }
@@ -3364,7 +3367,11 @@ async fn hooks(command: HooksCommand) -> Result<()> {
                 let changed = install_antigravity_hooks_at(&path, config.as_deref())?;
                 println!(
                     "Antigravity hooks {}: {}",
-                    if changed { "written" } else { "already present" },
+                    if changed {
+                        "written"
+                    } else {
+                        "already present"
+                    },
                     path.display()
                 );
             }
@@ -3559,7 +3566,10 @@ fn codex_hooks_path(scope: HookScope) -> Result<PathBuf> {
 
 fn antigravity_hooks_path(scope: HookScope) -> Result<PathBuf> {
     match scope {
-        HookScope::User => Ok(home_dir()?.join(".gemini").join("config").join("hooks.json")),
+        HookScope::User => Ok(home_dir()?
+            .join(".gemini")
+            .join("config")
+            .join("hooks.json")),
         HookScope::Project => Ok(PathBuf::from(".agents").join("hooks.json")),
     }
 }
@@ -5188,13 +5198,9 @@ async fn harness_session_start(
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let backend_handle = open_memory_backend(&memory).ok();
     let allow_fallback = source == "compact";
-    let Some(anchor) = resolve_hook_recovery_anchor(
-        &anchor_store,
-        backend_handle.as_ref(),
-        &key,
-        allow_fallback,
-    )
-    .await
+    let Some(anchor) =
+        resolve_hook_recovery_anchor(&anchor_store, backend_handle.as_ref(), &key, allow_fallback)
+            .await
     else {
         println!("{{}}");
         return Ok(());
@@ -7751,9 +7757,13 @@ mod tests {
         assert!(is_non_anchor_prompt("ok"));
         assert!(is_non_anchor_prompt("NO_REPLY"));
         assert!(is_non_anchor_prompt("Tidy-up: tidy your memory now"));
-        assert!(is_non_anchor_prompt("[Orca sent this automation run.] check"));
+        assert!(is_non_anchor_prompt(
+            "[Orca sent this automation run.] check"
+        ));
         assert!(is_non_anchor_prompt("[Routine:api] daily check"));
-        assert!(!is_non_anchor_prompt("Fix boolean outputSchema in artesian-mcp"));
+        assert!(!is_non_anchor_prompt(
+            "Fix boolean outputSchema in artesian-mcp"
+        ));
     }
 
     #[test]
@@ -7811,10 +7821,7 @@ mod tests {
         let codex_val: Value =
             serde_json::from_str(&fs::read_to_string(&codex_hooks).unwrap()).unwrap();
         assert_eq!(count_hook_command(&codex_val, "PreToolUse", "guard"), 1);
-        assert_eq!(
-            codex_val["hooks"]["SessionStart"][0]["matcher"],
-            "compact"
-        );
+        assert_eq!(codex_val["hooks"]["SessionStart"][0]["matcher"], "compact");
         assert_eq!(
             count_hook_command(
                 &codex_val,
