@@ -736,10 +736,15 @@ fn standalone_server_ignores_plugin_toolset_environment() {
 #[test]
 fn plugin_rejects_http_and_skill_execution_opt_in() {
     let temp = TempDir::new("mcp-plugin-guards");
+    let http_expected: &[&str] = if cfg!(feature = "http") {
+        &["requires a loopback bind address"]
+    } else {
+        &["--transport http requires building artesian-mcp with --features http"]
+    };
     for (args, expected) in [
         (
-            &["--transport", "http"][..],
-            &["--plugin-memory requires stdio"][..],
+            &["--transport", "http", "--bind", "0.0.0.0:8080"][..],
+            http_expected,
         ),
         (
             &["--allow-skill-execution"][..],
