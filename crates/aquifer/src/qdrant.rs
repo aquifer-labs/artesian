@@ -2003,9 +2003,7 @@ pub(crate) fn should_bypass_proxy(url: &str, explicit_no_proxy: bool) -> bool {
         }
         Ok(IpAddr::V6(ip)) => {
             let segments = ip.segments();
-            ip.is_loopback()
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
+            ip.is_loopback() || (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
         }
         Err(_) => false,
     }
@@ -2611,10 +2609,7 @@ mod tests {
             "https://qdrant.example.com:6333",
             false
         ));
-        assert!(should_bypass_proxy(
-            "https://qdrant.example.com:6333",
-            true
-        ));
+        assert!(should_bypass_proxy("https://qdrant.example.com:6333", true));
     }
 
     #[tokio::test]

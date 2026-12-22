@@ -1120,17 +1120,11 @@ fn check_native_plugins_and_duplicates(
     }
     for reg in registrations {
         let duplicate_fix = if claude_plugin && reg.source_label.starts_with("Claude Code (user") {
-            Some(
-                "remove manual artesian-memory from ~/.claude.json so only the native plugin runs",
-            )
+            Some("remove manual artesian-memory from ~/.claude.json so only the native plugin runs")
         } else if codex_plugin && reg.source_label == "Codex" {
-            Some(
-                "remove [mcp_servers.artesian-memory] in ~/.codex/config.toml to keep plugin only",
-            )
+            Some("remove [mcp_servers.artesian-memory] in ~/.codex/config.toml to keep plugin only")
         } else if agy_plugin && reg.source_label == ANTIGRAVITY_LABEL {
-            Some(
-                "remove manual artesian-memory from ~/.gemini/config/mcp_config.json to avoid dup",
-            )
+            Some("remove manual artesian-memory from ~/.gemini/config/mcp_config.json to avoid dup")
         } else {
             None
         };

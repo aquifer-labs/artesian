@@ -5341,8 +5341,7 @@ async fn antigravity_stop(
         return Ok(());
     }
     let _ = enter_hook_cwd(&input);
-    if let Ok(memory) =
-        memory_config_for_command(&resolve_hook_config_path(config), root, backend)
+    if let Ok(memory) = memory_config_for_command(&resolve_hook_config_path(config), root, backend)
     {
         let anchor_store = open_anchor_store(&memory);
         let key = SessionKey::new(None, input.session_id.clone(), None);
