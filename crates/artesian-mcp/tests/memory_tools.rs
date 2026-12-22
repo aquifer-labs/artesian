@@ -3446,12 +3446,12 @@ async fn memory_find_excludes_session_checkpoints_by_default() {
     server
         .memory_store(Parameters(StoreRequest {
             collection: None,
+            concept_type: None,
+            title: None,
             content: "Cloud benchmark query precedent uses SELECT grant".to_string(),
-            tags: vec!["precedent".to_string()],
-            metadata: BTreeMap::new(),
-            tier: None,
+            tags: Some(vec!["precedent".to_string()]),
             node_id: Some("node:bench-precedent".to_string()),
-            relations: Vec::new(),
+            relations: None,
             source: None,
             author_id: None,
             confidence: None,
