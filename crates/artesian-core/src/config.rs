@@ -251,6 +251,10 @@ pub struct MemoryConfig {
     pub qdrant_api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qdrant_api_key_file: Option<String>,
+    /// Bypass `HTTP_PROXY`/`HTTPS_PROXY` for Qdrant REST calls even when the host is not a
+    /// literal private/local/tailnet address (for private DNS names).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub qdrant_no_proxy: bool,
     #[serde(default = "default_local_rerank_enabled")]
     pub local_rerank_enabled: bool,
     #[serde(default)]
@@ -324,6 +328,8 @@ struct MemoryConfigWire {
     pub qdrant_api_key_env: Option<String>,
     #[serde(default)]
     pub qdrant_api_key_file: Option<String>,
+    #[serde(default)]
+    pub qdrant_no_proxy: bool,
     #[serde(default = "default_local_rerank_enabled")]
     pub local_rerank_enabled: bool,
     #[serde(default)]
@@ -379,6 +385,7 @@ impl<'de> Deserialize<'de> for MemoryConfig {
             qdrant_fallback_rest_url: wire.qdrant_fallback_rest_url,
             qdrant_api_key_env: wire.qdrant_api_key_env,
             qdrant_api_key_file: wire.qdrant_api_key_file,
+            qdrant_no_proxy: wire.qdrant_no_proxy,
             local_rerank_enabled: wire.local_rerank_enabled,
             hyde_enabled: wire.hyde_enabled,
             multi_query_enabled: wire.multi_query_enabled,
@@ -906,6 +913,7 @@ impl ArtesianConfig {
                 qdrant_fallback_rest_url: None,
                 qdrant_api_key_env: None,
                 qdrant_api_key_file: None,
+                qdrant_no_proxy: false,
                 local_rerank_enabled: default_local_rerank_enabled(),
                 hyde_enabled: false,
                 multi_query_enabled: false,

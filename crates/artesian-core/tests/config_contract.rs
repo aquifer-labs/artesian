@@ -191,10 +191,12 @@ agent = "claude-code"
     );
     assert_eq!(config.memory.qdrant_fallback_url, None);
     assert_eq!(config.memory.qdrant_fallback_rest_url, None);
+    assert!(!config.memory.qdrant_no_proxy);
 
-    // And the fallback keys round-trip once set.
+    // And the fallback and no-proxy keys round-trip once set.
     let mut with_fallback = config;
     with_fallback.memory.qdrant_fallback_url = Some("http://192.168.1.50:6334".to_string());
+    with_fallback.memory.qdrant_no_proxy = true;
     let encoded = with_fallback.to_toml().expect("encode");
     let decoded = ArtesianConfig::from_toml(&encoded).expect("decode");
     assert_eq!(decoded, with_fallback);
@@ -202,4 +204,5 @@ agent = "claude-code"
         decoded.memory.qdrant_fallback_url.as_deref(),
         Some("http://192.168.1.50:6334")
     );
+    assert!(decoded.memory.qdrant_no_proxy);
 }

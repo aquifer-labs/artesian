@@ -47,7 +47,10 @@ use artesian_process_agent::{
     ProcessAgent, ProcessAgentConfig, ProcessSupervisor, fallback_agent_catalog,
     load_or_refresh_agent_catalog, validate_binding_model,
 };
-use compat::{ToolNames, normalize_input_schema, rewrite_tool_references, sanitize_name};
+use compat::{
+    ToolNames, normalize_input_schema, normalize_output_schema, rewrite_tool_references,
+    sanitize_name,
+};
 use flume::{
     AgentRoutingProfile, Lane, LaneBudget, LaneContract, ROUTING_TRACE_TAG, RoutingConfig,
     RoutingTier, TeamCreate, TeamGcOptions, TeamLaneAdd, TeamLaneAssignTask, TeamMessage,
@@ -6609,6 +6612,10 @@ impl MemoryServer {
             }
             let schema = Arc::make_mut(&mut tool.input_schema);
             *schema = normalize_input_schema(std::mem::take(schema));
+            if let Some(output_schema) = tool.output_schema.as_mut() {
+                let out = Arc::make_mut(output_schema);
+                *out = normalize_output_schema(std::mem::take(out));
+            }
         }
         tools
     }
@@ -6805,13 +6812,21 @@ async fn serve_artesian_http(
     bind: std::net::SocketAddr,
     tool_names: ToolNames,
 ) -> anyhow::Result<()> {
-    use rmcp::transport::streamable_http_server::{
-        StreamableHttpService, session::local::LocalSessionManager,
-    };
     let mut server = MemoryServer::from_config(&config.memory)?
         .with_routing_config(routing)
         .with_router_enabled(config.coordination.router_enabled);
     server.tool_names = tool_names;
+    serve_artesian_http_server(server, bind).await
+}
+
+#[cfg(feature = "http")]
+async fn serve_artesian_http_server(
+    server: MemoryServer,
+    bind: std::net::SocketAddr,
+) -> anyhow::Result<()> {
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpService, session::local::LocalSessionManager,
+    };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         std::sync::Arc::new(LocalSessionManager::default()),
@@ -7000,6 +7015,7 @@ fn open_qdrant_store(config: &MemoryConfig) -> anyhow::Result<QdrantVectorStore>
         .clone()
         .or_else(|| env::var("QDRANT_FALLBACK_REST_URL").ok());
     vector_config.api_key = config.resolve_qdrant_api_key();
+    vector_config.no_proxy = config.qdrant_no_proxy;
     Ok(QdrantVectorStore::connect(vector_config)?)
 }
 
@@ -7940,7 +7956,33 @@ mod tests {
                 assert_eq!(schema["type"], "object", "{}", tool.name);
                 assert!(schema["properties"].is_object(), "{}", tool.name);
                 assert_schema_keywords(&schema, &tool.name);
+                if let Some(output_schema) = &tool.output_schema {
+                    let out = Value::Object((**output_schema).clone());
+                    assert_no_boolean_true_schema(&out, &tool.name);
+                }
             }
+        }
+    }
+
+    fn assert_no_boolean_true_schema(value: &serde_json::Value, tool_name: &str) {
+        match value {
+            serde_json::Value::Bool(true) => {
+                panic!("{tool_name} output_schema contains boolean true")
+            }
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "additionalProperties" || key == "default" {
+                        continue;
+                    }
+                    assert_no_boolean_true_schema(child, tool_name);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_no_boolean_true_schema(item, tool_name);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -8103,6 +8145,7 @@ mod tests {
             qdrant_fallback_rest_url: None,
             qdrant_api_key_env: None,
             qdrant_api_key_file: None,
+            qdrant_no_proxy: false,
             local_rerank_enabled: true,
             hyde_enabled: false,
             multi_query_enabled: false,

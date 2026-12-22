@@ -929,7 +929,9 @@ export function buildPrimaryMemoryGuideline(
 }
 
 export default function registerArtesian(pi: ExtensionAPI) {
-  const binary = process.env.ARTESIAN_BIN?.trim() || "artesian";
+  const bundledCli = fileURLToPath(new URL("../bin/artesian", import.meta.url));
+  const binary =
+    process.env.ARTESIAN_BIN?.trim() || (fs.existsSync(bundledCli) ? bundledCli : "artesian");
   const configPath = process.env.ARTESIAN_CONFIG?.trim() || undefined;
   const isSubagent = process.env.PIADUCT_SUBAGENT === "1";
   const hostMcpProvider = resolveHostMcpProvider(process.env);

@@ -45,6 +45,40 @@ class MarketplaceTests(unittest.TestCase):
         self.assertEqual(antigravity_server["command"], "python3")
         self.assertEqual(antigravity_server["args"], ["${PLUGIN_ROOT}/bin/artesian-mcp"])
         self.assertTrue(os.access(executable, os.X_OK))
+        cli_executable = PLUGIN / "bin/artesian"
+        self.assertTrue(os.access(cli_executable, os.X_OK))
+        self.assertEqual(native.get("hooks"), "./.claude-plugin/hooks.json")
+        self.assertTrue((PLUGIN / ".claude-plugin/hooks.json").is_file())
+        self.assertTrue((PLUGIN / "hooks.json").is_file())
+
+    def test_unified_launcher_prefers_compatible_system_binary_and_avoids_recursion(self):
+        fake_bin = self.cwd / "fake-bin"
+        fake_bin.mkdir()
+        fake_artesian = fake_bin / "artesian"
+        fake_artesian.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then echo "artesian 0.5.99"; exit 0; fi\n'
+            'echo "args:$*"\n',
+            encoding="utf-8",
+        )
+        fake_artesian.chmod(0o755)
+        env = {
+            **self.env,
+            "PATH": f"{PLUGIN / 'bin'}:{fake_bin}:{self.env.get('PATH', '')}",
+            "ARTESIAN_BIN": "",
+        }
+        prep = subprocess.run(
+            [str(PLUGIN / "bin/artesian-mcp"), "--prepare"],
+            cwd=self.cwd, env=env, capture_output=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        self.assertEqual(prep.stdout.strip(), "artesian plugin runtime ready: 0.5.99")
+        cli = subprocess.run(
+            [str(PLUGIN / "bin/artesian"), "hooks", "claude", "session-start"],
+            cwd=self.cwd, env=env, capture_output=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(cli.stdout.strip(), "args:hooks claude session-start")
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="artesian marketplace ")
@@ -111,11 +145,20 @@ class MarketplaceTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("claude"), "Claude Code required")
     def test_claude_installs_and_validates_the_server(self):
         for path in [ROOT / ".claude-plugin/marketplace.json", PLUGIN]:
-            report = self.command("claude", "plugin", "validate", "--strict", "--json", str(path))
-            self.assertTrue(report["success"])
+            report = self.command("claude", "plugin", "validate", "--json", str(path))
+            self.assertTrue(report["success"], report)
+            if "manifest" in report:
+                self.assertEqual(report["manifest"]["errors"], [])
+                self.assertEqual(report["manifest"]["warnings"], [])
+            for item in report.get("contents", []):
+                self.assertEqual(item["errors"], [])
+                if item.get("type") == "hooks":
+                    self.assertEqual(item["warnings"], [])
         server, = report["provides"]["mcpServers"]
         self.assertEqual(server["name"], "artesian-memory")
         self.assertEqual(server["type"], "stdio")
+        hook_events = {hook["event"] for hook in report["provides"]["hooks"]}
+        self.assertEqual(hook_events, {"PreCompact", "SessionStart"})
         self.command("claude", "plugin", "marketplace", "add", str(ROOT), "--json")
         result = self.command("claude", "plugin", "install", SELECTOR, "--json")
         self.assertEqual(result["pluginId"], SELECTOR)

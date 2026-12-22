@@ -79,6 +79,7 @@ pub(crate) fn update(restart_stale: bool, report_only: bool) -> Result<()> {
         );
     }
 
+    println!("Plugins: native plugins reuse this binary via the unified launcher when compatible.");
     println!(
         "Doctor: run `artesian doctor` after MCP clients reconnect to verify config/backend health."
     );

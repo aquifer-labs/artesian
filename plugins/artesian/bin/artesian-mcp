@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Launch a verified, per-user Artesian release for local agent plugins."""
+"""Launch a single verified Artesian binary (system/Homebrew first, then shared cache)."""
 
 import fcntl
 import hashlib
@@ -21,16 +21,33 @@ import time
 from urllib.request import urlopen
 
 
-VERSION = "0.5.27"
+VERSION = "0.5.29"
 MIN_VERSION = (0, 5, 12)  # First release with --plugin-memory.
 REPO = "aquifer-labs/artesian"
 API = f"https://api.github.com/repos/{REPO}/releases"
-TARGETS = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Linux", "x86_64"): "x86_64-unknown-linux-gnu"}
+TARGETS = {
+    ("Darwin", "arm64"): "aarch64-apple-darwin",
+    ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+}
+SYSTEM_CANDIDATES = (
+    "/opt/homebrew/opt/artesian/bin/artesian",
+    "/opt/homebrew/bin/artesian",
+    "/usr/local/opt/artesian/bin/artesian",
+    "/usr/local/bin/artesian",
+)
 CHECK_INTERVAL = 86400
 STARTUP_TIMEOUT = 90
-WARM_UPDATE_TIMEOUT = 7  # Leave time for the native handshake within a 10-second host timeout.
+WARM_UPDATE_TIMEOUT = 7  # Leave time for native handshake inside a 10s host timeout.
 MAX_ARCHIVE = 128 * 1024 * 1024
-RELEASE_ERRORS = (OSError, EOFError, HTTPException, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError)
+RELEASE_ERRORS = (
+    OSError,
+    EOFError,
+    HTTPException,
+    ValueError,
+    KeyError,
+    tarfile.TarError,
+    subprocess.SubprocessError,
+)
 
 
 class StartupDeadline(Exception):
@@ -53,15 +70,102 @@ def version_number(value):
     return result
 
 
+def safe_entry(info, kind):
+    return kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
+def trusted_executable(info):
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid in (os.getuid(), 0)
+        and not (info.st_mode & 0o022)
+        and bool(info.st_mode & 0o111)
+    )
+
+
+def _is_inside(path, directory):
+    try:
+        path.resolve().relative_to(directory.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _probe_artesian_version(path, minimum):
+    try:
+        output = subprocess.check_output(
+            [str(path), "--version"], timeout=5, stderr=subprocess.DEVNULL
+        ).decode("utf-8", errors="ignore").strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not output.startswith("artesian "):
+        return None
+    ver_str = output.removeprefix("artesian ").strip()
+    try:
+        number = version_number(ver_str)
+    except ValueError:
+        return None
+    if number < minimum:
+        return None
+    return number, ver_str
+
+
+def system_runtime(minimum):
+    """Return a compatible trusted system binary (ARTESIAN_BIN -> brew/standard paths -> PATH)."""
+    self_dir = Path(__file__).resolve().parent
+    explicit = os.environ.get("ARTESIAN_BIN", "").strip()
+    if explicit:
+        candidate = Path(explicit)
+        if not candidate.is_absolute():
+            return None
+        try:
+            resolved = candidate.resolve(strict=True)
+            if _is_inside(resolved, self_dir) or not trusted_executable(resolved.stat()):
+                return None
+        except OSError:
+            return None
+        probed = _probe_artesian_version(resolved, MIN_VERSION)
+        if probed is not None:
+            return candidate, probed[1], "ARTESIAN_BIN"
+        return None
+
+    seen = set()
+    candidates = [Path(p) for p in SYSTEM_CANDIDATES]
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if directory:
+            candidates.append(Path(directory) / "artesian")
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved in seen or _is_inside(resolved, self_dir):
+            continue
+        seen.add(resolved)
+        try:
+            if not trusted_executable(resolved.stat()):
+                continue
+        except OSError:
+            continue
+        probed = _probe_artesian_version(candidate, minimum)
+        if probed is not None:
+            return candidate, probed[1], "system"
+    return None
+
+
 def release_info(endpoint):
     with urlopen(f"{API}/{endpoint}", timeout=5) as response:
         raw = response.read(2_000_001)
     if len(raw) > 2_000_000:
         raise ValueError("oversized release metadata")
     release = json.loads(raw)
-    if (not isinstance(release, dict) or release.get("draft") is not False
-            or release.get("prerelease") is not False or not isinstance(release.get("tag_name"), str)
-            or not isinstance(release.get("assets"), list)):
+    if (
+        not isinstance(release, dict)
+        or release.get("draft") is not False
+        or release.get("prerelease") is not False
+        or not isinstance(release.get("tag_name"), str)
+        or not isinstance(release.get("assets"), list)
+    ):
         raise ValueError("expected a stable GitHub release")
     return release
 
@@ -110,10 +214,6 @@ def install(root, release, version, target):
         return destination / "artesian-mcp"
 
 
-def safe_entry(info, kind):
-    return kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
-
-
 def cached_runtime(root, auto):
     candidates = []
     minimum = version_number(VERSION)
@@ -126,9 +226,12 @@ def cached_runtime(root, auto):
                 continue
             alias = directory / "artesian-mcp"
             binary = directory / "artesian"
-            if (safe_entry(directory.lstat(), stat.S_ISDIR)
-                    and safe_entry(binary.lstat(), stat.S_ISREG)
-                    and alias.readlink() == Path("artesian") and os.access(binary, os.X_OK)):
+            if (
+                safe_entry(directory.lstat(), stat.S_ISDIR)
+                and safe_entry(binary.lstat(), stat.S_ISREG)
+                and alias.readlink() == Path("artesian")
+                and os.access(binary, os.X_OK)
+            ):
                 candidates.append((number, alias))
         except (OSError, ValueError):
             continue
@@ -147,8 +250,11 @@ def fetch_runtime(root, target, endpoint, current):
     release = release_info(endpoint)
     version = release["tag_name"].removeprefix("v")
     number = version_number(version)
-    if (release["tag_name"] != "v" + version or number < version_number(VERSION)
-            or (endpoint != "latest" and version != VERSION)):
+    if (
+        release["tag_name"] != "v" + version
+        or number < version_number(VERSION)
+        or (endpoint != "latest" and version != VERSION)
+    ):
         raise ValueError("release does not match the plugin")
     if current and number <= version_number(current.parent.name):
         return current
@@ -199,28 +305,59 @@ def runtime(root, auto, target, prepare):
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def main(args=()):
-    os.umask(0o077)
-    prepare = list(args) == ["--prepare"]
-    if args and not prepare:
-        raise ValueError("usage: artesian-mcp [--prepare]")
+def resolve_binary(prepare=False):
+    """Return (path, version, source) preferring a compatible trusted system binary."""
+    found = system_runtime(version_number(VERSION))
+    if found is not None:
+        return found
     target = TARGETS.get((platform.system(), platform.machine()))
     if target is None:
         raise ValueError("no release for this operating system and architecture")
     home = Path.home()
     cache = Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache")
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    if not cache.is_absolute() or not config_home.is_absolute():
+        raise ValueError("cache and config paths must be absolute")
+    auto = os.environ.get("ARTESIAN_PLUGIN_AUTO_UPDATE") != "0" and not (
+        config_home / "artesian/disable-plugin-updates"
+    ).exists()
+    alias = runtime(cache / "artesian/plugin", auto, target, prepare)
+    return alias, alias.parent.name, "cache"
+
+
+def main(args=()):
+    os.umask(0o077)
+    prepare = list(args) == ["--prepare"]
+    if args and not prepare:
+        raise ValueError("usage: artesian-mcp [--prepare]")
+    home = Path.home()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
     explicit = os.environ.get("ARTESIAN_CONFIG")
     config = Path(explicit) if explicit else config_home / "artesian/artesian.toml"
-    if not cache.is_absolute() or not config_home.is_absolute() or not config.is_absolute():
+    if not config_home.is_absolute() or not config.is_absolute():
         raise ValueError("cache and config paths must be absolute")
-    settings = ["--config", str(config)] if explicit or config.exists() else ["--root", str(home / ".artesian/plugin-memory")]
-    auto = os.environ.get("ARTESIAN_PLUGIN_AUTO_UPDATE") != "0" and not (config_home / "artesian/disable-plugin-updates").exists()
-    binary = runtime(cache / "artesian/plugin", auto, target, prepare)
+    settings = (
+        ["--config", str(config)]
+        if explicit or config.exists()
+        else ["--root", str(home / ".artesian/plugin-memory")]
+    )
+    binary, version, source = resolve_binary(prepare=prepare)
     if prepare:
-        print(f"artesian plugin runtime ready: {binary.parent.name}")
+        print(f"artesian plugin runtime ready: {version}")
         return
-    os.execv(binary, [str(binary), "--plugin-memory", *settings])
+    if source == "system":
+        sibling = binary.parent / "artesian-mcp"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            os.execv(str(sibling), [str(sibling), "--plugin-memory", *settings])
+        os.execv(str(binary), ["artesian-mcp", "--plugin-memory", *settings])
+    os.execv(str(binary), [str(binary), "--plugin-memory", *settings])
+
+
+def exec_cli(args=()):
+    os.umask(0o077)
+    binary, _version, source = resolve_binary(prepare=False)
+    target = binary.parent / "artesian" if source == "cache" else binary
+    os.execv(str(target), ["artesian", *args])
 
 
 if __name__ == "__main__":

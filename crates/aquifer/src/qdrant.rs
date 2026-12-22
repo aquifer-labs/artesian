@@ -2,9 +2,10 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Once, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 pub(crate) use crate::identity::qdrant_point_id;
 use futures_util::{FutureExt, future::BoxFuture};
@@ -61,6 +62,8 @@ pub struct QdrantVectorStoreConfig {
     /// REST sibling of `fallback_url`, mirroring `rest_url`. Derived from `fallback_url` the same
     /// way `rest_url` is derived from `url` when left unset.
     pub fallback_rest_url: Option<String>,
+    /// Bypass `HTTP_PROXY`/`HTTPS_PROXY` for REST calls even when the host is a DNS name.
+    pub no_proxy: bool,
 }
 
 impl QdrantVectorStoreConfig {
@@ -71,6 +74,7 @@ impl QdrantVectorStoreConfig {
             api_key: None,
             fallback_url: None,
             fallback_rest_url: None,
+            no_proxy: false,
         }
     }
 
@@ -85,6 +89,7 @@ impl QdrantVectorStoreConfig {
                 .as_ref()
                 .map(|endpoints| endpoints.grpc_url.clone()),
             fallback_rest_url: fallback_endpoints.map(|endpoints| endpoints.rest_url),
+            no_proxy: self.no_proxy,
         })
     }
 
@@ -147,6 +152,9 @@ pub struct QdrantVectorStore {
     /// Lazily built the first time a retried call needs it, so a configured-but-never-needed
     /// fallback never opens a connection, and an unconfigured fallback costs nothing.
     fallback_client: OnceLock<Result<Qdrant, Arc<QdrantError>>>,
+    /// When the primary fails fast with a connect refusal/timeout and a fallback exists, skip
+    /// re-probing the primary until this deadline to avoid stalling every request.
+    primary_cooldown_until: Mutex<Option<Instant>>,
 }
 
 impl QdrantVectorStore {
@@ -158,6 +166,7 @@ impl QdrantVectorStore {
             config,
             client,
             fallback_client: OnceLock::new(),
+            primary_cooldown_until: Mutex::new(None),
         })
     }
 
@@ -167,6 +176,30 @@ impl QdrantVectorStore {
 
     pub fn client(&self) -> &Qdrant {
         &self.client
+    }
+
+    fn primary_in_cooldown(&self) -> bool {
+        let guard = self
+            .primary_cooldown_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn enter_primary_cooldown(&self) {
+        let mut guard = self
+            .primary_cooldown_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Instant::now() + QDRANT_PRIMARY_COOLDOWN);
+    }
+
+    fn clear_primary_cooldown(&self) {
+        let mut guard = self
+            .primary_cooldown_until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
     }
 
     /// Only initialize the fallback when the primary has exhausted its retries.
@@ -184,13 +217,36 @@ impl QdrantVectorStore {
         F: Fn(&'a Qdrant) -> Fut,
         Fut: std::future::Future<Output = Result<T, QdrantError>>,
     {
+        if let Some(url) = self.config.fallback_url.as_deref()
+            && self.primary_in_cooldown()
+        {
+            let client = self
+                .fallback_client(url)
+                .map_err(|error| RetryFailure::Fallback {
+                    primary: endpoint_origin(&self.config.url),
+                    primary_failure: "primary in cooldown",
+                    fallback: endpoint_origin(url),
+                    error,
+                })?;
+            match op(client).await {
+                Ok(value) => return Ok(value),
+                Err(_) => self.clear_primary_cooldown(),
+            }
+        }
         let fallback = self.config.fallback_url.as_deref().map(|url| {
             (url, || async {
                 let client = self.fallback_client(url)?;
                 op(client).await.map_err(Arc::new)
             })
         });
-        retry_transient(&self.config.url, || op(&self.client), fallback).await
+        let result =
+            retry_transient_inner(&self.config.url, || op(&self.client), fallback, true).await;
+        if result.is_ok() {
+            self.clear_primary_cooldown();
+        } else if matches!(result, Err(RetryFailure::Fallback { .. })) {
+            self.enter_primary_cooldown();
+        }
+        result
     }
 
     async fn scroll_page(
@@ -580,7 +636,8 @@ pub async fn preflight_qdrant_collection(
 fn preflight_client(config: &QdrantVectorStoreConfig) -> MemoryResult<Qdrant> {
     let mut builder = Qdrant::from_url(&config.url)
         .timeout(Duration::from_secs(3))
-        .connect_timeout(Duration::from_secs(3));
+        .connect_timeout(Duration::from_secs(3))
+        .skip_compatibility_check();
     if let Some(api_key) = &config.api_key {
         builder = builder.api_key(api_key.clone());
     }
@@ -629,10 +686,7 @@ async fn preflight_endpoints(
     let rest_health_endpoint = reqwest::Url::parse(&rest_health_url)
         .map(|url| format!("{}{}", url.origin().ascii_serialization(), url.path()))
         .unwrap_or_else(|_| "configured REST endpoint".into());
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|error| MemoryError::Backend(error.to_string()))?;
+    let client = build_rest_client(&rest_health_url, config.no_proxy, Duration::from_secs(3))?;
     let mut request = client.get(rest_health_url);
     if let Some(api_key) = &config.api_key {
         request = request.header("api-key", api_key);
@@ -1550,9 +1604,11 @@ impl VectorCollectionAdmin for QdrantVectorStore {
                     "alias_name": alias
                 }
             }));
-            let client = reqwest::Client::new();
+            let alias_url = format!("{}/collections/aliases", rest_url(&self.config));
+            let client =
+                build_rest_client(&alias_url, self.config.no_proxy, QDRANT_REQUEST_TIMEOUT)?;
             let mut request = client
-                .post(format!("{}/collections/aliases", rest_url(&self.config)))
+                .post(alias_url)
                 .json(&serde_json::json!({ "actions": actions }));
             if let Some(api_key) = &self.config.api_key {
                 request = request.header("api-key", api_key);
@@ -1914,9 +1970,67 @@ pub(crate) fn qdrant_error(error: impl std::fmt::Display) -> MemoryError {
     MemoryError::Backend(error.to_string())
 }
 
-/// The SDK checks the server version during construction. Build the fallback only on demand.
+const QDRANT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const QDRANT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const QDRANT_PRIMARY_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Return `true` when REST calls to `url` should ignore `HTTP_PROXY`/`HTTPS_PROXY`.
+pub(crate) fn should_bypass_proxy(url: &str, explicit_no_proxy: bool) -> bool {
+    if explicit_no_proxy {
+        return true;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") {
+        return true;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host);
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            let octets = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        Ok(IpAddr::V6(ip)) => {
+            let segments = ip.segments();
+            ip.is_loopback() || (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+fn build_rest_client(
+    url: &str,
+    explicit_no_proxy: bool,
+    timeout: Duration,
+) -> MemoryResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(QDRANT_CONNECT_TIMEOUT)
+        .timeout(timeout);
+    if should_bypass_proxy(url, explicit_no_proxy) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|error| MemoryError::Backend(error.to_string()))
+}
+
+/// Build a Qdrant gRPC client with bounded timeouts and no eager version probe at construction.
 fn build_qdrant_client(url: &str, api_key: Option<&str>) -> Result<Qdrant, QdrantError> {
-    let mut builder = Qdrant::from_url(url);
+    let mut builder = Qdrant::from_url(url)
+        .connect_timeout(QDRANT_CONNECT_TIMEOUT)
+        .timeout(QDRANT_REQUEST_TIMEOUT)
+        .skip_compatibility_check();
     if let Some(api_key) = api_key {
         builder = builder.api_key(api_key.to_string());
     }
@@ -1950,6 +2064,7 @@ fn transient_connect_error_class(display: &str) -> Option<&'static str> {
 
 /// `true` if `display` (the `Display` rendering of a Qdrant/transport error) matches one of the
 /// known transient connect/DNS patterns and is therefore safe to retry.
+#[cfg(test)]
 pub(crate) fn is_transient_connect_error(display: &str) -> bool {
     transient_connect_error_class(display).is_some()
 }
@@ -2017,10 +2132,34 @@ impl<E: std::fmt::Display> std::fmt::Display for RetryFailure<E> {
 /// Attempt accounting (what the unit tests below assert): a single transient failure followed by
 /// success costs exactly 2 calls to `op`; a persistent transient failure with no fallback costs
 /// exactly 2 calls to `op` before returning `Err`; a non-transient error costs exactly 1 call.
+fn is_fast_fail_connect_error(class: &str) -> bool {
+    matches!(
+        class,
+        "connection refused" | "connect error" | "timeout expired"
+    )
+}
+
+#[cfg(test)]
 async fn retry_transient<T, E, F, Fut, F2, Fut2>(
+    endpoint: &str,
+    op: F,
+    fallback: Option<(&str, F2)>,
+) -> Result<T, RetryFailure<E>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    F2: FnOnce() -> Fut2,
+    Fut2: std::future::Future<Output = Result<T, Arc<E>>>,
+    E: std::fmt::Display,
+{
+    retry_transient_inner(endpoint, op, fallback, false).await
+}
+
+async fn retry_transient_inner<T, E, F, Fut, F2, Fut2>(
     endpoint: &str,
     mut op: F,
     fallback: Option<(&str, F2)>,
+    fast_fallback_on_connect: bool,
 ) -> Result<T, RetryFailure<E>>
 where
     F: FnMut() -> Fut,
@@ -2033,10 +2172,22 @@ where
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
-    if !is_transient_connect_error(&first_error.to_string()) {
+    let first_message = first_error.to_string();
+    let Some(first_class) = transient_connect_error_class(&first_message) else {
         return Err(RetryFailure::Primary(first_error));
+    };
+    warn_qdrant_transient_once(endpoint, &first_message);
+    if fast_fallback_on_connect
+        && is_fast_fail_connect_error(first_class)
+        && let Some((fallback_endpoint, fallback_op)) = fallback
+    {
+        return fallback_op().await.map_err(|error| RetryFailure::Fallback {
+            primary: endpoint_origin(endpoint),
+            primary_failure: first_class,
+            fallback: endpoint_origin(fallback_endpoint),
+            error,
+        });
     }
-    warn_qdrant_transient_once(endpoint, &first_error.to_string());
     tokio::time::sleep(QDRANT_RETRY_DELAY).await;
 
     let second_error = match op().await {
@@ -2069,7 +2220,7 @@ async fn download_snapshot_file(
         collection,
         snapshot_name
     );
-    let client = reqwest::Client::new();
+    let client = build_rest_client(&url, config.no_proxy, QDRANT_REQUEST_TIMEOUT)?;
     let mut request = client.get(url);
     if let Some(api_key) = &config.api_key {
         request = request.header("api-key", api_key);
@@ -2137,14 +2288,15 @@ impl std::fmt::Display for QdrantEndpoints {
 mod tests {
     use super::QdrantVectorStore;
     use super::{
-        QdrantEndpoints, QdrantVectorStoreConfig, RetryFailure, is_transient_connect_error,
-        retry_transient,
+        QdrantEndpoints, QdrantVectorStoreConfig, RetryFailure, build_rest_client,
+        is_transient_connect_error, retry_transient, should_bypass_proxy,
     };
     use qdrant_client::{Qdrant, QdrantError};
     use std::sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::time::Duration;
 
     #[test]
     fn distinct_facets_require_a_complete_string_result() {
@@ -2416,6 +2568,7 @@ mod tests {
                 .unwrap(),
             config,
             fallback_client: OnceLock::new(),
+            primary_cooldown_until: Mutex::new(None),
         };
         assert_eq!(store.retry_request(|_| async { Ok(42) }).await.unwrap(), 42);
         assert!(store.fallback_client.get().is_none());
@@ -2427,7 +2580,8 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(store.primary_in_cooldown());
         assert!(matches!(error.terminal(), QdrantError::InvalidUri(_)));
         let diagnostic = error.to_string();
         assert!(diagnostic.contains("primary gRPC endpoint http://127.0.0.1:16334"));
@@ -2435,5 +2589,51 @@ mod tests {
             diagnostic
                 .contains("fallback gRPC endpoint http://127.0.0.1:26334 failed: Invalid URI")
         );
+    }
+
+    #[test]
+    fn should_bypass_proxy_matches_local_private_tailnet_and_explicit() {
+        for url in [
+            "http://127.0.0.1:6333/healthz",
+            "http://localhost:6333/healthz",
+            "http://host.local:6333/healthz",
+            "http://192.168.1.50:6333/healthz",
+            "http://10.0.0.5:6333/healthz",
+            "http://172.16.4.2:6333/healthz",
+            "http://100.64.0.10:6333/healthz",
+            "http://169.254.1.1:6333/healthz",
+            "http://[::1]:6333/healthz",
+            "http://[fd00::1]:6333/healthz",
+            "http://[fe80::1]:6333/healthz",
+        ] {
+            assert!(should_bypass_proxy(url, false), "expected bypass for {url}");
+        }
+        assert!(!should_bypass_proxy(
+            "https://qdrant.example.com:6333",
+            false
+        ));
+        assert!(should_bypass_proxy("https://qdrant.example.com:6333", true));
+    }
+
+    #[tokio::test]
+    async fn rest_preflight_bypasses_proxy_for_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        });
+        let url = format!("http://{addr}/healthz");
+        let client = build_rest_client(&url, false, Duration::from_secs(2)).expect("client");
+        let resp = client.get(&url).send().await.expect("loopback response");
+        assert!(resp.status().is_success());
+        server.await.expect("server task");
     }
 }

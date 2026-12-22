@@ -1,10 +1,11 @@
 {
   "name": "artesian",
-  "version": "0.5.27",
+  "version": "0.5.29",
   "description": "Manage project memory through the local Artesian MCP server with configurable toolsets.",
   "author": { "name": "Aquifer Labs" },
   "repository": "https://github.com/aquifer-labs/artesian",
   "license": "Apache-2.0",
+  "hooks": "./.claude-plugin/hooks.json",
   "mcpServers": {
     "artesian-memory": {
       "type": "stdio",
