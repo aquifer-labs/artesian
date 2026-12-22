@@ -3143,7 +3143,7 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
     let cwd = env::current_dir()?;
     write_memory_routing_snippets(&cwd, &options.project, &options.projects)?;
     if claude_code_detected(&config.agents) {
-        let report = install_claude_hooks(HookScope::Project)?;
+        let report = install_claude_hooks(HookScope::Project, None)?;
         print_claude_hooks_report(&report)?;
     }
     write_master_role_skill(&options.memory_root)?;
@@ -3674,10 +3674,11 @@ fn ensure_hook_command_with_matcher(
     let mut replaced = false;
     let mut found_exact = false;
     for group in event_groups.iter_mut() {
-        let group_matcher = group
+        let matcher_matches = group
             .as_object()
             .and_then(|object| object.get("matcher"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            == matcher;
         if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
             for handler in handlers.iter_mut() {
                 let is_command = handler
@@ -3691,9 +3692,9 @@ fn ensure_hook_command_with_matcher(
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if existing == command && group_matcher == matcher {
+                if existing == command && matcher_matches {
                     found_exact = true;
-                } else if existing.starts_with(replace_prefix) && group_matcher == matcher {
+                } else if existing.starts_with(replace_prefix) && matcher_matches {
                     if let Some(obj) = handler.as_object_mut() {
                         obj.insert("command".to_string(), Value::String(command.to_string()));
                         replaced = true;

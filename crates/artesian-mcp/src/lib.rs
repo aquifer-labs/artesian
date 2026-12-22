@@ -7952,10 +7952,12 @@ mod tests {
         }
     }
 
-    fn assert_no_boolean_true_schema(value: &Value, tool_name: &str) {
+    fn assert_no_boolean_true_schema(value: &serde_json::Value, tool_name: &str) {
         match value {
-            Value::Bool(true) => panic!("{tool_name} output_schema contains boolean true"),
-            Value::Object(map) => {
+            serde_json::Value::Bool(true) => {
+                panic!("{tool_name} output_schema contains boolean true")
+            }
+            serde_json::Value::Object(map) => {
                 for (key, child) in map {
                     if key == "additionalProperties" || key == "default" {
                         continue;
@@ -7963,7 +7965,7 @@ mod tests {
                     assert_no_boolean_true_schema(child, tool_name);
                 }
             }
-            Value::Array(items) => {
+            serde_json::Value::Array(items) => {
                 for item in items {
                     assert_no_boolean_true_schema(item, tool_name);
                 }
