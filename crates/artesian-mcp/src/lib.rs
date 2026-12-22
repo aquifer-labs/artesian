@@ -6812,13 +6812,21 @@ async fn serve_artesian_http(
     bind: std::net::SocketAddr,
     tool_names: ToolNames,
 ) -> anyhow::Result<()> {
-    use rmcp::transport::streamable_http_server::{
-        StreamableHttpService, session::local::LocalSessionManager,
-    };
     let mut server = MemoryServer::from_config(&config.memory)?
         .with_routing_config(routing)
         .with_router_enabled(config.coordination.router_enabled);
     server.tool_names = tool_names;
+    serve_artesian_http_server(server, bind).await
+}
+
+#[cfg(feature = "http")]
+async fn serve_artesian_http_server(
+    server: MemoryServer,
+    bind: std::net::SocketAddr,
+) -> anyhow::Result<()> {
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpService, session::local::LocalSessionManager,
+    };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         std::sync::Arc::new(LocalSessionManager::default()),
@@ -7007,6 +7015,7 @@ fn open_qdrant_store(config: &MemoryConfig) -> anyhow::Result<QdrantVectorStore>
         .clone()
         .or_else(|| env::var("QDRANT_FALLBACK_REST_URL").ok());
     vector_config.api_key = config.resolve_qdrant_api_key();
+    vector_config.no_proxy = config.qdrant_no_proxy;
     Ok(QdrantVectorStore::connect(vector_config)?)
 }
 
@@ -8136,6 +8145,7 @@ mod tests {
             qdrant_fallback_rest_url: None,
             qdrant_api_key_env: None,
             qdrant_api_key_file: None,
+            qdrant_no_proxy: false,
             local_rerank_enabled: true,
             hyde_enabled: false,
             multi_query_enabled: false,

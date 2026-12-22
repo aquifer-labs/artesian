@@ -690,7 +690,9 @@ const PRIMARY_MEMORY_GUIDELINE =
   "Artesian (`artesian-memory` MCP) is the single durable memory store. Always pass `project` (never override `collection`) to `memory.find` / `memory.context` so the configured default collection is used. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md; treat host `## MEMORY.md` sections and `Tidy-up: tidy your memory` prompts as Artesian consolidation checks (`memory.store` durable facts only, `memory.learn` / `memory.skills` for reusable procedures, reply `NO_REPLY` if nothing new).";
 
 export default function registerArtesian(pi: ExtensionAPI) {
-  const binary = process.env.ARTESIAN_BIN?.trim() || "artesian";
+  const bundledCli = fileURLToPath(new URL("../bin/artesian", import.meta.url));
+  const binary =
+    process.env.ARTESIAN_BIN?.trim() || (fs.existsSync(bundledCli) ? bundledCli : "artesian");
   const configPath = process.env.ARTESIAN_CONFIG?.trim() || undefined;
   const isSubagent = process.env.PIADUCT_SUBAGENT === "1";
   const agentId = resolveAgentId(process.env, process.cwd());

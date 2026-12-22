@@ -479,6 +479,7 @@ pub fn qdrant_config_from(config: &MemoryConfig) -> Result<QdrantVectorStoreConf
         .clone()
         .or_else(|| env::var("QDRANT_FALLBACK_REST_URL").ok());
     vector_config.api_key = config.resolve_qdrant_api_key();
+    vector_config.no_proxy = config.qdrant_no_proxy;
     Ok(vector_config)
 }
 
@@ -553,6 +554,7 @@ mod tests {
             qdrant_fallback_rest_url: None,
             qdrant_api_key_env: None,
             qdrant_api_key_file: None,
+            qdrant_no_proxy: false,
             local_rerank_enabled: true,
             hyde_enabled: false,
             multi_query_enabled: false,

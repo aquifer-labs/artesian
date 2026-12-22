@@ -1060,6 +1060,94 @@ fn check_stale_resume(cwd: &Path, problems: &mut usize) {
     }
 }
 
+fn canonical_config_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("ARTESIAN_CONFIG").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().ok().map(|home| home.join(".config")))?;
+    let candidate = config_home.join("artesian").join("artesian.toml");
+    candidate.exists().then_some(candidate)
+}
+
+fn check_native_plugins_and_duplicates(
+    registrations: &[McpRegistrationEntry],
+    problems: &mut usize,
+) {
+    if let Some(config) = canonical_config_path() {
+        report(
+            Level::Ok,
+            &format!("config: {}", config.display()),
+            None,
+            problems,
+        );
+    }
+    let Ok(home) = home_dir() else {
+        return;
+    };
+    let agy_plugin = home
+        .join(".gemini/config/plugins/artesian/plugin.json")
+        .is_file();
+    let claude_plugin = fs::read_to_string(home.join(".claude/plugins/installed_plugins.json"))
+        .ok()
+        .is_some_and(|text| text.contains("artesian@aquifer-labs"));
+    let codex_plugin = home
+        .join(".codex/plugins/cache/aquifer-labs/artesian")
+        .is_dir();
+
+    let mut installed = Vec::new();
+    if agy_plugin {
+        installed.push("Antigravity");
+    }
+    if claude_plugin {
+        installed.push("Claude Code");
+    }
+    if codex_plugin {
+        installed.push("Codex");
+    }
+    if !installed.is_empty() {
+        report(
+            Level::Ok,
+            &format!(
+                "plugins: native artesian plugin installed for {}",
+                installed.join(", ")
+            ),
+            None,
+            problems,
+        );
+    }
+    for reg in registrations {
+        let duplicate_fix = if claude_plugin && reg.source_label.starts_with("Claude Code (user") {
+            Some(
+                "remove manual artesian-memory from ~/.claude.json so only the native plugin runs",
+            )
+        } else if codex_plugin && reg.source_label == "Codex" {
+            Some(
+                "remove [mcp_servers.artesian-memory] in ~/.codex/config.toml to keep plugin only",
+            )
+        } else if agy_plugin && reg.source_label == ANTIGRAVITY_LABEL {
+            Some(
+                "remove manual artesian-memory from ~/.gemini/config/mcp_config.json to avoid dup",
+            )
+        } else {
+            None
+        };
+        if let Some(fix) = duplicate_fix {
+            report(
+                Level::Warn,
+                &format!(
+                    "duplicate ({}): manual '{}' overlaps the installed native artesian plugin",
+                    reg.source_label, reg.server_name
+                ),
+                Some(fix),
+                problems,
+            );
+        }
+    }
+}
+
 /// Run all `--mcp` checks and print an ok/warn/fail report. Returns an error (after printing
 /// everything) when any fail-level finding was seen, so scripts can gate on the exit code.
 pub(crate) async fn run(cwd: &Path) -> Result<()> {
@@ -1125,6 +1213,7 @@ pub(crate) async fn run(cwd: &Path) -> Result<()> {
         }
     }
 
+    check_native_plugins_and_duplicates(&registrations, &mut problems);
     check_stale_resume(cwd, &mut problems);
 
     println!();

@@ -142,7 +142,10 @@ pub async fn run() -> anyhow::Result<()> {
             server.tool_names = args.tool_names;
             crate::stdio::serve_stdio(server).await
         }
-        TransportArg::Http if args.plugin_memory => anyhow::bail!("--plugin-memory requires stdio"),
+        TransportArg::Http if args.plugin_memory => {
+            let toolset = resolve_plugin_toolset(args.plugin_toolset, config.plugin_toolset)?;
+            run_http_plugin_transport(config, routing, toolset, &args.bind, args.tool_names).await
+        }
         TransportArg::Stdio => {
             crate::serve_artesian_stdio(
                 config,
@@ -194,6 +197,37 @@ fn resolve_plugin_toolset(
             .map(PluginToolset::from)
             .map_err(|_| anyhow::anyhow!(expected())),
     }
+}
+
+#[cfg(feature = "http")]
+async fn run_http_plugin_transport(
+    config: ArtesianConfig,
+    routing: flume::RoutingConfig,
+    toolset: PluginToolset,
+    bind: &str,
+    tool_names: ToolNames,
+) -> anyhow::Result<()> {
+    let addr: std::net::SocketAddr = bind
+        .parse()
+        .map_err(|error| anyhow::anyhow!("invalid --bind {bind:?}: {error}"))?;
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "--plugin-memory --transport http requires a loopback bind address"
+    );
+    let mut server = crate::plugin_server(&config, routing, toolset).await?;
+    server.tool_names = tool_names;
+    crate::serve_artesian_http_server(server, addr).await
+}
+
+#[cfg(not(feature = "http"))]
+async fn run_http_plugin_transport(
+    _config: ArtesianConfig,
+    _routing: flume::RoutingConfig,
+    _toolset: PluginToolset,
+    _bind: &str,
+    _tool_names: ToolNames,
+) -> anyhow::Result<()> {
+    anyhow::bail!("--transport http requires building artesian-mcp with --features http")
 }
 
 #[cfg(feature = "http")]
@@ -249,6 +283,7 @@ fn load_runtime_config(args: &Args) -> anyhow::Result<(ArtesianConfig, flume::Ro
                 qdrant_fallback_rest_url: env::var("QDRANT_FALLBACK_REST_URL").ok(),
                 qdrant_api_key_env: Some(args.qdrant_api_key_env.clone()),
                 qdrant_api_key_file: args.qdrant_api_key_file.clone(),
+                qdrant_no_proxy: false,
                 local_rerank_enabled: true,
                 hyde_enabled: false,
                 multi_query_enabled: false,

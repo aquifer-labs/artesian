@@ -3107,6 +3107,7 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
             qdrant_fallback_rest_url: env::var("QDRANT_FALLBACK_REST_URL").ok(),
             qdrant_api_key_env: Some(options.qdrant_api_key_env),
             qdrant_api_key_file: options.qdrant_api_key_file,
+            qdrant_no_proxy: false,
             local_rerank_enabled: true,
             hyde_enabled: false,
             multi_query_enabled: false,
@@ -5194,7 +5195,7 @@ async fn harness_session_start(
         return Ok(());
     }
     enter_hook_cwd(&input)?;
-    let memory = memory_config_for_command(&config, root, backend)?;
+    let memory = memory_config_for_command(&resolve_hook_config_path(config), root, backend)?;
     let anchor_store = open_anchor_store(&memory);
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let backend_handle = open_memory_backend(&memory).ok();
@@ -5227,7 +5228,8 @@ async fn harness_pre_compact(
 ) -> Result<()> {
     let input = read_hook_input()?;
     enter_hook_cwd(&input)?;
-    let memory = memory_config_for_command(&config, root.clone(), backend)?;
+    let memory =
+        memory_config_for_command(&resolve_hook_config_path(config), root.clone(), backend)?;
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let anchor_store = open_anchor_store(&memory);
 
@@ -5304,7 +5306,7 @@ async fn antigravity_session_start(
         return Ok(());
     }
     enter_hook_cwd(&input)?;
-    let memory = memory_config_for_command(&config, root, backend)?;
+    let memory = memory_config_for_command(&resolve_hook_config_path(config), root, backend)?;
     let anchor_store = open_anchor_store(&memory);
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let Some(anchor) = resolve_hook_recovery_anchor(&anchor_store, None, &key, false).await else {
@@ -5339,7 +5341,9 @@ async fn antigravity_stop(
         return Ok(());
     }
     let _ = enter_hook_cwd(&input);
-    if let Ok(memory) = memory_config_for_command(&config, root, backend) {
+    if let Ok(memory) =
+        memory_config_for_command(&resolve_hook_config_path(config), root, backend)
+    {
         let anchor_store = open_anchor_store(&memory);
         let key = SessionKey::new(None, input.session_id.clone(), None);
         let mut anchor = anchor_store
@@ -6723,6 +6727,29 @@ fn open_backend_for_command(
     open_memory_backend(&config)
 }
 
+fn resolve_hook_config_path(config: PathBuf) -> PathBuf {
+    if config.exists() || config != Path::new(DEFAULT_CONFIG) {
+        return config;
+    }
+    if let Some(explicit) = env::var_os("ARTESIAN_CONFIG").filter(|p| !p.is_empty()) {
+        let path = PathBuf::from(explicit);
+        if path.exists() {
+            return path;
+        }
+    }
+    let config_home = env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().ok().map(|home| home.join(".config")));
+    if let Some(home) = config_home {
+        let candidate = home.join("artesian").join(DEFAULT_CONFIG);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    config
+}
+
 fn memory_config_for_command(
     config_path: &Path,
     root: PathBuf,
@@ -6759,6 +6786,7 @@ fn resolve_command_memory_config(
             qdrant_fallback_rest_url: env::var("QDRANT_FALLBACK_REST_URL").ok(),
             qdrant_api_key_env: Some("QDRANT_API_KEY".to_string()),
             qdrant_api_key_file: None,
+            qdrant_no_proxy: false,
             local_rerank_enabled: true,
             hyde_enabled: false,
             multi_query_enabled: false,
@@ -7481,6 +7509,7 @@ mod tests {
             qdrant_fallback_rest_url: None,
             qdrant_api_key_env: Some("QDRANT__SERVICE__API_KEY".to_string()),
             qdrant_api_key_file: Some("~/.macray/qdrant.env".to_string()),
+            qdrant_no_proxy: false,
             local_rerank_enabled: true,
             hyde_enabled: false,
             multi_query_enabled: false,
