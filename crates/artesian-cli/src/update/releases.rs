@@ -22,7 +22,7 @@ use super::{
 pub(super) struct Release([u32; 3]);
 
 impl Release {
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         let version = value
             .split('.')
             .map(|part| {

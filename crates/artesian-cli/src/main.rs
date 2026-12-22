@@ -562,15 +562,22 @@ enum Command {
         #[arg(long)]
         mcp: bool,
     },
-    /// Update Artesian via its package manager, then report installed surfaces and stale MCP
-    /// servers. A convenience wrapper — config, MCP registrations, and stored memory are untouched.
+    /// Update Artesian via Homebrew, unify shadowed binaries, refresh native harness plugins,
+    /// deduplicate overlapping manual MCP entries, restart stale servers/LaunchAgents, and prune
+    /// unused plugin caches. Config, credentials, and stored memory are untouched.
     Update {
-        /// Request exit for verified older Homebrew stdio MCP servers after the update.
+        /// Accepted for backward compatibility (restarting verified stale MCP servers is now default).
         #[arg(long)]
         restart_stale: bool,
-        /// Inspect installed versions and live executable images without upgrading or signaling.
+        /// Do not terminate stale stdio MCP servers or restart LaunchAgents.
+        #[arg(long, conflicts_with = "restart_stale")]
+        no_restart_stale: bool,
+        /// Inspect installed versions, shadows, plugins, duplicates, and live processes without modifying anything.
         #[arg(long, conflicts_with = "restart_stale")]
         report_only: bool,
+        /// Internal flag used after Homebrew upgrades to run reconciliation from the new binary.
+        #[arg(long, hide = true)]
+        skip_brew: bool,
     },
 }
 
@@ -2071,9 +2078,11 @@ async fn main() -> Result<()> {
             mcp,
         } => doctor(config, root, backend, mcp).await,
         Command::Update {
-            restart_stale,
+            restart_stale: _,
+            no_restart_stale,
             report_only,
-        } => update::update(restart_stale, report_only),
+            skip_brew,
+        } => update::update(!no_restart_stale, report_only, skip_brew),
     }
 }
 

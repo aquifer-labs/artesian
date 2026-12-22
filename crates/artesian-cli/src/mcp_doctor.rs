@@ -248,6 +248,12 @@ fn read_codex_toml(path: &Path) -> BTreeMap<String, RawServerEntry> {
     };
     servers
         .iter()
+        .filter(|(_, item)| {
+            item.as_table_like()
+                .and_then(|t| t.get("enabled"))
+                .and_then(|v| v.as_bool())
+                != Some(false)
+        })
         .map(|(name, item)| {
             let table = item.as_table_like();
             let command = table
@@ -1695,6 +1701,21 @@ mod tests {
         let entry = entries.get("artesian-memory").expect("entry present");
         assert_eq!(entry.command, "/opt/homebrew/opt/artesian/bin/artesian-mcp");
         assert_eq!(entry.args, vec!["--config", "/tmp/artesian.toml"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_codex_toml_skips_disabled_entries() {
+        let dir = tempdir();
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[mcp_servers.artesian-memory]\ncommand = \"artesian-mcp\"\n\n[mcp_servers.openbot_artesian-memory]\ncommand = \"openbot-mcp\"\nenabled = false\n",
+        )
+        .unwrap();
+        let entries = read_codex_toml(&path);
+        assert!(entries.contains_key("artesian-memory"));
+        assert!(!entries.contains_key("openbot_artesian-memory"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

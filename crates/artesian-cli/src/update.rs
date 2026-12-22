@@ -13,30 +13,33 @@ use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod processes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod reconcile;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod releases;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use processes::{ProcessImage, Termination};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use releases::{BrewInstall, Provenance, ReleaseCatalog, RuntimeRelease};
+use releases::{BrewInstall, Provenance, Release, ReleaseCatalog, RuntimeRelease};
 
 const HOMEBREW_FORMULA: &str = "aquifer-labs/tap/artesian";
 const RESTART_GRACE: Duration = Duration::from_secs(2);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn update(restart_stale: bool, report_only: bool) -> Result<()> {
+pub(crate) fn update(restart_stale: bool, report_only: bool, skip_brew: bool) -> Result<()> {
     println!("artesian update");
 
+    let home = crate::home_dir().ok();
     let cache = env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
     let brew = BrewInstall::detect();
-    let before =
-        (!report_only && brew.is_some()).then(|| ReleaseCatalog::read(brew.as_ref(), None));
+    let before = (!report_only && !skip_brew && brew.is_some())
+        .then(|| ReleaseCatalog::read(brew.as_ref(), None));
     // Darwin may lose the name returned by proc_pidpath when Homebrew unlinks the old
     // executable. Keep its process-scoped main image from before the package operation.
-    let previous = if cfg!(target_os = "macos") && !report_only && brew.is_some() {
+    let previous = if cfg!(target_os = "macos") && !report_only && !skip_brew && brew.is_some() {
         discover_update_mcp_processes()
             .unwrap_or_default()
             .into_iter()
@@ -48,46 +51,133 @@ pub(crate) fn update(restart_stale: bool, report_only: bool) -> Result<()> {
     };
 
     let (brew, upgrade) = if report_only {
-        println!("Report only: inspecting packages and running MCP processes.\n");
+        println!(
+            "Report only: inspecting packages, shadows, plugins, duplicates, and running MCP processes.\n"
+        );
         (brew, None)
+    } else if skip_brew {
+        (brew, Some(BrewUpdateOutcome::UpgradeSucceeded))
     } else {
         let outcome = run_brew_update();
         print!("{}", render_brew_update_outcome(&outcome));
         (BrewInstall::detect(), Some(outcome))
     };
+
+    // After Homebrew upgrades to a newer release, hand off reconciliation to the new binary so
+    // embedded plugin files and deduplication always match the newly installed version.
+    if !report_only
+        && !skip_brew
+        && matches!(upgrade, Some(BrewUpdateOutcome::UpgradeSucceeded))
+        && let Some(brew_install) = brew.as_ref()
+    {
+        let new_bin = brew_install.prefix.join("bin/artesian");
+        let self_ver = Release::parse(env!("CARGO_PKG_VERSION"));
+        if let VersionProbe::Found(ref line) = probe_binary_version(&new_bin)
+            && let Some(ver_str) = line.split_whitespace().last()
+            && let (Some(new_ver), Some(cur_ver)) = (Release::parse(ver_str), self_ver)
+            && new_ver > cur_ver
+        {
+            println!(
+                "Handing off post-upgrade reconciliation to {} ({new_ver})...",
+                new_bin.display()
+            );
+            let mut cmd = Command::new(&new_bin);
+            cmd.args(["update", "--skip-brew"]);
+            if !restart_stale {
+                cmd.arg("--no-restart-stale");
+            }
+            let status = cmd.status()?;
+            if !status.success() {
+                anyhow::bail!("post-upgrade `artesian update --skip-brew` failed ({status})");
+            }
+            return Ok(());
+        }
+    }
+
     let mut catalog = ReleaseCatalog::read(brew.as_ref(), cache.as_deref());
     if let Some(before) = before {
         catalog.remember(before);
     }
     catalog.recognize_self();
+
+    if let (Some(home_dir), Some(brew_install)) = (home.as_deref(), brew.as_ref()) {
+        let canonical = brew_install.prefix.join("bin/artesian");
+        let shadow_lines =
+            reconcile::reconcile_shadowed_binaries(home_dir, &canonical, report_only);
+        if !shadow_lines.is_empty() {
+            println!("Binary unification:");
+            for line in shadow_lines {
+                println!("{line}");
+            }
+            println!();
+        }
+    }
+
+    if let Some(home_dir) = home.as_deref() {
+        let plugin_lines = reconcile::update_harness_plugins(home_dir, report_only);
+        if !plugin_lines.is_empty() {
+            println!("Plugins:");
+            for line in plugin_lines {
+                println!("{line}");
+            }
+            println!();
+        }
+        let dedup_lines = reconcile::deduplicate_mcp_registrations(home_dir, report_only);
+        if !dedup_lines.is_empty() {
+            println!("MCP deduplication:");
+            for line in dedup_lines {
+                println!("{line}");
+            }
+            println!();
+        }
+    }
+
     let report = collect_update_surface_report(&catalog, &previous);
     print!("{}", render_update_surface_report(&report));
 
-    let targets = report
+    let targets: Vec<_> = report
         .running_mcp
         .processes
         .iter()
-        .filter_map(|status| status.restart.as_ref());
-    let upgrade_succeeded = matches!(upgrade, Some(BrewUpdateOutcome::UpgradeSucceeded));
-    if restart_stale && upgrade_succeeded {
-        print!("{}", render_termination_outcome(targets));
-    } else if restart_stale {
-        println!("Restart: skipped because the Homebrew upgrade did not succeed.");
-    } else if (report_only || upgrade_succeeded) && targets.count() > 0 {
+        .filter_map(|status| status.restart.as_ref())
+        .collect();
+    if !report_only && restart_stale && catalog.active_homebrew.is_some() {
+        print!("{}", render_termination_outcome(targets.into_iter()));
+        if let Some(home_dir) = home.as_deref() {
+            let agent_lines = reconcile::restart_loaded_launch_agents(home_dir);
+            if !agent_lines.is_empty() {
+                println!("LaunchAgents:");
+                for line in agent_lines {
+                    println!("{line}");
+                }
+                println!();
+            }
+        }
+    } else if !report_only && !restart_stale && !targets.is_empty() {
         println!(
-            "Restart: run `artesian update --restart-stale` to request exit for verified older Homebrew stdio MCP servers."
+            "Restart: skipped (--no-restart-stale); run `artesian update` to restart verified older stdio MCP servers."
         );
     }
 
-    println!("Plugins: native plugins reuse this binary via the unified launcher when compatible.");
+    if let Some(cache_root) = cache.as_deref() {
+        let prune_lines = reconcile::prune_stale_plugin_cache(cache_root, &catalog, report_only);
+        if !prune_lines.is_empty() {
+            println!("Plugin cache:");
+            for line in prune_lines {
+                println!("{line}");
+            }
+            println!();
+        }
+    }
+
     println!(
-        "Doctor: run `artesian doctor` after MCP clients reconnect to verify config/backend health."
+        "Doctor: run `artesian doctor --mcp` after MCP clients reconnect to verify config/backend health."
     );
     Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn update(_restart_stale: bool, _report_only: bool) -> Result<()> {
+pub(crate) fn update(_restart_stale: bool, _report_only: bool, _skip_brew: bool) -> Result<()> {
     anyhow::bail!("update process verification is supported on macOS and Linux")
 }
 
@@ -127,12 +217,18 @@ fn run_brew_update() -> BrewUpdateOutcome {
             current_exe: env::current_exe().ok(),
         },
         BrewUpgradePlan::Upgrade => {
-            println!("Homebrew: upgrading {HOMEBREW_FORMULA}...");
+            println!("Homebrew: refreshing taps and upgrading {HOMEBREW_FORMULA}...");
+            let _ = Command::new("brew").arg("update").status();
             match Command::new("brew")
                 .args(["upgrade", HOMEBREW_FORMULA])
                 .status()
             {
-                Ok(status) if status.success() => BrewUpdateOutcome::UpgradeSucceeded,
+                Ok(status) if status.success() => {
+                    let _ = Command::new("brew")
+                        .args(["link", "--overwrite", "artesian"])
+                        .status();
+                    BrewUpdateOutcome::UpgradeSucceeded
+                }
                 Ok(_) => BrewUpdateOutcome::UpgradeNonZero,
                 Err(error) => BrewUpdateOutcome::UpgradeFailed(error.to_string()),
             }
@@ -459,7 +555,12 @@ fn classify_running_mcp_processes(
                 image.stdio_mcp
                     && binary_state == McpBinaryState::Stale
                     && catalog.active_homebrew.is_some()
-                    && runtime.is_some_and(|runtime| runtime.provenance == Provenance::Homebrew)
+                    && runtime.is_some_and(|runtime| {
+                        matches!(
+                            runtime.provenance,
+                            Provenance::Homebrew | Provenance::PluginCache
+                        )
+                    })
             });
             McpProcessStatus {
                 process,
