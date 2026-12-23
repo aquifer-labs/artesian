@@ -771,6 +771,7 @@ fn stale_resume_findings(cwd: &Path) -> Result<Vec<StaleResumeFinding>> {
 // Top-level `artesian doctor --mcp` report.
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Level {
     Ok,
     Warn,
@@ -1146,6 +1147,12 @@ pub(crate) struct NativePlugins {
     pub codex: Option<String>,
 }
 
+impl NativePlugins {
+    pub(crate) fn any_installed(&self) -> bool {
+        self.agy.is_some() || self.claude.is_some() || self.codex.is_some()
+    }
+}
+
 pub(crate) fn codex_home(home: &Path) -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
@@ -1249,8 +1256,27 @@ fn detect_native_plugins_in(home: &Path, codex_dir: &Path) -> NativePlugins {
     NativePlugins { agy, claude, codex }
 }
 
+fn empty_registrations_finding(
+    native: &NativePlugins,
+) -> (Level, &'static str, Option<&'static str>) {
+    if native.any_installed() {
+        (
+            Level::Ok,
+            "registrations: managed by native plugin(s) (no manual MCP entries needed)",
+            None,
+        )
+    } else {
+        (
+            Level::Warn,
+            "registrations: no artesian MCP registrations found",
+            Some("run `artesian init --register-mcp`"),
+        )
+    }
+}
+
 fn check_native_plugins_and_duplicates(
     registrations: &[McpRegistrationEntry],
+    native: &NativePlugins,
     problems: &mut usize,
 ) {
     if let Some(config) = canonical_config_path() {
@@ -1261,10 +1287,6 @@ fn check_native_plugins_and_duplicates(
             problems,
         );
     }
-    let Ok(home) = home_dir() else {
-        return;
-    };
-    let native = detect_native_plugins(&home);
     let current = env!("CARGO_PKG_VERSION");
 
     let entries = [
@@ -1338,14 +1360,14 @@ pub(crate) async fn run(cwd: &Path) -> Result<()> {
     println!("artesian doctor --mcp (v{})", env!("CARGO_PKG_VERSION"));
     let mut problems = 0usize;
 
+    let native = home_dir()
+        .ok()
+        .map(|home| detect_native_plugins(&home))
+        .unwrap_or_default();
     let registrations = collect_registrations();
     if registrations.is_empty() {
-        report(
-            Level::Warn,
-            "registrations: no artesian MCP registrations found",
-            Some("run `artesian init --register-mcp`"),
-            &mut problems,
-        );
+        let (level, line, fix) = empty_registrations_finding(&native);
+        report(level, line, fix, &mut problems);
     } else {
         report(
             Level::Ok,
@@ -1397,7 +1419,7 @@ pub(crate) async fn run(cwd: &Path) -> Result<()> {
         }
     }
 
-    check_native_plugins_and_duplicates(&registrations, &mut problems);
+    check_native_plugins_and_duplicates(&registrations, &native, &mut problems);
     check_stale_resume(cwd, &mut problems);
 
     println!();
@@ -1926,5 +1948,21 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&disabled_dir);
+    }
+
+    #[test]
+    fn empty_registrations_finding_ok_when_native_plugins_installed() {
+        let (level, msg, fix) = empty_registrations_finding(&NativePlugins::default());
+        assert_eq!(level, Level::Warn);
+        assert!(msg.contains("no artesian MCP registrations found"));
+        assert_eq!(fix, Some("run `artesian init --register-mcp`"));
+
+        let (level, msg, fix) = empty_registrations_finding(&NativePlugins {
+            codex: Some("0.6.2".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(level, Level::Ok);
+        assert!(msg.contains("managed by native plugin(s)"));
+        assert_eq!(fix, None);
     }
 }
