@@ -77,6 +77,23 @@ pub(crate) fn update(restart_stale: bool, report_only: bool, skip_brew: bool) ->
             && let (Some(new_ver), Some(cur_ver)) = (Release::parse(ver_str), self_ver)
             && new_ver > cur_ver
         {
+            if restart_stale {
+                let mut pre_catalog = ReleaseCatalog::read(brew.as_ref(), cache.as_deref());
+                if let Some(before) = before {
+                    pre_catalog.remember(before);
+                }
+                pre_catalog.recognize_self();
+                if pre_catalog.active_homebrew.is_some()
+                    && let Ok(running) = discover_update_mcp_processes()
+                {
+                    let statuses = classify_running_mcp_processes(running, &pre_catalog, &previous);
+                    let targets: Vec<_> =
+                        statuses.iter().filter_map(|s| s.restart.as_ref()).collect();
+                    if !targets.is_empty() {
+                        print!("{}", render_termination_outcome(targets.into_iter()));
+                    }
+                }
+            }
             println!(
                 "Handing off post-upgrade reconciliation to {} ({new_ver})...",
                 new_bin.display()
@@ -132,7 +149,7 @@ pub(crate) fn update(restart_stale: bool, report_only: bool, skip_brew: bool) ->
         }
     }
 
-    let report = collect_update_surface_report(&catalog, &previous);
+    let report = collect_update_surface_report(home.as_deref(), &catalog, &previous);
     print!("{}", render_update_surface_report(&report));
 
     let targets: Vec<_> = report
@@ -207,6 +224,19 @@ enum BrewUpdateOutcome {
     UpgradeFailed(String),
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn brew_bin_linked(brew: &BrewInstall) -> bool {
+    let Some(brew_root) = brew.prefix.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let linked = brew_root.join("bin/artesian");
+    let target = brew.prefix.join("bin/artesian");
+    matches!(
+        (fs::canonicalize(linked), fs::canonicalize(target)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
 fn run_brew_update() -> BrewUpdateOutcome {
     let brew_available = command_success("brew", ["--version"]);
     let brew_managed = brew_available && command_success("brew", ["list", HOMEBREW_FORMULA]);
@@ -224,9 +254,17 @@ fn run_brew_update() -> BrewUpdateOutcome {
                 .status()
             {
                 Ok(status) if status.success() => {
-                    let _ = Command::new("brew")
-                        .args(["link", "--overwrite", "artesian"])
-                        .status();
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let needs_link = BrewInstall::detect()
+                        .as_ref()
+                        .is_none_or(|b| !brew_bin_linked(b));
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    let needs_link = true;
+                    if needs_link {
+                        let _ = Command::new("brew")
+                            .args(["link", "--overwrite", "artesian"])
+                            .status();
+                    }
                     BrewUpdateOutcome::UpgradeSucceeded
                 }
                 Ok(_) => BrewUpdateOutcome::UpgradeNonZero,
@@ -295,10 +333,27 @@ pub(crate) enum VersionProbe {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpRegistrationState {
+    Registered,
+    NativePlugin,
+    Missing,
+}
+
+impl McpRegistrationState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::NativePlugin => "native plugin",
+            Self::Missing => "missing",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct McpRegistrationReport {
     surface: String,
-    registered: bool,
+    state: McpRegistrationState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,6 +408,7 @@ struct McpProcessStatus {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn collect_update_surface_report(
+    home: Option<&Path>,
     catalog: &ReleaseCatalog,
     previous: &BTreeMap<u32, ProcessImage>,
 ) -> UpdateSurfaceReport {
@@ -360,11 +416,26 @@ fn collect_update_surface_report(
         .into_iter()
         .map(|name| detect_installed_binary(name, catalog))
         .collect();
+    let native = home
+        .map(crate::mcp_doctor::detect_native_plugins)
+        .unwrap_or_default();
     let registrations = crate::mcp_registration_status()
         .into_iter()
-        .map(|(surface, registered)| McpRegistrationReport {
-            surface: surface.to_string(),
-            registered,
+        .map(|(surface, registered)| {
+            let state = if registered {
+                McpRegistrationState::Registered
+            } else if (surface == "Claude Code (user ~/.claude.json)" && native.claude.is_some())
+                || (surface == "Codex" && native.codex.is_some())
+                || (surface == crate::mcp_doctor::ANTIGRAVITY_LABEL && native.agy.is_some())
+            {
+                McpRegistrationState::NativePlugin
+            } else {
+                McpRegistrationState::Missing
+            };
+            McpRegistrationReport {
+                surface: surface.to_string(),
+                state,
+            }
         })
         .collect();
     let zed_extension = detect_zed_extension();
@@ -803,11 +874,7 @@ fn render_update_surface_report(report: &UpdateSurfaceReport) -> String {
         output.push_str(&format!(
             "  {}: {}\n",
             registration.surface,
-            if registration.registered {
-                "registered"
-            } else {
-                "missing"
-            }
+            registration.state.label()
         ));
     }
 
@@ -973,15 +1040,15 @@ mod tests {
             registrations: vec![
                 McpRegistrationReport {
                     surface: "Claude Code (user ~/.claude.json)".to_string(),
-                    registered: true,
+                    state: McpRegistrationState::Registered,
                 },
                 McpRegistrationReport {
                     surface: "Codex".to_string(),
-                    registered: true,
+                    state: McpRegistrationState::NativePlugin,
                 },
                 McpRegistrationReport {
                     surface: "Zed".to_string(),
-                    registered: false,
+                    state: McpRegistrationState::Missing,
                 },
             ],
             zed_extension: ZedExtensionStatus::Present(vec![PathBuf::from(
@@ -998,6 +1065,8 @@ mod tests {
         assert!(text.contains("artesian: /opt/homebrew/bin/artesian"));
         assert!(text.contains("version: artesian 0.5.0"));
         assert!(text.contains("Claude Code (user ~/.claude.json): registered"));
+        assert!(text.contains("Codex: native plugin"));
+        assert!(text.contains("Zed: missing"));
         assert!(text.contains("artesian-zed detected"));
         assert!(text.contains("pid=100 pgid=100"));
         assert!(text.contains("state=STALE"));
@@ -1020,6 +1089,32 @@ mod tests {
         assert!(text.contains("Homebrew: not found"));
         assert!(text.contains("skipped the brew upgrade"));
         assert!(text.contains("inspect installed surfaces"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn brew_bin_linked_detects_linked_and_unlinked_prefixes() {
+        use std::os::unix::fs::symlink;
+
+        let dir = artesian_test_support::TempDir::new("update-brew-linked");
+        let root = dir.path();
+        let cellar_bin = root.join("Cellar/artesian/0.6.2/bin");
+        let opt_prefix = root.join("opt/artesian");
+        let brew_bin = root.join("bin");
+        fs::create_dir_all(&cellar_bin).unwrap();
+        fs::create_dir_all(opt_prefix.parent().unwrap()).unwrap();
+        fs::create_dir_all(&brew_bin).unwrap();
+        fs::write(cellar_bin.join("artesian"), "").unwrap();
+        symlink(cellar_bin.parent().unwrap(), &opt_prefix).unwrap();
+
+        let brew = BrewInstall {
+            cellar: root.join("Cellar/artesian"),
+            prefix: opt_prefix,
+        };
+        assert!(!brew_bin_linked(&brew));
+
+        symlink(cellar_bin.join("artesian"), brew_bin.join("artesian")).unwrap();
+        assert!(brew_bin_linked(&brew));
     }
 }
 

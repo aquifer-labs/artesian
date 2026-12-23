@@ -1002,6 +1002,17 @@ fn check_path_health(reg: &McpRegistrationEntry, problems: &mut usize) {
     }
 }
 
+fn is_script_interpreter(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "python" | "python3" | "node" | "sh" | "bash" | "zsh" | "env" | "ruby" | "perl"
+    ) || lower.starts_with("python3.")
+}
+
 fn check_version_drift(target: &str, current_version: &str, problems: &mut usize) {
     let label = format!("version ({target})");
     let Some(path) = resolve_registered_command(target) else {
@@ -1013,6 +1024,15 @@ fn check_version_drift(target: &str, current_version: &str, problems: &mut usize
         );
         return;
     };
+    if is_script_interpreter(&path) {
+        report(
+            Level::Ok,
+            &format!("{label}: wrapper invokes script interpreter; verified via handshake below"),
+            None,
+            problems,
+        );
+        return;
+    }
     match probe_binary_version(&path) {
         VersionProbe::Found(text) => {
             let found = version_token(&text);
@@ -1119,6 +1139,116 @@ fn canonical_config_path() -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NativePlugins {
+    pub agy: Option<String>,
+    pub claude: Option<String>,
+    pub codex: Option<String>,
+}
+
+pub(crate) fn codex_home(home: &Path) -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+}
+
+pub(crate) fn codex_plugin_enabled(codex_dir: &Path) -> bool {
+    let config_path = codex_dir.join("config.toml");
+    let explicit = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|doc| {
+            doc.get("plugins")
+                .and_then(|p| p.as_table_like())
+                .and_then(|p| p.get("artesian@aquifer-labs"))
+                .and_then(|e| e.as_table_like())
+                .and_then(|e| e.get("enabled"))
+                .and_then(|v| v.as_bool())
+        });
+    match explicit {
+        Some(false) => false,
+        Some(true) => true,
+        None => codex_dir
+            .join("plugins/cache/aquifer-labs/artesian")
+            .is_dir(),
+    }
+}
+
+fn parse_semver_triple(value: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = value.split('.');
+    let parse_part = |part: Option<&str>| {
+        let s = part?;
+        let n = s.parse::<u32>().ok()?;
+        (n.to_string() == s).then_some(n)
+    };
+    let triple = (
+        parse_part(parts.next())?,
+        parse_part(parts.next())?,
+        parse_part(parts.next())?,
+    );
+    parts.next().is_none().then_some(triple)
+}
+
+pub(crate) fn detect_native_plugins(home: &Path) -> NativePlugins {
+    detect_native_plugins_in(home, &codex_home(home))
+}
+
+fn detect_native_plugins_in(home: &Path, codex_dir: &Path) -> NativePlugins {
+    let agy_path = home.join(".gemini/config/plugins/artesian/plugin.json");
+    let agy = agy_path.is_file().then(|| {
+        fs::read_to_string(&agy_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| "installed".to_string())
+    });
+
+    let claude_path = home.join(".claude/plugins/installed_plugins.json");
+    let claude = fs::read_to_string(&claude_path).ok().and_then(|text| {
+        if let Ok(json) = serde_json::from_str::<Value>(&text) {
+            let entry = json
+                .get("plugins")
+                .and_then(|p| p.get("artesian@aquifer-labs"))
+                .or_else(|| json.get("artesian@aquifer-labs"));
+            if let Some(val) = entry {
+                let version = val
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("version"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "installed".to_string());
+                return Some(version);
+            }
+        }
+        text.contains("artesian@aquifer-labs")
+            .then(|| "installed".to_string())
+    });
+
+    let codex = codex_plugin_enabled(codex_dir).then(|| {
+        let cache = codex_dir.join("plugins/cache/aquifer-labs/artesian");
+        fs::read_dir(&cache)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                if !entry.path().is_dir() {
+                    return None;
+                }
+                let name = entry.file_name().into_string().ok()?;
+                let ver = parse_semver_triple(&name)?;
+                Some((ver, name))
+            })
+            .max_by_key(|(ver, _)| *ver)
+            .map(|(_, name)| name)
+            .unwrap_or_else(|| "installed".to_string())
+    });
+
+    NativePlugins { agy, claude, codex }
+}
+
 fn check_native_plugins_and_duplicates(
     registrations: &[McpRegistrationEntry],
     problems: &mut usize,
@@ -1134,25 +1264,23 @@ fn check_native_plugins_and_duplicates(
     let Ok(home) = home_dir() else {
         return;
     };
-    let agy_plugin = home
-        .join(".gemini/config/plugins/artesian/plugin.json")
-        .is_file();
-    let claude_plugin = fs::read_to_string(home.join(".claude/plugins/installed_plugins.json"))
-        .ok()
-        .is_some_and(|text| text.contains("artesian@aquifer-labs"));
-    let codex_plugin = home
-        .join(".codex/plugins/cache/aquifer-labs/artesian")
-        .is_dir();
+    let native = detect_native_plugins(&home);
+    let current = env!("CARGO_PKG_VERSION");
 
+    let entries = [
+        ("Antigravity", native.agy.as_deref()),
+        ("Claude Code", native.claude.as_deref()),
+        ("Codex", native.codex.as_deref()),
+    ];
     let mut installed = Vec::new();
-    if agy_plugin {
-        installed.push("Antigravity");
-    }
-    if claude_plugin {
-        installed.push("Claude Code");
-    }
-    if codex_plugin {
-        installed.push("Codex");
+    for (name, version) in entries {
+        if let Some(ver) = version {
+            if ver == "installed" {
+                installed.push(name.to_string());
+            } else {
+                installed.push(format!("{name} ({ver})"));
+            }
+        }
     }
     if !installed.is_empty() {
         report(
@@ -1165,12 +1293,27 @@ fn check_native_plugins_and_duplicates(
             problems,
         );
     }
+    for (name, version) in entries {
+        if let Some(ver) = version
+            && ver != "installed"
+            && ver != current
+        {
+            report(
+                Level::Warn,
+                &format!("plugins ({name}): installed plugin is {ver}, this CLI is {current}"),
+                Some("run `artesian update` to sync native plugins"),
+                problems,
+            );
+        }
+    }
     for reg in registrations {
-        let duplicate_fix = if claude_plugin && reg.source_label.starts_with("Claude Code (user") {
+        let duplicate_fix = if native.claude.is_some()
+            && reg.source_label.starts_with("Claude Code (user")
+        {
             Some("remove manual artesian-memory from ~/.claude.json so only the native plugin runs")
-        } else if codex_plugin && reg.source_label == "Codex" {
+        } else if native.codex.is_some() && reg.source_label == "Codex" {
             Some("remove [mcp_servers.artesian-memory] in ~/.codex/config.toml to keep plugin only")
-        } else if agy_plugin && reg.source_label == ANTIGRAVITY_LABEL {
+        } else if native.agy.is_some() && reg.source_label == ANTIGRAVITY_LABEL {
             Some("remove manual artesian-memory from ~/.gemini/config/mcp_config.json to avoid dup")
         } else {
             None
@@ -1717,5 +1860,71 @@ mod tests {
         assert!(entries.contains_key("artesian-memory"));
         assert!(!entries.contains_key("openbot_artesian-memory"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_script_interpreter_recognizes_common_interpreters() {
+        for path in [
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/python3.14",
+            "/usr/local/bin/node",
+            "/bin/sh",
+            "/usr/bin/env",
+        ] {
+            assert!(is_script_interpreter(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/opt/homebrew/bin/artesian-mcp",
+            "/Users/example/bin/run-artesian-mcp.sh",
+        ] {
+            assert!(!is_script_interpreter(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn detect_native_plugins_reads_versions_and_respects_disabled_codex() {
+        let dir = tempdir();
+        let agy_dir = dir.join(".gemini/config/plugins/artesian");
+        fs::create_dir_all(&agy_dir).unwrap();
+        fs::write(agy_dir.join("plugin.json"), r#"{"version":"0.6.1"}"#).unwrap();
+
+        let claude_dir = dir.join(".claude/plugins");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("installed_plugins.json"),
+            r#"{"plugins":{"artesian@aquifer-labs":[{"version":"0.6.1"}]}}"#,
+        )
+        .unwrap();
+
+        let codex_dir = dir.join(".codex");
+        fs::create_dir_all(codex_dir.join("plugins/cache/aquifer-labs/artesian/0.6.0")).unwrap();
+        fs::create_dir_all(codex_dir.join("plugins/cache/aquifer-labs/artesian/0.6.1")).unwrap();
+        fs::write(
+            codex_dir.join("config.toml"),
+            "[plugins.\"artesian@aquifer-labs\"]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let detected = detect_native_plugins_in(&dir, &codex_dir);
+        assert_eq!(detected.agy.as_deref(), Some("0.6.1"));
+        assert_eq!(detected.claude.as_deref(), Some("0.6.1"));
+        assert_eq!(detected.codex.as_deref(), Some("0.6.1"));
+
+        let disabled_dir = tempdir();
+        let disabled_codex = disabled_dir.join(".codex");
+        fs::create_dir_all(disabled_codex.join("plugins/cache/aquifer-labs/artesian/0.6.1"))
+            .unwrap();
+        fs::write(
+            disabled_codex.join("config.toml"),
+            "[plugins.\"artesian@aquifer-labs\"]\nenabled = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_native_plugins_in(&disabled_dir, &disabled_codex).codex,
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&disabled_dir);
     }
 }
