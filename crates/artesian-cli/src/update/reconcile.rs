@@ -316,9 +316,42 @@ fn is_clean_git_repo(dir: &Path) -> bool {
         return false;
     }
     Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
+        .args([
+            "-C",
+            &dir.to_string_lossy(),
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
         .output()
         .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii().is_empty())
+}
+
+fn first_non_empty_line(stderr: &[u8], stdout: &[u8], fallback: &str) -> String {
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let stdout_text = String::from_utf8_lossy(stdout);
+    stderr_text
+        .lines()
+        .chain(stdout_text.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn latest_codex_launcher(codex_cache: &Path) -> Option<PathBuf> {
+    fs::read_dir(codex_cache)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let ver = e.file_name().to_str().and_then(Release::parse)?;
+            let launcher = e.path().join("bin/artesian-mcp");
+            launcher.is_file().then_some((ver, launcher))
+        })
+        .max_by_key(|(ver, _)| *ver)
+        .map(|(_, path)| path)
 }
 
 fn pull_git_ff_only(label: &str, dir: &Path) -> String {
@@ -353,6 +386,8 @@ fn pull_git_ff_only(label: &str, dir: &Path) -> String {
 
 pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<String> {
     let mut lines = Vec::new();
+    let native = crate::mcp_doctor::detect_native_plugins(home);
+    let cli_ver = env!("CARGO_PKG_VERSION");
 
     // Antigravity
     let agy_dir = home.join(".gemini/config/plugins/artesian");
@@ -361,12 +396,21 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
     }
 
     // Claude Code
-    let claude_installed = fs::read_to_string(home.join(".claude/plugins/installed_plugins.json"))
-        .ok()
-        .is_some_and(|text| text.contains("artesian@aquifer-labs"));
-    if claude_installed {
+    if let Some(claude_ver) = native.claude.as_deref() {
         if report_only {
-            lines.push("  Claude Code: native plugin artesian@aquifer-labs installed".to_string());
+            if claude_ver == cli_ver {
+                lines.push(format!(
+                    "  Claude Code: native plugin up to date ({cli_ver})"
+                ));
+            } else if claude_ver != "installed" {
+                lines.push(format!(
+                    "  Claude Code: native plugin {claude_ver} (CLI is {cli_ver}; would update)"
+                ));
+            } else {
+                lines.push(
+                    "  Claude Code: native plugin artesian@aquifer-labs installed".to_string(),
+                );
+            }
         } else if super::command_success("claude", ["--version"]) {
             let mp = Command::new("claude")
                 .args(["plugin", "marketplace", "update", "aquifer-labs"])
@@ -404,31 +448,76 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
     }
 
     // Codex
-    let codex_cache = home.join(".codex/plugins/cache/aquifer-labs/artesian");
-    if codex_cache.is_dir() {
-        let marketplace = home.join(".codex/.tmp/marketplaces/aquifer-labs");
+    let codex_dir = crate::mcp_doctor::codex_home(home);
+    let codex_cache = codex_dir.join("plugins/cache/aquifer-labs/artesian");
+    if crate::mcp_doctor::codex_plugin_enabled(&codex_dir) {
         if report_only {
-            lines.push(format!(
-                "  Codex: native plugin cache present at {}",
-                codex_cache.display()
-            ));
+            if native.codex.as_deref() == Some(cli_ver) {
+                lines.push(format!("  Codex: native plugin up to date ({cli_ver})"));
+            } else if let Some(ver) = native.codex.as_deref().filter(|v| *v != "installed") {
+                lines.push(format!(
+                    "  Codex: native plugin {ver} (CLI is {cli_ver}; would update)"
+                ));
+            } else {
+                lines.push(format!(
+                    "  Codex: native plugin cache present at {}",
+                    codex_cache.display()
+                ));
+            }
+        } else if super::command_success("codex", ["--version"]) {
+            let mp = Command::new("codex")
+                .env("CODEX_HOME", &codex_dir)
+                .args(["plugin", "marketplace", "upgrade", "aquifer-labs", "--json"])
+                .output();
+            if let Ok(out) = mp
+                && !out.status.success()
+            {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !stderr.contains("not configured as a Git marketplace") {
+                    let msg = first_non_empty_line(&out.stderr, &out.stdout, "upgrade failed");
+                    lines.push(format!("  Codex marketplace: warning upgrading ({msg})"));
+                }
+            }
+            let launcher = match Command::new("codex")
+                .env("CODEX_HOME", &codex_dir)
+                .args(["plugin", "add", "artesian@aquifer-labs", "--json"])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let parsed = serde_json::from_slice::<Value>(&out.stdout).ok();
+                    let ver = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("version"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("synced");
+                    lines.push(format!("  Codex: artesian@aquifer-labs synced ({ver})"));
+                    parsed
+                        .as_ref()
+                        .and_then(|v| v.get("installedPath"))
+                        .and_then(Value::as_str)
+                        .map(|p| PathBuf::from(p).join("bin/artesian-mcp"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| latest_codex_launcher(&codex_cache))
+                }
+                Ok(out) => {
+                    let msg = first_non_empty_line(&out.stderr, &out.stdout, "plugin add failed");
+                    lines.push(format!("  Codex: warning updating plugin ({msg})"));
+                    latest_codex_launcher(&codex_cache)
+                }
+                Err(err) => {
+                    lines.push(format!("  Codex: warning updating plugin ({err})"));
+                    latest_codex_launcher(&codex_cache)
+                }
+            };
+            if let Some(launcher) = launcher {
+                lines.push(verify_plugin_launcher("Codex", &launcher));
+            }
         } else {
+            let marketplace = codex_dir.join(".tmp/marketplaces/aquifer-labs");
             if marketplace.join(".git").exists() {
                 lines.push(pull_git_ff_only("Codex marketplace", &marketplace));
             }
-            let latest_launcher = fs::read_dir(&codex_cache)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let ver = e.file_name().to_str().and_then(Release::parse)?;
-                    let launcher = e.path().join("bin/artesian-mcp");
-                    launcher.is_file().then_some((ver, launcher))
-                })
-                .max_by_key(|(ver, _)| *ver)
-                .map(|(_, path)| path);
-            if let Some(launcher) = latest_launcher {
+            if let Some(launcher) = latest_codex_launcher(&codex_cache) {
                 lines.push(verify_plugin_launcher("Codex", &launcher));
             }
         }
@@ -582,18 +671,11 @@ fn deduplicate_codex_toml(path: &Path, keys: &[&str], report_only: bool) -> Vec<
 
 pub(super) fn deduplicate_mcp_registrations(home: &Path, report_only: bool) -> Vec<String> {
     let mut lines = Vec::new();
-    let agy_plugin = home
-        .join(".gemini/config/plugins/artesian/plugin.json")
-        .is_file();
-    let claude_plugin = fs::read_to_string(home.join(".claude/plugins/installed_plugins.json"))
-        .ok()
-        .is_some_and(|text| text.contains("artesian@aquifer-labs"));
-    let codex_plugin = home
-        .join(".codex/plugins/cache/aquifer-labs/artesian")
-        .is_dir();
+    let native = crate::mcp_doctor::detect_native_plugins(home);
+    let codex_config = crate::mcp_doctor::codex_home(home).join("config.toml");
 
     const OVERLAP_KEYS: &[&str] = &["artesian-memory", "artesian"];
-    if claude_plugin {
+    if native.claude.is_some() {
         lines.extend(deduplicate_json_mcp_servers(
             "Claude Code",
             &home.join(".claude.json"),
@@ -601,7 +683,7 @@ pub(super) fn deduplicate_mcp_registrations(home: &Path, report_only: bool) -> V
             report_only,
         ));
     }
-    if agy_plugin {
+    if native.agy.is_some() {
         lines.extend(deduplicate_json_mcp_servers(
             "Antigravity",
             &home.join(".gemini/config/mcp_config.json"),
@@ -609,9 +691,9 @@ pub(super) fn deduplicate_mcp_registrations(home: &Path, report_only: bool) -> V
             report_only,
         ));
     }
-    if codex_plugin {
+    if native.codex.is_some() {
         lines.extend(deduplicate_codex_toml(
-            &home.join(".codex/config.toml"),
+            &codex_config,
             OVERLAP_KEYS,
             report_only,
         ));
@@ -870,5 +952,34 @@ mod tests {
         assert!(!v_old.exists(), "{out:?}");
         assert!(v_live.exists(), "{out:?}");
         assert!(!v_same.exists(), "{out:?}");
+    }
+
+    #[test]
+    fn is_clean_git_repo_ignores_untracked_and_catches_tracked_edits() {
+        let dir = TempDir::new("update-git-clean");
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo.join("tracked.txt"), "hello\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-m", "init"]);
+
+        // Untracked metadata file (e.g. .codex-marketplace-install.json) should not block pull.
+        fs::write(repo.join(".codex-marketplace-install.json"), "{}\n").unwrap();
+        assert!(is_clean_git_repo(repo));
+
+        // Modifying a tracked file must still be treated as dirty.
+        fs::write(repo.join("tracked.txt"), "modified\n").unwrap();
+        assert!(!is_clean_git_repo(repo));
     }
 }
