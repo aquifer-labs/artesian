@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "artesian",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "Manage project memory through the local Artesian MCP server with configurable toolsets.",
   "license": "Apache-2.0"
 }

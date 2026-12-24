@@ -14,6 +14,8 @@ pub mod entity;
 pub mod episode;
 pub mod event;
 pub mod eviction;
+mod evidence;
+pub use evidence::evidence_is_current;
 mod files;
 mod goal;
 pub mod graph;
@@ -43,6 +45,7 @@ pub mod reconcile;
 mod retrieval;
 pub mod revision;
 mod rrf;
+mod scope;
 mod semantic_cache;
 mod session;
 #[cfg(feature = "sqlite-vec")]
@@ -58,7 +61,10 @@ mod vector;
 mod vector_memory;
 mod working;
 
-pub use anchor::{AnchorAnchorStore, RecoveryContext, SessionAnchor, recover_after_compaction};
+pub use anchor::{
+    AnchorAnchorStore, RecoveryContext, SessionAnchor, recover_after_compaction,
+    recover_scoped_anchor, scoped_anchor_key,
+};
 pub use backend::{BulkStoreReport, MemoryBackend};
 pub use backfill::{
     BackfillFailure, BackfillOptions, BackfillStats, backfill_directory,
@@ -98,9 +104,10 @@ pub use pgvector::{PgVectorBackend, PgVectorStore};
 pub use provenance::{PROVENANCE_METADATA_KEY, WriteProvenance, stamp_provenance};
 #[cfg(feature = "qdrant")]
 pub use qdrant::{
-    QdrantBackend, QdrantCollectionPreflight, QdrantEndpoints, QdrantPreflightReport,
-    QdrantVectorStore, QdrantVectorStoreConfig, ReplicateReport, preflight_qdrant,
-    preflight_qdrant_collection, replicate_collection, replicate_collection_incremental,
+    EvidencePointer, QdrantBackend, QdrantCollectionPreflight, QdrantEndpoints,
+    QdrantPreflightReport, QdrantVectorStore, QdrantVectorStoreConfig, ReplicateReport,
+    preflight_qdrant, preflight_qdrant_collection, replicate_collection,
+    replicate_collection_incremental,
 };
 #[cfg(feature = "qdrant-edge")]
 pub use qdrant_edge::{QdrantEdgeBackend, QdrantEdgeVectorStore, QdrantEdgeVectorStoreConfig};
@@ -109,6 +116,7 @@ pub use reconcile::{DEFAULT_RECONCILE_THRESHOLD, ReconcileConfig, ReconcileDecis
 pub use retrieval::FastembedReranker;
 pub use retrieval::{LocalLexicalReranker, Reranker};
 pub use rrf::reciprocal_rank_fusion;
+pub use scope::{EntryProvenance, ResolvedScope, project_union_labels};
 #[cfg(feature = "vector")]
 pub use semantic_cache::EmbedderVectorizer;
 pub use semantic_cache::{CachingMemoryBackend, QueryVectorizer, SemanticCache, cosine_similarity};

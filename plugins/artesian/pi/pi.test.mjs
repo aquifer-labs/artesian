@@ -1156,3 +1156,67 @@ test("host-managed MCP mode reports an actionable diagnostic when named provider
     },
   );
 });
+
+test("scoped anchors and the persisted compaction governor isolate employers and branches", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-scope-"));
+  const file = path.join(dir, "state.db");
+  try {
+    let store = stateMod.openPiStateStore(file);
+    const acme = { boundaryId: "alice:work:acme", sessionId: "run", branch: "main", agentId: "pi" };
+    const other = { ...acme, boundaryId: "alice:work:other" };
+    store.upsertAnchor({ ...acme, currentTask: "Acme", nextStep: "Review" });
+    store.upsertAnchor({ ...other, currentTask: "Other", nextStep: "Review" });
+    assert.equal(store.getAnchor(acme).currentTask, "Acme");
+    assert.equal(store.getAnchor(other).currentTask, "Other");
+    assert.equal(store.getAnchor({ ...acme, branch: "alternate" }), null);
+    const summary = "approve bounded evidence validation across employers with durable isolation and scoped session recovery";
+    assert.equal(store.advanceCompaction(acme, summary).last_progress_epoch, 1);
+    for (let index = 0; index < 4; index++) store.advanceCompaction(acme, summary);
+    store.close();
+    store = stateMod.openPiStateStore(file);
+    assert.deepEqual(store.getCompactionProgress(acme), { compaction_epoch: 5, last_progress_epoch: 1 });
+    assert.deepEqual(store.getCompactionProgress(other), { compaction_epoch: 0, last_progress_epoch: 0 });
+    assert.equal(store.advanceCompaction(acme, summary, "verified-generation").last_progress_epoch, 6);
+    assert.equal(store.advanceCompaction(acme, summary, "verified-generation").last_progress_epoch, 6);
+    store.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the Pi lifecycle emits a non-retryable failure and cancels the next compaction", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-governor-"));
+  const handlers = new Map();
+  const failures = [];
+  try {
+    await withEnv({
+      ARTESIAN_BIN: "/bin/true",
+      ARTESIAN_PI_NO_MCP: "1",
+      ARTESIAN_PI_LIFECYCLE: "1",
+      ARTESIAN_BOUNDARY_ID: "alice:work:acme",
+      ARTESIAN_STATE_DB: path.join(dir, "state.db"),
+      PIADUCT_SUBAGENT: undefined,
+    }, async () => {
+      register({
+        on: (name, handler) => handlers.set(name, handler),
+        events: { emit: (name, event) => failures.push({ name, ...event }) },
+      });
+      const ctx = { sessionManager: { getSessionId: () => "fixture-session" }, hasUI: false };
+      const failed = handlers.get("session_compact_failed");
+      const before = handlers.get("session_before_compact");
+      for (let count = 0; count < 4; count++) await failed({ aborted: false }, ctx);
+      assert.deepEqual(await before({}, ctx), { cancel: true });
+      assert.deepEqual(failures[0], {
+        name: "session_compact_failed",
+        event: "session_compact_failed",
+        code: "compaction_livelock",
+        retryable: false,
+        compaction_epoch: 4,
+        last_progress_epoch: 0,
+      });
+      handlers.get("session_shutdown")();
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

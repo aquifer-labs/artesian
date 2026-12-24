@@ -34,9 +34,8 @@ use aquifer::{
     AnchorAnchorStore, CollectionCompatibility, FilesBackend, MemoryBackend, MemoryQuery,
     MemoryRecord, MemoryScope, MemoryTier, ProcedureStep, RecordKind, Relation, SESSION_RECORD_TAG,
     SHARED_PROJECT, SKILL_PROCEDURE_METADATA_KEY, SearchHit, SessionAnchor, SessionKey,
-    SessionStore, SessionSummary, StoreMemory, UNTAGGED_PROJECT_LABEL, VectorMemoryBackend,
-    VectorMemoryConfig, insert_skill_procedure_metadata, normalize_project,
-    skill_procedure_from_metadata,
+    SessionStore, SessionSummary, StoreMemory, VectorMemoryBackend, VectorMemoryConfig,
+    insert_skill_procedure_metadata, normalize_project, skill_procedure_from_metadata,
 };
 use artesian_core::{
     AccConfig, Agent, AgentBinding, AgentCatalog, AgentMessage, ArtesianConfig, CollectionAccess,
@@ -2261,19 +2260,10 @@ fn apply_project_scope(query: &mut MemoryQuery, project: &str) {
 fn scope_applied(project: &str, user_id: Option<String>, collection: &str) -> ScopeApplied {
     ScopeApplied {
         project: project.to_string(),
-        union: project_union_labels(project),
+        union: aquifer::project_union_labels(project),
         user_id,
         collection: collection.to_string(),
     }
-}
-
-fn project_union_labels(project: &str) -> Vec<String> {
-    let mut labels = vec![project.to_string()];
-    if project != SHARED_PROJECT {
-        labels.push(SHARED_PROJECT.to_string());
-    }
-    labels.push(UNTAGGED_PROJECT_LABEL.to_string());
-    labels
 }
 
 fn normalize_tags_vec(tags: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -2287,6 +2277,16 @@ fn normalize_tags_vec(tags: impl IntoIterator<Item = String>) -> Vec<String> {
     normalized
 }
 
+fn default_anchor_key(slot: &CollectionSlot) -> Result<Option<SessionKey>, ErrorData> {
+    let scope =
+        aquifer::ResolvedScope::for_project(slot.default_project.as_deref().unwrap_or_default())
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+    scope
+        .map(|scope| aquifer::scoped_anchor_key(&scope, "default", "main", "default"))
+        .transpose()
+        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+}
+
 fn enforce_isolation(
     slot: &CollectionSlot,
     project: Option<&str>,
@@ -2295,6 +2295,16 @@ fn enforce_isolation(
     operation: &str,
     check_tags: bool,
 ) -> Result<(), ErrorData> {
+    if let Some(project) = project.filter(|project| project.contains('/')) {
+        let scope = aquifer::ResolvedScope::parse(project)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        if scope.boundary_id.is_none() || user_id.is_some_and(|owner| owner != scope.owner) {
+            return Err(ErrorData::invalid_params(
+                "operation requires a complete namespace and matching owner",
+                None,
+            ));
+        }
+    }
     let policy = slot.effective_isolation(project);
     if policy.require_user_id && user_id.map(str::trim).is_none_or(str::is_empty) {
         return Err(ErrorData::invalid_params(
@@ -2358,9 +2368,34 @@ fn enforce_record_tenancy(
     requested_user_id: Option<&str>,
     operation: &str,
 ) -> Result<(), ErrorData> {
+    let configured = slot
+        .default_project
+        .as_deref()
+        .filter(|project| project.contains('/'));
+    let requested_project = requested_project.or(configured);
+    if record
+        .project
+        .as_deref()
+        .is_some_and(|project| project.contains('/'))
+    {
+        let scope = requested_project
+            .map(aquifer::ResolvedScope::parse)
+            .transpose()
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        if scope.as_ref().is_none_or(|scope| {
+            scope.boundary_id.is_none()
+                || record.project.as_deref() != Some(&scope.namespace_path)
+                || record.user_id.as_deref() != Some(&scope.owner)
+        }) {
+            return Err(ErrorData::invalid_params(
+                "operation requires the record's exact namespace",
+                None,
+            ));
+        }
+    }
     let policy = slot.effective_isolation(record.project.as_deref().or(requested_project));
     if let Some(expected_project) = requested_project {
-        if record.project.as_deref() != Some(expected_project) {
+        if !expected_project.contains('/') && record.project.as_deref() != Some(expected_project) {
             return Err(ErrorData::invalid_params(
                 format!(
                     "node {:?} does not belong to project {expected_project:?} for {operation}",
@@ -2500,6 +2535,7 @@ fn prepare_checkpoint_anchor(
 async fn session_scoped_hits(
     backend: &dyn MemoryBackend,
     key: &SessionKey,
+    project: Option<&str>,
     query_text: &str,
     limit: usize,
     tags_all: &[String],
@@ -2510,6 +2546,7 @@ async fn session_scoped_hits(
     query.user_id = Some(key.user_id.clone());
     query.session_id = Some(key.session_id.clone());
     query.task_id = Some(key.task_id.clone());
+    query.project = project.map(str::to_owned);
     query.tags.extend(tags_all.iter().cloned());
     query.tags_any.extend(tags_any.iter().cloned());
     let hits = backend
@@ -2525,11 +2562,13 @@ async fn session_scoped_hits(
 async fn invariant_hits(
     backend: &dyn MemoryBackend,
     key: &SessionKey,
+    project: Option<&str>,
     query_text: &str,
     tags_all: &[String],
     tags_any: &[String],
 ) -> Result<Vec<SearchHit>, ErrorData> {
     let mut query = MemoryQuery::new(query_text).with_limit(GOAL_INVARIANT_LIMIT);
+    query.project = project.map(str::to_owned);
     query.tags = vec![INVARIANT_TAG.to_string()];
     for tag in tags_all {
         if !query.tags.contains(tag) {
@@ -2607,7 +2646,7 @@ fn build_session_bundle(
     for hit in session_hits {
         push_memory_hit(&mut entries, hit, "fact");
     }
-    let token_count = entries.iter().map(|entry| entry.tokens).sum();
+    let token_count: usize = entries.iter().map(|entry| entry.tokens).sum();
     let lifecycle = entries
         .iter()
         .map(|entry| LifecycleEntry::commit(entry.id.as_str()))
@@ -2620,7 +2659,7 @@ fn build_session_bundle(
                 "fact".to_string(),
                 "task-state".to_string(),
             ],
-            budget_tokens: 4096,
+            budget_tokens: 4096.max(token_count),
             token_count,
             entries,
         },
@@ -2650,6 +2689,7 @@ fn push_memory_hit(entries: &mut Vec<SnapshotEntry>, hit: &SearchHit, slot: &str
     }
     entries.push(SnapshotEntry {
         id: hit.record.id.to_string(),
+        provenance: aquifer::EntryProvenance::from_record(&hit.record),
         slot: slot.to_string(),
         content: hit.record.content.clone(),
         tokens: count_tokens(&hit.record.content),
@@ -3801,6 +3841,12 @@ impl MemoryServer {
         }
         let hits: Vec<FindHit> = hits
             .into_iter()
+            .filter(|hit| {
+                aquifer::evidence_is_current(
+                    slot.headwater_root.as_deref(),
+                    hit.record.evidence_ref.as_deref(),
+                )
+            })
             .map(|hit| find_hit(hit, slot.native_okf))
             .collect();
         if request.track_access != Some(false) {
@@ -3961,7 +4007,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.context",
         annotations(read_only_hint = false),
-        description = "Return a compact index.md slice plus targeted memory.find hits; no LLM call is made."
+        description = "Return a task-ranked index and targeted memory.find hits."
     )]
     pub async fn memory_context(
         &self,
@@ -3970,19 +4016,11 @@ impl MemoryServer {
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
-        let full_index = slot
-            .headwater_root
-            .as_ref()
-            .filter(|_| !slot.native_okf)
-            .and_then(|root| std::fs::read_to_string(root.join("memory").join("index.md")).ok());
-        let index = full_index.as_ref().map(|full| {
-            full.chars()
-                .take(request.index_chars.unwrap_or(4_000))
-                .collect::<String>()
-        });
+        let index_budget = request.index_chars.unwrap_or(4_000);
+        let hit_limit = request.limit.unwrap_or(10);
         let mut query =
             MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
-        query.limit = request.limit.unwrap_or(10);
+        query.limit = hit_limit;
         query.track_access = request.track_access;
         let expand = request.expand.unwrap_or(false);
         query.scope = request.scope.map(Into::into);
@@ -4024,17 +4062,44 @@ impl MemoryServer {
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         }
+        hits.retain(|hit| {
+            aquifer::evidence_is_current(
+                slot.headwater_root.as_deref(),
+                hit.record.evidence_ref.as_deref(),
+            )
+        });
+        let mut index = String::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut remaining = index_budget;
+        for hit in &hits {
+            if hit.record.state != aquifer::MemoryState::Active || !seen.insert(&hit.record.node_id)
+            {
+                continue;
+            }
+            let summary = hit
+                .record
+                .content
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default();
+            let line = format!(
+                "- {}: {}\n",
+                hit.record.node_id,
+                summary.chars().take(240).collect::<String>()
+            );
+            if let Some(next) = remaining.checked_sub(line.chars().count()) {
+                index.push_str(&line);
+                remaining = next;
+            }
+        }
+        let index = (!index.is_empty()).then_some(index);
         let hits: Vec<FindHit> = hits
             .into_iter()
+            .take(hit_limit)
             .map(|hit| find_hit(hit, slot.native_okf))
             .collect();
         if request.track_access != Some(false) {
-            self.record_recall_savings(
-                &slot,
-                "memory.context",
-                &hits,
-                full_index.as_deref().zip(index.as_deref()),
-            );
+            self.record_recall_savings(&slot, "memory.context", &hits, None);
         }
 
         // A rank alone can reflect a dense neighbor or a substring with no goal evidence.
@@ -4046,6 +4111,12 @@ impl MemoryServer {
                 .await
                 .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
                 .into_iter()
+                .filter(|hit| {
+                    aquifer::evidence_is_current(
+                        slot.headwater_root.as_deref(),
+                        hit.record.evidence_ref.as_deref(),
+                    )
+                })
                 .map(|hit| find_hit(hit, slot.native_okf))
                 .collect();
         }
@@ -4375,11 +4446,12 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
             .anchor_store
             .as_ref()
             .ok_or_else(|| slot.missing_root())?;
-        let anchor = store
-            .get()
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .map(AnchorPayload::from);
+        let anchor = match default_anchor_key(&slot)? {
+            Some(key) => store.get_for_session(&key).await,
+            None => store.get().await,
+        }
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+        .map(AnchorPayload::from);
         Ok(Json(AnchorGetResponse { anchor }))
     }
 
@@ -4406,10 +4478,11 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
         let mut anchor = SessionAnchor::new(request.current_task, request.next_step);
         anchor.plan_pointer = request.plan_pointer;
         anchor.last_decisions = request.last_decisions.unwrap_or_default();
-        let anchor = store
-            .set(anchor)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let anchor = match default_anchor_key(&slot)? {
+            Some(key) => store.set_for_session(&key, anchor).await,
+            None => store.set(anchor).await,
+        }
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(Json(AnchorGetResponse {
             anchor: Some(AnchorPayload::from(anchor)),
         }))
@@ -4476,12 +4549,27 @@ stores the committed OCF snapshot for memory.session.resume."
             "memory.session.checkpoint",
             true,
         )?;
+        let scope = aquifer::ResolvedScope::for_project(
+            slot.default_project.as_deref().unwrap_or_default(),
+        )
+        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let key = SessionKey::new(
-            request.user_id.clone(),
+            request
+                .user_id
+                .clone()
+                .or_else(|| scope.as_ref().map(|scope| scope.owner.clone())),
             request.session_id.clone(),
             request.task_id.clone(),
         );
-        let anchor = checkpoint_anchor(slot.anchor_store.as_ref(), &key, &request).await?;
+        let anchor_key = match &scope {
+            Some(scope) => {
+                aquifer::scoped_anchor_key(scope, &key.session_id, &key.task_id, &request.agent_id)
+                    .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?
+            }
+            None => key.clone(),
+        };
+        let namespace = scope.as_ref().map(|scope| scope.namespace_path.as_str());
+        let anchor = checkpoint_anchor(slot.anchor_store.as_ref(), &anchor_key, &request).await?;
         let query_text = request
             .goal
             .clone()
@@ -4490,6 +4578,7 @@ stores the committed OCF snapshot for memory.session.resume."
         let session_hits = session_scoped_hits(
             slot.backend.as_ref(),
             &key,
+            namespace,
             &query_text,
             limit,
             &tags_all,
@@ -4499,23 +4588,25 @@ stores the committed OCF snapshot for memory.session.resume."
         let invariant_hits = invariant_hits(
             slot.backend.as_ref(),
             &key,
+            namespace,
             &query_text,
             &tags_all,
             &tags_any,
         )
         .await?;
-        let bundle = build_session_bundle(
+        let mut bundle = build_session_bundle(
             Some(&anchor),
             &session_hits,
             &invariant_hits,
             request.last_failed_check.as_deref(),
         );
+        bundle.manifest.default_namespace = namespace.map(str::to_owned);
         let session = qualify_legacy_checkpoint(bundle, &key, &request.agent_id)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let packet = checkpoint_resume_packet(&session)?;
         if let Some(store) = &slot.anchor_store {
             store
-                .set_for_session(&key, anchor)
+                .set_for_session(&anchor_key, anchor)
                 .await
                 .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         }
@@ -4597,7 +4688,9 @@ and task_id. Restores the OCF snapshot without re-qualifying and never matches o
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
         let key = SessionKey::new(request.user_id, request.session_id, request.task_id);
-        let store = SessionStore::new(slot.backend.clone());
+        let store = SessionStore::new(slot.backend.clone())
+            .with_namespace(slot.default_project.as_deref())
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let Some(session) = store
             .load(&key)
             .await
@@ -4671,7 +4764,9 @@ the matched task/session ids and any alternative matches."
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
-        let store = SessionStore::new(slot.backend.clone());
+        let store = SessionStore::new(slot.backend.clone())
+            .with_namespace(slot.default_project.as_deref())
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let Some(matched) = store
             .load_by_task(&request.task_query, request.user_id)
             .await
@@ -8935,7 +9030,7 @@ mod tests {
             .collections
             .insert("remote".into(), artesian_core::CollectionConfig::default());
         let server = MemoryServer::from_config(&config).unwrap();
-        for (collection, expected) in [(None, Some("default index")), (Some("remote"), None)] {
+        for collection in [None, Some("remote")] {
             let response = server
                 .memory_context(Parameters(
                     serde_json::from_value(serde_json::json!({
@@ -8946,7 +9041,7 @@ mod tests {
                 .await
                 .unwrap()
                 .0;
-            assert_eq!(response.index.as_deref(), expected);
+            assert!(response.index.is_none());
         }
         let params = || {
             Parameters(CollectionRequest {

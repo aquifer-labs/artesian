@@ -19,7 +19,7 @@ LAUNCHER = ROOT / "plugins/artesian/bin/artesian-mcp"
 PIN = json.loads((ROOT / "plugins/artesian/plugin.json").read_text())["version"]
 NEXT = ".".join([*PIN.split(".")[:2], str(int(PIN.split(".")[2]) + 1)])
 _parts = list(map(int, PIN.split(".")))
-PREVIOUS = "0.5.29" if _parts == [0, 6, 0] else f"{_parts[0]}.{_parts[1]}.{_parts[2] - 1}"
+PREVIOUS = f"{_parts[0]}.{_parts[1] - 1}.99" if _parts[2] == 0 else f"{_parts[0]}.{_parts[1]}.{_parts[2] - 1}"
 TARGETS = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Linux", "x86_64"): "x86_64-unknown-linux-gnu"}
 TARGET = TARGETS.get((platform.system(), platform.machine()))
 
@@ -60,6 +60,7 @@ class PluginLauncherTests(unittest.TestCase):
         self.env = {
             "PATH": os.defpath,
             "PYTHONPATH": str(self.root),
+            "ARTESIAN_BIN": str(self.root / "no-system-runtime"),
             "PYTHONDONTWRITEBYTECODE": "1",
             "XDG_CACHE_HOME": str(self.root / "cache"),
             "XDG_CONFIG_HOME": str(self.config.parent),

@@ -475,6 +475,8 @@ impl MemoryBackend for OkfBackend {
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         self.blocking(move |this| {
+            let mut memory = memory;
+            crate::scope::canonicalize_project(&mut memory.project, &mut memory.user_id)?;
             this.write(|dir| {
                 let catalog = snapshot(Some(dir), disk::Intent::Write)?;
                 let id = stable_memory_id(&memory);
@@ -700,6 +702,29 @@ impl MemoryBackend for OkfBackend {
         .boxed()
     }
 
+    fn invalidate_derivations(
+        &self,
+        sources: Vec<MemoryRecord>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        self.blocking(move |this| {
+            if sources.is_empty() {
+                return Ok(());
+            }
+            this.write(|dir| {
+                let mut revisions = disk::Revisions::new();
+                let catalog = snapshot_at(Some(dir), Some(&mut revisions), disk::Intent::Write)?;
+                let candidates = catalog.values().cloned().collect::<Vec<_>>();
+                let changed = crate::revision::affected_claims(&candidates, &sources);
+                let allowed = changed
+                    .iter()
+                    .map(|record| (record.id.clone(), revisions[&record.id]))
+                    .collect();
+                no_conflicts(plan(Some(dir), catalog, &changed, &allowed, false)?)
+            })
+        })
+        .boxed()
+    }
+
     fn retract(&self, key: &str) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
         let key = key.to_owned();
         self.blocking(move |this| {
@@ -752,14 +777,16 @@ impl MemoryBackend for OkfBackend {
                     original.relations.into_iter().chain([rel]),
                     &original.node_id,
                 );
-                let allowed = BTreeMap::from([(original.id.clone(), revisions[&original.id])]);
-                no_conflicts(plan(
-                    Some(dir),
-                    catalog,
-                    &[supersede.clone(), original.clone()],
-                    &allowed,
-                    false,
-                )?)?;
+                let candidates = catalog.values().cloned().collect::<Vec<_>>();
+                let mut changed =
+                    crate::revision::affected_claims(&candidates, std::slice::from_ref(&original));
+                changed.push(original.clone());
+                let allowed = changed
+                    .iter()
+                    .map(|record| (record.id.clone(), revisions[&record.id]))
+                    .collect();
+                changed.push(supersede.clone());
+                no_conflicts(plan(Some(dir), catalog, &changed, &allowed, false)?)?;
                 Ok(Some(RetractReport {
                     retracted: original,
                     supersede,

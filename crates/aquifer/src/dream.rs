@@ -51,7 +51,7 @@ use crate::{
 
 // ── OCF on-disk constants ────────────────────────────────────────────────────
 
-const OCF_VERSION: &str = "0.1";
+const OCF_VERSION: &str = "0.2";
 const MANIFEST_FILE: &str = "manifest.json";
 const SCHEMA_FILE: &str = "schema.json";
 const SNAPSHOT_FILE: &str = "snapshot.json";
@@ -98,6 +98,8 @@ pub struct DreamQualifyRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DreamSnapshotEntry {
     pub id: String,
+    #[serde(flatten)]
+    pub provenance: crate::EntryProvenance,
     pub slot: String,
     pub content: String,
     pub tokens: usize,
@@ -129,6 +131,10 @@ pub struct DreamResult {
 /// Options for the dreams engine.
 #[derive(Debug, Clone)]
 pub struct DreamOptions {
+    /// Optional maximum output size.
+    pub budget_tokens: Option<usize>,
+    /// Optional default namespace and corresponding recall boundary.
+    pub default_namespace: Option<String>,
     /// Jaccard similarity threshold for the dedup/consolidation grouping pass.
     pub similarity_threshold: f32,
     /// Records scoring at or above this value are admitted (0.0–1.0).
@@ -152,6 +158,8 @@ pub struct DreamOptions {
 impl Default for DreamOptions {
     fn default() -> Self {
         Self {
+            budget_tokens: None,
+            default_namespace: None,
             similarity_threshold: 0.6,
             admit_threshold: 0.3,
             weight_access_count: 0.35,
@@ -172,6 +180,9 @@ struct OcfManifest<'a> {
     ocf_version: &'a str,
     created: DateTime<Utc>,
     unit_source: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_namespace: Option<&'a str>,
+    unit_refs: Vec<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -278,6 +289,24 @@ pub fn dream(
         });
     }
 
+    let scoped_records;
+    let records = if let Some(namespace) = &opts.default_namespace {
+        let scope = crate::ResolvedScope::for_project(namespace)?;
+        scoped_records = records
+            .iter()
+            .filter(|record| {
+                crate::EntryProvenance::from_record(record).visible_in(
+                    None,
+                    namespace,
+                    scope.as_ref().map_or("", |scope| scope.owner.as_str()),
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        &scoped_records
+    } else {
+        records
+    };
     let now = Utc::now();
     let llm_ran;
 
@@ -291,34 +320,25 @@ pub fn dream(
         },
     );
 
-    // Build a quick lookup: source node_id → group index (for supersede decisions).
-    // Each claim carries `source_ids` (the node_ids of the records it absorbed).
-    let mut superseded: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Claims that absorbed > 1 source have the extras as superseded.
+    let mut sources = std::collections::HashMap::new();
     for claim in &consolidation.claims {
-        if claim.source_ids.len() > 1 {
-            // The canonical source is the one that became the claim; the rest are superseded.
-            // We mark all but the first as superseded (arbitrary but consistent).
-            for sid in claim.source_ids.iter().skip(1) {
-                superseded.insert(sid.clone());
-            }
+        for id in &claim.source_ids {
+            sources.insert(id.as_str(), claim.canonical_id.as_str());
         }
     }
 
     // Step 2: score each record.
     let mut scored: Vec<(&MemoryRecord, f32)> = records
         .iter()
-        .map(|r| {
-            let mut score = composite_score(r, opts, now);
-            // Consolidation bonus: record survived dedup → it's the canonical representative.
-            let survived = consolidation
-                .claims
-                .iter()
-                .any(|claim| claim.source_ids.contains(&r.node_id));
-            if survived {
-                score = (score + opts.weight_consolidation).min(1.0);
-            }
-            (r, score)
+        .filter_map(|record| {
+            let canonical = sources.get(record.id.as_str())?;
+            let score = composite_score(record, opts, now);
+            let score = if *canonical == record.id.as_str() {
+                (score + opts.weight_consolidation).min(1.0)
+            } else {
+                score
+            };
+            Some((record, score))
         })
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -331,9 +351,7 @@ pub fn dream(
         llm_ran = true;
         for claim in &consolidation.claims {
             if let Some(rewritten) = merge_fn(&claim.content) {
-                for sid in &claim.source_ids {
-                    merged_contents.insert(sid.clone(), rewritten.clone());
-                }
+                merged_contents.insert(claim.canonical_id.clone(), rewritten);
             }
         }
     } else {
@@ -354,7 +372,7 @@ pub fn dream(
         let unit_ref = record.node_id.clone();
         let ts = now;
 
-        if superseded.contains(&record.node_id) {
+        if sources[record.id.as_str()] != record.id.as_str() {
             qualify.push(DreamQualifyRecord {
                 ts,
                 unit_ref,
@@ -381,11 +399,11 @@ pub fn dream(
 
         if *score >= opts.admit_threshold {
             let content = merged_contents
-                .get(&record.node_id)
+                .get(record.id.as_str())
                 .cloned()
                 .unwrap_or_else(|| record.content.clone());
             let tokens = content.len() / 4 + 1;
-            let decision = if merged_contents.contains_key(&record.node_id) {
+            let decision = if merged_contents.contains_key(record.id.as_str()) {
                 DreamDecision::Merge
             } else {
                 DreamDecision::Admit
@@ -399,6 +417,7 @@ pub fn dream(
             });
             entries.push(DreamSnapshotEntry {
                 id: record.id.to_string(),
+                provenance: crate::EntryProvenance::from_record(record),
                 slot: DREAM_SLOT.to_string(),
                 content,
                 tokens,
@@ -446,20 +465,50 @@ pub fn write_dream_bundle(
     out_dir: &Path,
     collection_name: &str,
 ) -> Result<(), DreamError> {
-    std::fs::create_dir_all(out_dir)?;
-
-    let budget_tokens: usize = result.entries.iter().map(|e| e.tokens).sum();
+    let token_count = result
+        .entries
+        .iter()
+        .try_fold(0usize, |total, entry| total.checked_add(entry.tokens))
+        .ok_or(DreamError::Budget)?;
+    let budget_tokens = opts.budget_tokens.unwrap_or(token_count);
+    if token_count > budget_tokens {
+        return Err(DreamError::Budget);
+    }
+    if let Some(namespace) = &opts.default_namespace {
+        let scope = crate::ResolvedScope::for_project(namespace)?;
+        if result.entries.iter().any(|entry| {
+            !entry.provenance.visible_in(
+                Some(namespace),
+                namespace,
+                scope.as_ref().map_or("", |scope| scope.owner.as_str()),
+            )
+        }) {
+            return Err(crate::MemoryError::InvalidFile(
+                "dream snapshot crosses its default namespace".into(),
+            )
+            .into());
+        }
+    }
     let saturation = if budget_tokens == 0 {
         0.0
     } else {
-        result.entries.len() as f32 / budget_tokens.max(1) as f32
+        token_count as f32 / budget_tokens as f32
     };
+    std::fs::create_dir_all(out_dir)?;
 
     // manifest.json
     let manifest = OcfManifest {
         ocf_version: OCF_VERSION,
         created: Utc::now(),
         unit_source: collection_name,
+        default_namespace: opts.default_namespace.as_deref(),
+        unit_refs: result
+            .entries
+            .iter()
+            .filter_map(|entry| entry.unit_ref.as_deref())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     };
     std::fs::write(
         out_dir.join(MANIFEST_FILE),
@@ -484,7 +533,7 @@ pub fn write_dream_bundle(
     // snapshot.json
     let snapshot = OcfSnapshot {
         budget_tokens: budget_tokens.max(1),
-        token_count: budget_tokens,
+        token_count,
         saturation,
         entries: &result.entries,
     };
@@ -572,6 +621,10 @@ pub fn render_diary(result: &DreamResult, collection_name: &str) -> String {
 /// Errors from the dreams engine.
 #[derive(Debug, thiserror::Error)]
 pub enum DreamError {
+    #[error("dream snapshot exceeds its token budget")]
+    Budget,
+    #[error(transparent)]
+    Scope(#[from] crate::MemoryError),
     #[error("I/O error writing bundle: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON serialisation error: {0}")]
@@ -606,6 +659,28 @@ mod tests {
     }
 
     /// A dream over an empty slice must succeed and produce an empty result.
+    #[test]
+    fn dream_supersedes_the_old_storage_id_in_either_input_order() {
+        let mut old = make_record("old", "A reviewed procedure preserves customer records.");
+        let new = make_record("new", &old.content);
+        old.created_at = new.created_at - chrono::Duration::days(1);
+        let options = DreamOptions {
+            admit_threshold: 0.0,
+            ..Default::default()
+        };
+        for records in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
+            let result = dream(&records, &options, None).unwrap();
+            assert_eq!(result.entries.len(), 1);
+            assert_eq!(result.entries[0].id, "new");
+            let removed = result
+                .qualify
+                .iter()
+                .find(|entry| matches!(entry.decision, DreamDecision::Supersede))
+                .unwrap();
+            assert_eq!(removed.unit_ref, "node:old");
+        }
+    }
+
     #[test]
     fn dream_empty_input_returns_empty_result() {
         let result = dream(&[], &DreamOptions::default(), None).unwrap();

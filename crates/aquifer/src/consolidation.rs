@@ -32,9 +32,9 @@
 //!     report.dedup_removed, report.footprint_tokens_before, report.footprint_tokens_after);
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::{MemoryRecord, MemoryScope};
+use crate::{MemoryRecord, MemoryScope, MemoryState, ResolvedScope};
 
 /// Governance metadata attached to every consolidated claim.
 ///
@@ -63,7 +63,9 @@ pub struct ConsolidationClaim {
     pub answer: String,
     /// Governance metadata for isolation and audit.
     pub governance: GovernanceFields,
-    /// `node_id`s of every source record consolidated into this claim.
+    /// Storage ID of the canonical source.
+    pub canonical_id: String,
+    /// Storage IDs of every source record consolidated into this claim.
     pub source_ids: Vec<String>,
     /// Full structured content (`Q: … \nA: …`) suitable for storing back via `StoreMemory`.
     pub content: String,
@@ -129,70 +131,96 @@ pub fn consolidation_pass(
     records: &[MemoryRecord],
     options: &ConsolidationOptions,
 ) -> ConsolidationReport {
-    if records.is_empty() {
-        return ConsolidationReport {
-            input_records: 0,
-            output_claims: 0,
-            dedup_removed: 0,
-            footprint_tokens_before: 0,
-            footprint_tokens_after: 0,
-            claims: Vec::new(),
+    let mut partitions = BTreeMap::<_, Vec<_>>::new();
+    for record in records.iter().filter(|record| {
+        record.is_memory_entity()
+            && record.state == MemoryState::Active
+            && !record.metadata.contains_key("needs_revalidation")
+    }) {
+        let project = record.project.as_deref().unwrap_or_default();
+        let Ok(scope) = ResolvedScope::for_project(project) else {
+            continue;
         };
-    }
-
-    let footprint_before: usize = records.iter().map(|r| r.content.len() / 4 + 1).sum();
-
-    // Normalize: lowercase, collapse whitespace, strip punctuation.
-    let normalized: Vec<Vec<&str>> = records
-        .iter()
-        .map(|r| normalize_words(&r.content))
-        .collect();
-
-    // Greedy grouping: for each ungrouped record, start a new group and absorb any
-    // subsequent record whose Jaccard similarity with the group centroid exceeds the threshold.
-    let mut assigned = vec![false; records.len()];
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-
-    for i in 0..records.len() {
-        if assigned[i] {
+        let boundary = scope.as_ref().and_then(|scope| scope.boundary_id.clone());
+        if let Some(scope) = &scope
+            && (boundary.is_none() || record.user_id.as_deref() != Some(&scope.owner))
+        {
             continue;
         }
-        let mut group = vec![i];
-        assigned[i] = true;
-        for j in (i + 1)..records.len() {
-            if assigned[j] {
+        let collection = scope.map(|scope| scope.collection);
+        let kind = record.record_kind.map(|kind| kind.as_str());
+        partitions
+            .entry((
+                collection,
+                record.user_id.as_deref(),
+                boundary,
+                kind,
+                project,
+                record.scope.map(|scope| scope.as_str()),
+                &record.agent_id,
+                &record.session_id,
+                &record.task_id,
+            ))
+            .or_default()
+            .push(record);
+    }
+    let input_records = partitions.values().map(Vec::len).sum::<usize>();
+    let footprint_before = partitions
+        .values()
+        .flatten()
+        .map(|r| r.content.len() / 4 + 1)
+        .sum();
+    let mut groups = Vec::new();
+    for records in partitions.values_mut() {
+        records.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let normalized: Vec<_> = records
+            .iter()
+            .map(|r| normalize_words(&r.content))
+            .collect();
+        let qualifiers: Vec<_> = records.iter().map(|r| qualifiers(&r.content)).collect();
+        let mut assigned = vec![false; records.len()];
+        for (i, canonical) in records.iter().enumerate() {
+            if assigned[i] {
                 continue;
             }
-            if jaccard(&normalized[i], &normalized[j]) >= options.similarity_threshold {
-                group.push(j);
-                assigned[j] = true;
+            let mut group = vec![*canonical];
+            for j in i + 1..records.len() {
+                if !assigned[j]
+                    && qualifiers[i] == qualifiers[j]
+                    && jaccard(&normalized[i], &normalized[j]) >= options.similarity_threshold
+                {
+                    group.push(records[j]);
+                    assigned[j] = true;
+                }
             }
+            groups.push(group);
         }
-        groups.push(group);
     }
 
     let mut claims = Vec::with_capacity(groups.len());
 
     for (group_idx, group) in groups.iter().enumerate() {
-        // Pick the most recent record as canonical source.
-        let canonical_idx = group
-            .iter()
-            .copied()
-            .max_by_key(|&idx| records[idx].created_at)
-            .unwrap_or(group[0]);
-        let canonical = &records[canonical_idx];
-
+        let canonical = group[0];
         let (question, answer) = split_qa(&canonical.content);
-        let source_ids: Vec<String> = group
-            .iter()
-            .map(|&idx| records[idx].node_id.clone())
-            .collect();
-        let scope = options.scope_override.or(canonical.scope);
-        let source_label = if source_ids.len() == 1 {
-            source_ids[0].clone()
+        let source_ids: Vec<_> = group.iter().map(|record| record.id.to_string()).collect();
+        let scope = if canonical
+            .project
+            .as_deref()
+            .is_some_and(|p| p.contains('/'))
+        {
+            canonical.scope
         } else {
-            source_ids.join(", ")
+            options.scope_override.or(canonical.scope)
         };
+        let source_label = group
+            .iter()
+            .map(|record| record.node_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         let content = format!("Q: {question}\nA: {answer}");
 
         claims.push(ConsolidationClaim {
@@ -203,6 +231,7 @@ pub fn consolidation_pass(
                 version: (group_idx as u32) + 1,
                 source: format!("{}: {}", options.source_label, source_label),
             },
+            canonical_id: canonical.id.to_string(),
             source_ids,
             content,
             tags: canonical.tags.clone(),
@@ -212,13 +241,71 @@ pub fn consolidation_pass(
     let footprint_after: usize = claims.iter().map(|c| c.content.len() / 4 + 1).sum();
 
     ConsolidationReport {
-        input_records: records.len(),
+        input_records,
         output_claims: claims.len(),
-        dedup_removed: records.len().saturating_sub(claims.len()),
+        dedup_removed: input_records.saturating_sub(claims.len()),
         footprint_tokens_before: footprint_before,
         footprint_tokens_after: footprint_after,
         claims,
     }
+}
+
+// shortcut: recognize explicit numeric and polarity markers, upgrade with a validated entailment model.
+fn qualifiers(text: &str) -> (Vec<&str>, Vec<String>) {
+    let numbers = text
+        .match_indices(|c: char| c.is_numeric() || matches!(c, '+' | '-' | '−'))
+        .filter_map(|(start, c)| {
+            let tail = &text[start + c.len()..];
+            let length = tail
+                .find(|c: char| {
+                    !c.is_numeric() && !matches!(c, '.' | ',' | '/' | ':' | '-' | '%' | '+')
+                })
+                .unwrap_or(tail.len());
+            let token = text[start..start + c.len() + length].trim_end_matches(['.', ',', ':']);
+            token
+                .chars()
+                .any(|c| c.is_numeric())
+                .then_some((start, token))
+        })
+        .scan(0, |end, (start, token)| {
+            if start < *end {
+                Some(None)
+            } else {
+                *end = start + token.len();
+                Some(Some(token))
+            }
+        })
+        .flatten()
+        .collect();
+    let polarity = text
+        .split(|c: char| !c.is_alphabetic() && c != '\'' && c != '’')
+        .map(|word| word.to_lowercase().replace('’', "'"))
+        .filter(|word| {
+            matches!(
+                word.as_str(),
+                "no" | "not"
+                    | "never"
+                    | "none"
+                    | "without"
+                    | "cannot"
+                    | "deny"
+                    | "denied"
+                    | "disable"
+                    | "disabled"
+                    | "disallow"
+                    | "forbid"
+                    | "forbidden"
+                    | "false"
+                    | "не"
+                    | "нет"
+                    | "нельзя"
+                    | "без"
+                    | "никогда"
+                    | "запрещено"
+            ) || word.ends_with("n't")
+        })
+        .collect();
+    (numbers, polarity)
 }
 
 fn normalize_words(text: &str) -> Vec<&str> {
@@ -294,6 +381,41 @@ mod tests {
             BTreeMap::new(),
             MemoryTier::L1Atom,
         )
+    }
+
+    #[test]
+    fn conflicting_facts_and_distinct_boundaries_stay_separate() {
+        let baseline =
+            "The service permits clients to export the data on 2026-03-10 at a threshold of 120.";
+        let cases = [
+            baseline.replace("permits", "does not permit"),
+            baseline.replace("120", "-120"),
+            baseline.replace("2026-03-10", "2026-03-11"),
+        ];
+        for conflict in cases {
+            let records = [make_record("a", baseline), make_record("b", &conflict)];
+            assert_eq!(
+                consolidation_pass(&records, &Default::default()).output_claims,
+                2
+            );
+        }
+        let mut records = [
+            make_record("a", baseline),
+            make_record("b", baseline),
+            make_record("c", baseline),
+        ];
+        for (record, (owner, namespace)) in records.iter_mut().zip([
+            ("alice", "personal/alice/work/acme/project"),
+            ("alice", "personal/alice/work/contoso/project"),
+            ("bob", "personal/bob/work/acme/project"),
+        ]) {
+            record.user_id = Some(owner.into());
+            record.project = Some(namespace.into());
+        }
+        assert_eq!(
+            consolidation_pass(&records, &Default::default()).output_claims,
+            3
+        );
     }
 
     #[test]

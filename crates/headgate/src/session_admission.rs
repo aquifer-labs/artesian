@@ -137,6 +137,16 @@ pub fn assess_session(
         return admission.reject(ReasonCode::Other("invalid_session_schema".to_owned()));
     }
 
+    if let Some(namespace) = &bundle.manifest.default_namespace
+        && namespace.contains('/')
+        && bundle.snapshot.entries.iter().any(|entry| {
+            !entry
+                .provenance
+                .visible_in(Some(namespace), namespace, &key.user_id)
+        })
+    {
+        return admission.reject(ReasonCode::Other("session_boundary_mismatch".into()));
+    }
     let mut entries_by_slot = BTreeMap::new();
     let mut required_ids = BTreeSet::new();
     let mut required_tokens = 0;
@@ -167,16 +177,39 @@ pub fn assess_session(
     if required_ids.len() != admission.required_entries.len() {
         return admission.reject(ReasonCode::Other("missing_required_entry".to_owned()));
     }
-    if admission
-        .max_tokens
-        .is_some_and(|budget| required_tokens > budget)
+    if let Some(budget) = admission.max_tokens
+        && required_tokens > budget
     {
-        return admission.reject(ReasonCode::BudgetSaturated);
+        let mandatory: usize = bundle
+            .snapshot
+            .entries
+            .iter()
+            .zip(&duplicates)
+            .filter(|(entry, duplicate)| {
+                !**duplicate
+                    && entry.unit_ref.is_none()
+                    && admission.required_entries.contains(&entry.id)
+            })
+            .map(|(entry, _)| entry.tokens)
+            .sum();
+        let Some(mut remaining) = budget.checked_sub(mandatory) else {
+            return admission.reject(ReasonCode::BudgetSaturated);
+        };
+        for (entry, duplicate) in bundle.snapshot.entries.iter_mut().zip(&duplicates) {
+            if !duplicate
+                && entry.unit_ref.is_some()
+                && admission.required_entries.contains(&entry.id)
+            {
+                fit_entry(entry, remaining);
+                remaining -= entry.tokens;
+            }
+        }
+        required_tokens = budget - remaining;
     }
     let mut remaining = admission.max_tokens.map(|budget| budget - required_tokens);
-    let mut receipts = Vec::with_capacity(bundle.snapshot.entries.len());
+    let mut receipts = std::mem::take(&mut bundle.qualify);
     let mut kept = Vec::with_capacity(bundle.snapshot.entries.len());
-    for (index, (entry, duplicate)) in bundle
+    for (index, (mut entry, duplicate)) in bundle
         .snapshot
         .entries
         .into_iter()
@@ -188,6 +221,7 @@ pub fn assess_session(
         } else if admission.required_entries.contains(&entry.id) {
             ReasonCode::Qualified
         } else if let Some(remaining) = remaining.as_mut() {
+            fit_entry(&mut entry, *remaining);
             if let Some(next) = remaining.checked_sub(entry.tokens) {
                 *remaining = next;
                 ReasonCode::Qualified
@@ -205,9 +239,12 @@ pub fn assess_session(
     }
     bundle.snapshot.token_count = kept.iter().map(|entry| entry.tokens).sum();
     bundle.snapshot.entries = kept;
-    if let Some(max_tokens) = admission.max_tokens {
-        bundle.snapshot.budget_tokens = max_tokens;
-    }
+    bundle.snapshot.budget_tokens = admission.max_tokens.unwrap_or(
+        bundle
+            .snapshot
+            .budget_tokens
+            .max(bundle.snapshot.token_count),
+    );
     let session = bundle.to_ocf_session_with_receipts(
         key,
         handed_off_from,
@@ -215,6 +252,29 @@ pub fn assess_session(
         admission.decided_at,
     )?;
     Ok(SessionAssessment::Admitted(session))
+}
+
+fn fit_entry(entry: &mut SnapshotEntry, budget: usize) {
+    if entry.tokens <= budget || entry.unit_ref.is_none() {
+        return;
+    }
+    if entry.resolution == Resolution::Full && budget > 0 {
+        let mut chars = budget.saturating_mul(4);
+        while chars > 0 {
+            let compressed: String = entry.content.chars().take(chars).collect();
+            let tokens = crate::count_tokens(&compressed);
+            if tokens <= budget && !compressed.trim().is_empty() {
+                entry.content = compressed;
+                entry.tokens = tokens;
+                entry.resolution = Resolution::Compressed;
+                return;
+            }
+            chars /= 2;
+        }
+    }
+    entry.content.clear();
+    entry.tokens = 0;
+    entry.resolution = Resolution::Pointer;
 }
 
 fn entry_rejection(entry: &SnapshotEntry) -> Option<ReasonCode> {
@@ -230,6 +290,7 @@ fn entry_rejection(entry: &SnapshotEntry) -> Option<ReasonCode> {
 fn same_entry(left: &SnapshotEntry, right: &SnapshotEntry) -> bool {
     left.content == right.content
         && left.tokens == right.tokens
+        && left.provenance == right.provenance
         && left.resolution == right.resolution
         && left.unit_ref == right.unit_ref
 }
@@ -281,6 +342,7 @@ mod tests {
     fn entry(id: &str, content: &str, tokens: usize) -> SnapshotEntry {
         SnapshotEntry {
             id: id.into(),
+            provenance: Default::default(),
             slot: "task-state".into(),
             content: content.into(),
             tokens,
@@ -356,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_accepts_above_legacy_display_budget_and_deduplicates_an_identity() {
+    fn default_policy_expands_legacy_display_budget_and_deduplicates_an_identity() {
         let ids = BTreeSet::new();
         let policy = admission(&ids);
         let long = entry("long", "preserve the existing working text", 5000);
@@ -366,7 +428,7 @@ mod tests {
         let SessionAssessment::Admitted(session) = result else {
             panic!("expected admission");
         };
-        assert_eq!(session.snapshot["budget_tokens"], 4096);
+        assert_eq!(session.snapshot["budget_tokens"], 5000);
         assert_eq!(session.snapshot["token_count"], 5000);
         assert_eq!(session.snapshot["entries"].as_array().unwrap().len(), 1);
         assert_eq!(session.qualify[1]["reason_code"], "redundant");
@@ -423,6 +485,35 @@ mod tests {
             panic!("the budget must account for both accepted roles");
         };
         assert_eq!(receipt.outcome.reason_code, ReasonCode::BudgetSaturated);
+    }
+
+    #[test]
+    fn required_citable_entries_degrade_deterministically_under_budget() {
+        let required = BTreeSet::from(["first".to_owned(), "second".to_owned()]);
+        let mut policy = admission(&required);
+        policy.max_tokens = Some(2);
+        let mut first = entry(
+            "first",
+            "A large source with preserved evidence and supporting details",
+            12,
+        );
+        first.unit_ref = Some("unit:first".into());
+        let mut second = first.clone();
+        second.id = "second".into();
+        second.unit_ref = Some("unit:second".into());
+        let SessionAssessment::Admitted(session) = assess_session(
+            bundle(vec![first, second]),
+            &SessionKey::default_session(),
+            None,
+            &policy,
+        )
+        .unwrap() else {
+            panic!("entries can be recovered by their source refs")
+        };
+        assert_eq!(session.snapshot["entries"][0]["resolution"], "compressed");
+        assert_eq!(session.snapshot["entries"][1]["resolution"], "pointer");
+        assert_eq!(session.snapshot["entries"][1]["unit_ref"], "unit:second");
+        assert!(session.snapshot["token_count"].as_u64().unwrap() <= 2);
     }
 
     #[test]

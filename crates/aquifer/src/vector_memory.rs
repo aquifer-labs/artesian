@@ -636,6 +636,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             "user_id",
             "author_id",
             "project",
+            "namespace_path",
+            "tenant_partition",
+            "entity_kind",
             // Indexed for time-range and recency filtering (datetime index on Qdrant, JSON
             // expression index on SQLite) so temporal decay/supersession need not full-scan.
             "created_at",
@@ -1162,6 +1165,14 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             .into_iter()
             .map(|point| point_to_record(point.clone()).map(|record| (point, record)))
             .collect::<MemoryResult<Vec<_>>>()?;
+        if let Some((_, first)) = rows.first() {
+            let owner = QualifiedNode::from_record(first);
+            if rows.iter().any(|(_, record)| !owner.matches_owner(record)) {
+                return Err(MemoryError::InvalidFile(
+                    "node spans multiple namespaces; select a storage ID".into(),
+                ));
+            }
+        }
         let managed = rows
             .iter()
             .any(|(_, record)| record.metadata.contains_key(GROUP));
@@ -1923,6 +1934,8 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         async move {
+            let mut memory = memory;
+            crate::scope::canonicalize_project(&mut memory.project, &mut memory.user_id)?;
             memory.validate_confidence()?;
             memory.validate_record_semantics()?;
             let lane_lock = match self.lane_lock_root.as_deref() {
@@ -2192,6 +2205,61 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         .boxed()
     }
 
+    fn invalidate_derivations(
+        &self,
+        sources: Vec<MemoryRecord>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        async move {
+            if sources.is_empty() {
+                return Ok(());
+            }
+            let mut candidates = Vec::new();
+            let mut points = std::collections::BTreeMap::new();
+            let mut filter = Filter::default();
+            if let Some(project) = sources.first().and_then(|record| record.project.as_deref())
+                && sources
+                    .iter()
+                    .all(|record| record.project.as_deref() == Some(project))
+            {
+                if let Ok(Some(scope)) = crate::ResolvedScope::for_project(project)
+                    && scope.general_namespace.as_deref() == Some(project)
+                    && let Some(boundary) = scope.boundary_id
+                {
+                    filter.must_eq("tenant_partition", boundary);
+                } else {
+                    filter.must_eq("project", project);
+                }
+            }
+            self.store
+                .visit_payloads(&self.config.collection, filter, &mut |point| {
+                    if point.id != COMPAT_POINT_ID {
+                        let record = point_to_record(point.clone())?;
+                        if !is_staged(&record)
+                            && record.is_memory_entity()
+                            && !record.relations.is_empty()
+                        {
+                            points.insert(record.id.clone(), point);
+                            candidates.push(record);
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+            let changed = crate::revision::affected_claims(&candidates, &sources)
+                .into_iter()
+                .filter_map(|record| points.remove(&record.id))
+                .collect();
+            self.rewrite_record_points(changed, |record| {
+                record
+                    .metadata
+                    .insert("needs_revalidation".into(), "true".into());
+            })
+            .await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn retract(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
         self.retract_with_details(node_id, None, None)
     }
@@ -2219,6 +2287,12 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             if points.is_empty() {
                 return Ok(None);
             }
+            let sources = points
+                .iter()
+                .cloned()
+                .map(point_to_record)
+                .collect::<MemoryResult<_>>()?;
+            self.invalidate_derivations(sources).await?;
             let now = Utc::now();
             let supersede_node = superseded_by
                 .clone()
@@ -2355,6 +2429,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     })
                     .await?;
             }
+            let mut sources = Vec::new();
             let mut record_ids = Vec::with_capacity(candidates.len());
             let mut id_list = Vec::with_capacity(candidates.len());
             for (point_id, point) in candidates {
@@ -2374,8 +2449,16 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     )));
                 }
                 record_ids.push(record.id.to_string());
+                sources.push(record);
                 id_list.push(point_id);
             }
+            if let Some(first) = sources.first() {
+                let owner = QualifiedNode::from_record(first);
+                if sources.iter().any(|record| !owner.matches_owner(record)) {
+                    return Err(MemoryError::InvalidFile("node spans multiple namespaces; select a storage ID".into()));
+                }
+            }
+            self.invalidate_derivations(sources).await?;
             let deleted_points = if id_list.is_empty() {
                 0
             } else {
@@ -2638,10 +2721,14 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             let mut all_points: Vec<(String, VectorPoint)> = Vec::new();
             let mut failures: Vec<(String, String)> = Vec::new();
 
-            for memory in memories {
-                memory.validate_confidence().unwrap_or(());
+            for mut memory in memories {
+                let scoped =
+                    crate::scope::canonicalize_project(&mut memory.project, &mut memory.user_id);
                 let base_id = stable_memory_id(&memory);
-                if let Err(error) = memory.validate_record_semantics() {
+                if let Err(error) = scoped
+                    .and_then(|()| memory.validate_confidence())
+                    .and_then(|()| memory.validate_record_semantics())
+                {
                     failures.push((base_id.to_string(), error.to_string()));
                     continue;
                 }
@@ -2768,6 +2855,14 @@ fn reconstruct_visible_parent(
     node_id: &str,
     siblings: Vec<MemoryRecord>,
 ) -> MemoryResult<Option<MemoryRecord>> {
+    if let Some(first) = siblings.first() {
+        let owner = QualifiedNode::from_record(first);
+        if siblings.iter().any(|record| !owner.matches_owner(record)) {
+            return Err(MemoryError::InvalidFile(
+                "parent spans multiple namespaces; select a storage ID".into(),
+            ));
+        }
+    }
     let Some(first) = siblings.first() else {
         return Ok(None);
     };
@@ -2894,6 +2989,16 @@ fn searchable_content(record: &MemoryRecord) -> &str {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MemoryPayload {
+    #[serde(default = "memory_entity_kind")]
+    entity_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boundary_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_partition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    namespace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    point_digest: Option<String>,
     id: MemoryId,
     node_id: String,
     content: String,
@@ -2958,9 +3063,27 @@ fn compat_point_id() -> String {
     COMPAT_POINT_ID.to_string()
 }
 
+fn memory_entity_kind() -> String {
+    "memory".into()
+}
+
 impl From<&MemoryRecord> for MemoryPayload {
     fn from(record: &MemoryRecord) -> Self {
+        let scope = record
+            .project
+            .as_deref()
+            .and_then(|path| crate::ResolvedScope::parse(path).ok());
+        let boundary = scope.as_ref().and_then(|scope| scope.boundary_id.clone());
         Self {
+            entity_kind: record
+                .metadata
+                .get("entity_kind")
+                .cloned()
+                .unwrap_or_else(memory_entity_kind),
+            tenant_partition: boundary.clone(),
+            point_digest: boundary.as_ref().map(|_| record.id.to_string()),
+            boundary_id: boundary,
+            namespace_path: scope.map(|scope| scope.namespace_path),
             id: record.id.clone(),
             node_id: record.node_id.clone(),
             content: record.content.clone(),
@@ -2990,7 +3113,12 @@ impl From<&MemoryRecord> for MemoryPayload {
 }
 
 impl From<MemoryPayload> for MemoryRecord {
-    fn from(payload: MemoryPayload) -> Self {
+    fn from(mut payload: MemoryPayload) -> Self {
+        if payload.entity_kind != "memory" {
+            payload
+                .metadata
+                .insert("entity_kind".into(), payload.entity_kind);
+        }
         Self {
             id: payload.id,
             node_id: payload.node_id,
@@ -3152,6 +3280,15 @@ fn recall_filter(query: &MemoryQuery) -> Filter {
         });
     }
     filter.add_project_union(query.effective_project());
+    filter.must.push(FilterCondition::Exists {
+        field: "metadata.needs_revalidation".into(),
+    });
+    for kind in ["control", "evidence_chunk"] {
+        filter.must_not.push(FilterCondition::Eq {
+            field: "entity_kind".into(),
+            value: FilterValue::String(kind.into()),
+        });
+    }
     filter
 }
 
@@ -3228,6 +3365,21 @@ fn vector_hits_to_memory_hits(
 
 fn point_to_record(point: VectorPoint) -> MemoryResult<MemoryRecord> {
     let payload: MemoryPayload = serde_json::from_value(point.payload)?;
+    if let Some(namespace) = &payload.namespace_path {
+        let scope = crate::ResolvedScope::parse(namespace)?;
+        if scope.boundary_id.is_none()
+            || payload.boundary_id != scope.boundary_id
+            || payload.tenant_partition != scope.boundary_id
+            || payload.project.as_deref() != Some(scope.namespace_path.as_str())
+            || payload.user_id.as_deref() != Some(scope.owner.as_str())
+            || payload.point_digest.as_deref() != Some(payload.id.as_str())
+            || payload.id.as_str() != point.id
+        {
+            return Err(MemoryError::InvalidFile(
+                "scoped point identity mismatch".into(),
+            ));
+        }
+    }
     Ok(MemoryRecord::from(payload))
 }
 

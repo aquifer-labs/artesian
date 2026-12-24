@@ -101,6 +101,14 @@ pub trait MemoryBackend: Send + Sync {
         .boxed()
     }
 
+    /// Mark active records with direct or transitive derivations from superseded sources.
+    fn invalidate_derivations(
+        &self,
+        _sources: Vec<MemoryRecord>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        async { Ok(()) }.boxed()
+    }
+
     /// Check whether an ordinary retry matches a complete retained legacy write.
     fn matches_legacy_revision(&self, memory: &StoreMemory, rows: &[MemoryRecord]) -> bool {
         matches!(rows, [row] if row.content == memory.content)
@@ -314,6 +322,13 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
         node: QualifiedNode,
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         (**self).revision_records(node)
+    }
+
+    fn invalidate_derivations(
+        &self,
+        sources: Vec<MemoryRecord>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        self.as_ref().invalidate_derivations(sources)
     }
 
     fn matches_legacy_revision(&self, memory: &StoreMemory, rows: &[MemoryRecord]) -> bool {

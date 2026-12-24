@@ -18,8 +18,8 @@ use aquifer::{
     AnchorAnchorStore, CollectionCompat, ConsolidationOptions, DecayConfig, EvictionPolicy,
     MemoryBackend, MemoryQuery, MemoryRecord, MemoryScope, MemoryState, MemoryTier, MigrationPlan,
     ProcedureStep, SHARED_PROJECT, SearchHit, Session, SessionAnchor, SessionKey,
-    SessionListFilter, SessionStore, StoreMemory, UNTAGGED_PROJECT_LABEL, VectorMemoryConfig,
-    append_eviction_log, consolidation_pass, default_migration_collection, entity_timeline, evict,
+    SessionListFilter, SessionStore, StoreMemory, VectorMemoryConfig, append_eviction_log,
+    consolidation_pass, default_migration_collection, entity_timeline, evict,
     export_headwater_bundle, insert_skill_procedure_metadata, normalize_project,
     recover_after_compaction, verify_headwater_bundle,
 };
@@ -96,6 +96,7 @@ Use the `artesian-memory` MCP server and its `memory.find`, `memory.store`, `mem
 "#;
 
 mod artesiand;
+mod compile_okf;
 mod import;
 mod mcp_doctor;
 mod okf;
@@ -864,6 +865,8 @@ enum SessionCommand {
     /// Write a keyed (user, session, task) OCF checkpoint — symmetric with the MCP
     /// memory.session.checkpoint tool so any agent can checkpoint from the CLI.
     Checkpoint {
+        #[arg(long)]
+        project: Option<String>,
         #[arg(long = "user")]
         user_id: Option<String>,
         #[arg(long = "session")]
@@ -1099,6 +1102,11 @@ enum MemoryCommand {
         /// Keep the conflicting record and add the edited form as a linked revision. Repeat per ID.
         #[arg(long = "new-revision", value_name = "CONFLICTING_ID")]
         new_revisions: Vec<String>,
+    },
+    /// Validate and import allowlisted concepts from a Knowledge Compiler vault.
+    CompileOkf {
+        #[command(flatten)]
+        args: compile_okf::Args,
     },
     Store {
         content: String,
@@ -1583,12 +1591,16 @@ enum SkillCommand {
 #[derive(Debug, Subcommand)]
 enum AnchorCommand {
     Get {
+        #[command(flatten)]
+        scope: AnchorScopeArgs,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
         root: PathBuf,
     },
     Set {
+        #[command(flatten)]
+        scope: AnchorScopeArgs,
         #[arg(long)]
         current_task: String,
         #[arg(long)]
@@ -1603,6 +1615,10 @@ enum AnchorCommand {
         root: PathBuf,
     },
     Recover {
+        #[command(flatten)]
+        scope: AnchorScopeArgs,
+        #[arg(long, default_value_t = 1_000)]
+        budget_tokens: usize,
         #[arg(long, default_value_t = 5)]
         limit: usize,
         #[arg(long, default_value = DEFAULT_CONFIG)]
@@ -1612,6 +1628,36 @@ enum AnchorCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct AnchorScopeArgs {
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long = "session", default_value = "default")]
+    session: String,
+    #[arg(long, default_value = "main")]
+    branch: String,
+    #[arg(long, default_value = "default")]
+    agent_id: String,
+}
+
+impl AnchorScopeArgs {
+    fn resolve(
+        self,
+        default_project: Option<&str>,
+    ) -> Result<Option<(aquifer::ResolvedScope, SessionKey)>> {
+        let project = self
+            .project
+            .as_deref()
+            .or(default_project)
+            .unwrap_or_default();
+        let Some(scope) = aquifer::ResolvedScope::for_project(project)? else {
+            return Ok(None);
+        };
+        let key = aquifer::scoped_anchor_key(&scope, &self.session, &self.branch, &self.agent_id)?;
+        Ok(Some((scope, key)))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -4113,6 +4159,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             args,
             new_revisions,
         } => okf::exchange(args, okf::Direction::Import { new_revisions }).await?,
+        MemoryCommand::CompileOkf { args } => compile_okf::run(args).await?,
         MemoryCommand::Store {
             content,
             concept_type,
@@ -6011,9 +6058,12 @@ async fn session(command: SessionCommand) -> Result<()> {
             root,
             backend,
         } => {
-            let backend = open_backend_for_command(&config, root, backend)?;
+            let memory = memory_config_for_command(&config, root, backend)?;
+            let backend = open_memory_backend(&memory)?;
             let summaries = SessionStore::new(backend)
+                .with_namespace(memory.project.as_deref())?
                 .list(SessionListFilter {
+                    namespace: None,
                     user_id,
                     session_id,
                     task_id,
@@ -6022,6 +6072,7 @@ async fn session(command: SessionCommand) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&summaries)?);
         }
         SessionCommand::Checkpoint {
+            project,
             user_id,
             session_id,
             task_id,
@@ -6044,7 +6095,13 @@ async fn session(command: SessionCommand) -> Result<()> {
             let memory = memory_config_for_command(&config, root, backend)?;
             let backend = open_memory_backend(&memory)?;
             let anchor_store = open_anchor_store(&memory);
-            let key = SessionKey::new(user_id, session_id, task_id);
+            let project = effective_project(project, &memory);
+            let scope = aquifer::ResolvedScope::for_project(&project)?;
+            let key = SessionKey::new(
+                user_id.or_else(|| scope.as_ref().map(|scope| scope.owner.clone())),
+                session_id,
+                task_id,
+            );
             let request = SessionCheckpointRequest {
                 collection: None,
                 agent_id,
@@ -6075,22 +6132,49 @@ async fn session(command: SessionCommand) -> Result<()> {
                         .zip(entry_content)
                         .map(|(id, content)| WorkingSessionEntry { id, content }),
                 };
-                let project = effective_project(None, &memory);
                 let outcome =
                     governed_checkpoint(backend.as_ref(), &project, &request, &working).await?;
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
                 return Ok(());
             }
-            let anchor = prepare_checkpoint_anchor_for_cli(&anchor_store, &key, &request).await?;
-            let session_hits = session_scoped_hits_for_cli(backend.as_ref(), &key, 8).await?;
-            let bundle = build_session_bundle_for_cli(
+            let anchor_key = match &scope {
+                Some(scope) => aquifer::scoped_anchor_key(
+                    scope,
+                    &key.session_id,
+                    &key.task_id,
+                    &request.agent_id,
+                )?,
+                None => key.clone(),
+            };
+            let anchor =
+                prepare_checkpoint_anchor_for_cli(&anchor_store, &anchor_key, &request).await?;
+            let session_hits = if let Some(scope) = &scope {
+                let mut query =
+                    MemoryQuery::new(format!("{} {}", anchor.current_task, anchor.next_step))
+                        .with_project(&scope.namespace_path)
+                        .with_limit(8);
+                query.scope = Some(MemoryScope::Session);
+                query.user_id = Some(key.user_id.clone());
+                query.session_id = Some(key.session_id.clone());
+                query.task_id = Some(key.task_id.clone());
+                backend
+                    .find(query)
+                    .await?
+                    .into_iter()
+                    .filter(|hit| !aquifer::is_session_record(&hit.record))
+                    .collect()
+            } else {
+                session_scoped_hits_for_cli(backend.as_ref(), &key, 8).await?
+            };
+            let mut bundle = build_session_bundle_for_cli(
                 Some(&anchor),
                 &session_hits,
                 &[],
                 request.last_failed_check.as_deref(),
             );
+            bundle.manifest.default_namespace = scope.map(|scope| scope.namespace_path);
             let session = qualify_legacy_checkpoint(bundle, &key, &request.agent_id)?;
-            anchor_store.set_for_session(&key, anchor).await?;
+            anchor_store.set_for_session(&anchor_key, anchor).await?;
             let summary = SessionStore::new(backend).store(session).await?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
@@ -6121,6 +6205,7 @@ async fn session(command: SessionCommand) -> Result<()> {
                 return Ok(());
             }
             let Some(matched) = SessionStore::new(backend)
+                .with_namespace(memory.project.as_deref())?
                 .load_by_task(&task_query, user_id)
                 .await?
             else {
@@ -6277,12 +6362,21 @@ fn format_memory_hit(hit: &SearchHit, native_okf: bool) -> String {
 
 async fn anchor(command: AnchorCommand) -> Result<()> {
     match command {
-        AnchorCommand::Get { config, root } => {
+        AnchorCommand::Get {
+            scope,
+            config,
+            root,
+        } => {
             let memory = memory_config_for_command(&config, root, None)?;
             let store = open_anchor_store(&memory);
-            println!("{}", serde_json::to_string_pretty(&store.get().await?)?);
+            let anchor = match scope.resolve(memory.project.as_deref())? {
+                Some((_, key)) => store.get_for_session(&key).await?,
+                None => store.get().await?,
+            };
+            println!("{}", serde_json::to_string_pretty(&anchor)?);
         }
         AnchorCommand::Set {
+            scope,
             current_task,
             next_step,
             plan_pointer,
@@ -6295,10 +6389,15 @@ async fn anchor(command: AnchorCommand) -> Result<()> {
             let mut anchor = SessionAnchor::new(current_task, next_step);
             anchor.plan_pointer = plan_pointer;
             anchor.last_decisions = last_decisions;
-            let written = store.set(anchor).await?;
+            let written = match scope.resolve(memory.project.as_deref())? {
+                Some((_, key)) => store.set_for_session(&key, anchor).await?,
+                None => store.set(anchor).await?,
+            };
             println!("{}", serde_json::to_string_pretty(&written)?);
         }
         AnchorCommand::Recover {
+            scope,
+            budget_tokens,
             limit,
             config,
             root,
@@ -6307,8 +6406,20 @@ async fn anchor(command: AnchorCommand) -> Result<()> {
             let memory = memory_config_for_command(&config, root, backend)?;
             let anchor_store = open_anchor_store(&memory);
             let backend = open_memory_backend(&memory)?;
-            let recovered =
-                recover_after_compaction(&anchor_store, backend.as_ref(), limit).await?;
+            let recovered = match scope.resolve(memory.project.as_deref())? {
+                Some((scope, key)) => {
+                    aquifer::recover_scoped_anchor(
+                        &anchor_store,
+                        backend.as_ref(),
+                        &key,
+                        &scope,
+                        limit,
+                        budget_tokens,
+                    )
+                    .await?
+                }
+                None => recover_after_compaction(&anchor_store, backend.as_ref(), limit).await?,
+            };
             println!("{}", serde_json::to_string_pretty(&recovered)?);
         }
     }
@@ -6971,14 +7082,15 @@ async fn dream_command(
 
     // Read all records (up to 10 000) from the source backend without mutating them.
     let backend = open_memory_backend(&memory_config)?;
-    let hits = backend
-        .find(MemoryQuery::new("").with_limit(10_000))
-        .await
-        .unwrap_or_default();
+    let mut query = MemoryQuery::new("").with_limit(10_000);
+    query.track_access = Some(false);
+    query.project = memory_config.project.clone();
+    let hits = backend.find(query).await?;
     let records: Vec<_> = hits.into_iter().map(|h| h.record).collect();
 
     let record_count = records.len();
     let opts = aquifer::DreamOptions {
+        default_namespace: memory_config.project.clone(),
         admit_threshold,
         similarity_threshold,
         diary,
@@ -7256,19 +7368,10 @@ fn apply_project_scope(query: &mut MemoryQuery, project: &str) {
 fn scope_applied_value(project: &str, user_id: Option<&str>, collection: &str) -> Value {
     json!({
         "project": project,
-        "union": project_union_labels(project),
+        "union": aquifer::project_union_labels(project),
         "user_id": user_id,
         "collection": collection,
     })
-}
-
-fn project_union_labels(project: &str) -> Vec<String> {
-    let mut labels = vec![project.to_string()];
-    if project != SHARED_PROJECT {
-        labels.push(SHARED_PROJECT.to_string());
-    }
-    labels.push(UNTAGGED_PROJECT_LABEL.to_string());
-    labels
 }
 
 async fn projects(config: PathBuf, root: PathBuf, backend: Option<BackendArg>) -> Result<()> {

@@ -462,6 +462,7 @@ fn assess_direct_entry(
     let mut bundle = build_session_bundle(None, &[], &[], None);
     bundle.manifest.created_at = policy.decided_at;
     bundle.snapshot.token_count = entry.tokens;
+    bundle.snapshot.budget_tokens = bundle.snapshot.budget_tokens.max(entry.tokens);
     bundle.snapshot.entries.push(entry);
     let required = BTreeSet::from([proposal.id.clone()]);
     let policy = SessionAdmission {
@@ -547,6 +548,9 @@ async fn assess_checkpoint(
         &invariant_hits,
         request.last_failed_check.as_deref(),
     );
+    if project.contains('/') {
+        bundle.manifest.default_namespace = Some(project.to_owned());
+    }
     bundle.manifest.created_at = policy.decided_at;
     let required = bundle
         .snapshot

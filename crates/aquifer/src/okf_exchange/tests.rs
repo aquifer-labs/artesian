@@ -169,6 +169,19 @@ async fn disposable_qdrant_pages_conflicts_and_round_trip() {
     for c in [&source, &target] {
         assert!(!store.client().collection_exists(c).await.unwrap());
     }
+    // Exercise an unnamed legacy source and a newly created named target.
+    store
+        .client()
+        .create_collection(
+            qdrant_client::qdrant::CreateCollectionBuilder::new(&source).vectors_config(
+                qdrant_client::qdrant::VectorParamsBuilder::new(
+                    CollectionCompat::current().dimensions as u64,
+                    qdrant_client::qdrant::Distance::Cosine,
+                ),
+            ),
+        )
+        .await
+        .unwrap();
     prepare_target(&store, &source, &CollectionCompat::current())
         .await
         .unwrap();

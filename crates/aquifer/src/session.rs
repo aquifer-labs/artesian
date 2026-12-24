@@ -132,6 +132,7 @@ impl Session {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionListFilter {
+    pub namespace: Option<String>,
     pub user_id: Option<String>,
     pub session_id: Option<String>,
     pub task_id: Option<String>,
@@ -142,6 +143,7 @@ impl SessionListFilter {
         let mut query = MemoryQuery::new("").with_limit(usize::MAX);
         query.tags.push(SESSION_RECORD_TAG.to_owned());
         query.scope = Some(MemoryScope::Session);
+        query.project = self.namespace.clone();
         query.user_id = self
             .user_id
             .clone()
@@ -194,14 +196,43 @@ struct Revision<T> {
 #[derive(Clone)]
 pub struct SessionStore {
     backend: Arc<dyn MemoryBackend>,
+    namespace: Option<String>,
 }
 
 impl SessionStore {
     pub fn new(backend: Arc<dyn MemoryBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            namespace: None,
+        }
     }
 
-    pub async fn store(&self, session: Session) -> MemoryResult<SessionSummary> {
+    pub fn with_namespace(mut self, namespace: Option<&str>) -> MemoryResult<Self> {
+        if let Some(scope) = crate::ResolvedScope::for_project(namespace.unwrap_or_default())? {
+            if scope.boundary_id.is_none() {
+                return Err(MemoryError::InvalidFile(
+                    "checkpoint requires a complete namespace".into(),
+                ));
+            }
+            self.namespace = Some(scope.namespace_path);
+        }
+        Ok(self)
+    }
+
+    pub async fn store(&self, mut session: Session) -> MemoryResult<SessionSummary> {
+        if let Some(namespace) = &self.namespace {
+            if session
+                .manifest
+                .get("default_namespace")
+                .and_then(Value::as_str)
+                .is_some_and(|existing| existing != namespace)
+            {
+                return Err(MemoryError::InvalidFile(
+                    "checkpoint namespace mismatch".into(),
+                ));
+            }
+            session.manifest["default_namespace"] = Value::from(namespace.as_str());
+        }
         Self::store_to(self.backend.as_ref(), session).await
     }
 
@@ -212,6 +243,19 @@ impl SessionStore {
     ) -> MemoryResult<SessionSummary> {
         session.updated_at = Utc::now();
         let key = session.key.clone();
+        let namespace = session
+            .manifest
+            .get("default_namespace")
+            .and_then(Value::as_str);
+        let scope = crate::ResolvedScope::for_project(namespace.unwrap_or_default())?;
+        if scope
+            .as_ref()
+            .is_some_and(|scope| scope.boundary_id.is_none() || scope.owner != key.user_id)
+        {
+            return Err(MemoryError::InvalidFile(
+                "checkpoint owner does not match the namespace".into(),
+            ));
+        }
         let content = serde_json::to_string(&session)?;
         let metadata = BTreeMap::from([
             ("record_type".to_string(), SESSION_RECORD_TAG.to_string()),
@@ -230,7 +274,7 @@ impl SessionStore {
                 session_id: Some(key.session_id.clone()),
                 task_id: Some(key.task_id.clone()),
                 user_id: Some(key.user_id.clone()),
-                project: None,
+                project: scope.map(|scope| scope.namespace_path),
                 source: Some(SESSION_RECORD_SOURCE.to_string()),
                 author_id: None,
                 confidence: Some(1.0),
@@ -246,6 +290,7 @@ impl SessionStore {
     pub async fn load(&self, key: &SessionKey) -> MemoryResult<Option<Session>> {
         self.latest_revisions(
             SessionListFilter {
+                namespace: self.namespace.clone(),
                 user_id: Some(key.user_id.clone()),
                 session_id: Some(key.session_id.clone()),
                 task_id: Some(key.task_id.clone()),
@@ -260,9 +305,16 @@ impl SessionStore {
     }
 
     pub async fn list(&self, filter: SessionListFilter) -> MemoryResult<Vec<SessionSummary>> {
-        self.latest_revisions(filter, None, |key, record| {
-            session_from_record(key, &record).map(|session| SessionSummary::from(&session))
-        })
+        self.latest_revisions(
+            SessionListFilter {
+                namespace: self.namespace.clone().or(filter.namespace.clone()),
+                ..filter
+            },
+            None,
+            |key, record| {
+                session_from_record(key, &record).map(|session| SessionSummary::from(&session))
+            },
+        )
         .await?
         .into_values()
         .map(|revision| revision.value)
@@ -278,6 +330,7 @@ impl SessionStore {
     ) -> MemoryResult<Option<SessionTaskMatch>> {
         let task_query = task_query.to_lowercase();
         let filter = SessionListFilter {
+            namespace: self.namespace.clone(),
             user_id,
             ..SessionListFilter::default()
         };
@@ -311,6 +364,7 @@ impl SessionStore {
             self.backend
                 .visit_session_records(
                     SessionListFilter {
+                        namespace: self.namespace.clone(),
                         user_id: Some(key.user_id.clone()),
                         session_id: Some(key.session_id.clone()),
                         task_id: Some(key.task_id.clone()),
@@ -396,6 +450,10 @@ pub(crate) fn matches_checkpoint_record(record: &MemoryRecord, query: &MemoryQue
         && record.scope == Some(MemoryScope::Session)
         && record.tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
         && record.source.as_deref() == Some(SESSION_RECORD_SOURCE)
+        && query
+            .project
+            .as_ref()
+            .is_none_or(|project| record.project.as_ref() == Some(project))
         && matches_tenancy(record, query)
 }
 

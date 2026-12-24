@@ -86,8 +86,9 @@ impl Predecessor {
 /// existing explicitly identified node requires an expected revision.
 pub async fn store_canonical(
     backend: &dyn MemoryBackend,
-    memory: StoreMemory,
+    mut memory: StoreMemory,
 ) -> MemoryResult<MemoryRecord> {
+    crate::scope::canonicalize_project(&mut memory.project, &mut memory.user_id)?;
     let Some(node) = QualifiedNode::from_store(&memory) else {
         return backend.store(memory).await;
     };
@@ -173,6 +174,11 @@ fn initial_write_fingerprint(
     }
     if let Some(parent) = generated_parent {
         body.metadata.remove(crate::okf::REVISION_PARENT_ID);
+        body.metadata.remove("artesian.ocf_version");
+        if body.supersedes_id.as_deref() == Some(parent.as_str()) {
+            body.supersedes_id = None;
+        }
+
         body.relations.retain(|edge| {
             !(edge.predicate == "revision_of"
                 && body.node_id.as_deref() == Some(edge.subject.as_str())
@@ -219,11 +225,12 @@ async fn ordinary_revision(
 
 async fn revise_request(
     backend: &dyn MemoryBackend,
-    intent: RevisionIntent,
+    mut intent: RevisionIntent,
     request_id: String,
     fingerprint: String,
     qualify: Option<SessionQualification<'_>>,
 ) -> MemoryResult<RevisionReceipt> {
+    crate::scope::canonicalize_project(&mut intent.node.project, &mut intent.node.user_id)?;
     let key = intent.node.control_key();
     let journal = writable_journal(backend).await?;
     let requires_qualification = qualify.is_some();
@@ -354,7 +361,10 @@ async fn revise_request(
                 "the replacement session text requires a new qualification receipt",
             ));
         }
-        let id = MemoryId::new(digest("memory-revision-projection", &(&key, &request_id))?);
+        let id = projection_id(
+            &intent.node,
+            digest("memory-revision-projection", &(&key, &request_id))?,
+        )?;
         let value = replacement_value(id, body, before, &intent)?;
         prepare(&journal, &key, &request_id, &fingerprint, &value).await?
     };
@@ -440,6 +450,14 @@ fn apply_intent_updates(body: &mut StoreMemory, intent: &RevisionIntent) -> Memo
     Ok(())
 }
 
+fn projection_id(node: &QualifiedNode, logical_id: String) -> MemoryResult<MemoryId> {
+    let scope = crate::ResolvedScope::for_project(node.project.as_deref().unwrap_or_default())?;
+    Ok(MemoryId::new(match scope {
+        Some(scope) => scope.point_digest(&logical_id)?,
+        None => logical_id,
+    }))
+}
+
 fn replacement_value(
     id: MemoryId,
     mut body: StoreMemory,
@@ -459,6 +477,17 @@ fn replacement_value(
     apply_intent_updates(&mut body, intent)?;
     crate::okf::detach_previous_document(&mut body);
     let parent = before.id();
+    let version = body
+        .metadata
+        .get("artesian.ocf_version")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1)
+        .checked_add(1)
+        .ok_or_else(|| invalid("OCF entry version overflow"))?;
+    body.metadata
+        .insert("artesian.ocf_version".into(), version.to_string());
+    body.supersedes_id = Some(parent.to_string());
+    body.metadata.remove("needs_revalidation");
     body.metadata
         .insert(crate::okf::REVISION_PARENT_ID.into(), parent.to_string());
     body.relations.retain(|edge| {
@@ -567,7 +596,10 @@ pub async fn promote(
     }
     body.created_at = Some(Utc::now());
     let value = RevisionValue {
-        id: MemoryId::new(digest("memory-promotion-create", &(&key, &operation))?),
+        id: projection_id(
+            &node,
+            digest("memory-promotion-create", &(&key, &operation))?,
+        )?,
         before: None,
         body,
         reason: Some("promoted from accepted working state".into()),
@@ -804,9 +836,10 @@ async fn project(
                 .map(|record| record.id)
                 .collect(),
         };
-        backend
+        let sources = backend
             .transition_revision(node.clone(), ids, ProjectionChange::Retire)
             .await?;
+        backend.invalidate_derivations(sources).await?;
     }
     let ids = stage.iter().map(|record| record.id.clone()).collect();
     let mut records = backend
@@ -1332,7 +1365,10 @@ mod tests {
         };
         assert_eq!(hits[0].record.record_kind, predecessor.record_kind);
         assert_eq!(hits[0].record.evidence_ref, predecessor.evidence_ref);
-        assert_eq!(hits[0].record.supersedes_id, predecessor.supersedes_id);
+        assert_eq!(
+            hits[0].record.supersedes_id.as_deref(),
+            Some(predecessor.id.as_str())
+        );
         assert_eq!(
             backend
                 .get_node(outside.id.as_str())

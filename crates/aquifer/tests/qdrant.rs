@@ -1191,3 +1191,111 @@ async fn live_qdrant_project_union_prevents_cross_project_leaks() {
         .await
         .expect("cleanup project union collection");
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable Qdrant 1.19 endpoint"]
+async fn live_qdrant_scoped_hybrid_and_evidence_projection() {
+    struct DenseFixture;
+    impl TextEmbedder for DenseFixture {
+        fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+            let mut vector = vec![0.0; 384];
+            vector[0] = 1.0;
+            Ok(vector)
+        }
+        fn embed_passage(&self, text: &str) -> MemoryResult<Vec<f32>> {
+            self.embed_query(text)
+        }
+    }
+    use sha2::{Digest, Sha256};
+    let mut config = QdrantVectorStoreConfig::new(env::var("QDRANT_URL").unwrap());
+    config.rest_url = env::var("QDRANT_REST_URL").ok();
+    config.api_key = env::var("QDRANT_API_KEY").ok();
+    let store = QdrantVectorStore::connect(config).unwrap();
+    let collection = "artesian_scoped_hybrid_fixture";
+    let backend = VectorMemoryBackend::with_embedder(
+        &store,
+        VectorMemoryConfig::new(collection),
+        Arc::new(DenseFixture),
+    )
+    .unwrap();
+    let scope = aquifer::ResolvedScope::parse("personal/alice/work/acme/projA").unwrap();
+    let text = "Scoped fixture проверки";
+    for project in [
+        scope.namespace_path.as_str(),
+        "personal/alice/work/acme",
+        "personal/alice/work/acme/projB",
+        "personal/alice/work/contoso/general",
+        "personal/bob/work/acme/general",
+        "shared",
+    ] {
+        let mut memory = StoreMemory::atom(text);
+        memory.project = Some(project.into());
+        backend.store(memory).await.unwrap();
+    }
+
+    let pointer = aquifer::EvidencePointer {
+        boundary_id: scope.boundary_id.clone().unwrap(),
+        namespace_path: scope.namespace_path.clone(),
+        doc_id: "doc".into(),
+        chunk_id: "chunk".into(),
+        sha256: format!("{:x}", Sha256::digest(b"document")),
+        text_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+        page: Some(1),
+        generation: 1,
+        state: aquifer::MemoryState::Active,
+    };
+    store
+        .index_evidence(
+            collection,
+            &scope,
+            &pointer,
+            DenseFixture.embed_query(text).unwrap(),
+            text,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .search_evidence(
+                collection,
+                &scope,
+                DenseFixture.embed_query(text).unwrap(),
+                10
+            )
+            .await
+            .unwrap(),
+        [pointer]
+    );
+    let hits = backend
+        .find(
+            MemoryQuery::new(text)
+                .with_project(&scope.namespace_path)
+                .with_limit(10),
+        )
+        .await
+        .unwrap();
+    let paths = hits
+        .iter()
+        .map(|hit| hit.record.project.as_deref().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(paths, scope.readable_namespaces().collect());
+    let info = store
+        .client()
+        .collection_info(collection)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(matches!(
+        info.config
+            .unwrap()
+            .params
+            .unwrap()
+            .vectors_config
+            .unwrap()
+            .config,
+        Some(qdrant_client::qdrant::vectors_config::Config::ParamsMap(_))
+    ));
+    assert!(info.payload_schema.contains_key("tenant_partition"));
+    store.client().delete_collection(collection).await.unwrap();
+}

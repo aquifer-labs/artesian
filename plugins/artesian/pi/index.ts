@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,11 +8,61 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import {
+  MAX_STAGNANT_COMPACTIONS,
   openPiStateStore,
   pruneDreamDirectories,
+  type AnchorKey,
+  type CompactionProgress,
   type ArtesianPiStateStore,
   type OutboxItem,
 } from "./state-store.ts";
+
+type SessionContext = {
+  sessionManager?: {
+    getSessionId?: () => string;
+    getSessionFile?: () => string | undefined;
+  };
+  model?: { contextWindow?: number };
+  hasUI?: boolean;
+  ui?: { notify?: (message: string, level: "error") => void };
+};
+
+function compactionFits(
+  event: {
+    preparation?: {
+      firstKeptEntryId?: string;
+      settings?: { reserveTokens?: number };
+      requiredWorkingSetTokens?: number;
+      availableTokens?: number;
+    };
+    branchEntries?: SessionEntry[];
+  },
+  ctx: SessionContext,
+): boolean {
+  const prep = event.preparation;
+  if (prep?.requiredWorkingSetTokens !== undefined && prep.availableTokens !== undefined) {
+    return prep.requiredWorkingSetTokens <= prep.availableTokens;
+  }
+  const contextWindow = ctx?.model?.contextWindow;
+  const kept = event.branchEntries?.findIndex((entry) => entry.id === prep?.firstKeptEntryId) ?? -1;
+  if (contextWindow === undefined || kept < 0) return true;
+  const retained = event.branchEntries?.slice(kept) ?? [];
+  const tokens = retained.reduce((sum, entry) =>
+    sum + (entry.type === "message" ? Math.ceil(extractContentText(entry.message.content).length / 4) : 0), 0);
+  return tokens <= contextWindow - (prep?.settings?.reserveTokens ?? 0);
+}
+
+function compactionFailure(
+  pi: ExtensionAPI,
+  ctx: SessionContext,
+  progress: CompactionProgress,
+  code: "compaction_livelock" | "working_set_infeasible",
+) {
+  const failure = { event: "session_compact_failed", code, retryable: false, ...progress };
+  pi.events?.emit("session_compact_failed", failure);
+  if (ctx?.hasUI !== false) ctx?.ui?.notify?.(code, "error");
+  return { cancel: true as const };
+}
 
 const DEFAULT_MAX_BUFFER = 1024 * 1024;
 const DEFAULT_BOUND_CHARS = 1600;
@@ -39,6 +90,7 @@ export interface SessionCheckpointParams {
   currentTask: string;
   nextStep: string;
   configPath?: string;
+  project?: string;
   agentId?: string;
 }
 
@@ -349,6 +401,7 @@ export function buildSessionCheckpointArgs(params: SessionCheckpointParams): str
     params.currentTask,
     "--next-step",
     params.nextStep,
+    ...(params.project ? ["--project", params.project] : []),
     ...(params.configPath ? ["--config", params.configPath] : []),
   ];
 }
@@ -937,8 +990,35 @@ export default function registerArtesian(pi: ExtensionAPI) {
   const hostMcpProvider = resolveHostMcpProvider(process.env);
   const cliAvailable = hostMcpProvider ? isArtesianCliAvailable(binary, process.env) : true;
   const agentId = resolveAgentId(process.env, process.cwd());
+  const explicitProject = process.env.ARTESIAN_PROJECT?.trim();
+  const suppliedBoundary = process.env.ARTESIAN_BOUNDARY_ID?.trim();
+  let configDigest = "";
+  if (configPath) {
+    try {
+      configDigest = createHash("sha256").update(fs.readFileSync(configPath)).digest("hex");
+    } catch {
+      // The CLI reports unavailable configurations.
+    }
+  }
+  const protectedScope = Boolean(suppliedBoundary || explicitProject?.includes("/"));
+  const parts = explicitProject?.split("/") ?? [];
+  const namespaceBoundary = parts[1] && parts[2] === "work" && parts[3]
+    ? `${parts[1]}:work:${parts[3]}`
+    : parts[1] && (!parts[2] || parts[2] === "general" || parts[2] === "personal")
+      ? `${parts[1]}:personal`
+      : undefined;
+  const boundaryId = suppliedBoundary || namespaceBoundary
+    || ((explicitProject || configPath) ? JSON.stringify([configPath, configDigest, explicitProject]) : "legacy");
+  const scopedCheckpoint = protectedScope && namespaceBoundary === boundaryId && Boolean(explicitProject);
+  const anchorKey = (ctx?: SessionContext): AnchorKey => ({
+    boundaryId,
+    sessionId: ctx?.sessionManager?.getSessionId?.() || "pi-session",
+    branch: process.env.ARTESIAN_BRANCH?.trim() || ctx?.sessionManager?.getSessionFile?.() || "default",
+    agentId,
+  });
   const anchorRoot = resolveScopedAnchorRoot(process.env, agentId);
-  const stateDbPath = process.env.ARTESIAN_STATE_DB?.trim() || undefined;
+  const stateDbPath = process.env.ARTESIAN_STATE_DB?.trim()
+    || (protectedScope ? path.join(os.homedir(), ".artesian", "pi-state.db") : undefined);
   const store: ArtesianPiStateStore | undefined =
     !isSubagent && (!hostMcpProvider || cliAvailable) ? openPiStateStore(stateDbPath) : undefined;
   let notifiedHostMode = false;
@@ -957,7 +1037,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
   );
 
   const flushOutbox = async (maxBatch: number = 5, timeoutMs: number = 15000): Promise<void> => {
-    if (!store) return;
+    if (!store || (protectedScope && !scopedCheckpoint)) return;
     await store.flushSync(
       async (item: OutboxItem) => {
         if (item.kind !== "session_checkpoint") return { ok: true };
@@ -972,12 +1052,24 @@ export default function registerArtesian(pi: ExtensionAPI) {
             currentTask,
             nextStep,
             configPath,
+            project: scopedCheckpoint ? explicitProject : undefined,
           }),
           timeoutMs,
         );
-        return res.ok ? { ok: true } : { ok: false, error: res.error || "checkpoint failed" };
+        if (!res.ok) return { ok: false, error: res.error || "checkpoint failed" };
+        try {
+          const receipt = JSON.parse(res.stdout);
+          if (receipt.key?.session_id === item.sessionId && receipt.handed_off_from === item.agentId
+              && (!scopedCheckpoint || receipt.key?.user_id === parts[1]) && receipt.entry_count > 0) {
+            const verifiedWrite = createHash("sha256").update(JSON.stringify([currentTask, nextStep])).digest("hex");
+            return { ok: true, verifiedWrite };
+          }
+        } catch {
+          // Other successful CLI responses do not certify a durable checkpoint.
+        }
+        return { ok: true };
       },
-      { maxBatch },
+      { maxBatch, boundaryId },
     );
   };
 
@@ -1059,9 +1151,10 @@ export default function registerArtesian(pi: ExtensionAPI) {
         process.env.ARTESIAN_PI_PRIMARY_MEMORY === "1" &&
         process.env.ARTESIAN_PI_STARTUP_INVARIANTS !== "0";
 
-      const localAnchor = store?.getAnchor(agentId) ?? null;
+      const key = anchorKey(ctx);
+      const localAnchor = store?.getAnchor(key) ?? null;
       const [anchorRes, invariantsRes] = await Promise.all([
-        localAnchor
+        localAnchor || protectedScope
           ? Promise.resolve(undefined)
           : runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000),
         loadInvariants
@@ -1081,7 +1174,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
             };
             if (parsed.current_task && parsed.next_step) {
               store.upsertAnchor({
-                agentId,
+                ...key,
                 currentTask: parsed.current_task,
                 nextStep: parsed.next_step,
               });
@@ -1111,10 +1204,8 @@ export default function registerArtesian(pi: ExtensionAPI) {
         const summary = summarizeAgentEndMessages((event as { messages?: unknown })?.messages);
         if (!summary) return;
         if (store) {
-          const sessionId = ctx?.sessionManager?.getSessionId?.() || null;
           store.upsertAnchor({
-            agentId,
-            sessionId,
+            ...anchorKey(ctx),
             currentTask: summary.currentTask,
             nextStep: summary.nextStep,
           });
@@ -1123,6 +1214,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
           }
           return;
         }
+        if (protectedScope) return;
         await runArtesianCli(
           binary,
           buildAnchorSetArgs({
@@ -1137,6 +1229,14 @@ export default function registerArtesian(pi: ExtensionAPI) {
     }
 
     pi.on("session_before_compact", async (event, ctx) => {
+      const key = anchorKey(ctx);
+      const progress = store?.getCompactionProgress(key);
+      if (progress && progress.compaction_epoch - progress.last_progress_epoch >= MAX_STAGNANT_COMPACTIONS) {
+        return compactionFailure(pi, ctx, progress, "compaction_livelock");
+      }
+      if (!compactionFits(event, ctx)) {
+        return compactionFailure(pi, ctx, progress ?? { compaction_epoch: 0, last_progress_epoch: 0 }, "working_set_infeasible");
+      }
       sanitizeCompactionPreparation(event?.preparation, {
         maxFiles: maxCompactionFiles,
         maxPrevSummaryChars,
@@ -1151,8 +1251,8 @@ export default function registerArtesian(pi: ExtensionAPI) {
 
       if (store) {
         // Save the hot local anchor for crash safety; Qdrant checkpoint syncs once in session_compact after distillation.
-        store.upsertAnchor({ agentId, sessionId, currentTask, nextStep });
-      } else {
+        store.upsertAnchor({ ...key, currentTask, nextStep });
+      } else if (!protectedScope) {
         await runArtesianCli(
           binary,
           buildAnchorSetArgs({ currentTask, nextStep, configPath, anchorRoot }),
@@ -1180,6 +1280,19 @@ export default function registerArtesian(pi: ExtensionAPI) {
       }
     });
 
+    if (store) {
+      pi.on("session_compact_failed", (event, ctx) => {
+        if (event.aborted) return;
+        const key = anchorKey(ctx);
+        const current = store.getCompactionProgress(key);
+        if (current.compaction_epoch - current.last_progress_epoch >= MAX_STAGNANT_COMPACTIONS) return;
+        const progress = store.advanceCompaction(key, "");
+        if (progress.compaction_epoch - progress.last_progress_epoch >= MAX_STAGNANT_COMPACTIONS) {
+          compactionFailure(pi, ctx, progress, "compaction_livelock");
+        }
+      });
+    }
+
     pi.on("session_compact", async (event, ctx) => {
       if (!cliAvailable) return;
       const compactEntry = (event as {
@@ -1190,15 +1303,16 @@ export default function registerArtesian(pi: ExtensionAPI) {
       const sessionId = ctx?.sessionManager?.getSessionId?.() || "pi-session";
 
       if (store) {
+        const key = anchorKey(ctx);
+        const epoch = store.advanceCompaction(key, compactSummaryText ?? "");
         if (distilled) {
           store.upsertAnchor({
-            agentId,
-            sessionId,
+            ...key,
             currentTask: distilled.currentTask,
             nextStep: distilled.nextStep,
           });
         }
-        const localAnchor = store.getAnchor(agentId);
+        const localAnchor = store.getAnchor(key);
         const goal = distilled?.currentTask ?? localAnchor?.currentTask ?? "";
         const nextStep = distilled?.nextStep ?? localAnchor?.nextStep ?? "";
         const compactionId = goal
@@ -1213,6 +1327,25 @@ export default function registerArtesian(pi: ExtensionAPI) {
             })
           : null;
 
+        if (distilled && (!protectedScope || scopedCheckpoint)) {
+          store.enqueueSync({
+            ...key,
+            kind: "session_checkpoint",
+            sessionId,
+            payload: {
+              epoch: epoch.compaction_epoch,
+              currentTask: distilled.currentTask,
+              nextStep: distilled.nextStep,
+              ...(compactionId !== null ? { compactionId } : {}),
+            },
+          });
+          await flushOutbox(3, 8000);
+        }
+        const progress = store.getCompactionProgress(key);
+        if (progress.compaction_epoch - progress.last_progress_epoch >= MAX_STAGNANT_COMPACTIONS) {
+          compactionFailure(pi, ctx, progress, "compaction_livelock");
+          return;
+        }
         // Pi already injects the compacted summary; echo only when explicitly opted in.
         if (
           process.env.ARTESIAN_PI_EMIT_COMPACTION_ECHO === "1" &&
@@ -1228,22 +1361,10 @@ export default function registerArtesian(pi: ExtensionAPI) {
         if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {
           ctx.ui.notify("Artesian compaction saved (local SQLite).", "info");
         }
-        if (distilled) {
-          store.enqueueSync({
-            kind: "session_checkpoint",
-            agentId,
-            sessionId,
-            payload: {
-              currentTask: distilled.currentTask,
-              nextStep: distilled.nextStep,
-              ...(compactionId !== null ? { compactionId } : {}),
-            },
-          });
-          await flushOutbox(3, 8000);
-        }
         return;
       }
 
+      if (protectedScope) return;
       if (distilled) {
         await Promise.all([
           runArtesianCli(
@@ -1332,7 +1453,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
           return;
         }
         if (store) {
-          const stats = store.getStats(agentId);
+          const stats = store.getStats(anchorKey(ctx));
           if (stats.anchor) {
             const payload = {
               anchor: stats.anchor,
@@ -1346,6 +1467,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
             return;
           }
         }
+        if (protectedScope) return;
         const result = await runArtesianCli(binary, buildAnchorGetArgs(configPath, anchorRoot), 3000);
         if (!result.ok) {
           if (ctx?.hasUI !== false && typeof ctx?.ui?.notify === "function") {

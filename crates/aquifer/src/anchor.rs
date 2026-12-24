@@ -99,6 +99,13 @@ impl AnchorAnchorStore {
                 .await
                 .map_err(|error| MemoryError::Backend(error.to_string()))?;
         }
+        let directory = self
+            .log_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let lock = crate::SessionLaneLock::for_root(directory);
+        let _guard = lock.acquire(&self.log_path.to_string_lossy(), None).await?;
         anchor.updated_at = Utc::now();
         let default_key = SessionKey::default_session();
         let key = anchor.session.as_ref().unwrap_or(&default_key);
@@ -180,6 +187,99 @@ pub async fn recover_after_compaction(
     let hits = backend
         .find(MemoryQuery::new(query_text).with_limit(limit))
         .await?;
+    Ok(Some(RecoveryContext { anchor, hits }))
+}
+
+/// A storage key for one anchor within a boundary, session and branch.
+pub fn scoped_anchor_key(
+    scope: &crate::ResolvedScope,
+    session_id: &str,
+    branch: &str,
+    agent_id: &str,
+) -> MemoryResult<SessionKey> {
+    let boundary = scope.boundary_id.as_ref().ok_or_else(|| {
+        MemoryError::InvalidFile("a scoped anchor requires a complete boundary".into())
+    })?;
+    if [session_id, branch, agent_id]
+        .into_iter()
+        .any(|value| value.trim().is_empty())
+    {
+        return Err(MemoryError::InvalidFile(
+            "a scoped anchor requires a session, branch and agent".into(),
+        ));
+    }
+    Ok(SessionKey::new(
+        Some(boundary.clone()),
+        Some(session_id.into()),
+        Some(serde_json::to_string(&(branch, agent_id))?),
+    ))
+}
+
+/// Recover an exact anchor and only memories visible from the requested namespace.
+pub async fn recover_scoped_anchor(
+    anchors: &AnchorAnchorStore,
+    backend: &dyn MemoryBackend,
+    key: &SessionKey,
+    scope: &crate::ResolvedScope,
+    limit: usize,
+    budget_tokens: usize,
+) -> MemoryResult<Option<RecoveryContext>> {
+    if scope.boundary_id.as_deref() != Some(key.user_id.as_str()) {
+        return Err(MemoryError::InvalidFile(
+            "anchor boundary does not match recall namespace".into(),
+        ));
+    }
+    let Some(mut anchor) = anchors.get_for_session(key).await? else {
+        return Ok(None);
+    };
+    let mut query = MemoryQuery::new(format!("{} {}", anchor.current_task, anchor.next_step))
+        .with_project(&scope.namespace_path)
+        .with_limit(limit);
+    query.user_id = Some(scope.owner.clone());
+    let mut hits = backend.find(query).await?;
+    let cost = |text: &str| text.chars().count().div_ceil(4);
+    let text_cost = |anchor: &SessionAnchor| {
+        cost(&anchor.current_task)
+            + cost(&anchor.next_step)
+            + anchor
+                .last_decisions
+                .iter()
+                .map(|text| cost(text))
+                .sum::<usize>()
+            + anchor.plan_pointer.as_deref().map_or(0, cost)
+    };
+    if text_cost(&anchor) > budget_tokens {
+        anchor.last_decisions.clear();
+        let pointer_cost = anchor.plan_pointer.as_deref().map_or(0, cost);
+        let available = budget_tokens.saturating_sub(pointer_cost);
+        if available >= 8 {
+            let half = available / 2;
+            anchor.current_task = anchor
+                .current_task
+                .chars()
+                .take(half.saturating_mul(4))
+                .collect();
+            anchor.next_step = anchor
+                .next_step
+                .chars()
+                .take((available - half).saturating_mul(4))
+                .collect();
+        } else {
+            anchor.current_task.clear();
+            anchor.next_step.clear();
+            anchor.plan_pointer.get_or_insert_with(|| key.node_id());
+        }
+    }
+    let Some(mut remaining) = budget_tokens.checked_sub(text_cost(&anchor)) else {
+        return Ok(None);
+    };
+    hits.retain(|hit| {
+        let Some(next) = remaining.checked_sub(cost(&hit.record.content)) else {
+            return false;
+        };
+        remaining = next;
+        true
+    });
     Ok(Some(RecoveryContext { anchor, hits }))
 }
 

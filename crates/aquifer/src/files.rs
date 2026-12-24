@@ -14,8 +14,8 @@ use tokio::{fs, io::AsyncWriteExt};
 
 use crate::{
     MemoryBackend, MemoryError, MemoryId, MemoryQuery, MemoryRecord, MemoryResult, MemoryScope,
-    MemoryState, MemoryTier, RecordKind, Relation, RetractReport, SHARED_PROJECT, SearchHit,
-    SearchSource, SessionLaneLock, SessionListFilter, StoreMemory, annotate_session_distances,
+    MemoryState, MemoryTier, RecordKind, Relation, RetractReport, SearchHit, SearchSource,
+    SessionLaneLock, SessionListFilter, StoreMemory, annotate_session_distances,
     decay::{DecayConfig, retrieval_strength},
     goal::GoalEvidence,
     graph::{by_entity_node_ids, neighbor_node_ids, normalize_relations, records_by_node_ids},
@@ -93,6 +93,15 @@ impl FilesBackend {
             return Ok(());
         };
         visit_records(&read_root, visit)
+    }
+
+    async fn mark_derivations(&self, sources: &[MemoryRecord]) -> MemoryResult<()> {
+        for record in crate::revision::affected_claims(&self.load_records()?, sources) {
+            if let Some((path, _)) = self.load_record_with_path(record.id.as_str())? {
+                write_record_atomically(&path, render_record(&record)?).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn ensure_reserved_files(&self) -> MemoryResult<()> {
@@ -204,8 +213,12 @@ impl FilesBackend {
                         }
                 })
                 .filter(|record| include_sessions || !crate::is_session_record(record))
-                .filter(|record| matches_node_filter(record, query.node_id.as_deref(), &query.node_ids))
-                .filter(|record| query.matches_tags(&record.tags) && query.matches_record_kind(record))
+                .filter(|record| {
+                    matches_node_filter(record, query.node_id.as_deref(), &query.node_ids)
+                })
+                .filter(|record| {
+                    query.matches_tags(&record.tags) && query.matches_record_kind(record)
+                })
                 .filter(|record| matches_tenancy(record, &query))
                 .filter_map(score)
                 .collect::<Vec<_>>();
@@ -227,11 +240,15 @@ impl FilesBackend {
                         let lu = left
                             .record
                             .last_access
-                            .map_or(left.record.created_at, |acc| acc.max(left.record.created_at));
+                            .map_or(left.record.created_at, |acc| {
+                                acc.max(left.record.created_at)
+                            });
                         let ru = right
                             .record
                             .last_access
-                            .map_or(right.record.created_at, |acc| acc.max(right.record.created_at));
+                            .map_or(right.record.created_at, |acc| {
+                                acc.max(right.record.created_at)
+                            });
                         ru.cmp(&lu)
                             .then_with(|| left.record.id.as_str().cmp(right.record.id.as_str()))
                     });
@@ -239,7 +256,8 @@ impl FilesBackend {
                 None | Some(crate::types::MemorySort::Relevance) => {
                     hits.sort_by(|left, right| {
                         let ls = left.score * retrieval_strength(&left.record, &decay_config, now);
-                        let rs = right.score * retrieval_strength(&right.record, &decay_config, now);
+                        let rs =
+                            right.score * retrieval_strength(&right.record, &decay_config, now);
                         rs.partial_cmp(&ls)
                             .unwrap_or(std::cmp::Ordering::Equal)
                             .then_with(|| right.record.created_at.cmp(&left.record.created_at))
@@ -247,11 +265,7 @@ impl FilesBackend {
                 }
             }
             hits.truncate(limit);
-            annotate_session_distances(
-                &mut hits,
-                &self.load_records()?,
-                session_id.as_deref(),
-            );
+            annotate_session_distances(&mut hits, &self.load_records()?, session_id.as_deref());
 
             // Access tracking: bump access_count / last_access on returned records.
             // Best-effort, non-blocking: a failed write must never fail the query result.
@@ -299,6 +313,8 @@ impl MemoryBackend for FilesBackend {
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         async move {
+            let mut memory = memory;
+            crate::scope::canonicalize_project(&mut memory.project, &mut memory.user_id)?;
             memory.validate_confidence()?;
             memory.validate_record_semantics()?;
             let collection = self.root.display().to_string();
@@ -495,6 +511,20 @@ impl MemoryBackend for FilesBackend {
         .boxed()
     }
 
+    fn invalidate_derivations(
+        &self,
+        sources: Vec<MemoryRecord>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        async move {
+            if sources.is_empty() {
+                return Ok(());
+            }
+            let _guard = memory_write_lock(&self.memory_dir()).await?;
+            self.mark_derivations(&sources).await
+        }
+        .boxed()
+    }
+
     fn retract(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
         self.retract_with_details(node_id, None, None)
     }
@@ -554,6 +584,7 @@ impl MemoryBackend for FilesBackend {
                     .chain(std::iter::once(supersede_relation.clone())),
                 &record.node_id,
             );
+            self.mark_derivations(std::slice::from_ref(&record)).await?;
             write_record_atomically(&path, render_record(&record)?).await?;
             drop(guard);
 
@@ -667,6 +698,7 @@ impl MemoryBackend for FilesBackend {
                     }
                 }
             }
+            self.mark_derivations(std::slice::from_ref(&record)).await?;
             std::fs::remove_file(&path)?;
             let entry = crate::eviction::EvictionLogEntry {
                 ts: Utc::now(),
@@ -1334,17 +1366,9 @@ pub(crate) fn matches_tenancy(record: &MemoryRecord, query: &MemoryQuery) -> boo
             .user_id
             .as_ref()
             .is_none_or(|user_id| record.user_id.as_ref() == Some(user_id))
-        && matches_project_union(record.project.as_deref(), query.effective_project())
-}
-
-fn matches_project_union(record_project: Option<&str>, project: &str) -> bool {
-    let project = if project.trim().is_empty() {
-        SHARED_PROJECT
-    } else {
-        project
-    };
-    record_project
-        .is_none_or(|record_project| record_project == project || record_project == SHARED_PROJECT)
+        && record.is_memory_entity()
+        && !record.metadata.contains_key("needs_revalidation")
+        && crate::scope::matches_project(record, query.effective_project())
 }
 
 pub(crate) fn score_record(
