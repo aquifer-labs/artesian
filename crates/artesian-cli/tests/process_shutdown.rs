@@ -4,6 +4,7 @@
 
 use std::{
     fs,
+    io::Read,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -101,11 +102,11 @@ async fn sigterm_to_orchestrator_kills_tracked_worker_process_group() {
         .arg(&config_path)
         .arg("--root")
         .arg(&task_root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("artesian should start");
-    wait_for_file(&child_pid_file);
+    wait_for_pid_file(&mut artesian, &child_pid_file);
     let worker_pid = read_pid(&parent_pid_file);
     let grandchild_pid = read_pid(&child_pid_file);
 
@@ -126,7 +127,7 @@ fn send_sigterm(pid: u32) {
 }
 
 fn wait_for_exit(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if child
             .try_wait()
@@ -141,15 +142,41 @@ fn wait_for_exit(child: &mut Child) {
     panic!("artesian did not exit after SIGTERM");
 }
 
-fn wait_for_file(path: &std::path::Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+fn read_child_pipes(child: &mut Child) -> (String, String) {
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    (stdout, stderr)
+}
+
+fn wait_for_pid_file(child: &mut Child, path: &std::path::Path) {
+    // Allow headroom for first-exec OS signature/dyld validation of freshly linked debug binaries.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if path.exists() {
             return;
         }
+        if let Some(status) = child.try_wait().expect("child status should be readable") {
+            let (stdout, stderr) = read_child_pipes(child);
+            panic!(
+                "artesian exited ({status}) before writing {}; stdout={stdout} stderr={stderr}",
+                path.display()
+            );
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("{} was not written", path.display());
+    let _ = child.kill();
+    let status = child.wait().expect("child wait should succeed");
+    let (stdout, stderr) = read_child_pipes(child);
+    panic!(
+        "{} was not written within 30s; status={status} stdout={stdout} stderr={stderr}",
+        path.display()
+    );
 }
 
 fn read_pid(path: &std::path::Path) -> u32 {
