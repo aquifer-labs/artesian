@@ -24,7 +24,9 @@ use qdrant_client::{
 use serde_json::Value as JsonValue;
 
 mod control;
+mod hybrid;
 pub(crate) use control::control_address;
+pub use hybrid::EvidencePointer;
 
 use crate::{
     Distance, Filter as MemoryFilter, FilterCondition, FilterValue, MemoryError, MemoryResult,
@@ -155,6 +157,7 @@ pub struct QdrantVectorStore {
     /// When the primary fails fast with a connect refusal/timeout and a fallback exists, skip
     /// re-probing the primary until this deadline to avoid stalling every request.
     primary_cooldown_until: Mutex<Option<Instant>>,
+    vector_layouts: Mutex<HashMap<String, hybrid::Layout>>,
 }
 
 impl QdrantVectorStore {
@@ -167,6 +170,7 @@ impl QdrantVectorStore {
             client,
             fallback_client: OnceLock::new(),
             primary_cooldown_until: Mutex::new(None),
+            vector_layouts: Mutex::new(Default::default()),
         })
     }
 
@@ -497,16 +501,51 @@ impl QdrantVectorStore {
         if points.is_empty() {
             return Ok(());
         }
+        let scoped: HashMap<_, _> = points
+            .iter()
+            .filter_map(|point| {
+                let digest = point.payload.get("point_digest")?.as_str()?;
+                Some((qdrant_point_id(&point.id), digest))
+            })
+            .collect();
+        if !scoped.is_empty() {
+            let request = GetPointsBuilder::new(
+                collection,
+                scoped
+                    .keys()
+                    .cloned()
+                    .map(PointId::from)
+                    .collect::<Vec<_>>(),
+            )
+            .with_payload(PayloadIncludeSelector {
+                fields: vec!["point_digest".into()],
+            });
+            let existing = self
+                .retry_request(|client| client.get_points(request.clone()))
+                .await
+                .map_err(qdrant_error)?;
+            for point in existing.result {
+                let payload = json_from_payload(point.payload)?;
+                if point.id.is_none_or(|id| {
+                    scoped.get(&point_id_to_string(&id)).copied()
+                        != payload["point_digest"].as_str()
+                }) {
+                    return Err(MemoryError::InvalidFile(
+                        "scoped Qdrant point digest collision".into(),
+                    ));
+                }
+            }
+        }
+        let layout = self.vector_layout(collection).await?;
         let qdrant_points = points
             .into_iter()
             .map(|point| {
-                let payload = Payload::try_from(point.payload)
-                    .map_err(|error| MemoryError::Backend(error.to_string()))?;
-                Ok(PointStruct::new(
+                hybrid::point(
+                    layout,
                     qdrant_point_id(&point.id),
                     point.vector,
-                    payload,
-                ))
+                    point.payload,
+                )
             })
             .collect::<MemoryResult<Vec<_>>>()?;
         let mut builder = UpsertPointsBuilder::new(collection, qdrant_points).wait(wait);
@@ -752,25 +791,7 @@ impl VectorStore for QdrantVectorStore {
         collection: &str,
     ) -> BoxFuture<'_, MemoryResult<Option<usize>>> {
         let collection = collection.to_owned();
-        async move {
-            use qdrant_client::qdrant::vectors_config::Config as VectorsConfigKind;
-
-            let response = self
-                .retry_request(|client| client.collection_info(collection.clone()))
-                .await
-                .map_err(qdrant_error)?;
-            Ok(response
-                .result
-                .and_then(|info| info.config)
-                .and_then(|config| config.params)
-                .and_then(|params| params.vectors_config)
-                .and_then(|vectors| vectors.config)
-                .and_then(|config| match config {
-                    VectorsConfigKind::Params(params) => usize::try_from(params.size).ok(),
-                    VectorsConfigKind::ParamsMap(_) => None,
-                }))
-        }
-        .boxed()
+        async move { Ok(self.vector_layout(&collection).await?.dimensions) }.boxed()
     }
 
     fn control_journal(&self, collection: &str) -> Option<crate::control::ControlJournal> {
@@ -789,16 +810,20 @@ impl VectorStore for QdrantVectorStore {
             // an HNSW graph sized for this scale, and (opt-in) Int8 scalar quantization that
             // keeps 4x-smaller vectors in RAM for fast scoring while full-precision originals
             // stay on disk for rescoring. The default stays Float32.
-            let mut builder = CreateCollectionBuilder::new(&collection.name)
-                .vectors_config(VectorParamsBuilder::new(
-                    collection.dimensions as u64,
-                    qdrant_distance(collection.distance),
-                ))
-                .hnsw_config(
-                    HnswConfigDiffBuilder::default()
-                        .m(QDRANT_HNSW_M)
-                        .ef_construct(QDRANT_HNSW_EF_CONSTRUCT),
-                );
+            let mut builder = CreateCollectionBuilder::new(&collection.name).hnsw_config(
+                HnswConfigDiffBuilder::default()
+                    .m(QDRANT_HNSW_M)
+                    .ef_construct(QDRANT_HNSW_EF_CONSTRUCT),
+            );
+            let dense = VectorParamsBuilder::new(
+                collection.dimensions as u64,
+                qdrant_distance(collection.distance),
+            );
+            if collection.dimensions == 384 && collection.distance == Distance::Cosine {
+                builder = hybrid::configure(builder, dense);
+            } else {
+                builder = builder.vectors_config(dense);
+            }
             if collection.quantization == VectorQuantization::Int8 {
                 builder = builder.quantization_config(
                     ScalarQuantizationBuilder::default()
@@ -825,9 +850,15 @@ impl VectorStore for QdrantVectorStore {
         async move {
             let field_type = payload_index_field_type(&index.field);
             let native_field = ensure_qdrant_field_name(&index.field);
-            let builder =
+            let mut builder =
                 CreateFieldIndexCollectionBuilder::new(collection, native_field, field_type)
                     .wait(true);
+            if index.field == "tenant_partition" {
+                builder = builder.field_index_params(qdrant_client::qdrant::KeywordIndexParams {
+                    is_tenant: Some(true),
+                    ..Default::default()
+                });
+            }
             let result = self
                 .retry_request(|client| client.create_field_index(builder.clone()))
                 .await;
@@ -1089,10 +1120,14 @@ impl VectorStore for QdrantVectorStore {
                 VectorSearchSource::Vector | VectorSearchSource::Hybrid
                     if search.vector.is_some() =>
                 {
-                    let mut builder = QueryPointsBuilder::new(collection)
+                    let layout = self.vector_layout(&collection).await?;
+                    let mut builder = QueryPointsBuilder::new(&collection)
                         .query(search.vector.expect("vector checked above"))
                         .limit(search.limit as u64)
                         .with_payload(true);
+                    if layout.named {
+                        builder = builder.using(hybrid::DENSE);
+                    }
                     if let Some(filter) = qdrant_filter(&search.filter) {
                         builder = builder.filter(filter);
                     }
@@ -1113,6 +1148,18 @@ impl VectorStore for QdrantVectorStore {
                     }
                     let text = search.text.as_deref().unwrap_or_default().trim();
                     if !text.is_empty() {
+                        if self.vector_layout(&collection).await?.lexical
+                            && let Some(hits) = self
+                                .scoped_sparse_search(
+                                    &collection,
+                                    &search.filter,
+                                    text,
+                                    search.limit,
+                                )
+                                .await?
+                        {
+                            return Ok(hits);
+                        }
                         return self
                             .search_keyword(&collection, &search.filter, text, search.limit)
                             .await;
@@ -1357,13 +1404,13 @@ pub async fn replicate_collection(
             break;
         }
         if !ensured {
-            let dimensions = extract_vector(&retrieved[0].vectors)
+            let dimensions = source
+                .vector_layout(source_collection)
+                .await?
+                .dimensions
                 .ok_or_else(|| {
-                    MemoryError::Backend(
-                        "source points carry no single unnamed vector to replicate".to_string(),
-                    )
-                })?
-                .len();
+                    MemoryError::Backend("source collection has no supported dense vector".into())
+                })?;
             target
                 .ensure_collection(VectorCollection {
                     name: target_collection.to_string(),
@@ -1376,14 +1423,11 @@ pub async fn replicate_collection(
         }
         total += retrieved.len();
         // Preserve the original id, vector, and payload (a raw point copy, not a re-embed).
-        let points: Vec<PointStruct> = retrieved
+        let layout = target.vector_layout(target_collection).await?;
+        let points = retrieved
             .into_iter()
-            .filter_map(|point| {
-                let id = point.id?;
-                let vector = extract_vector(&point.vectors)?;
-                Some(PointStruct::new(id, vector, Payload::from(point.payload)))
-            })
-            .collect();
+            .map(|point| hybrid::replica_point(layout, point))
+            .collect::<MemoryResult<Vec<_>>>()?;
         target
             .client
             .upsert_points(UpsertPointsBuilder::new(target_collection, points).wait(true))
@@ -1458,40 +1502,22 @@ pub async fn replicate_collection_incremental(
 
     // Ensure target collection exists (infer dimensions from first source point to upsert).
     if !to_upsert.is_empty() {
-        // Fetch the first point to determine dimensions.
-        let first_id = to_upsert[0];
-        let first_point = {
-            let response = source
-                .client
-                .get_points(
-                    GetPointsBuilder::new(
-                        source_collection,
-                        vec![qdrant_point_id(first_id).into()],
-                    )
-                    .with_payload(true)
-                    .with_vectors(true),
-                )
-                .await
-                .map_err(qdrant_error)?;
-            response.result.into_iter().next()
-        };
-        if let Some(fp) = first_point {
-            let dimensions = extract_vector(&fp.vectors)
-                .ok_or_else(|| {
-                    MemoryError::Backend(
-                        "source points carry no single unnamed vector to replicate".to_string(),
-                    )
-                })?
-                .len();
-            target
-                .ensure_collection(VectorCollection {
-                    name: target_collection.to_string(),
-                    dimensions,
-                    distance: Distance::Cosine,
-                    quantization: VectorQuantization::default(),
-                })
-                .await?;
-        }
+        let dimensions = source
+            .vector_layout(source_collection)
+            .await?
+            .dimensions
+            .ok_or_else(|| {
+                MemoryError::Backend("source collection has no supported dense vector".into())
+            })?;
+        target
+            .ensure_collection(VectorCollection {
+                name: target_collection.into(),
+                dimensions,
+                distance: Distance::Cosine,
+                quantization: VectorQuantization::default(),
+            })
+            .await?;
+        let layout = target.vector_layout(target_collection).await?;
 
         // Fetch and upsert the missing points in batches.
         for id_chunk in to_upsert.chunks(batch.max(1) as usize) {
@@ -1508,15 +1534,11 @@ pub async fn replicate_collection_incremental(
                 )
                 .await
                 .map_err(qdrant_error)?;
-            let points: Vec<PointStruct> = response
+            let points = response
                 .result
                 .into_iter()
-                .filter_map(|point| {
-                    let id = point.id?;
-                    let vector = extract_vector(&point.vectors)?;
-                    Some(PointStruct::new(id, vector, Payload::from(point.payload)))
-                })
-                .collect();
+                .map(|point| hybrid::replica_point(layout, point))
+                .collect::<MemoryResult<Vec<_>>>()?;
             let n = points.len();
             target
                 .client
@@ -1579,14 +1601,15 @@ fn payload_index_field_type(field: &str) -> FieldType {
 fn extract_vector(vectors: &Option<VectorsOutput>) -> Option<Vec<f32>> {
     use qdrant_client::qdrant::vector_output::Vector as VectorKind;
     use qdrant_client::qdrant::vectors_output::VectorsOptions;
-    match vectors.as_ref()?.vectors_options.as_ref()? {
-        VectorsOptions::Vector(vector) => match vector.vector.as_ref() {
-            Some(VectorKind::Dense(dense)) => Some(dense.data.clone()),
-            Some(_) => None,
-            None if !vector.data.is_empty() => Some(vector.data.clone()),
-            None => None,
-        },
-        VectorsOptions::Vectors(_) => None,
+    let vector = match vectors.as_ref()?.vectors_options.as_ref()? {
+        VectorsOptions::Vector(vector) => vector,
+        VectorsOptions::Vectors(vectors) => vectors.vectors.get(hybrid::DENSE)?,
+    };
+    match vector.vector.as_ref() {
+        Some(VectorKind::Dense(dense)) => Some(dense.data.clone()),
+        Some(_) => None,
+        None if !vector.data.is_empty() => Some(vector.data.clone()),
+        None => None,
     }
 }
 
@@ -1891,9 +1914,10 @@ fn filtered_retrieved_point(
 
 fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<Option<VectorPoint>> {
     let mut payload = json_from_payload(point.payload)?;
-    if is_control_point(point.id.as_ref(), &payload) {
+    if is_control_point(point.id.as_ref(), &payload) || !is_recall_payload(&payload) {
         return Ok(None);
     }
+    verify_scoped_point(point.id.as_ref(), &payload)?;
     if let JsonValue::Object(map) = &mut payload {
         map.insert("_score".to_string(), JsonValue::from(point.score));
     }
@@ -1906,14 +1930,34 @@ fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<Option<VectorPoint>
 
 fn retrieved_memory_point(point: RetrievedPoint) -> MemoryResult<Option<VectorPoint>> {
     let payload = json_from_payload(point.payload)?;
-    if is_control_point(point.id.as_ref(), &payload) {
+    if is_control_point(point.id.as_ref(), &payload) || !is_recall_payload(&payload) {
         return Ok(None);
     }
+    verify_scoped_point(point.id.as_ref(), &payload)?;
     Ok(Some(VectorPoint {
         id: payload_id(&payload),
         vector: Vec::new(),
         payload,
     }))
+}
+
+pub(crate) fn is_recall_payload(payload: &JsonValue) -> bool {
+    payload
+        .get("entity_kind")
+        .is_none_or(|kind| kind.as_str().is_some_and(crate::scope::is_memory_entity))
+}
+
+fn verify_scoped_point(id: Option<&PointId>, payload: &JsonValue) -> MemoryResult<()> {
+    if let Some(digest) = payload.get("point_digest").and_then(JsonValue::as_str)
+        && (digest.len() != 64
+            || payload["id"].as_str() != Some(digest)
+            || id.is_none_or(|id| point_id_to_string(id) != qdrant_point_id(digest)))
+    {
+        return Err(MemoryError::InvalidFile(
+            "scoped Qdrant point identity mismatch".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn is_control_point(id: Option<&PointId>, payload: &JsonValue) -> bool {
@@ -2597,6 +2641,7 @@ mod tests {
             config,
             fallback_client: OnceLock::new(),
             primary_cooldown_until: Mutex::new(None),
+            vector_layouts: Mutex::new(Default::default()),
         };
         assert_eq!(store.retry_request(|_| async { Ok(42) }).await.unwrap(), 42);
         assert!(store.fallback_client.get().is_none());

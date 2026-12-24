@@ -173,6 +173,14 @@ pub async fn promote_session_entry(
         )?,
     };
     let mut body = StoreMemory::atom(&request.content);
+    if entry.unit_ref.is_some() {
+        body.relations.push(aquifer::Relation::new(
+            &request.node_id,
+            "derived_from",
+            &entry.id,
+            &request.node_id,
+        ));
+    }
     body.node_id = Some(request.node_id.clone());
     body.project = Some(project.to_owned());
     body.user_id = request.user_id.clone();

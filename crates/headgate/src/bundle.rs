@@ -50,6 +50,8 @@ pub enum BundleError {
     Version(String),
     #[error("snapshot token_count {declared} disagrees with summed entries {actual}")]
     TokenMismatch { declared: usize, actual: usize },
+    #[error("snapshot exceeds its token budget")]
+    Budget,
 }
 
 /// How a snapshot entry's content is currently represented (after ClawVM's multi-resolution
@@ -72,6 +74,8 @@ pub enum Resolution {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SnapshotEntry {
     pub id: String,
+    #[serde(flatten)]
+    pub provenance: aquifer::EntryProvenance,
     /// Schema slot this entry is filed under.
     pub slot: String,
     /// Current representation (may be empty when `resolution = pointer`).
@@ -106,6 +110,7 @@ impl SnapshotEntry {
         let tokens = count_tokens(&content);
         Self {
             id: id.into(),
+            provenance: Default::default(),
             slot: slot.into(),
             content,
             tokens,
@@ -127,6 +132,7 @@ impl SnapshotEntry {
         let tokens = count_tokens(&record.content);
         Self {
             id: record.id.to_string(),
+            provenance: aquifer::EntryProvenance::from_record(record),
             slot: slot.into(),
             content: record.content.clone(),
             tokens,
@@ -161,6 +167,7 @@ impl WorkingContextSnapshot {
             .iter()
             .map(|entry| SnapshotEntry {
                 id: entry.id.clone(),
+                provenance: Default::default(),
                 slot: entry.slot.clone(),
                 content: entry.content.clone(),
                 tokens: entry.tokens,
@@ -298,6 +305,10 @@ pub struct BundleManifest {
     pub unit_source: String,
     /// Pointer/URI to the external unit store, when `unit_source != "inline"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unit_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_ref: Option<String>,
 }
 
@@ -310,6 +321,8 @@ impl BundleManifest {
             session: None,
             created_at: Utc::now(),
             unit_source: "inline".to_string(),
+            default_namespace: None,
+            unit_refs: Vec::new(),
             unit_ref: None,
         }
     }
@@ -366,6 +379,7 @@ pub struct WorkingContextBundle {
     pub manifest: BundleManifest,
     pub snapshot: WorkingContextSnapshot,
     pub lifecycle: Vec<LifecycleEntry>,
+    pub qualify: Vec<serde_json::Value>,
 }
 
 impl WorkingContextBundle {
@@ -375,6 +389,7 @@ impl WorkingContextBundle {
             manifest: BundleManifest::inline(),
             snapshot,
             lifecycle,
+            qualify: Vec::new(),
         }
     }
 
@@ -386,12 +401,52 @@ impl WorkingContextBundle {
         if !version_compatible(&self.manifest.version) {
             return Err(BundleError::Version(self.manifest.version.clone()));
         }
-        let summed: usize = self.snapshot.entries.iter().map(|entry| entry.tokens).sum();
+        let summed = self
+            .snapshot
+            .entries
+            .iter()
+            .try_fold(0usize, |total, entry| total.checked_add(entry.tokens))
+            .ok_or(BundleError::Budget)?;
         if summed != self.snapshot.token_count {
             return Err(BundleError::TokenMismatch {
                 declared: self.snapshot.token_count,
                 actual: summed,
             });
+        }
+        Ok(())
+    }
+
+    fn validate_ocf(&self) -> Result<(), BundleError> {
+        self.validate()?;
+        if self.snapshot.token_count > self.snapshot.budget_tokens {
+            return Err(BundleError::Budget);
+        }
+        let namespace = self.manifest.default_namespace.as_deref();
+        for entry in &self.snapshot.entries {
+            if entry.provenance.version == 0 {
+                return Err(BundleError::Format(
+                    "OCF entry version must be positive".into(),
+                ));
+            }
+            if let Some(namespace) = namespace
+                && namespace.contains('/')
+            {
+                let scope = aquifer::ResolvedScope::parse(namespace)
+                    .map_err(|error| BundleError::Format(error.to_string()))?;
+                let principal = self
+                    .manifest
+                    .session
+                    .as_ref()
+                    .map_or(scope.owner.as_str(), |s| s.user_id.as_str());
+                if !entry
+                    .provenance
+                    .visible_in(Some(namespace), namespace, principal)
+                {
+                    return Err(BundleError::Format(
+                        "OCF entry crosses the default namespace boundary".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -438,6 +493,7 @@ impl WorkingContextBundle {
             manifest,
             snapshot,
             lifecycle,
+            qualify: Vec::new(),
         };
         bundle.validate()?;
         Ok(bundle)
@@ -535,7 +591,7 @@ impl WorkingContextBundle {
 // checkable contract and the qualify log carries admit/reject decisions. Artesian is the reference
 // implementation.
 
-const OCF_VERSION: &str = "0.1";
+const OCF_VERSION: &str = "0.2";
 const OCF_MANIFEST_FILE: &str = "manifest.json";
 const OCF_SCHEMA_FILE: &str = "schema.json";
 const OCF_SNAPSHOT_FILE: &str = "snapshot.json";
@@ -549,6 +605,8 @@ struct OcfManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<OcfSession>,
     created: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_namespace: Option<String>,
     unit_source: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unit_refs: Vec<String>,
@@ -600,11 +658,12 @@ pub struct QualifyRecord {
 impl WorkingContextBundle {
     /// Write the bundle in the Open Cognitive Format (OCF) four-file layout.
     pub fn write_ocf_dir(&self, dir: &Path) -> Result<(), BundleError> {
+        self.validate_ocf()?;
         std::fs::create_dir_all(dir)?;
         let manifest = self.ocf_manifest();
         let schema = self.ocf_schema();
         let snapshot = self.ocf_snapshot();
-        let qualify = self.ocf_qualify();
+        let qualify = self.ocf_history()?;
         std::fs::write(
             dir.join(OCF_MANIFEST_FILE),
             serde_json::to_string_pretty(&manifest)?,
@@ -650,14 +709,26 @@ impl WorkingContextBundle {
             session: manifest.session,
             created_at: manifest.created,
             unit_source: manifest.unit_source,
-            unit_ref: manifest.unit_refs.into_iter().next(),
+            unit_ref: manifest.unit_refs.first().cloned(),
+            unit_refs: manifest.unit_refs,
+            default_namespace: manifest.default_namespace,
+        };
+        let qualify = match std::fs::read_to_string(dir.join(OCF_QUALIFY_FILE)) {
+            Ok(jsonl) => jsonl
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
         };
         let bundle = Self {
             manifest: bundle_manifest,
             snapshot: working,
             lifecycle: Vec::new(),
+            qualify,
         };
-        bundle.validate()?;
+        bundle.validate_ocf()?;
         Ok(bundle)
     }
 
@@ -667,11 +738,7 @@ impl WorkingContextBundle {
         key: &SessionKey,
         handed_off_from: Option<String>,
     ) -> Result<Session, BundleError> {
-        let receipts = self
-            .ocf_qualify()
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<Result<_, _>>()?;
+        let receipts = self.ocf_history()?;
         self.to_ocf_session_with_receipts(key, handed_off_from, receipts, Utc::now())
     }
 
@@ -682,7 +749,7 @@ impl WorkingContextBundle {
         receipts: Vec<serde_json::Value>,
         updated_at: DateTime<Utc>,
     ) -> Result<Session, BundleError> {
-        self.validate()?;
+        self.validate_ocf()?;
         let mut manifest = self.ocf_manifest();
         manifest.agent_id = handed_off_from.clone();
         manifest.session = Some(OcfSession::new(key, handed_off_from));
@@ -728,12 +795,15 @@ impl WorkingContextBundle {
                 session: manifest.session,
                 created_at: manifest.created,
                 unit_source: manifest.unit_source,
-                unit_ref: manifest.unit_refs.into_iter().next(),
+                unit_ref: manifest.unit_refs.first().cloned(),
+                unit_refs: manifest.unit_refs,
+                default_namespace: manifest.default_namespace,
             },
             snapshot: working,
             lifecycle: Vec::new(),
+            qualify: session.qualify.clone(),
         };
-        bundle.validate()?;
+        bundle.validate_ocf()?;
         Ok(bundle)
     }
 
@@ -808,7 +878,12 @@ impl WorkingContextBundle {
             session: self.manifest.session.clone(),
             created: self.manifest.created_at,
             unit_source: self.manifest.unit_source.clone(),
-            unit_refs: self.manifest.unit_ref.clone().into_iter().collect(),
+            default_namespace: self.manifest.default_namespace.clone(),
+            unit_refs: if self.manifest.unit_refs.is_empty() {
+                self.manifest.unit_ref.clone().into_iter().collect()
+            } else {
+                self.manifest.unit_refs.clone()
+            },
         }
     }
 
@@ -840,6 +915,18 @@ impl WorkingContextBundle {
             token_count: self.snapshot.token_count,
             saturation,
             entries: self.snapshot.entries.clone(),
+        }
+    }
+
+    fn ocf_history(&self) -> Result<Vec<serde_json::Value>, BundleError> {
+        if self.qualify.is_empty() {
+            Ok(self
+                .ocf_qualify()
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?)
+        } else {
+            Ok(self.qualify.clone())
         }
     }
 
@@ -913,6 +1000,7 @@ mod tests {
         let entries = vec![
             SnapshotEntry {
                 id: "a".into(),
+                provenance: Default::default(),
                 slot: "decision".into(),
                 content: "ship the working-context bundle first".into(),
                 tokens: 7,
@@ -925,6 +1013,7 @@ mod tests {
             },
             SnapshotEntry {
                 id: "b".into(),
+                provenance: Default::default(),
                 slot: "task-state".into(),
                 content: "wire export/import into the CLI".into(),
                 tokens: 6,
@@ -1030,6 +1119,33 @@ mod tests {
         assert!(version_compatible("0.1"));
         assert!(version_compatible("0.9"));
         assert!(!version_compatible("1.0"));
+    }
+
+    #[test]
+    fn ocf_preserves_namespace_provenance_and_qualification_history() {
+        let dir = artesian_test_support::TempDir::new("ocf-v02");
+        let mut bundle = WorkingContextBundle::new(sample_snapshot(), Vec::new());
+        bundle.manifest.default_namespace = Some("personal/alice/work/acme/project".into());
+        bundle.manifest.unit_refs = vec!["source-a".into(), "source-b".into()];
+        bundle.snapshot.entries[0].provenance = aquifer::EntryProvenance {
+            namespace: Some("personal/alice/work/acme/general".into()),
+            version: 3,
+            author_id: Some("editor".into()),
+            access_list: vec!["another-project".into()],
+        };
+        bundle.qualify =
+            vec![serde_json::json!({"decision": "reject", "reason": "review required"})];
+        bundle.write_ocf_dir(dir.path()).unwrap();
+        let recovered = WorkingContextBundle::read_ocf_dir(dir.path()).unwrap();
+        assert_eq!(recovered.manifest.unit_refs, bundle.manifest.unit_refs);
+        assert_eq!(
+            recovered.snapshot.entries[0].provenance,
+            bundle.snapshot.entries[0].provenance
+        );
+        assert_eq!(recovered.qualify, bundle.qualify);
+        bundle.snapshot.entries[0].provenance.namespace =
+            Some("personal/alice/work/other/general".into());
+        assert!(bundle.write_ocf_dir(dir.path()).is_err());
     }
 
     #[test]

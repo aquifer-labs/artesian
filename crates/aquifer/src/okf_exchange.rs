@@ -5,12 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use qdrant_client::{
-    Payload,
-    qdrant::{
-        Condition, Filter, GetPointsBuilder, PointId, PointStruct, ScrollPointsBuilder, UpdateMode,
-        UpsertPointsBuilder, point_id::PointIdOptions, vectors_config,
-    },
+use qdrant_client::qdrant::{
+    Condition, Filter, GetPointsBuilder, PointId, PointStruct, ScrollPointsBuilder, UpdateMode,
+    UpsertPointsBuilder, point_id::PointIdOptions, vectors_config,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -120,11 +117,52 @@ fn decode(address: &Address, payload: Value) -> MemoryResult<MemoryRecord> {
         ))
     })?;
     check_record(&record)?;
+    if payload["entity_kind"].as_str() == Some("okf_concept") {
+        record
+            .metadata
+            .insert("entity_kind".into(), "okf_concept".into());
+    }
+    let scoped = if let Some(namespace) = payload["namespace_path"].as_str() {
+        let scope = crate::ResolvedScope::parse(namespace)?;
+        if scope.boundary_id.is_none()
+            || payload["boundary_id"].as_str() != scope.boundary_id.as_deref()
+            || payload["tenant_partition"].as_str() != scope.boundary_id.as_deref()
+            || record.project.as_deref() != Some(&scope.namespace_path)
+            || record.user_id.as_deref() != Some(&scope.owner)
+            || payload["point_digest"].as_str() != Some(record.id.as_str())
+            || *address != Address::canonical(record.id.as_str())
+        {
+            return Err(invalid(
+                "Qdrant exchange point has inconsistent namespace or identity",
+            ));
+        }
+        true
+    } else {
+        false
+    };
     let known = serde_json::to_value(&record)?;
     let Value::Object(mut extra) = payload else {
         return Err(invalid("Qdrant memory payload must be an object"));
     };
     extra.retain(|key, _| known.get(key).is_none());
+    if extra
+        .get("entity_kind")
+        .and_then(Value::as_str)
+        .is_some_and(crate::scope::is_memory_entity)
+    {
+        extra.remove("entity_kind");
+    }
+    if scoped {
+        for field in [
+            "namespace_path",
+            "boundary_id",
+            "tenant_partition",
+            "point_digest",
+        ] {
+            extra.remove(field);
+        }
+    }
+
     let original = record.metadata.remove(TRANSPORT);
     let foreign = (*address != Address::canonical(record.id.as_str())).then(|| address.clone());
     if foreign.is_some() || !extra.is_empty() || original.is_some() {
@@ -192,6 +230,33 @@ impl Incoming {
 
     fn payload(&self) -> MemoryResult<Value> {
         let mut payload = serde_json::to_value(&self.record)?;
+        payload["entity_kind"] = Value::from(
+            self.record
+                .metadata
+                .get("entity_kind")
+                .map_or("memory", String::as_str),
+        );
+        if self.transport.is_none() {
+            if let Some(scope) = self
+                .record
+                .project
+                .as_deref()
+                .map(crate::ResolvedScope::for_project)
+                .transpose()?
+                .flatten()
+            {
+                let Some(boundary) = scope.boundary_id else {
+                    return Err(invalid("OKF import requires a complete namespace"));
+                };
+                if self.record.user_id.as_deref() != Some(scope.owner.as_str()) {
+                    return Err(invalid("OKF namespace owner mismatch"));
+                }
+                payload["namespace_path"] = Value::from(scope.namespace_path);
+                payload["boundary_id"] = Value::from(boundary.clone());
+                payload["tenant_partition"] = Value::from(boundary);
+                payload["point_digest"] = Value::from(self.record.id.to_string());
+            }
+        }
         if let Some(transport) = &self.transport {
             let metadata = payload["metadata"]
                 .as_object_mut()
@@ -268,6 +333,9 @@ pub async fn deliver_qdrant_okf(
         |address, payload| {
             if service_compat(collection, &address, &payload)?.is_some() {
                 *report.skipped.entry("service").or_default() += 1;
+                return Ok(());
+            }
+            if !crate::qdrant::is_recall_payload(&payload) {
                 return Ok(());
             }
             let record: MemoryRecord = serde_json::from_value(payload)?;
@@ -424,9 +492,26 @@ pub async fn export_qdrant_okf(
     let mut report = ExchangeReport::default();
     let mut records = Vec::new();
     let mut identities = BTreeSet::new();
+    let scope = project
+        .map(crate::ResolvedScope::for_project)
+        .transpose()?
+        .flatten();
     let filter = project.map(|project| {
+        let condition = if let Some(scope) = &scope {
+            Filter::must([
+                Condition::matches("namespace_path", scope.namespace_path.clone()),
+                Condition::matches(
+                    "tenant_partition",
+                    scope.boundary_id.clone().unwrap_or_default(),
+                ),
+                Condition::matches("user_id", scope.owner.clone()),
+            ])
+            .into()
+        } else {
+            Condition::matches("project", project.to_owned())
+        };
         Filter::should([
-            Condition::matches("project", project.to_owned()),
+            condition,
             Condition::has_id([Address::canonical(COMPAT_POINT_ID).point_id()]),
         ])
     });
@@ -435,6 +520,16 @@ pub async fn export_qdrant_okf(
             || matches!(&address, Address::Uuid(id) if control_address(id, &payload).is_some())
         {
             report.skip("service");
+            return Ok(());
+        }
+        if !crate::qdrant::is_recall_payload(&payload) {
+            return Ok(());
+        }
+        if let Some(scope) = &scope
+            && (payload["tenant_partition"].as_str() != scope.boundary_id.as_deref()
+                || payload["namespace_path"].as_str() != Some(&scope.namespace_path)
+                || payload["user_id"].as_str() != Some(&scope.owner))
+        {
             return Ok(());
         }
         let r = decode(&address, payload)?;
@@ -473,11 +568,28 @@ fn import_scope(mut record: MemoryRecord, project: Option<&str>) -> Option<Memor
     let Some(project) = project else {
         return Some(record);
     };
+    let scope = crate::ResolvedScope::for_project(project).ok()?;
+    let project = scope
+        .as_ref()
+        .map_or(project, |scope| scope.namespace_path.as_str());
     if let Some(assigned) = &record.project {
-        return (assigned == project).then_some(record);
+        return (assigned == project
+            && scope
+                .as_ref()
+                .is_none_or(|scope| record.user_id.as_deref() == Some(&scope.owner)))
+        .then_some(record);
     }
     if !crate::okf::is_manual_concept(&record) {
         return None;
+    }
+    if let Some(scope) = scope {
+        record.id = MemoryId::new(scope.point_digest(record.id.as_str()).ok()?);
+        record.project = Some(scope.namespace_path);
+        record.user_id = Some(scope.owner);
+        record
+            .metadata
+            .insert("entity_kind".into(), "okf_concept".into());
+        return Some(record);
     }
     // External identities are relative to the bundle. Scope an unassigned handwritten concept
     // before insertion so importing the same path into two projects creates independent records.
@@ -638,8 +750,10 @@ async fn insert_only(
     Ok(())
 }
 
+#[cfg(test)]
 fn point(address: &Address, vector: Vec<f32>, payload: Value) -> MemoryResult<PointStruct> {
-    let payload = Payload::try_from(payload).map_err(|e| MemoryError::Backend(e.to_string()))?;
+    let payload = qdrant_client::Payload::try_from(payload)
+        .map_err(|e| MemoryError::Backend(e.to_string()))?;
     Ok(PointStruct::new(address.point_id(), vector, payload))
 }
 
@@ -699,18 +813,22 @@ async fn validate_shape(
         .and_then(|c| c.params)
         .and_then(|p| p.vectors_config)
         .and_then(|v| v.config);
-    match vector {
-        Some(vectors_config::Config::Params(p))
-            if p.size == expected.dimensions as u64
-                && p.distance == crate::qdrant::qdrant_distance(expected.distance) as i32
-                && p.multivector_config.is_none() =>
-        {
-            Ok(())
-        }
-        _ => Err(invalid(format!(
-            "Qdrant target {collection} must have an unnamed {}-dimensional cosine vector for {}",
+    let dense = match vector {
+        Some(vectors_config::Config::Params(vector)) => Some(vector),
+        Some(vectors_config::Config::ParamsMap(mut vectors)) => vectors.map.remove("dense"),
+        None => None,
+    };
+    if dense.is_some_and(|p| {
+        p.size == expected.dimensions as u64
+            && p.distance == crate::qdrant::qdrant_distance(expected.distance) as i32
+            && p.multivector_config.is_none()
+    }) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "Qdrant target {collection} requires a {}-dimensional cosine vector for {}",
             expected.dimensions, expected.embedding_model
-        ))),
+        )))
     }
 }
 
@@ -767,6 +885,16 @@ async fn prepare_target(
             return Err(error);
         }
     }
+    for field in ["namespace_path", "tenant_partition", "entity_kind"] {
+        store
+            .ensure_payload_index(
+                collection,
+                crate::PayloadIndex {
+                    field: field.into(),
+                },
+            )
+            .await?;
+    }
     validate_shape(store, collection, expected).await?;
     if empty_or_compatible(store, collection, expected).await? {
         return Ok(());
@@ -775,11 +903,14 @@ async fn prepare_target(
     payload["kind"] = Value::from("artesian.compat");
     payload["id"] = Value::from(COMPAT_POINT_ID);
     payload["node_id"] = Value::from(COMPAT_POINT_ID);
-    let marker = point(
-        &Address::canonical(COMPAT_POINT_ID),
-        vec![0.0; expected.dimensions],
-        payload,
-    )?;
+    let marker = store
+        .exchange_point(
+            collection,
+            Address::canonical(COMPAT_POINT_ID).point_id(),
+            vec![0.0; expected.dimensions],
+            payload,
+        )
+        .await?;
     insert_only(store, collection, vec![marker]).await?;
     if !compat(store, collection, expected).await? {
         return Err(invalid(
@@ -934,7 +1065,11 @@ pub async fn import_qdrant_okf_with_revisions(
         let mut points = Vec::with_capacity(batch.len());
         for item in batch {
             let vector = embedder.embed_passage(&item.record.content)?;
-            points.push(point(&item.address, vector, item.payload()?)?);
+            points.push(
+                store
+                    .exchange_point(collection, item.address.point_id(), vector, item.payload()?)
+                    .await?,
+            );
         }
         insert_only(store, collection, points).await?;
         for (item, status) in batch.iter().zip(statuses(store, collection, batch).await?) {

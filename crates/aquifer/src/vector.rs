@@ -78,6 +78,33 @@ impl Filter {
     }
 
     pub fn add_project_union(&mut self, project: &str) {
+        if project.contains('/') {
+            let Ok(scope) = crate::ResolvedScope::parse(project) else {
+                self.must_eq("tenant_partition", "");
+                return;
+            };
+            let Some(boundary) = &scope.boundary_id else {
+                self.must_eq("tenant_partition", "");
+                return;
+            };
+            let namespaces = scope
+                .readable_namespaces()
+                .map(|namespace| FilterValue::String(namespace.to_owned()))
+                .collect();
+            self.must.push(FilterCondition::In {
+                field: "namespace_path".into(),
+                values: namespaces,
+            });
+            self.must_eq("tenant_partition", boundary);
+            self.must_eq("user_id", scope.owner);
+            self.must.push(FilterCondition::In {
+                field: "entity_kind".into(),
+                values: ["memory", "okf_concept"]
+                    .map(|kind| FilterValue::String(kind.into()))
+                    .into(),
+            });
+            return;
+        }
         let project = project.trim();
         let project = if project.is_empty() {
             SHARED_PROJECT

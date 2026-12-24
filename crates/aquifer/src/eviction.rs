@@ -244,8 +244,15 @@ pub fn append_eviction_log(entries: &[EvictionLogEntry]) -> std::io::Result<()> 
     if entries.is_empty() {
         return Ok(());
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let dir = std::path::PathBuf::from(&home).join(".artesian");
+    let dir = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .map(|root| root.join("artesian"))
+        .unwrap_or_else(|| {
+            std::env::home_dir()
+                .unwrap_or_else(|| ".".into())
+                .join(".artesian")
+        });
     std::fs::create_dir_all(&dir)?;
     let log_path = dir.join("eviction.jsonl");
     use std::io::Write;

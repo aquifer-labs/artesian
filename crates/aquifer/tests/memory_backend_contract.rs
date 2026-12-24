@@ -1559,3 +1559,94 @@ async fn small_to_big_finds_siblings_beyond_the_scan_window() {
         marker_hit.record.content.chars().count()
     );
 }
+
+#[tokio::test]
+async fn protected_file_scope_reads_only_the_requested_leaf_and_its_general_namespace() {
+    let dir = artesian_test_support::TempDir::new("protected-file-scope");
+    let backend = FilesBackend::new(dir.path());
+    for project in [
+        "personal/alice/work/acme/projA",
+        "personal/alice/work/acme",
+        "personal/alice/work/acme/projB",
+        "personal/alice/work/other/general",
+        "personal/bob/work/acme/general",
+        "personal/alice",
+        "shared",
+    ] {
+        let mut memory = StoreMemory::atom(format!("fixture {project}"));
+        memory.project = Some(project.into());
+        backend.store(memory).await.unwrap();
+    }
+    let mut invalid = StoreMemory::atom("fixture");
+    invalid.project = Some("personal/alice/work/acme".into());
+    invalid.user_id = Some("bob".into());
+    assert!(backend.store(invalid).await.is_err());
+    let mut evidence = StoreMemory::atom("fixture external evidence");
+    evidence.project = Some("personal/alice/work/acme".into());
+    evidence
+        .metadata
+        .insert("entity_kind".into(), "evidence_chunk".into());
+    backend.store(evidence).await.unwrap();
+    let hits = backend
+        .find(MemoryQuery::new("fixture").with_project("personal/alice/work/acme/projA"))
+        .await
+        .unwrap();
+    let mut paths: Vec<_> = hits
+        .iter()
+        .map(|hit| hit.record.project.as_deref().unwrap())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "personal/alice/work/acme/general",
+            "personal/alice/work/acme/projA"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn retract_invalidates_transitive_claims_in_the_same_namespace() {
+    let dir = artesian_test_support::TempDir::new("claim-correction");
+    let backend = FilesBackend::new(dir.path());
+    let mut source = StoreMemory::atom("policy north");
+    source.node_id = Some("source".into());
+    source.project = Some("personal/alice/work/acme".into());
+    let source = backend.store(source).await.unwrap();
+    let mut parent_id = source.id.to_string();
+    for (node, project) in [
+        ("direct", "personal/alice/work/acme/project"),
+        ("transitive", "personal/alice/work/acme/project"),
+        ("other", "personal/alice/work/contoso/project"),
+    ] {
+        let mut claim = StoreMemory::atom("derived fixture");
+        claim.node_id = Some(node.into());
+        claim.project = Some(project.into());
+        claim.relations.push(aquifer::Relation::new(
+            node,
+            "derived_from",
+            &parent_id,
+            node,
+        ));
+        parent_id = backend.store(claim).await.unwrap().id.to_string();
+    }
+    backend.retract(source.id.as_str()).await.unwrap().unwrap();
+    let hits = backend
+        .find(MemoryQuery::new("fixture").with_project("personal/alice/work/acme/project"))
+        .await
+        .unwrap();
+    assert!(hits.is_empty());
+    let other = backend
+        .find(MemoryQuery::new("fixture").with_project("personal/alice/work/contoso/project"))
+        .await
+        .unwrap();
+    assert_eq!(other.len(), 1);
+    let retained = backend.get_node("direct").await.unwrap().unwrap();
+    assert_eq!(
+        retained
+            .metadata
+            .get("needs_revalidation")
+            .map(String::as_str),
+        Some("true")
+    );
+}

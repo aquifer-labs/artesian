@@ -196,3 +196,48 @@ With a disposable Qdrant 1.17+ on non-default loopback ports and the E5 model ca
 cargo test -p aquifer --features qdrant --lib \
   okf_exchange::tests::disposable_qdrant_pages_conflicts_and_round_trip -- --ignored --exact
 ```
+
+## Compile reviewed Knowledge Compiler concepts
+
+Use an explicit allowlist to compile reviewed concepts into a temporary OKF 0.3
+bundle. The compiler checkout must contain commit
+`434e5a23054319286d79ead45ee32e511c7749ba` (Knowledge Compiler v1.3.0).
+Artesian runs that revision's vault linter in strict JSON mode and requires a
+current human review for every selected concept. Raw-source links become evidence
+references. The import preview runs before any writes.
+
+```sh
+artesian memory compile-okf ./vault --compiler ./knowledge-compiler \
+  --concept wiki/runbooks/release-check.md --project release-team \
+  --config ./qdrant.toml --dry-run
+```
+
+Repeat `--concept` for each approved file. Remove `--dry-run` to apply a
+successful preview. Paths must be regular Markdown files under `wiki/`.
+Artesian rejects symlinks, internal Artesian record extensions, hidden paths,
+caches, hooks, and raw-source files in the allowlist.
+
+## Hierarchical memory namespaces
+
+A project such as `personal/alice/work/acme/release` reads its own records and
+`personal/alice/work/acme/general`. The employer root
+`personal/alice/work/acme` resolves to that employer's `general` namespace.
+The owner root `personal/alice` resolves to
+`personal/alice/personal/general`. The `work` route requires an organization.
+Qdrant stores the boundary in the indexed `tenant_partition` payload.
+New 384-dimensional cosine collections use named `dense` and `lexical_v1`
+vectors. Scoped sparse search uses a filtered IDF corpus on Qdrant 1.19
+or newer. Unnamed collections continue to use dense and payload keyword search.
+
+Use `artesian memory anchor set`, `get`, or `recover` with
+`--project`, `--session`, `--branch`, and `--agent-id` to address an exact
+anchor. Pi uses the same boundary, session, branch and agent dimensions when
+`ARTESIAN_STATE_DB` is set. Set `ARTESIAN_BOUNDARY_ID` for each protected
+Pi deployment.
+
+A `derived_from` relation can name a source storage ID. Corrections flag
+affected descendants for revalidation and hide them from recall. For repo
+evidence in task context, use an `evidence_ref` containing a JSON object with
+`path`, inclusive one-based `line_range`, and `digest` fields. The digest is
+SHA-256 over the exact bytes of those lines, including any line endings. Paths
+resolve relative to the configured collection root.

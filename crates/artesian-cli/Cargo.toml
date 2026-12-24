@@ -24,6 +24,8 @@ headgate = { path = "../headgate" }
 jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 nix = { workspace = true, features = ["user"] }
 sha2.workspace = true
+serde_yaml.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
 tempfile = "3.27"
 tokio.workspace = true
 toml.workspace = true

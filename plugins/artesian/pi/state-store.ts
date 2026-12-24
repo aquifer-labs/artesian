@@ -6,6 +6,27 @@ import path from "node:path";
 const require = createRequire(import.meta.url);
 const ISO_DREAM_DIR_RE = /^\d{4}-\d{2}-\d{2}T/;
 
+export interface AnchorKey {
+  boundaryId: string;
+  sessionId: string;
+  branch: string;
+  agentId: string;
+}
+
+export interface CompactionProgress {
+  compaction_epoch: number;
+  last_progress_epoch: number;
+}
+
+const KEY_COLUMNS = "boundary_id, session_id, branch, agent_id";
+const KEY_MATCH = "boundary_id = ? AND session_id = ? AND branch = ? AND agent_id = ?";
+const COMPAT_SCOPE = "legacy";
+export const MAX_STAGNANT_COMPACTIONS = 4;
+
+function anchorAddress(key: AnchorKey): string[] {
+  return [key.boundaryId, key.sessionId, key.branch, key.agentId];
+}
+
 export interface StoredAnchor {
   agentId: string;
   sessionId: string | null;
@@ -87,12 +108,27 @@ export class ArtesianPiStateStore {
       PRAGMA busy_timeout = 5000;
       PRAGMA synchronous = NORMAL;
 
-      CREATE TABLE IF NOT EXISTS anchors (
-        agent_id TEXT PRIMARY KEY,
-        session_id TEXT,
+      CREATE TABLE IF NOT EXISTS scoped_anchors (
+        boundary_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
         current_task TEXT NOT NULL,
         next_step TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (${KEY_COLUMNS})
+      );
+
+      CREATE TABLE IF NOT EXISTS compaction_progress (
+        boundary_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        compaction_epoch INTEGER NOT NULL,
+        last_progress_epoch INTEGER NOT NULL,
+        novelty_json TEXT NOT NULL,
+        write_id TEXT,
+        PRIMARY KEY (${KEY_COLUMNS})
       );
 
       CREATE TABLE IF NOT EXISTS compactions (
@@ -111,6 +147,8 @@ export class ArtesianPiStateStore {
       CREATE TABLE IF NOT EXISTS sync_outbox (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         kind TEXT NOT NULL,
+        boundary_id TEXT NOT NULL DEFAULT 'legacy',
+        branch TEXT NOT NULL DEFAULT 'default',
         agent_id TEXT NOT NULL,
         session_id TEXT NOT NULL,
         payload_json TEXT NOT NULL,
@@ -128,45 +166,102 @@ export class ArtesianPiStateStore {
       );
       CREATE INDEX IF NOT EXISTS idx_dreams_agent ON dreams (agent_id, id DESC);
     `);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const columns = this.db.prepare("PRAGMA table_info(sync_outbox)").all();
+      if (!columns.some((column) => column.name === "boundary_id")) {
+        this.db.exec("ALTER TABLE sync_outbox ADD COLUMN boundary_id TEXT NOT NULL DEFAULT 'legacy'");
+      }
+      if (!columns.some((column) => column.name === "branch")) {
+        this.db.exec("ALTER TABLE sync_outbox ADD COLUMN branch TEXT NOT NULL DEFAULT 'default'");
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
-  upsertAnchor(params: {
-    agentId: string;
-    sessionId?: string | null;
-    currentTask: string;
-    nextStep: string;
-  }): void {
+  upsertAnchor(params: AnchorKey & { currentTask: string; nextStep: string }): void {
     if (this.closed) return;
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO anchors (agent_id, session_id, current_task, next_step, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(agent_id) DO UPDATE SET
-           session_id = excluded.session_id,
-           current_task = excluded.current_task,
-           next_step = excluded.next_step,
-           updated_at = excluded.updated_at`,
-      )
-      .run(params.agentId, params.sessionId ?? null, params.currentTask, params.nextStep, now);
+    this.db.prepare(
+      `INSERT INTO scoped_anchors (${KEY_COLUMNS}, current_task, next_step, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (${KEY_COLUMNS}) DO UPDATE SET
+         current_task = excluded.current_task,
+         next_step = excluded.next_step,
+         updated_at = excluded.updated_at`,
+    ).run(...anchorAddress(params), params.currentTask, params.nextStep, new Date().toISOString());
   }
 
-  getAnchor(agentId: string): StoredAnchor | null {
+  getAnchor(key: AnchorKey): StoredAnchor | null {
     if (this.closed) return null;
-    const row = this.db
-      .prepare(
-        `SELECT agent_id, session_id, current_task, next_step, updated_at
-         FROM anchors WHERE agent_id = ?`,
-      )
-      .get(agentId);
-    if (!row) return null;
-    return {
+    let row = this.db.prepare(`SELECT * FROM scoped_anchors WHERE ${KEY_MATCH}`)
+      .get(...anchorAddress(key));
+    if (!row && key.boundaryId === COMPAT_SCOPE && key.branch === "default"
+        && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'anchors'").get()) {
+      row = this.db.prepare("SELECT * FROM anchors WHERE agent_id = ? AND COALESCE(session_id, 'pi-session') = ?")
+        .get(key.agentId, key.sessionId);
+    }
+    return row ? {
       agentId: String(row.agent_id),
-      sessionId: row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
+      sessionId: String(row.session_id ?? ""),
       currentTask: String(row.current_task),
       nextStep: String(row.next_step),
       updatedAt: String(row.updated_at),
+    } : null;
+  }
+
+  getCompactionProgress(key: AnchorKey): CompactionProgress {
+    const row = this.db.prepare(`SELECT compaction_epoch, last_progress_epoch FROM compaction_progress WHERE ${KEY_MATCH}`)
+      .get(...anchorAddress(key));
+    return {
+      compaction_epoch: Number(row?.compaction_epoch ?? 0),
+      last_progress_epoch: Number(row?.last_progress_epoch ?? 0),
     };
+  }
+
+  advanceCompaction(key: AnchorKey, summary: string, verifiedWrite?: string): CompactionProgress {
+    const address = anchorAddress(key);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare(`SELECT * FROM compaction_progress WHERE ${KEY_MATCH}`).get(...address);
+      const seen = new Set<string>(JSON.parse(String(row?.novelty_json ?? "[]")));
+      const normalized = summary.normalize("NFC").toLowerCase();
+      const words = new Set(normalized.match(/[\p{L}\p{N}]+/gu) ?? []);
+      let novelChars = 0;
+      for (const word of words) {
+        if (seen.has(word)) continue;
+        seen.add(word);
+        novelChars += Array.from(word).length;
+      }
+      const compaction_epoch = Number(row?.compaction_epoch ?? 0) + 1;
+      const progress = (novelChars >= 64 && novelChars * 10 >= Array.from(normalized).length)
+        || Boolean(verifiedWrite && verifiedWrite !== row?.write_id);
+      const last_progress_epoch = progress ? compaction_epoch : Number(row?.last_progress_epoch ?? 0);
+      this.db.prepare(
+        `INSERT INTO compaction_progress VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (${KEY_COLUMNS}) DO UPDATE SET
+           compaction_epoch = excluded.compaction_epoch,
+           last_progress_epoch = excluded.last_progress_epoch,
+           novelty_json = excluded.novelty_json,
+           write_id = excluded.write_id`,
+      ).run(...address, compaction_epoch, last_progress_epoch, JSON.stringify([...seen]), verifiedWrite ?? row?.write_id ?? null);
+      this.db.exec("COMMIT");
+      return { compaction_epoch, last_progress_epoch };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  markVerifiedWrite(key: AnchorKey, epoch: number, writeId: string): void {
+    this.db.prepare(
+      `UPDATE compaction_progress
+       SET last_progress_epoch = MAX(last_progress_epoch, ?), write_id = ?
+       WHERE ${KEY_MATCH} AND compaction_epoch >= ? AND COALESCE(write_id, '') <> ?
+         AND last_progress_epoch <= ?`,
+    ).run(epoch, writeId, ...anchorAddress(key), epoch, writeId, epoch);
   }
 
   recordCompaction(params: {
@@ -213,25 +308,22 @@ export class ArtesianPiStateStore {
       .run(new Date().toISOString(), id);
   }
 
-  enqueueSync(params: {
+  enqueueSync(params: AnchorKey & {
     kind: string;
-    agentId: string;
-    sessionId: string;
     payload: Record<string, unknown>;
   }): void {
     if (this.closed) return;
     const now = new Date().toISOString();
     if (params.kind === "session_checkpoint") {
-      this.db
-        .prepare(`DELETE FROM sync_outbox WHERE kind = ? AND agent_id = ? AND session_id = ?`)
-        .run(params.kind, params.agentId, params.sessionId);
+      this.db.prepare(`DELETE FROM sync_outbox WHERE kind = ? AND ${KEY_MATCH}`)
+        .run(params.kind, ...anchorAddress(params));
     }
     this.db
       .prepare(
-        `INSERT INTO sync_outbox (kind, agent_id, session_id, payload_json, created_at, attempts)
-         VALUES (?, ?, ?, ?, ?, 0)`,
+        `INSERT INTO sync_outbox (kind, ${KEY_COLUMNS}, payload_json, created_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
       )
-      .run(params.kind, params.agentId, params.sessionId, JSON.stringify(params.payload), now);
+      .run(params.kind, ...anchorAddress(params), JSON.stringify(params.payload), now);
   }
 
   pendingOutboxCount(): number {
@@ -241,18 +333,18 @@ export class ArtesianPiStateStore {
   }
 
   async flushSync(
-    runner: (item: OutboxItem) => Promise<{ ok: boolean; error?: string }>,
-    opts: { maxBatch?: number; maxAttempts?: number } = {},
+    runner: (item: OutboxItem) => Promise<{ ok: boolean; error?: string; verifiedWrite?: string }>,
+    opts: { maxBatch?: number; maxAttempts?: number; boundaryId: string },
   ): Promise<FlushResult> {
     if (this.closed) return { sent: 0, failed: 0, remaining: 0 };
     const maxBatch = opts.maxBatch ?? 5;
     const maxAttempts = opts.maxAttempts ?? 8;
     const rows = this.db
       .prepare(
-        `SELECT id, kind, agent_id, session_id, payload_json, created_at, attempts, last_error
-         FROM sync_outbox ORDER BY id ASC LIMIT ?`,
+        `SELECT id, kind, agent_id, session_id, branch, payload_json, created_at, attempts, last_error
+         FROM sync_outbox WHERE boundary_id = ? ORDER BY id ASC LIMIT ?`,
       )
-      .all(maxBatch);
+      .all(opts.boundaryId, maxBatch);
 
     let sent = 0;
     let failed = 0;
@@ -287,6 +379,11 @@ export class ArtesianPiStateStore {
       if (this.closed) break;
       if (res.ok) {
         this.db.prepare(`DELETE FROM sync_outbox WHERE id = ?`).run(id);
+        if (typeof res.verifiedWrite === "string" && typeof payload.epoch === "number") {
+          this.markVerifiedWrite({
+            boundaryId: opts.boundaryId, sessionId: item.sessionId, branch: String(row.branch), agentId: item.agentId,
+          }, payload.epoch, res.verifiedWrite);
+        }
         if (typeof payload.compactionId === "number") {
           this.markCompactionSynced(payload.compactionId);
         }
@@ -334,7 +431,8 @@ export class ArtesianPiStateStore {
       .run(params.agentId, params.agentId, keep);
   }
 
-  getStats(agentId: string): StateStoreStats {
+  getStats(key: AnchorKey): StateStoreStats {
+    const { agentId } = key;
     if (this.closed) {
       return {
         anchor: null,
@@ -344,7 +442,7 @@ export class ArtesianPiStateStore {
         lastDreamAt: null,
       };
     }
-    const anchor = this.getAnchor(agentId);
+    const anchor = this.getAnchor(key);
     const countRow = this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM compactions WHERE agent_id = ?`)
       .get(agentId);

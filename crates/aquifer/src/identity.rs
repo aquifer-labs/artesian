@@ -65,7 +65,11 @@ fn stable_id(
     for value in identities.into_iter().flatten() {
         hasher.update(value.as_bytes());
     }
-    MemoryId::new(format!("{:x}", hasher.finalize()))
+    let logical_id = format!("{:x}", hasher.finalize());
+    let digest = identities[4]
+        .and_then(|project| crate::ResolvedScope::parse(project).ok())
+        .and_then(|scope| scope.point_digest(&logical_id).ok());
+    MemoryId::new(digest.unwrap_or(logical_id))
 }
 
 #[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]

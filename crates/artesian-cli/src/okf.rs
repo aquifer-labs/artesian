@@ -131,16 +131,16 @@ pub(super) struct ExchangeArgs {
     pub(super) bundle: PathBuf,
     /// Configured Qdrant endpoint and collection.
     #[arg(long, default_value = super::DEFAULT_CONFIG)]
-    config: PathBuf,
+    pub(super) config: PathBuf,
     /// Exact project to transfer. Defaults to the project in the configuration.
     #[arg(long, conflicts_with = "all_projects")]
-    project: Option<String>,
+    pub(super) project: Option<String>,
     /// Transfer all projects in the configured collection.
     #[arg(long)]
-    all_projects: bool,
+    pub(super) all_projects: bool,
     /// Report planned writes and conflicts without changing either store.
     #[arg(long)]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 }
 
 #[cfg_attr(not(feature = "qdrant"), allow(dead_code))]

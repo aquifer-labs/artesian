@@ -65,7 +65,7 @@ class MarketplaceTests(unittest.TestCase):
         env = {
             **self.env,
             "PATH": f"{PLUGIN / 'bin'}:{fake_bin}:{self.env.get('PATH', '')}",
-            "ARTESIAN_BIN": "",
+            "ARTESIAN_BIN": str(fake_artesian),
         }
         prep = subprocess.run(
             [str(PLUGIN / "bin/artesian-mcp"), "--prepare"],

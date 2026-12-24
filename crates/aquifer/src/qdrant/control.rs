@@ -217,6 +217,7 @@ impl ControlStorage for QdrantControlStorage {
             self.require_conditional_updates().await?;
             let mut payload = Payload::try_from(json!({
                 "kind": CONTROL_KIND,
+                "entity_kind": "control",
                 "id": address,
                 "node_id": address,
                 "control_checksum": checksum(replacement),

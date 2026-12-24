@@ -100,13 +100,28 @@ impl QualifiedNode {
     pub fn matches(&self, record: &MemoryRecord) -> bool {
         let matches_node = self.node_id == record.node_id
             || record.metadata.get("parent_node") == Some(&self.node_id);
-        matches_node
-            && self.project == record.project
+        matches_node && self.matches_owner(record)
+    }
+
+    pub(crate) fn matches_owner(&self, record: &MemoryRecord) -> bool {
+        self.project == record.project
             && self.scope == record.scope
             && self.agent_id == record.agent_id
             && self.session_id == record.session_id
             && self.task_id == record.task_id
             && self.user_id == record.user_id
+    }
+
+    pub fn from_record(record: &MemoryRecord) -> Self {
+        Self {
+            node_id: record.node_id.clone(),
+            project: record.project.clone(),
+            scope: record.scope,
+            agent_id: record.agent_id.clone(),
+            session_id: record.session_id.clone(),
+            task_id: record.task_id.clone(),
+            user_id: record.user_id.clone(),
+        }
     }
 
     fn control_key(&self) -> ControlKey {
@@ -123,6 +138,52 @@ impl QualifiedNode {
             logical_key: self.node_id.clone(),
         }
     }
+}
+
+pub(crate) fn affected_claims(
+    candidates: &[MemoryRecord],
+    sources: &[MemoryRecord],
+) -> Vec<MemoryRecord> {
+    use std::collections::{BTreeSet, VecDeque};
+
+    let source_ids: BTreeSet<_> = sources.iter().map(|record| &record.id).collect();
+    let mut pending: VecDeque<_> = sources.iter().collect();
+    let mut changed = BTreeSet::new();
+    while let Some(source) = pending.pop_front() {
+        for record in candidates {
+            let same_namespace = record.project == source.project
+                || record.project.as_deref().is_some_and(|project| {
+                    project.contains('/') && crate::scope::matches_project(source, project)
+                });
+            if record.user_id != source.user_id
+                || !same_namespace
+                || source_ids.contains(&record.id)
+                || record.state != crate::MemoryState::Active
+            {
+                continue;
+            }
+            if record.relations.iter().any(|edge| {
+                edge.predicate == "derived_from"
+                    && (edge.object == source.id.as_str() || edge.object == source.node_id)
+            }) && changed.insert(record.id.clone())
+            {
+                pending.push_back(record);
+            }
+        }
+    }
+    candidates
+        .iter()
+        .filter(|record| {
+            changed.contains(&record.id) && !record.metadata.contains_key("needs_revalidation")
+        })
+        .cloned()
+        .map(|mut record| {
+            record
+                .metadata
+                .insert("needs_revalidation".into(), "true".into());
+            record
+        })
+        .collect()
 }
 
 /// References to the accepted working-state revision and its qualification receipt.

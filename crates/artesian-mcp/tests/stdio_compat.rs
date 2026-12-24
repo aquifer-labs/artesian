@@ -440,10 +440,16 @@ access = "read-write"
         assert_eq!(found["hits"][0]["content"], format!("{marker} verified"));
         let context = mcp.tool(
             "memory_context",
-            json!({"collection": name, "query": &marker, "index_chars": 6}),
+            json!({"collection": name, "query": &marker, "index_chars": 120}),
         );
         assert_eq!(context["scope_applied"]["collection"], name);
-        assert_eq!(context["index"], &marker[..6]);
+        assert!(
+            context["index"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{marker} verified")),
+            "{context}"
+        );
         let history = mcp.tool(
             "memory_history",
             json!({"collection": name, "node_id": "checklist"}),

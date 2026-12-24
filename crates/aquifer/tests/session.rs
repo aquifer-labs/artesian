@@ -92,6 +92,7 @@ async fn sessions_are_loaded_by_exact_user_session_task_tuple() {
 
     let summaries = store
         .list(SessionListFilter {
+            namespace: None,
             user_id: Some("user-a".to_string()),
             ..SessionListFilter::default()
         })
