@@ -213,8 +213,12 @@ impl FilesBackend {
                         }
                 })
                 .filter(|record| include_sessions || !crate::is_session_record(record))
-                .filter(|record| matches_node_filter(record, query.node_id.as_deref(), &query.node_ids))
-                .filter(|record| query.matches_tags(&record.tags) && query.matches_record_kind(record))
+                .filter(|record| {
+                    matches_node_filter(record, query.node_id.as_deref(), &query.node_ids)
+                })
+                .filter(|record| {
+                    query.matches_tags(&record.tags) && query.matches_record_kind(record)
+                })
                 .filter(|record| matches_tenancy(record, &query))
                 .filter_map(score)
                 .collect::<Vec<_>>();
@@ -236,11 +240,15 @@ impl FilesBackend {
                         let lu = left
                             .record
                             .last_access
-                            .map_or(left.record.created_at, |acc| acc.max(left.record.created_at));
+                            .map_or(left.record.created_at, |acc| {
+                                acc.max(left.record.created_at)
+                            });
                         let ru = right
                             .record
                             .last_access
-                            .map_or(right.record.created_at, |acc| acc.max(right.record.created_at));
+                            .map_or(right.record.created_at, |acc| {
+                                acc.max(right.record.created_at)
+                            });
                         ru.cmp(&lu)
                             .then_with(|| left.record.id.as_str().cmp(right.record.id.as_str()))
                     });
@@ -248,7 +256,8 @@ impl FilesBackend {
                 None | Some(crate::types::MemorySort::Relevance) => {
                     hits.sort_by(|left, right| {
                         let ls = left.score * retrieval_strength(&left.record, &decay_config, now);
-                        let rs = right.score * retrieval_strength(&right.record, &decay_config, now);
+                        let rs =
+                            right.score * retrieval_strength(&right.record, &decay_config, now);
                         rs.partial_cmp(&ls)
                             .unwrap_or(std::cmp::Ordering::Equal)
                             .then_with(|| right.record.created_at.cmp(&left.record.created_at))
@@ -256,11 +265,7 @@ impl FilesBackend {
                 }
             }
             hits.truncate(limit);
-            annotate_session_distances(
-                &mut hits,
-                &self.load_records()?,
-                session_id.as_deref(),
-            );
+            annotate_session_distances(&mut hits, &self.load_records()?, session_id.as_deref());
 
             // Access tracking: bump access_count / last_access on returned records.
             // Best-effort, non-blocking: a failed write must never fail the query result.
