@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Artesian">
+  <title>Artesian</title>
+  <style>
+    .at-r0 { stop-color: #0284C7; }
+    .at-r1 { stop-color: #0369A1; }
+    .at-t0 { stop-color: #0D9488; }
+    .at-t1 { stop-color: #0F766E; }
+    .at-s0 { stop-color: #64748B; }
+    .at-s1 { stop-color: #475569; }
+    .at-rib { fill: #0D9488; }
+    .at-step { fill: #0F766E; }
+    @media (prefers-color-scheme: dark) {
+      .at-r0 { stop-color: #38BDF8; }
+      .at-r1 { stop-color: #0284C7; }
+      .at-t0 { stop-color: #2DD4BF; }
+      .at-t1 { stop-color: #0D9488; }
+      .at-s0 { stop-color: #94A3B8; }
+      .at-s1 { stop-color: #64748B; }
+      .at-rib { fill: #2DD4BF; }
+      .at-step { fill: #0D9488; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="at-res" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0" class="at-r0" stop-color="#0284C7"/>
+      <stop offset="1" class="at-r1" stop-color="#0369A1"/>
+    </linearGradient>
+    <linearGradient id="at-teal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" class="at-t0" stop-color="#0D9488"/>
+      <stop offset="1" class="at-t1" stop-color="#0F766E"/>
+    </linearGradient>
+    <linearGradient id="at-slate" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0" class="at-s0" stop-color="#64748B"/>
+      <stop offset="1" class="at-s1" stop-color="#475569"/>
+    </linearGradient>
+    <clipPath id="at-hg-clip"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath>
+  </defs>
+  <g clip-path="url(#at-hg-clip)">
+    <!-- 1. Calm upper reservoir (Pressurized Cerulean) -->
+    <path d="M9 9 H34 V22 C34 24.4 32 26 29.5 26 H9 Z" fill="url(#at-res)"/>
+    <!-- 2. Right headgate pier monolith (framing open rectangular sluice bay) -->
+    <path d="M40.5 9 H55 V26 H43.5 C41.8 26 40.5 24.7 40.5 23 Z" fill="url(#at-slate)"/>
+    <!-- 3. Lower-left curved arch dam buttress -->
+    <path d="M9 29.5 H26 C32 29.5 35.8 32.8 39 38.8 H9 Z" fill="url(#at-slate)"/>
+    <!-- 4. Laminar stepped spillway ribbon across two horizontal lock terraces -->
+    <path class="at-rib" d="M31.2 27.2 H34.2 C37.4 27.2 39.8 29.6 43.2 29.6 H55 V35.2 H41.5 C38 35.2 35.5 33.6 33.2 31.2 C31.8 29.7 30.8 28.8 30 28.4 C30.4 27.6 30.8 27.2 31.2 27.2 Z" fill="#0D9488"/>
+    <rect class="at-step" x="41.5" y="36.8" width="13.5" height="3.2" rx="1" fill="#0F766E"/>
+    <!-- 5. Tranquil full-width tailrace basin -->
+    <path d="M9 42.4 H55 V55 H9 Z" fill="url(#at-teal)"/>
+  </g>
+</svg>

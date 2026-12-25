@@ -71,12 +71,25 @@ pub enum DreamDecision {
     Admit,
     /// Record excluded (score below threshold or superseded by a merged claim).
     Reject,
-    /// Record promoted after being merged with one or more near-duplicates.
+    /// Record promoted after being merged with one or more exact verified duplicates.
     Merge,
     /// Record dropped because it was absorbed into a merged claim.
     Supersede,
     /// Record dropped due to staleness (low access + old creation date).
     Decay,
+    /// Record skipped because it is `immutable` or marked `exclude_from_dream`.
+    Skip,
+    /// Promotion blocked by unresolved `contradicts`, privacy/secret lint, qualify, or approval gate.
+    Blocked,
+}
+
+/// Visible contradiction finding emitted during a dream pass (§6.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DreamContradiction {
+    pub node_id: String,
+    pub counterpart: String,
+    pub age_days: f64,
+    pub overdue: bool,
 }
 
 /// One line of `qualify.jsonl` written by the dreams engine.
@@ -126,7 +139,18 @@ pub struct DreamResult {
     pub qualify: Vec<DreamQualifyRecord>,
     /// The admitted snapshot entries.
     pub entries: Vec<DreamSnapshotEntry>,
+    /// Unresolved `contradicts` findings that block promotion (>7d marked `overdue = true`).
+    pub contradictions: Vec<DreamContradiction>,
+    /// Overdue unresolved contradictions (>7d) surfaced loudly.
+    pub overdue_contradictions: Vec<DreamContradiction>,
 }
+
+/// §6.1 promotion threshold for T1 -> T2.
+pub const DREAM_T1_TO_T2_THRESHOLD: f64 = 0.55;
+/// §6.1 promotion threshold for T2 -> T3.
+pub const DREAM_T2_TO_T3_THRESHOLD: f64 = 0.75;
+/// Overdue unresolved contradiction threshold in days.
+pub const CONTRADICTION_OVERDUE_DAYS: f64 = 7.0;
 
 /// Options for the dreams engine.
 #[derive(Debug, Clone)]
@@ -135,9 +159,9 @@ pub struct DreamOptions {
     pub budget_tokens: Option<usize>,
     /// Optional default namespace and corresponding recall boundary.
     pub default_namespace: Option<String>,
-    /// Jaccard similarity threshold for the dedup/consolidation grouping pass.
+    /// Jaccard similarity threshold (unused when `exact_only` is true).
     pub similarity_threshold: f32,
-    /// Records scoring at or above this value are admitted (0.0–1.0).
+    /// Legacy admission threshold floor (effective T1->T2 gate is `>= 0.55`, T2->T3 is `>= 0.75`).
     pub admit_threshold: f32,
     /// Weight for `access_count` in the composite score (0.0 = disabled).
     pub weight_access_count: f32,
@@ -153,6 +177,8 @@ pub struct DreamOptions {
     pub diary: bool,
     /// Name to use for the dream collection source in qualify records.
     pub source_label: String,
+    /// Optional human approver (`human:<id>`) authorizing T2->T3 promotion.
+    pub approved_by: Option<String>,
 }
 
 impl Default for DreamOptions {
@@ -161,14 +187,15 @@ impl Default for DreamOptions {
             budget_tokens: None,
             default_namespace: None,
             similarity_threshold: 0.6,
-            admit_threshold: 0.3,
-            weight_access_count: 0.35,
-            weight_recency: 0.25,
-            weight_freshness: 0.15,
-            weight_consolidation: 0.15,
+            admit_threshold: DREAM_T1_TO_T2_THRESHOLD as f32,
+            weight_access_count: 0.25,
+            weight_recency: 0.20,
+            weight_freshness: 0.0,
+            weight_consolidation: 0.0,
             weight_richness: 0.10,
             diary: false,
             source_label: "artesian-dream".to_string(),
+            approved_by: None,
         }
     }
 }
@@ -208,60 +235,253 @@ struct OcfSnapshot<'a> {
     entries: &'a [DreamSnapshotEntry],
 }
 
-// ── composite scorer ─────────────────────────────────────────────────────────
+// ── §6.1 dream admission scorer & gates ──────────────────────────────────────
 
-/// Compute a composite [0, 1] promotion score for a `MemoryRecord`.
-/// All sub-scores are normalised independently; the composite is a weighted sum
-/// clamped to [0, 1].
-fn composite_score(record: &MemoryRecord, opts: &DreamOptions, now: DateTime<Utc>) -> f32 {
-    // access_count: log-scaled, soft-capped at 50 accesses → 1.0
-    let access_score = if opts.weight_access_count > 0.0 {
-        let count = record.access_count as f32;
-        (count / 50.0).min(1.0).sqrt()
+/// Single §6.1 Dream admission score in `[0.0, 1.0]`:
+/// `S_dream = 0.25*min(1, ln(1+access)/ln(11)) + 0.20*r + 0.20*min(1, useful/3)`
+/// `+ 0.15*trust_bonus + 0.10*link_score + 0.10*richness`.
+pub fn dream_admission_score(record: &MemoryRecord, link_count: usize, now: DateTime<Utc>) -> f64 {
+    let access_term = 0.25 * (((1.0 + record.access_count as f64).ln()) / 11.0_f64.ln()).min(1.0);
+    let r = if crate::decay::is_decay_exempt(record) {
+        1.0
+    } else if let Some(last) = record.last_access {
+        let dt = crate::decay::clamped_days_since(Some(last), now);
+        let half_life =
+            crate::decay::half_life_days_for(record, &crate::decay::DecayConfig::default());
+        2.0_f64.powf(-dt / half_life)
     } else {
         0.0
     };
+    let recency_term = 0.20 * r;
+    let useful_term = 0.20 * (record.useful_count as f64 / 3.0).min(1.0);
+    let trust_bonus = if has_human_approval(record, None) {
+        1.0
+    } else if matches!(
+        record
+            .metadata
+            .get(crate::v2_ext::TRUST_TIER_METADATA_KEY)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("verified") | Some("human-reviewed") | Some("t2") | Some("t3")
+    ) {
+        0.5
+    } else {
+        0.0
+    };
+    let trust_term = 0.15 * trust_bonus;
+    let link_term = 0.10 * (link_count as f64 / 3.0).min(1.0);
+    let richness_term = 0.10 * (record.content.chars().count() as f64 / 1_000.0).min(1.0);
+    (access_term + recency_term + useful_term + trust_term + link_term + richness_term)
+        .clamp(0.0, 1.0)
+}
 
-    // last_access recency: exponential decay over 30 days
-    let recency_score = if opts.weight_recency > 0.0 {
-        match record.last_access {
-            Some(last) => {
-                let age_days =
-                    now.signed_duration_since(last).num_seconds().max(0) as f32 / 86_400.0;
-                (-age_days / 30.0_f32).exp()
-            }
-            None => 0.0, // never accessed — no recency signal
+fn is_skip_record(record: &MemoryRecord) -> bool {
+    if record
+        .metadata
+        .get("immutable")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        || record
+            .metadata
+            .get("exclude_from_dream")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    crate::v2_ext::V2Ext::from_metadata(&record.metadata)
+        .ok()
+        .flatten()
+        .is_some_and(|ext| ext.immutable == Some(true) || ext.exclude_from_dream == Some(true))
+}
+
+fn is_human_identity(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed
+        .strip_prefix("human:")
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+fn has_human_approval(record: &MemoryRecord, opts_approver: Option<&str>) -> bool {
+    if opts_approver.is_some_and(is_human_identity) {
+        return true;
+    }
+    for key in ["approved_by", "verified_by", "reviewed_by"] {
+        if record
+            .metadata
+            .get(key)
+            .is_some_and(|v| is_human_identity(v))
+        {
+            return true;
         }
-    } else {
-        0.0
-    };
+    }
+    false
+}
 
-    // created_at freshness: exponential decay over 90 days
-    let freshness_score = if opts.weight_freshness > 0.0 {
-        let age_days = now
-            .signed_duration_since(record.created_at)
-            .num_seconds()
-            .max(0) as f32
-            / 86_400.0;
-        (-age_days / 90.0_f32).exp()
-    } else {
-        0.0
-    };
+fn privacy_secret_lint_error(content: &str) -> Option<&'static str> {
+    let lower = content.to_ascii_lowercase();
+    if lower.contains("-----begin ") && lower.contains("private key-----") {
+        return Some("privacy/secret lint failed: private key block");
+    }
+    if lower.contains("authorization: bearer ") || lower.contains("authorization: basic ") {
+        return Some("privacy/secret lint failed: authorization header");
+    }
+    for prefix in [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "akia",
+        "xoxb-",
+        "xoxp-",
+        "aiza",
+    ] {
+        if let Some(pos) = lower.find(prefix) {
+            let tail = &content[pos + prefix.len()..];
+            let token_len = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .count();
+            if token_len >= 12 {
+                return Some("privacy/secret lint failed: credential token pattern");
+            }
+        }
+    }
+    None
+}
 
-    // richness: log-scaled content length, soft-capped at 1 000 chars → 1.0
-    let richness_score = if opts.weight_richness > 0.0 {
-        let chars = record.content.len() as f32;
-        (chars / 1_000.0).min(1.0).sqrt()
-    } else {
-        0.0
-    };
+fn qualify_lint_error(record: &MemoryRecord) -> Option<&'static str> {
+    if record.content.trim().is_empty() {
+        return Some("qualify gate failed: empty content");
+    }
+    if let Some(conf) = record.confidence
+        && !(0.0..=1.0).contains(&conf)
+    {
+        return Some("qualify gate failed: confidence out of bounds");
+    }
+    if crate::v2_ext::V2Ext::from_metadata(&record.metadata).is_err() {
+        return Some("qualify gate failed: invalid artesian.v2.ext");
+    }
+    if record
+        .metadata
+        .get("qualify_status")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "fail" | "rejected"))
+    {
+        return Some("qualify gate failed: qualify_status rejected");
+    }
+    None
+}
 
-    let raw = opts.weight_access_count * access_score
-        + opts.weight_recency * recency_score
-        + opts.weight_freshness * freshness_score
-        + opts.weight_richness * richness_score;
+fn okf_lint_error(record: &MemoryRecord) -> Option<&'static str> {
+    if let Some(okf_type) = record.metadata.get(crate::v2_ext::OKF_TYPE_METADATA_KEY)
+        && okf_type.trim().is_empty()
+    {
+        return Some("OKF lint failed: blank okf_type");
+    }
+    if let Some(stale) = record
+        .metadata
+        .get(crate::v2_ext::STALE_AFTER_METADATA_KEY)
+        && DateTime::parse_from_rfc3339(stale.trim()).is_err()
+        && chrono::NaiveDate::parse_from_str(stale.trim(), "%Y-%m-%d").is_err()
+    {
+        return Some("OKF lint failed: invalid stale_after");
+    }
+    if crate::v2_ext::V2Ext::from_metadata(&record.metadata).is_err() {
+        return Some("OKF lint failed: invalid artesian.v2.ext");
+    }
+    None
+}
 
-    raw.clamp(0.0, 1.0)
+fn collect_contradictions(
+    records: &[MemoryRecord],
+    now: DateTime<Utc>,
+) -> (
+    std::collections::HashMap<String, Vec<DreamContradiction>>,
+    Vec<DreamContradiction>,
+    Vec<DreamContradiction>,
+) {
+    let by_node: std::collections::HashMap<&str, &MemoryRecord> =
+        records.iter().map(|r| (r.node_id.as_str(), r)).collect();
+    let mut per_node: std::collections::HashMap<String, Vec<DreamContradiction>> =
+        std::collections::HashMap::new();
+    let mut all = Vec::new();
+    let mut overdue = Vec::new();
+    let mut seen_pairs = std::collections::BTreeSet::new();
+
+    for record in records {
+        if record.state != crate::MemoryState::Active {
+            continue;
+        }
+        for rel in &record.relations {
+            if !rel.predicate.trim().eq_ignore_ascii_case("contradicts") {
+                continue;
+            }
+            let target_node = crate::graph::direct_target_candidates(&rel.object)
+                .into_iter()
+                .find(|cand| by_node.contains_key(cand.as_str()))
+                .unwrap_or_else(|| rel.object.trim().to_string());
+            let target_active = by_node
+                .get(target_node.as_str())
+                .is_none_or(|t| t.state == crate::MemoryState::Active);
+            if !target_active {
+                continue;
+            }
+            let edge_time = by_node
+                .get(target_node.as_str())
+                .map_or(record.created_at, |t| record.created_at.min(t.created_at));
+            let age_days = crate::decay::clamped_days_since(Some(edge_time), now);
+            let is_overdue = age_days > CONTRADICTION_OVERDUE_DAYS;
+
+            let key = if record.node_id <= target_node {
+                (record.node_id.clone(), target_node.clone())
+            } else {
+                (target_node.clone(), record.node_id.clone())
+            };
+            if seen_pairs.insert(key) {
+                let fwd = DreamContradiction {
+                    node_id: record.node_id.clone(),
+                    counterpart: target_node.clone(),
+                    age_days,
+                    overdue: is_overdue,
+                };
+                if is_overdue {
+                    overdue.push(fwd.clone());
+                }
+                all.push(fwd.clone());
+                per_node
+                    .entry(record.node_id.clone())
+                    .or_default()
+                    .push(fwd);
+                per_node
+                    .entry(target_node.clone())
+                    .or_default()
+                    .push(DreamContradiction {
+                        node_id: target_node,
+                        counterpart: record.node_id.clone(),
+                        age_days,
+                        overdue: is_overdue,
+                    });
+            }
+        }
+    }
+    (per_node, all, overdue)
+}
+
+fn link_counts(records: &[MemoryRecord]) -> std::collections::HashMap<String, usize> {
+    let known: std::collections::HashSet<&str> =
+        records.iter().map(|r| r.node_id.as_str()).collect();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for record in records {
+        *counts.entry(record.node_id.clone()).or_default() += record.relations.len();
+        for rel in &record.relations {
+            if let Some(target) = crate::graph::direct_target_candidates(&rel.object)
+                .into_iter()
+                .find(|cand| known.contains(cand.as_str()))
+            {
+                *counts.entry(target).or_default() += 1;
+            }
+        }
+    }
+    counts
 }
 
 // ── dream entry-point ────────────────────────────────────────────────────────
@@ -269,11 +489,14 @@ fn composite_score(record: &MemoryRecord, opts: &DreamOptions, now: DateTime<Utc
 /// Optional LLM merge callback: receives consolidated content, returns rewritten content.
 pub type LlmMergeFn = dyn Fn(&str) -> Option<String>;
 
-/// Run a dream over `records`.
+/// Run a proposal-first dream pass over `records`.
 ///
-/// `llm_merge` is an optional callback: given a consolidated content string, it may rewrite
-/// it (e.g. via an LLM summariser). When `None`, the merge pass is skipped and a note is
-/// printed to stderr.
+/// Enforces ALL §6.1 gates:
+/// - Skips `immutable` / `exclude_from_dream` records.
+/// - Exact verified duplicates only (`exact_only: true`).
+/// - Unresolved `contradicts` block promotion (`>7d` surfaced loudly in `overdue_contradictions`).
+/// - T1->T2 requires `S_dream >= 0.55` + clean privacy/secret lint + `qualify` pass + zero contradictions.
+/// - T2->T3 requires `human:<id>` approval + `S_dream >= 0.75` + OKF lint + zero contradictions.
 pub fn dream(
     records: &[MemoryRecord],
     opts: &DreamOptions,
@@ -286,6 +509,8 @@ pub fn dream(
             llm_ran: false,
             qualify: Vec::new(),
             entries: Vec::new(),
+            contradictions: Vec::new(),
+            overdue_contradictions: Vec::new(),
         });
     }
 
@@ -310,11 +535,21 @@ pub fn dream(
     let now = Utc::now();
     let llm_ran;
 
-    // Step 1: deterministic dedup/consolidation pass.
+    let (contradictions_by_node, contradictions, overdue_contradictions) =
+        collect_contradictions(records, now);
+    for c in &overdue_contradictions {
+        eprintln!(
+            "WARNING: OVERDUE_CONTRADICTION (>7d): {} <-> {} ({:.1}d old) — blocking promotion",
+            c.node_id, c.counterpart, c.age_days
+        );
+    }
+
+    // Step 1: exact verified duplicate consolidation only (never naive token/numeric subset matching).
     let consolidation = consolidation_pass(
         records,
         &ConsolidationOptions {
             similarity_threshold: opts.similarity_threshold,
+            exact_only: true,
             source_label: opts.source_label.clone(),
             ..Default::default()
         },
@@ -327,24 +562,26 @@ pub fn dream(
         }
     }
 
-    // Step 2: score each record.
-    let mut scored: Vec<(&MemoryRecord, f32)> = records
-        .iter()
-        .filter_map(|record| {
-            let canonical = sources.get(record.id.as_str())?;
-            let score = composite_score(record, opts, now);
-            let score = if *canonical == record.id.as_str() {
-                (score + opts.weight_consolidation).min(1.0)
-            } else {
-                score
-            };
-            Some((record, score))
-        })
-        .collect();
+    let links = link_counts(records);
+
+    // Step 2: score each record using the single §6.1 S_dream formula.
+    let mut skipped: Vec<&MemoryRecord> = Vec::new();
+    let mut scored: Vec<(&MemoryRecord, f32)> = Vec::new();
+    for record in records {
+        if is_skip_record(record) {
+            skipped.push(record);
+            continue;
+        }
+        if !sources.contains_key(record.id.as_str()) {
+            continue;
+        }
+        let link_count = links.get(&record.node_id).copied().unwrap_or(0);
+        let score = dream_admission_score(record, link_count, now) as f32;
+        scored.push((record, score));
+    }
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     // Step 3: optional LLM merge pass on admitted claims.
-    // We run it on the consolidated claim content, not the raw records.
     let mut merged_contents: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     if let Some(merge_fn) = llm_merge {
@@ -362,11 +599,22 @@ pub fn dream(
         llm_ran = false;
     }
 
-    // Step 4: build qualify log + snapshot entries.
+    // Step 4: build qualify log + snapshot entries enforcing ALL §6.1 gates.
     let mut qualify: Vec<DreamQualifyRecord> = Vec::new();
     let mut entries: Vec<DreamSnapshotEntry> = Vec::new();
     let mut admitted = 0usize;
     let mut rejected = 0usize;
+
+    for record in skipped {
+        qualify.push(DreamQualifyRecord {
+            ts: now,
+            unit_ref: record.node_id.clone(),
+            decision: DreamDecision::Skip,
+            score: 0.0,
+            reason: Some("skipped: immutable or exclude_from_dream".to_string()),
+        });
+        rejected += 1;
+    }
 
     for (record, score) in &scored {
         let unit_ref = record.node_id.clone();
@@ -378,69 +626,158 @@ pub fn dream(
                 unit_ref,
                 decision: DreamDecision::Supersede,
                 score: *score,
-                reason: Some("absorbed into a merged claim by consolidation pass".to_string()),
+                reason: Some("absorbed into an exact verified duplicate claim".to_string()),
             });
             rejected += 1;
             continue;
         }
 
-        // Decay: very low score AND tier is L0Raw (raw, unprocessed).
-        if *score < opts.admit_threshold * 0.5 && record.tier == MemoryTier::L0Raw {
-            qualify.push(DreamQualifyRecord {
-                ts,
-                unit_ref,
-                decision: DreamDecision::Decay,
-                score: *score,
-                reason: Some("score below decay floor for raw-tier records".to_string()),
-            });
-            rejected += 1;
-            continue;
-        }
-
-        if *score >= opts.admit_threshold {
-            let content = merged_contents
-                .get(record.id.as_str())
-                .cloned()
-                .unwrap_or_else(|| record.content.clone());
-            let tokens = content.len() / 4 + 1;
-            let decision = if merged_contents.contains_key(record.id.as_str()) {
-                DreamDecision::Merge
+        // Unresolved contradicts block promotion loudly (>7d flagged overdue).
+        if let Some(contras) = contradictions_by_node.get(&record.node_id) {
+            let overdue_any = contras.iter().any(|c| c.overdue);
+            let label = if overdue_any {
+                "OVERDUE_CONTRADICTION (>7d)"
             } else {
-                DreamDecision::Admit
+                "unresolved contradiction"
             };
-            qualify.push(DreamQualifyRecord {
-                ts,
-                unit_ref: unit_ref.clone(),
-                decision,
-                score: *score,
-                reason: None,
-            });
-            entries.push(DreamSnapshotEntry {
-                id: record.id.to_string(),
-                provenance: crate::EntryProvenance::from_record(record),
-                slot: DREAM_SLOT.to_string(),
-                content,
-                tokens,
-                score: *score,
-                committed_at: now,
-                unit_ref: Some(unit_ref),
-                last_access: record.last_access,
-                access_count: record.access_count,
-            });
-            admitted += 1;
-        } else {
+            let peers = contras
+                .iter()
+                .map(|c| c.counterpart.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             qualify.push(DreamQualifyRecord {
                 ts,
                 unit_ref,
-                decision: DreamDecision::Reject,
+                decision: DreamDecision::Blocked,
                 score: *score,
-                reason: Some(format!(
-                    "score {:.3} below admit threshold {:.3}",
-                    score, opts.admit_threshold
-                )),
+                reason: Some(format!("{label} blocks promotion (counterparts: {peers})")),
             });
             rejected += 1;
+            continue;
         }
+
+        // Privacy/secret lint gate (fail closed).
+        if let Some(reason) = privacy_secret_lint_error(&record.content) {
+            qualify.push(DreamQualifyRecord {
+                ts,
+                unit_ref,
+                decision: DreamDecision::Blocked,
+                score: *score,
+                reason: Some(reason.to_string()),
+            });
+            rejected += 1;
+            continue;
+        }
+
+        // Qualify gate.
+        if let Some(reason) = qualify_lint_error(record) {
+            qualify.push(DreamQualifyRecord {
+                ts,
+                unit_ref,
+                decision: DreamDecision::Blocked,
+                score: *score,
+                reason: Some(reason.to_string()),
+            });
+            rejected += 1;
+            continue;
+        }
+
+        let is_t2_to_t3 = record.tier == MemoryTier::L2Scenario
+            || record
+                .metadata
+                .get(crate::v2_ext::TRUST_TIER_METADATA_KEY)
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("t2"));
+
+        if is_t2_to_t3 {
+            if !has_human_approval(record, opts.approved_by.as_deref()) {
+                qualify.push(DreamQualifyRecord {
+                    ts,
+                    unit_ref,
+                    decision: DreamDecision::Blocked,
+                    score: *score,
+                    reason: Some("T2->T3 promotion requires human:<id> approval".to_string()),
+                });
+                rejected += 1;
+                continue;
+            }
+            if let Some(reason) = okf_lint_error(record) {
+                qualify.push(DreamQualifyRecord {
+                    ts,
+                    unit_ref,
+                    decision: DreamDecision::Blocked,
+                    score: *score,
+                    reason: Some(reason.to_string()),
+                });
+                rejected += 1;
+                continue;
+            }
+            if (*score as f64) < DREAM_T2_TO_T3_THRESHOLD {
+                qualify.push(DreamQualifyRecord {
+                    ts,
+                    unit_ref,
+                    decision: DreamDecision::Reject,
+                    score: *score,
+                    reason: Some(format!(
+                        "T2->T3 score {:.3} below required threshold {:.2}",
+                        score, DREAM_T2_TO_T3_THRESHOLD
+                    )),
+                });
+                rejected += 1;
+                continue;
+            }
+        } else {
+            // T1->T2 gate: S_dream >= 0.55.
+            if (*score as f64) < DREAM_T1_TO_T2_THRESHOLD {
+                let decision = if record.tier == MemoryTier::L0Raw {
+                    DreamDecision::Decay
+                } else {
+                    DreamDecision::Reject
+                };
+                qualify.push(DreamQualifyRecord {
+                    ts,
+                    unit_ref,
+                    decision,
+                    score: *score,
+                    reason: Some(format!(
+                        "T1->T2 score {:.3} below required threshold {:.2}",
+                        score, DREAM_T1_TO_T2_THRESHOLD
+                    )),
+                });
+                rejected += 1;
+                continue;
+            }
+        }
+
+        let content = merged_contents
+            .get(record.id.as_str())
+            .cloned()
+            .unwrap_or_else(|| record.content.clone());
+        let tokens = content.len() / 4 + 1;
+        let decision = if merged_contents.contains_key(record.id.as_str()) {
+            DreamDecision::Merge
+        } else {
+            DreamDecision::Admit
+        };
+        qualify.push(DreamQualifyRecord {
+            ts,
+            unit_ref: unit_ref.clone(),
+            decision,
+            score: *score,
+            reason: None,
+        });
+        entries.push(DreamSnapshotEntry {
+            id: record.id.to_string(),
+            provenance: crate::EntryProvenance::from_record(record),
+            slot: DREAM_SLOT.to_string(),
+            content,
+            tokens,
+            score: *score,
+            committed_at: now,
+            unit_ref: Some(unit_ref),
+            last_access: record.last_access,
+            access_count: record.access_count,
+        });
+        admitted += 1;
     }
 
     Ok(DreamResult {
@@ -449,6 +786,8 @@ pub fn dream(
         llm_ran,
         qualify,
         entries,
+        contradictions,
+        overdue_contradictions,
     })
 }
 
@@ -661,13 +1000,16 @@ mod tests {
     /// A dream over an empty slice must succeed and produce an empty result.
     #[test]
     fn dream_supersedes_the_old_storage_id_in_either_input_order() {
-        let mut old = make_record("old", "A reviewed procedure preserves customer records.");
-        let new = make_record("new", &old.content);
+        let mut old = make_accessed_record(
+            "old",
+            "A reviewed procedure preserves customer records.",
+            20,
+        );
+        old.useful_count = 3;
+        let mut new = make_accessed_record("new", &old.content, 20);
+        new.useful_count = 3;
         old.created_at = new.created_at - chrono::Duration::days(1);
-        let options = DreamOptions {
-            admit_threshold: 0.0,
-            ..Default::default()
-        };
+        let options = DreamOptions::default();
         for records in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
             let result = dream(&records, &options, None).unwrap();
             assert_eq!(result.entries.len(), 1);
@@ -689,18 +1031,108 @@ mod tests {
         assert!(result.qualify.is_empty());
     }
 
-    /// Frequently accessed records score above zero and can be admitted.
+    /// Frequently accessed + useful records meeting §6.1 threshold (>= 0.55) are admitted.
     #[test]
     fn dream_high_access_record_is_admitted() {
-        let record = make_accessed_record("popular", "The team chose Rust", 30);
-        let opts = DreamOptions {
-            admit_threshold: 0.1,
-            ..Default::default()
-        };
+        let mut record = make_accessed_record("popular", &"The team chose Rust ".repeat(30), 30);
+        record.useful_count = 3;
+        let opts = DreamOptions::default();
         let result = dream(&[record], &opts, None).unwrap();
         assert_eq!(result.admitted, 1);
         assert_eq!(result.rejected, 0);
         assert!(!result.llm_ran);
+    }
+
+    /// Overdue unresolved `contradicts` (>7d) MUST stay loudly visible and block both T1->T2 and T2->T3.
+    #[test]
+    fn overdue_contradiction_blocks_t1_and_t2_promotion() {
+        let old = Utc::now() - chrono::Duration::days(10);
+        let mut t1 = make_accessed_record("t1", &"Strong fact ".repeat(50), 30);
+        t1.useful_count = 5;
+        t1.created_at = old;
+        t1.relations = vec![crate::Relation::new(
+            "node:t1",
+            "contradicts",
+            "node:t2",
+            "node:t1",
+        )];
+        let mut t2 = make_accessed_record("t2", &"Strong fact two ".repeat(50), 30);
+        t2.tier = MemoryTier::L2Scenario;
+        t2.useful_count = 5;
+        t2.created_at = old;
+        t2.metadata
+            .insert("approved_by".into(), "human:alice".into());
+
+        let result = dream(&[t1, t2], &DreamOptions::default(), None).unwrap();
+        assert_eq!(result.admitted, 0, "contradictions must block promotion");
+        assert!(!result.overdue_contradictions.is_empty());
+        assert!(result.qualify.iter().all(|q| {
+            q.decision == DreamDecision::Blocked
+                && q.reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("OVERDUE_CONTRADICTION"))
+        }));
+    }
+
+    /// T2->T3 requires `human:<id>` approval + S_dream >= 0.75 + OKF lint + zero contradictions.
+    #[test]
+    fn t2_to_t3_requires_human_approval_and_high_score() {
+        let mut t2 = make_accessed_record("t2-cand", &"Architecture decision ".repeat(40), 20);
+        t2.tier = MemoryTier::L2Scenario;
+        t2.useful_count = 5;
+
+        // Missing human:<id> approval => blocked.
+        let blocked = dream(&[t2.clone()], &DreamOptions::default(), None).unwrap();
+        assert_eq!(blocked.admitted, 0);
+        assert_eq!(blocked.qualify[0].decision, DreamDecision::Blocked);
+
+        // With human:<id> approval + strong score => admitted.
+        t2.metadata
+            .insert("approved_by".into(), "human:alice".into());
+        let ok = dream(&[t2], &DreamOptions::default(), None).unwrap();
+        assert_eq!(ok.admitted, 1);
+        assert!(ok.entries[0].score as f64 >= DREAM_T2_TO_T3_THRESHOLD);
+    }
+
+    /// Immutable and exclude_from_dream records are skipped.
+    #[test]
+    fn immutable_and_exclude_from_dream_are_skipped() {
+        let mut imm = make_accessed_record("imm", "kept forever", 50);
+        imm.metadata.insert("immutable".into(), "true".into());
+        let mut excl = make_accessed_record("excl", "never dream me", 50);
+        excl.metadata
+            .insert("exclude_from_dream".into(), "true".into());
+        let result = dream(&[imm, excl], &DreamOptions::default(), None).unwrap();
+        assert_eq!(result.admitted, 0);
+        assert!(
+            result
+                .qualify
+                .iter()
+                .all(|q| q.decision == DreamDecision::Skip)
+        );
+    }
+
+    /// Exact duplicate merges; swapped numeric assignments `A=5 B=9` / `A=9 B=5` MUST NOT merge.
+    #[test]
+    fn dream_supersedes_exact_duplicates_only_not_numeric_swaps() {
+        let records = vec![
+            make_accessed_record("swap-a", "A=5 B=9", 5),
+            make_accessed_record("swap-b", "A=9 B=5", 5),
+            make_accessed_record("exact-a", "the team chose Rust", 5),
+            make_accessed_record("exact-b", "the team chose Rust", 3),
+        ];
+        let result = dream(&records, &DreamOptions::default(), None).unwrap();
+        let superseded: Vec<_> = result
+            .qualify
+            .iter()
+            .filter(|q| q.decision == DreamDecision::Supersede)
+            .map(|q| q.unit_ref.as_str())
+            .collect();
+        assert_eq!(superseded.len(), 1, "only exact duplicate may supersede");
+        assert!(
+            superseded[0] == "node:exact-a" || superseded[0] == "node:exact-b",
+            "numeric swaps must never merge: {superseded:?}"
+        );
     }
 
     /// Records with no access signals score low and may be rejected.
@@ -828,26 +1260,21 @@ mod tests {
         );
     }
 
-    /// Near-duplicate records should produce supersede decisions in the qualify log.
+    /// Near-duplicate non-exact records must NOT be superseded by default in dream.
     #[test]
     fn dream_supersedes_near_duplicates() {
         let records = vec![
             make_accessed_record("dup-a", "the team chose Rust for the core crate", 5),
             make_accessed_record("dup-b", "the team chose Rust for the core crates", 3),
         ];
-        let opts = DreamOptions {
-            similarity_threshold: 0.6,
-            admit_threshold: 0.1,
-            ..Default::default()
-        };
-        let result = dream(&records, &opts, None).unwrap();
+        let result = dream(&records, &DreamOptions::default(), None).unwrap();
         let has_supersede = result
             .qualify
             .iter()
             .any(|q| q.decision == DreamDecision::Supersede);
         assert!(
-            has_supersede,
-            "near-duplicate records should produce a supersede decision"
+            !has_supersede,
+            "non-exact paraphrase must not auto-supersede under §6.1"
         );
     }
 }

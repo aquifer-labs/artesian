@@ -210,7 +210,7 @@ fn antigravity_plugin_defaults_to_local_memory_tools_with_normalized_schemas() {
             .contains("memory_context")
     );
     let names = assert_listing(&mut mcp, '_');
-    assert_eq!(names.len(), 37);
+    assert_eq!(names.len(), 41);
     for expected in [
         "memory_link",
         "memory_forget",
@@ -221,6 +221,10 @@ fn antigravity_plugin_defaults_to_local_memory_tools_with_normalized_schemas() {
         "memory_timeline",
         "memory_upkeep_status",
         "okf_validate",
+        "memory_neighbors",
+        "memory_timeline_chain",
+        "memory_session_list",
+        "memory_session_lifecycle",
         "okf_export",
         "okf_import",
         "okf_verify",
@@ -404,7 +408,7 @@ access = "read-write"
         );
         optional_selectors += 1;
     }
-    assert_eq!(optional_selectors, 31);
+    assert_eq!(optional_selectors, 35);
 
     for (name, project) in [
         ("personal", "private"),
@@ -634,7 +638,7 @@ fn plugin_defaults_to_dotted_local_memory_even_with_full_runtime_config() {
             .contains("memory.context")
     );
     let names = assert_listing(&mut mcp, '.');
-    assert_eq!(names.len(), 37);
+    assert_eq!(names.len(), 41);
     for expected in [
         "memory.link",
         "memory.forget",
@@ -645,6 +649,10 @@ fn plugin_defaults_to_dotted_local_memory_even_with_full_runtime_config() {
         "memory.timeline",
         "memory.upkeep.status",
         "okf.validate",
+        "memory.neighbors",
+        "memory.timeline_chain",
+        "memory.session.list",
+        "memory.session.lifecycle",
         "okf.export",
         "okf.import",
         "okf.verify",
@@ -675,7 +683,7 @@ fn full_plugin_lists_orchestration_and_denies_skill_execution() {
         let info = mcp.initialize(client);
         let instructions = info["instructions"].as_str().unwrap();
         let names = assert_listing(&mut mcp, separator);
-        assert_eq!(names.len(), 57);
+        assert_eq!(names.len(), 61);
         assert!(names.contains(&["memory", "collections"].join(&separator.to_string())));
         for name in ["agents.list", "orchestrate.delegate", "team.run"] {
             let name = name.replace('.', &separator.to_string());
@@ -698,10 +706,10 @@ fn full_plugin_lists_orchestration_and_denies_skill_execution() {
 fn plugin_toolset_uses_flag_env_config_preference_then_default() {
     for (flag, env, config, preference, expected) in [
         (Some("minimal"), Some("full"), Some("memory"), "full", 2),
-        (None, Some("full"), Some("minimal"), "memory", 57),
-        (None, None, Some("memory"), "minimal", 37),
+        (None, Some("full"), Some("minimal"), "memory", 61),
+        (None, None, Some("memory"), "minimal", 41),
         (None, None, None, "  minimal\n", 2),
-        (None, None, None, " \n", 37),
+        (None, None, None, " \n", 41),
     ] {
         let temp = TempDir::new("mcp-plugin-precedence");
         fs::create_dir_all(temp.join("settings/artesian")).unwrap();
@@ -774,7 +782,7 @@ fn standalone_server_ignores_plugin_toolset_environment() {
         .args(["--config", "artesian.toml"]);
     let mut mcp = Mcp::spawn(command, temp);
     mcp.initialize("zed");
-    assert_eq!(assert_listing(&mut mcp, '.').len(), 37);
+    assert_eq!(assert_listing(&mut mcp, '.').len(), 41);
 }
 
 #[test]
@@ -1074,6 +1082,10 @@ fn assert_exposure_and_descriptions(tools: &[Value], separator: char, expected_c
         "memory.retract",
         "memory.history",
         "okf.validate",
+        "memory.neighbors",
+        "memory.timeline_chain",
+        "memory.session.list",
+        "memory.session.lifecycle",
         "okf.export",
         "okf.import",
         "okf.verify",

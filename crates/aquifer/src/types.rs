@@ -489,6 +489,17 @@ pub struct MemoryQuery {
     /// Default `false` (excluded from default recall to avoid prompt-injection leakage).
     #[serde(default)]
     pub with_annotations: bool,
+    /// When `true` (default), exclude `T4`, `superseded`, `retracted`, and `archived` records.
+    /// Overridden when `include_history` is `true`.
+    #[serde(default = "default_true")]
+    pub latest_only: bool,
+    /// When `true`, include historical/superseded/retracted/archived/T4 records.
+    #[serde(default)]
+    pub include_history: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl MemoryQuery {
@@ -512,7 +523,46 @@ impl MemoryQuery {
             track_access: None,
             sort_by: None,
             with_annotations: false,
+            latest_only: true,
+            include_history: false,
         }
+    }
+
+    /// Returns `true` when this query should restrict results to current/active non-T4 records.
+    pub fn enforces_latest_only(&self) -> bool {
+        self.latest_only && !self.include_history
+    }
+
+    /// Returns `true` when a record is eligible under `latest_only` filtering
+    /// (not `T4`, not `superseded`/`retracted`/`archived`).
+    pub fn record_matches_history(&self, record: &MemoryRecord) -> bool {
+        if self.include_history || !self.latest_only {
+            return true;
+        }
+        let state_ok = match record.state {
+            MemoryState::Active => true,
+            MemoryState::Archived => self.include_archived,
+            MemoryState::Retracted => self.include_archived || self.include_retracted,
+        };
+        if !state_ok {
+            return false;
+        }
+        if record
+            .metadata
+            .get(crate::v2_ext::TRUST_TIER_METADATA_KEY)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("t4"))
+        {
+            return false;
+        }
+        for key in [crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY, "status"] {
+            if let Some(val) = record.metadata.get(key) {
+                let lower = val.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "superseded" | "retracted" | "archived") {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn with_limit(mut self, limit: usize) -> Self {

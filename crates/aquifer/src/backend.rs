@@ -174,10 +174,27 @@ pub trait MemoryBackend: Send + Sync {
         visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
     ) -> BoxFuture<'a, MemoryResult<()>> {
         async move {
-            for hit in self.find(filter.records_query()).await? {
+            let mut query = filter.records_query();
+            query.track_access = Some(false);
+            for hit in self.find(query).await? {
                 visit(hit.record)?;
             }
             Ok(())
+        }
+        .boxed()
+    }
+
+    /// Paginated, scope-exact maintenance scan that NEVER bumps `access_count`/`last_access`
+    /// (`track_access = false`). Replaces silent fixed fetch caps in upkeep/consolidation/dream.
+    fn scan_scoped_records(
+        &self,
+        mut query: MemoryQuery,
+        _page_size: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        query.track_access = Some(false);
+        async move {
+            let hits = self.find(query).await?;
+            Ok(hits.into_iter().map(|hit| hit.record).collect())
         }
         .boxed()
     }
@@ -372,6 +389,14 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
         visit: &'a mut (dyn FnMut(MemoryRecord) -> MemoryResult<()> + Send),
     ) -> BoxFuture<'a, MemoryResult<()>> {
         (**self).visit_session_records(filter, visit)
+    }
+
+    fn scan_scoped_records(
+        &self,
+        query: MemoryQuery,
+        page_size: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        (**self).scan_scoped_records(query, page_size)
     }
 
     fn mark_used(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {

@@ -15,8 +15,8 @@ docs_dir: docs
 
 theme:
   name: material
-  logo: brand/artesian-mark.svg
-  favicon: brand/artesian-mark.svg
+  logo: brand/artesian-headgate-mark.svg
+  favicon: brand/artesian-headgate-mark.svg
   font:
     text: Inter
     code: JetBrains Mono
@@ -37,14 +37,14 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: teal
+      primary: light blue
       accent: teal
       toggle:
         icon: material/weather-night
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: teal
+      primary: light blue
       accent: teal
       toggle:
         icon: material/weather-sunny

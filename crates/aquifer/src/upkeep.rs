@@ -293,13 +293,13 @@ pub async fn run_upkeep<B: MemoryBackend + ?Sized>(
     };
 
     let result: MemoryResult<()> = async {
-        let mut query = MemoryQuery::new("").with_limit(500);
+        let mut query = MemoryQuery::new("");
         query.project = options.project.clone();
         query.track_access = Some(false);
-        let hits = backend.find(query).await?;
-        let records: Vec<_> = hits
+        let records: Vec<_> = backend
+            .scan_scoped_records(query, 256)
+            .await?
             .into_iter()
-            .map(|h| h.record)
             .filter(|r| match options.project.as_deref() {
                 Some(project) => r.project.as_deref() == Some(project),
                 None => true,
@@ -367,15 +367,14 @@ pub async fn run_upkeep<B: MemoryBackend + ?Sized>(
             let evict_report = evict(&records, &eviction_policy);
             report.evicted_candidates = evict_report.archived;
 
-            let mut session_query = MemoryQuery::new("").with_limit(500);
+            let mut session_query = MemoryQuery::new("");
             session_query.project = options.project.clone();
             session_query.tags = vec![SESSION_RECORD_TAG.into()];
             session_query.track_access = Some(false);
             let session_records: Vec<_> = backend
-                .find(session_query)
+                .scan_scoped_records(session_query, 256)
                 .await?
                 .into_iter()
-                .map(|h| h.record)
                 .filter(|r| match options.project.as_deref() {
                     Some(project) => r.project.as_deref() == Some(project),
                     None => true,
@@ -616,6 +615,60 @@ mod tests {
         .await
         .expect_err("quarantine must be rejected when unsupported");
         assert!(err.to_string().contains("quarantine"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upkeep_never_mutates_access_count_or_last_access() {
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-upkeep-no-track-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let backend = FilesBackend::new(&dir).with_track_access(true);
+        let mut mem = StoreMemory::atom("stable architectural fact for maintenance test");
+        mem.node_id = Some("node:maint".into());
+        mem.project = Some("proj-maint".into());
+        let stored = backend.store(mem).await.expect("store");
+        assert_eq!(stored.access_count, 0);
+        assert_eq!(stored.last_access, None);
+
+        let policy = UpkeepPolicy {
+            enabled: true,
+            run_dream: true,
+            run_consolidate: true,
+            run_evict: true,
+            evict_mode: UpkeepEvictMode::DryRun,
+            ..UpkeepPolicy::default()
+        };
+        let outcome = run_upkeep(
+            &backend,
+            &policy,
+            &dir.join(UPKEEP_STATE_FILE),
+            UpkeepRunOptions {
+                collection: "maint".into(),
+                project: Some("proj-maint".into()),
+                headwater_root: Some(dir.clone()),
+                dry_run: true,
+                force: true,
+                lock_root: Some(dir.join("locks")),
+            },
+        )
+        .await
+        .expect("upkeep");
+        assert!(outcome.ran);
+
+        // Allow any stray spawned tasks to settle, then verify zero mutation.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let after = backend
+            .get_node("node:maint")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(after.access_count, 0, "maintenance must not bump access_count");
+        assert_eq!(after.last_access, None, "maintenance must not set last_access");
         let _ = fs::remove_dir_all(&dir);
     }
 }

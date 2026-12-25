@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Artesian">
+  <title>Artesian</title>
+  <defs>
+    <clipPath id="at-hg-mono-clip"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath>
+  </defs>
+  <g clip-path="url(#at-hg-mono-clip)" fill="currentColor">
+    <!-- Water shapes at full opacity (1.0) -->
+    <path d="M9 9 H34 V22 C34 24.4 32 26 29.5 26 H9 Z" opacity="1"/>
+    <path d="M31.2 27.2 H34.2 C37.4 27.2 39.8 29.6 43.2 29.6 H55 V35.2 H41.5 C38 35.2 35.5 33.6 33.2 31.2 C31.8 29.7 30.8 28.8 30 28.4 C30.4 27.6 30.8 27.2 31.2 27.2 Z" opacity="1"/>
+    <rect x="41.5" y="36.8" width="13.5" height="3.2" rx="1" opacity="1"/>
+    <path d="M9 42.4 H55 V55 H9 Z" opacity="1"/>
+    <!-- Structural dam monoliths at reduced opacity (0.52) for small-size silhouette hierarchy -->
+    <path d="M40.5 9 H55 V26 H43.5 C41.8 26 40.5 24.7 40.5 23 Z" opacity="0.52"/>
+    <path d="M9 29.5 H26 C32 29.5 35.8 32.8 39 38.8 H9 Z" opacity="0.52"/>
+  </g>
+</svg>

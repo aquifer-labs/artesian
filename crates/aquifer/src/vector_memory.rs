@@ -1355,6 +1355,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         if !query_requests_session_records(query) {
             hits.retain(|hit| !is_session_record(&hit.record));
         }
+        hits.retain(|hit| query.record_matches_history(&hit.record));
         if let Some(evidence) = goal {
             hits.retain(|hit| evidence.score(&hit.record.content).is_some());
         }
@@ -1863,6 +1864,47 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         .boxed()
     }
 
+    fn scan_scoped_records(
+        &self,
+        mut query: MemoryQuery,
+        _page_size: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        query.track_access = Some(false);
+        async move {
+            if !self.prepare_read_for(Some(false)).await? {
+                return Ok(Vec::new());
+            }
+            let filter = if query.include_history || !query.latest_only {
+                filter_from_query(&query)
+            } else {
+                scoped_recall_filter(&query)
+            };
+            let include_sessions = query_requests_session_records(&query);
+            let mut records = Vec::new();
+            self.store
+                .visit_payloads(&self.config.collection, filter, &mut |point| {
+                    if point.id == COMPAT_POINT_ID || is_internal_point_payload(&point.payload) {
+                        return Ok(());
+                    }
+                    let record = point_to_record(point)?;
+                    if !is_staged(&record)
+                        && record.is_memory_entity()
+                        && query.record_matches_history(&record)
+                        && (include_sessions || !is_session_record(&record))
+                        && query.matches_tags(&record.tags)
+                        && query.matches_record_kind(&record)
+                        && matches_tenancy(&record, &query)
+                    {
+                        records.push(record);
+                    }
+                    Ok(())
+                })
+                .await?;
+            Ok(records)
+        }
+        .boxed()
+    }
+
     fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
             // When a reranker is attached, fuse a larger candidate pool and rerank it down to
@@ -2021,6 +2063,23 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 && !matches!(sort_by, crate::types::MemorySort::Relevance)
             {
                 sort_hits_by(&mut raw_hits, sort_by);
+                raw_hits.truncate(query.limit);
+            } else {
+                // Zero-LLM §6.2 bounded soft-decay temporal rerank (read-only).
+                let decay_now = Utc::now();
+                let decay_cfg = crate::decay::DecayConfig::default();
+                for hit in &mut raw_hits {
+                    hit.score *=
+                        crate::decay::retrieval_strength(&hit.record, &decay_cfg, decay_now);
+                }
+                raw_hits.sort_by(|left, right| {
+                    right
+                        .score
+                        .partial_cmp(&left.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| right.record.created_at.cmp(&left.record.created_at))
+                        .then_with(|| left.record.id.as_str().cmp(right.record.id.as_str()))
+                });
                 raw_hits.truncate(query.limit);
             }
 
@@ -3517,14 +3576,16 @@ fn record_scope_query(record: &MemoryRecord) -> Option<MemoryQuery> {
 }
 
 fn filtered_hit_is_eligible(query: &MemoryQuery, record: &MemoryRecord) -> bool {
-    let tombstone_ok =
-        query.include_archived || query.include_retracted || !is_retraction_tombstone(record);
+    let tombstone_ok = query.include_history
+        || query.include_archived
+        || query.include_retracted
+        || !is_retraction_tombstone(record);
     record.is_memory_entity()
         && tombstone_ok
         && query.matches_tags(&record.tags)
         && query.matches_record_kind(record)
         && matches_tenancy(record, query)
-        && state_visible(record.state, query)
+        && query.record_matches_history(record)
 }
 
 fn entity_filter_condition(entities: &[String]) -> Option<FilterCondition> {

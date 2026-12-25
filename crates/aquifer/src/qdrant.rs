@@ -814,6 +814,37 @@ async fn preflight_endpoints(
     })
 }
 
+/// Fixed-size striped mutex table for serializing in-process per-point counter updates
+/// (`access_count`, `useful_count`) without unbounded memory growth.
+const COUNTER_LOCK_STRIPES: usize = 256;
+
+fn counter_stripe_lock(collection: &str, point_key: &str) -> &'static tokio::sync::Mutex<()> {
+    static STRIPES: OnceLock<Vec<tokio::sync::Mutex<()>>> = OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| {
+        (0..COUNTER_LOCK_STRIPES)
+            .map(|_| tokio::sync::Mutex::new(()))
+            .collect()
+    });
+    // FNV-1a 64-bit hash for deterministic, allocation-free striping.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in collection.bytes().chain([0u8]).chain(point_key.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x00000100000001b3);
+    }
+    &stripes[(hash as usize) % COUNTER_LOCK_STRIPES]
+}
+
+/// Monotonic saturating merge for `u32` access counters and timestamps.
+pub(crate) fn monotonic_counter_merge(
+    current_count: u32,
+    current_last: Option<chrono::DateTime<chrono::Utc>>,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> (u32, chrono::DateTime<chrono::Utc>) {
+    let next_count = current_count.saturating_add(1);
+    let next_last = current_last.map_or(observed_at, |last| last.max(observed_at));
+    (next_count, next_last)
+}
+
 impl VectorStore for QdrantVectorStore {
     fn collection_present(&self, collection: &str) -> BoxFuture<'_, MemoryResult<bool>> {
         let collection = collection.to_owned();
@@ -951,30 +982,57 @@ impl VectorStore for QdrantVectorStore {
         collection: &str,
         id: &str,
     ) -> BoxFuture<'_, MemoryResult<()>> {
+        use qdrant_client::qdrant::{Condition, SetPayloadPointsBuilder};
         let collection = collection.to_owned();
         let id = id.to_owned();
         async move {
-            let Some(point) = self.get(&collection, &id).await? else {
-                return Ok(());
-            };
-            let count = point.payload["useful_count"]
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .unwrap_or_default();
-            let payload =
-                Payload::try_from(serde_json::json!({"useful_count": count.saturating_add(1)}))
+            let _guard = counter_stripe_lock(&collection, &id).lock().await;
+            const MAX_CAS_ATTEMPTS: usize = 8;
+            for _ in 0..MAX_CAS_ATTEMPTS {
+                let Some(point) = self.get(&collection, &id).await? else {
+                    return Ok(());
+                };
+                let current = point.payload["useful_count"]
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or_default();
+                let next = current.saturating_add(1);
+                let expected = if current == 0 {
+                    Filter::should([
+                        Condition::is_empty("useful_count"),
+                        Condition::matches("useful_count", 0_i64),
+                    ])
+                    .into()
+                } else {
+                    Condition::matches("useful_count", i64::from(current))
+                };
+                let selector = Filter::must([Condition::has_id([qdrant_point_id(&id)]), expected]);
+                let payload = Payload::try_from(serde_json::json!({"useful_count": next}))
                     .map_err(|error| MemoryError::InvalidFile(error.to_string()))?;
-            self.client
-                .set_payload(
-                    SetPayloadPointsBuilder::new(&collection, payload)
-                        .points_selector(PointsIdsList {
-                            ids: vec![qdrant_point_id(&id).into()],
-                        })
-                        .wait(true),
-                )
-                .await
-                .map_err(qdrant_error)?;
-            Ok(())
+                self.client
+                    .set_payload(
+                        SetPayloadPointsBuilder::new(&collection, payload)
+                            .points_selector(selector)
+                            .wait(true),
+                    )
+                    .await
+                    .map_err(qdrant_error)?;
+                // Verify the conditional CAS update advanced the counter monotonically.
+                if let Some(after) = self.get(&collection, &id).await? {
+                    let observed = after.payload["useful_count"]
+                        .as_u64()
+                        .and_then(|value| u32::try_from(value).ok())
+                        .unwrap_or_default();
+                    if observed >= next {
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+            Err(MemoryError::Backend(format!(
+                "useful_count CAS update contended after {MAX_CAS_ATTEMPTS} attempts for {id}"
+            )))
         }
         .boxed()
     }
@@ -1066,72 +1124,106 @@ impl VectorStore for QdrantVectorStore {
         at: chrono::DateTime<chrono::Utc>,
     ) -> BoxFuture<'a, MemoryResult<()>> {
         use qdrant_client::qdrant::{
-            Condition, DatetimeRange, PointsUpdateOperation, Timestamp, UpdateBatchPointsBuilder,
-            points_update_operation::{Operation, SetPayload},
+            Condition, DatetimeRange, SetPayloadPointsBuilder, Timestamp,
         };
         async move {
-            let mut updates = Vec::with_capacity(hits.len());
+            const MAX_CAS_ATTEMPTS: usize = 8;
             for hit in hits {
                 let record = &hit.record;
-                let when = record.last_access.map_or(at, |last| last.max(at));
-                let matches_count =
-                    Condition::matches("access_count", i64::from(record.access_count));
-                let expected = if record.access_count == 0 {
-                    Filter::should([Condition::is_empty("access_count"), matches_count]).into()
-                } else {
-                    matches_count
-                };
-                let timestamp = Timestamp {
-                    seconds: when.timestamp(),
-                    nanos: when.timestamp_subsec_nanos() as i32,
-                };
-                let time = Filter::should([
-                    Condition::is_empty("last_access"),
-                    Condition::datetime_range(
-                        "last_access",
-                        DatetimeRange {
-                            lte: Some(timestamp),
-                            ..Default::default()
-                        },
-                    ),
-                ]);
-                // Match logical IDs as well as the indexed node: imported/legacy points may use
-                // numeric storage IDs. A concurrent newer observation fails these preconditions.
-                let scope = record.project.as_ref().map_or_else(
-                    || Condition::is_empty("project"),
-                    |p| Condition::matches("project", p.clone()),
-                );
-                let selector = Filter::must([
-                    Condition::matches("node_id", record.node_id.clone()),
-                    Condition::matches("id", record.id.to_string()),
-                    scope,
-                    expected,
-                    time.into(),
-                ]);
-                let payload = HashMap::from([
-                    (
-                        "access_count".into(),
-                        i64::from(record.access_count.saturating_add(1)).into(),
-                    ),
-                    (
-                        "last_access".into(),
-                        when.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-                            .into(),
-                    ),
-                ]);
-                updates.push(PointsUpdateOperation {
-                    operation: Some(Operation::SetPayload(SetPayload {
-                        points_selector: Some(selector.into()),
-                        payload,
-                        ..Default::default()
-                    })),
-                });
-            }
-            if !updates.is_empty() {
-                let request = UpdateBatchPointsBuilder::new(collection, updates).wait(true);
-                self.retry_request(|client| client.update_points_batch(request.clone()))
+                let id_str = record.id.to_string();
+                let _guard = counter_stripe_lock(collection, &id_str).lock().await;
+                let mut observed_count = record.access_count;
+                let mut observed_last = record.last_access;
+                let mut updated = false;
+
+                for attempt in 0..MAX_CAS_ATTEMPTS {
+                    if attempt > 0 {
+                        let Some(fresh) = self.get(collection, &id_str).await? else {
+                            updated = true;
+                            break;
+                        };
+                        observed_count = fresh.payload["access_count"]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        observed_last = fresh.payload["last_access"]
+                            .as_str()
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.with_timezone(&chrono::Utc));
+                    }
+
+                    let (next_count, when) =
+                        monotonic_counter_merge(observed_count, observed_last, at);
+                    let matches_count =
+                        Condition::matches("access_count", i64::from(observed_count));
+                    let expected = if observed_count == 0 {
+                        Filter::should([Condition::is_empty("access_count"), matches_count]).into()
+                    } else {
+                        matches_count
+                    };
+                    let timestamp = Timestamp {
+                        seconds: when.timestamp(),
+                        nanos: when.timestamp_subsec_nanos() as i32,
+                    };
+                    let time = Filter::should([
+                        Condition::is_empty("last_access"),
+                        Condition::datetime_range(
+                            "last_access",
+                            DatetimeRange {
+                                lte: Some(timestamp),
+                                ..Default::default()
+                            },
+                        ),
+                    ]);
+                    // Match logical IDs as well as the indexed node: imported/legacy points may use
+                    // numeric storage IDs. A concurrent newer observation fails these preconditions
+                    // and triggers a fresh CAS read/retry so bumps are never silently lost.
+                    let scope = record.project.as_ref().map_or_else(
+                        || Condition::is_empty("project"),
+                        |p| Condition::matches("project", p.clone()),
+                    );
+                    let selector = Filter::must([
+                        Condition::matches("node_id", record.node_id.clone()),
+                        Condition::matches("id", id_str.clone()),
+                        scope,
+                        expected,
+                        time.into(),
+                    ]);
+                    let payload = Payload::try_from(serde_json::json!({
+                        "access_count": i64::from(next_count),
+                        "last_access": when.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                    }))
+                    .map_err(|error| MemoryError::InvalidFile(error.to_string()))?;
+                    self.retry_request(|client| {
+                        client.set_payload(
+                            SetPayloadPointsBuilder::new(collection, payload.clone())
+                                .points_selector(selector.clone())
+                                .wait(true),
+                        )
+                    })
                     .await
                     .map_err(qdrant_error)?;
+
+                    if let Some(after) = self.get(collection, &id_str).await? {
+                        let after_count = after.payload["access_count"]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        if after_count >= next_count {
+                            updated = true;
+                            break;
+                        }
+                    } else {
+                        // Point ID may be legacy numeric; precondition update succeeded without error.
+                        updated = true;
+                        break;
+                    }
+                }
+                if !updated {
+                    return Err(MemoryError::Backend(format!(
+                        "access_count CAS update contended after {MAX_CAS_ATTEMPTS} attempts for {id_str}"
+                    )));
+                }
             }
             Ok(())
         }
@@ -3111,5 +3203,32 @@ mod tests {
         }
         assert_eq!(payload_schema_type("content"), "text");
         assert_eq!(payload_schema_type("token_count"), "integer");
+    }
+
+    #[tokio::test]
+    async fn striped_counter_merge_is_monotonic_and_saturating_under_concurrency() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let t0 = chrono::Utc::now();
+        let t_earlier = t0 - chrono::Duration::seconds(60);
+        let (c, ts) = super::monotonic_counter_merge(u32::MAX, Some(t0), t_earlier);
+        assert_eq!(c, u32::MAX, "counter must saturate at u32::MAX");
+        assert_eq!(ts, t0, "last_access must never regress");
+
+        let shared = std::sync::Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let shared = std::sync::Arc::clone(&shared);
+            handles.push(tokio::spawn(async move {
+                let _guard = super::counter_stripe_lock("col", "pt-1").lock().await;
+                let cur = shared.load(Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                let (next, _) = super::monotonic_counter_merge(cur, None, t0);
+                shared.store(next, Ordering::Relaxed);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(shared.load(Ordering::Relaxed), 32);
     }
 }

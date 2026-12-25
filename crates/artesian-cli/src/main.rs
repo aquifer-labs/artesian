@@ -54,6 +54,7 @@ use flume::{
 use headgate::{
     Headgate, HeadgateConfig, LifecycleEntry, MemoryRecallStore, RecallStore, SnapshotEntry,
     WorkingContextBundle, WorkingContextSnapshot, count_tokens, load_savings_rollup,
+    load_telemetry_v2_rollup, TelemetryV2Rollup,
     qualify_legacy_checkpoint, record_savings,
 };
 use headrace::{
@@ -490,6 +491,10 @@ enum Command {
         /// Show per-operation breakdown alongside the total.
         #[arg(long)]
         by_op: bool,
+        /// Show v2 cross-harness trigger telemetry (`telemetry_v2.json`), hook latencies,
+        /// host capability status, and scoped candidate-queue backlog.
+        #[arg(long)]
+        v2: bool,
     },
     /// Print token-free local coding-agent quota status.
     Quota {
@@ -2278,7 +2283,12 @@ async fn main() -> Result<()> {
             root,
             budget_tokens,
         } => perf(config, root, budget_tokens).await,
-        Command::Tokens { json, since, by_op } => tokens_command(json, since, by_op),
+        Command::Tokens {
+            json,
+            since,
+            by_op,
+            v2,
+        } => tokens_command(json, since, by_op, v2),
         Command::Quota { json } => quota_command(json),
         Command::Loop {
             goal,
@@ -3137,6 +3147,28 @@ async fn doctor(
     println!(
         "           hint: run `artesian doctor --mcp` for full MCP registration, path, version, and handshake diagnostics"
     );
+    let v2 = load_telemetry_v2_rollup();
+    let ratio_label = format_optional_ratio(v2.recall_to_use_ratio);
+    let p50_label = format_optional_ms(v2.hook_latency_ms_p50);
+    let p95_label = format_optional_ms(v2.hook_latency_ms_p95);
+    println!(
+        "  telemetry: reads={} hits={} writes={} mark_used={} ratio={} hook_p50={} hook_p95={}",
+        v2.read_calls, v2.read_calls_with_hits, v2.write_calls, v2.mark_used_calls, ratio_label, p50_label, p95_label
+    );
+    let backlog = candidate_queue_backlog();
+    println!(
+        "  candidates: backlog={} queues={} dir={}",
+        backlog.pending_entries,
+        backlog.queue_files,
+        backlog.dir.as_deref().unwrap_or("unavailable"),
+    );
+    let caps = detect_host_capabilities();
+    let cap_summary = caps
+        .iter()
+        .map(|c| format!("{}={}", c.host, if c.available { "ok" } else { "missing" }))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("  hosts:     {cap_summary}");
     if let Some(state_path) = aquifer::default_upkeep_state_path() {
         let state = aquifer::load_upkeep_state(&state_path);
         if state.last_run_at.is_some() || state.last_error.is_some() || memory_config.upkeep.enabled
@@ -7726,13 +7758,15 @@ async fn consolidate(config_path: PathBuf, root: PathBuf, allow_llm: bool) -> Re
     let log_path = memory_root.join("memory").join("log.md");
     fs::create_dir_all(memory_root.join("memory"))?;
 
-    // --- Consolidation pass: group near-duplicates into canonical QA claim units ---
+    // --- Consolidation pass: scoped paginated scan with track_access = false ---
     let backend = open_memory_backend(&memory_config)?;
-    let hits = backend
-        .find(MemoryQuery::new("").with_limit(1000))
+    let mut query = MemoryQuery::new("");
+    query.project = memory_config.project.clone();
+    query.track_access = Some(false);
+    let records = backend
+        .scan_scoped_records(query, 256)
         .await
         .unwrap_or_default();
-    let records: Vec<_> = hits.into_iter().map(|h| h.record).collect();
 
     let options = ConsolidationOptions::default();
     let report = consolidation_pass(&records, &options);
@@ -7815,13 +7849,12 @@ async fn dream_command(
     }
     let collection_name = memory_config.collection.clone();
 
-    // Read all records (up to 10 000) from the source backend without mutating them.
+    // Read all scoped records via paginated scan with track_access = false (no silent cap).
     let backend = open_memory_backend(&memory_config)?;
-    let mut query = MemoryQuery::new("").with_limit(10_000);
+    let mut query = MemoryQuery::new("");
     query.track_access = Some(false);
     query.project = memory_config.project.clone();
-    let hits = backend.find(query).await?;
-    let records: Vec<_> = hits.into_iter().map(|h| h.record).collect();
+    let records = backend.scan_scoped_records(query, 256).await?;
 
     let record_count = records.len();
     let opts = aquifer::DreamOptions {
@@ -8844,7 +8877,166 @@ fn command_exists(command: &str) -> bool {
 /// The baseline assumption is documented in `docs/token-savings.md`: `baseline_tokens` is the
 /// sum of `count_tokens(record.content)` for each source record that contributed a hit.
 /// `saved_tokens = max(0, baseline_tokens - returned_tokens)`.
-fn tokens_command(json: bool, since: Option<String>, by_op: bool) -> Result<()> {
+#[derive(Debug, Clone, serde::Serialize)]
+struct HostCapabilityStatus {
+    host: &'static str,
+    available: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct CandidateQueueBacklog {
+    dir: Option<String>,
+    queue_files: usize,
+    pending_entries: usize,
+}
+
+fn format_optional_ratio(ratio: Option<f64>) -> String {
+    ratio.map_or_else(|| "N/A".to_string(), |r| format!("{r:.3}"))
+}
+
+fn format_optional_ms(ms: Option<f64>) -> String {
+    ms.map_or_else(|| "N/A".to_string(), |v| format!("{v:.1}ms"))
+}
+
+fn detect_host_capabilities() -> Vec<HostCapabilityStatus> {
+    let hosts = [
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("gemini", "gemini"),
+        ("opencode", "opencode"),
+    ];
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<_> = env::split_paths(&path_var).collect();
+    hosts
+        .into_iter()
+        .map(|(host, bin)| {
+            let available = dirs.iter().any(|dir| dir.join(bin).is_file());
+            HostCapabilityStatus { host, available }
+        })
+        .collect()
+}
+
+fn candidate_queue_backlog() -> CandidateQueueBacklog {
+    let Ok(dir) = candidate_queue::resolve_queue_dir() else {
+        return CandidateQueueBacklog::default();
+    };
+    let mut queue_files = 0usize;
+    let mut pending_entries = 0usize;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            queue_files += 1;
+            if let Ok(text) = fs::read_to_string(&path) {
+                pending_entries += text.lines().filter(|l| !l.trim().is_empty()).count();
+            }
+        }
+    }
+    CandidateQueueBacklog {
+        dir: Some(dir.display().to_string()),
+        queue_files,
+        pending_entries,
+    }
+}
+
+fn format_telemetry_v2_report(
+    rollup: &TelemetryV2Rollup,
+    caps: &[HostCapabilityStatus],
+    backlog: &CandidateQueueBacklog,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "Artesian Telemetry v2");
+    let _ = writeln!(
+        out,
+        "  read_calls: {} (with_hits: {})  write_calls: {} (rejected_qualify: {})  mark_used: {}",
+        rollup.read_calls,
+        rollup.read_calls_with_hits,
+        rollup.write_calls,
+        rollup.write_rejected_qualify,
+        rollup.mark_used_calls
+    );
+    let _ = writeln!(
+        out,
+        "  recall_to_use_ratio: {}",
+        format_optional_ratio(rollup.recall_to_use_ratio)
+    );
+    let _ = writeln!(
+        out,
+        "  hooks: invocations={} skipped={} latency_p50={} latency_p95={}",
+        rollup.hook_invocations,
+        rollup.hook_skipped,
+        format_optional_ms(rollup.hook_latency_ms_p50),
+        format_optional_ms(rollup.hook_latency_ms_p95)
+    );
+    let _ = writeln!(
+        out,
+        "  tokens: returned={} baseline={} saved={}",
+        rollup.tokens_returned, rollup.tokens_corpus_baseline, rollup.tokens_saved_vs_baseline
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "By harness:");
+    let _ = writeln!(
+        out,
+        "  {:<12} {:>6} {:>6} {:>7} {:>9} {:>8} {:>6}",
+        "harness", "reads", "hits", "writes", "mark_used", "ratio", "hooks"
+    );
+    if rollup.by_harness.is_empty() {
+        let _ = writeln!(out, "  (none recorded yet)");
+    } else {
+        for (harness, stats) in &rollup.by_harness {
+            let _ = writeln!(
+                out,
+                "  {:<12} {:>6} {:>6} {:>7} {:>9} {:>8} {:>6}",
+                harness,
+                stats.read_calls,
+                stats.read_calls_with_hits,
+                stats.write_calls,
+                stats.mark_used_calls,
+                format_optional_ratio(stats.recall_to_use_ratio),
+                stats.hook_invocations,
+            );
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Host capabilities: {}",
+        caps.iter()
+            .map(|c| format!("{}={}", c.host, if c.available { "ok" } else { "missing" }))
+            .collect::<Vec<_>>()
+            .join("  ")
+    );
+    let _ = writeln!(
+        out,
+        "Candidate queue backlog: {} pending entries across {} queue file(s) (dir={})",
+        backlog.pending_entries,
+        backlog.queue_files,
+        backlog.dir.as_deref().unwrap_or("unavailable"),
+    );
+    out
+}
+
+fn tokens_command(json: bool, since: Option<String>, by_op: bool, v2: bool) -> Result<()> {
+    if v2 {
+        let rollup = load_telemetry_v2_rollup();
+        let caps = detect_host_capabilities();
+        let backlog = candidate_queue_backlog();
+        if json {
+            let payload = serde_json::json!({
+                "telemetry_v2": rollup,
+                "host_capabilities": caps,
+                "candidate_queue_backlog": backlog,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
+        print!("{}", format_telemetry_v2_report(&rollup, &caps, &backlog));
+        return Ok(());
+    }
+
     let since_dt = since
         .as_deref()
         .map(|s| {
@@ -10355,5 +10547,59 @@ agent = "claude-code"
         let forgotten = mock.forgotten_nodes.lock().unwrap().clone();
         assert!(forgotten.contains(&"node-stale".to_string()));
         assert!(forgotten.contains(&"node-arch".to_string()));
+    }
+
+    #[test]
+    fn tokens_v2_renders_na_for_null_ratio_and_per_harness_table() {
+        let mut rollup = TelemetryV2Rollup::default();
+        rollup.read_calls = 5;
+        rollup.read_calls_with_hits = 0;
+        rollup.recall_to_use_ratio = None;
+        rollup.by_harness.insert(
+            "claude".to_string(),
+            headgate::HarnessTelemetry {
+                read_calls: 3,
+                read_calls_with_hits: 0,
+                recall_to_use_ratio: None,
+                ..Default::default()
+            },
+        );
+        rollup.by_harness.insert(
+            "codex".to_string(),
+            headgate::HarnessTelemetry {
+                read_calls: 2,
+                read_calls_with_hits: 2,
+                mark_used_calls: 1,
+                recall_to_use_ratio: Some(0.5),
+                hook_invocations: 4,
+                ..Default::default()
+            },
+        );
+        let caps = vec![
+            HostCapabilityStatus {
+                host: "claude",
+                available: true,
+            },
+            HostCapabilityStatus {
+                host: "codex",
+                available: false,
+            },
+        ];
+        let backlog = CandidateQueueBacklog {
+            dir: Some("/tmp/.artesian/candidates".to_string()),
+            queue_files: 2,
+            pending_entries: 7,
+        };
+        let rendered = format_telemetry_v2_report(&rollup, &caps, &backlog);
+        assert!(rendered.contains("recall_to_use_ratio: N/A"), "{rendered}");
+        assert!(rendered.contains("latency_p50=N/A"), "{rendered}");
+        assert!(rendered.contains("latency_p95=N/A"), "{rendered}");
+        assert!(rendered.contains("claude"), "{rendered}");
+        assert!(rendered.contains("N/A"), "{rendered}");
+        assert!(rendered.contains("codex"), "{rendered}");
+        assert!(rendered.contains("0.500"), "{rendered}");
+        assert!(rendered.contains("claude=ok"), "{rendered}");
+        assert!(rendered.contains("codex=missing"), "{rendered}");
+        assert!(rendered.contains("7 pending entries"), "{rendered}");
     }
 }

@@ -2,79 +2,91 @@
   <title>Artesian Boundary-Isolated Memory Architecture</title>
   <defs>
     <marker id="at-arr-d" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="#47C9DE" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="#38BDF8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
+    <marker id="at-arr-td" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="#2DD4BF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <clipPath id="at-hg-arch-d"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath>
   </defs>
 
-  <rect width="1080" height="390" rx="16" fill="#0D1217"/>
-  <rect x="0.75" y="0.75" width="1078.5" height="388.5" rx="15.25" fill="none" stroke="#22323F" stroke-width="1.5"/>
+  <rect width="1080" height="390" rx="16" fill="#0B1117"/>
+  <rect x="0.75" y="0.75" width="1078.5" height="388.5" rx="15.25" fill="none" stroke="rgba(232,240,246,0.10)" stroke-width="1.5"/>
 
-  <!-- Header -->
-  <text x="34" y="40" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="16" font-weight="650" letter-spacing="-0.2" fill="#EEF4F7">ACC context governor &amp; boundary-isolated memory</text>
-  <text x="1046" y="40" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#829BAC" style="font-variant-numeric: tabular-nums;">v0.7.0  ·  Rust 2024  ·  OKF 0.3  ·  Apache-2.0</text>
-  <line x1="34" y1="56" x2="1046" y2="56" stroke="#1E2D38" stroke-width="1"/>
+  <!-- Header with mini Headgate mark -->
+  <g transform="translate(28,16) scale(0.42)" clip-path="url(#at-hg-arch-d)">
+    <path d="M9 9 H34 V22 C34 24.4 32 26 29.5 26 H9 Z" fill="#38BDF8"/>
+    <path d="M40.5 9 H55 V26 H43.5 C41.8 26 40.5 24.7 40.5 23 Z" fill="#64748B"/>
+    <path d="M9 29.5 H26 C32 29.5 35.8 32.8 39 38.8 H9 Z" fill="#94A3B8"/>
+    <path d="M31.2 27.2 H34.2 C37.4 27.2 39.8 29.6 43.2 29.6 H55 V35.2 H41.5 C38 35.2 35.5 33.6 33.2 31.2 C31.8 29.7 30.8 28.8 30 28.4 C30.4 27.6 30.8 27.2 31.2 27.2 Z" fill="#2DD4BF"/>
+    <rect x="41.5" y="36.8" width="13.5" height="3.2" rx="1" fill="#0D9488"/>
+    <path d="M9 42.4 H55 V55 H9 Z" fill="#0D9488"/>
+  </g>
+  <text x="64" y="35" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="16" font-weight="650" letter-spacing="-0.2" fill="#E8F0F6">ACC context governor &amp; boundary-isolated memory</text>
+  <text x="1046" y="35" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#7E93A6" style="font-variant-numeric: tabular-nums;">v0.7.0  ·  Rust 2024  ·  OKF 0.3  ·  Apache-2.0</text>
+  <line x1="34" y1="54" x2="1046" y2="54" stroke="rgba(232,240,246,0.10)" stroke-width="1"/>
 
   <!-- Column 1: Agent Loops -->
-  <rect x="34" y="76" width="204" height="198" rx="10" fill="#131C24" stroke="#253847" stroke-width="1"/>
-  <text x="50" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#5CE1F2">Agent Loops &amp; Hosts</text>
-  <line x1="50" y1="114" x2="222" y2="114" stroke="#1F303D" stroke-width="1"/>
-  <g font-family="-apple-system, system-ui, sans-serif" font-size="12.5" fill="#D9E6EE">
+  <rect x="34" y="76" width="204" height="198" rx="10" fill="#131C26" stroke="#334155" stroke-width="1"/>
+  <text x="50" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#38BDF8">Agent Loops &amp; Hosts</text>
+  <line x1="50" y1="114" x2="222" y2="114" stroke="#1E293B" stroke-width="1"/>
+  <g font-family="-apple-system, system-ui, sans-serif" font-size="12.5" fill="#E8F0F6">
     <text x="50" y="140">Pi package &amp; plugins</text>
     <text x="50" y="168">Claude Code · Codex</text>
     <text x="50" y="196">Antigravity · MCP CLI</text>
-    <text x="50" y="224" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#5CE1F2">ARTESIAN_BOUNDARY_ID</text>
-    <text x="50" y="248" font-size="11.5" fill="#8BA4B5">Scoped anchor dims</text>
+    <text x="50" y="224" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#38BDF8">ARTESIAN_BOUNDARY_ID</text>
+    <text x="50" y="248" font-size="11.5" fill="#9CB0C0">Scoped anchor dims</text>
   </g>
 
   <!-- Column 2: Headgate + Governor -->
-  <rect x="276" y="76" width="222" height="198" rx="10" fill="#131C24" stroke="#2B9FB8" stroke-width="1.3"/>
-  <text x="292" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#5CE1F2">Headgate &amp; ResolvedScope</text>
-  <line x1="292" y1="114" x2="482" y2="114" stroke="#1E3240" stroke-width="1"/>
-  <g font-family="-apple-system, system-ui, sans-serif" font-size="12.5" fill="#E3EDF2">
+  <rect x="276" y="76" width="222" height="198" rx="10" fill="#131C26" stroke="#0284C7" stroke-width="1.3"/>
+  <text x="292" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#38BDF8">Headgate &amp; ResolvedScope</text>
+  <line x1="292" y1="114" x2="482" y2="114" stroke="#0C2D42" stroke-width="1"/>
+  <g font-family="-apple-system, system-ui, sans-serif" font-size="12.5" fill="#E8F0F6">
     <text x="292" y="140" font-weight="600">ACC Qualify-Gate</text>
-    <text x="292" y="160" font-size="11.5" fill="#8BA4B5">Drift · novelty · relevance</text>
+    <text x="292" y="160" font-size="11.5" fill="#9CB0C0">Drift · novelty · relevance</text>
     <text x="292" y="190" font-weight="600">Namespace isolation</text>
-    <text x="292" y="210" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" fill="#5CE1F2">tenant_partition payload</text>
-    <text x="292" y="242" font-size="11.5" fill="#8BA4B5">Bounded ~1K tok/query</text>
-    <text x="292" y="258" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" fill="#8BA4B5">audit JSONL decisions</text>
+    <text x="292" y="210" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" fill="#38BDF8">tenant_partition payload</text>
+    <text x="292" y="242" font-size="11.5" fill="#9CB0C0">Bounded ~1K tok/query</text>
+    <text x="292" y="258" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" fill="#9CB0C0">audit JSONL decisions</text>
   </g>
 
-  <!-- Column 3: 3-Collection /work/ Storage -->
-  <rect x="536" y="76" width="250" height="198" rx="10" fill="#131C24" stroke="#293E4F" stroke-width="1.1"/>
-  <text x="552" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#EEF4F7">3-Collection Boundary</text>
-  <line x1="552" y1="114" x2="770" y2="114" stroke="#1F303D" stroke-width="1"/>
+  <!-- Column 3: 3-Collection Boundary -->
+  <rect x="536" y="76" width="250" height="198" rx="10" fill="#131C26" stroke="#334155" stroke-width="1.1"/>
+  <text x="552" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#E8F0F6">3-Collection Boundary</text>
+  <line x1="552" y1="114" x2="770" y2="114" stroke="#1E293B" stroke-width="1"/>
 
-  <rect x="552" y="126" width="218" height="36" rx="7" fill="#18232C" stroke="#293D4D"/>
-  <text x="564" y="149" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600" fill="#E3EDF2">homelab</text>
-  <text x="758" y="149" text-anchor="end" font-family="-apple-system, system-ui, sans-serif" font-size="11" fill="#8BA4B5">infra &amp; ops</text>
+  <rect x="552" y="126" width="218" height="36" rx="7" fill="#18212B" stroke="#334155"/>
+  <text x="564" y="149" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600" fill="#E8F0F6">homelab</text>
+  <text x="758" y="149" text-anchor="end" font-family="-apple-system, system-ui, sans-serif" font-size="11" fill="#9CB0C0">infra &amp; ops</text>
 
-  <rect x="552" y="170" width="218" height="36" rx="7" fill="#132630" stroke="#245066"/>
-  <text x="564" y="193" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600" fill="#64E0F2">personal</text>
-  <text x="758" y="193" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" fill="#9EC1D1">/work/&lt;org&gt;/&lt;proj&gt;</text>
+  <rect x="552" y="170" width="218" height="36" rx="7" fill="#0C2D42" stroke="#0284C7"/>
+  <text x="564" y="193" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600" fill="#7DD3FC">personal</text>
+  <text x="758" y="193" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" fill="#9CB0C0">/work/&lt;org&gt;/&lt;proj&gt;</text>
 
-  <rect x="552" y="214" width="218" height="36" rx="7" fill="#18232C" stroke="#293D4D"/>
-  <text x="564" y="237" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600" fill="#E3EDF2">bots</text>
-  <text x="758" y="237" text-anchor="end" font-family="-apple-system, system-ui, sans-serif" font-size="11" fill="#8BA4B5">agent routines</text>
+  <rect x="552" y="214" width="218" height="36" rx="7" fill="#18212B" stroke="#334155"/>
+  <text x="564" y="237" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600" fill="#E8F0F6">bots</text>
+  <text x="758" y="237" text-anchor="end" font-family="-apple-system, system-ui, sans-serif" font-size="11" fill="#9CB0C0">agent routines</text>
 
-  <!-- Column 4: Storage & OKF -->
-  <rect x="824" y="76" width="222" height="92" rx="10" fill="#131C24" stroke="#253847"/>
-  <text x="840" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#EEF4F7">Hybrid Vector Store</text>
-  <text x="840" y="124" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#5CE1F2">dense + lexical_v1</text>
-  <text x="840" y="146" font-family="-apple-system, system-ui, sans-serif" font-size="11.5" fill="#8BA4B5">Qdrant Edge · pgvector · files</text>
+  <!-- Column 4: 4 Data Planes / Storage & OKF -->
+  <rect x="824" y="76" width="222" height="92" rx="10" fill="#131C26" stroke="#0D9488" stroke-width="1.1"/>
+  <text x="840" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#E8F0F6">Hybrid Vector Store</text>
+  <text x="840" y="124" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#2DD4BF">dense + lexical_v1</text>
+  <text x="840" y="146" font-family="-apple-system, system-ui, sans-serif" font-size="11.5" fill="#9CB0C0">Qdrant Edge · pgvector · files</text>
 
-  <rect x="824" y="182" width="222" height="92" rx="10" fill="#131C24" stroke="#253847"/>
-  <text x="840" y="208" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#EEF4F7">OKF 0.3 Compiler</text>
-  <text x="840" y="230" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#5CE1F2">compile-okf --dry-run</text>
-  <text x="840" y="252" font-family="-apple-system, system-ui, sans-serif" font-size="11.5" fill="#8BA4B5">Allowlist · SHA-256 evidence</text>
+  <rect x="824" y="182" width="222" height="92" rx="10" fill="#131C26" stroke="#0D9488" stroke-width="1.1"/>
+  <text x="840" y="208" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#E8F0F6">OKF 0.3 Compiler</text>
+  <text x="840" y="230" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#2DD4BF">compile-okf --dry-run</text>
+  <text x="840" y="252" font-family="-apple-system, system-ui, sans-serif" font-size="11.5" fill="#9CB0C0">Allowlist · SHA-256 evidence</text>
 
   <!-- Connectors -->
-  <path d="M238 175 H272" fill="none" stroke="#47C9DE" stroke-width="1.8" marker-end="url(#at-arr-d)"/>
-  <path d="M498 175 H532" fill="none" stroke="#47C9DE" stroke-width="1.8" marker-end="url(#at-arr-d)"/>
-  <path d="M786 152 C805 152 805 122 820 122" fill="none" stroke="#47C9DE" stroke-width="1.5" marker-end="url(#at-arr-d)"/>
-  <path d="M786 198 C805 198 805 228 820 228" fill="none" stroke="#47C9DE" stroke-width="1.5" marker-end="url(#at-arr-d)"/>
+  <path d="M238 175 H272" fill="none" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#at-arr-d)"/>
+  <path d="M498 175 H532" fill="none" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#at-arr-d)"/>
+  <path d="M786 152 C805 152 805 122 820 122" fill="none" stroke="#2DD4BF" stroke-width="1.5" marker-end="url(#at-arr-td)"/>
+  <path d="M786 198 C805 198 805 228 820 228" fill="none" stroke="#2DD4BF" stroke-width="1.5" marker-end="url(#at-arr-td)"/>
 
-  <!-- Bottom Spine -->
-  <rect x="34" y="298" width="1012" height="62" rx="10" fill="#131C24" stroke="#253847"/>
-  <text x="540" y="321" text-anchor="middle" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#EEF4F7">Compaction Livelock Governor &amp; Provenance</text>
-  <text x="540" y="343" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#8BA4B5">session anchors · compaction_livelock breaker · working_set_infeasible · derived_from invalidation</text>
+  <!-- Bottom Spine: Control Isolation & Provenance -->
+  <rect x="34" y="298" width="1012" height="62" rx="10" fill="#131C26" stroke="#334155"/>
+  <text x="540" y="321" text-anchor="middle" font-family="-apple-system, system-ui, sans-serif" font-size="12" font-weight="700" fill="#E8F0F6">Inline Control Isolation, Compaction Governor &amp; Provenance</text>
+  <text x="540" y="343" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#9CB0C0">__artesian_compat / control excluded from recall · compaction_livelock breaker · derived_from invalidation</text>
 </svg>

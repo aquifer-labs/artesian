@@ -192,8 +192,6 @@ impl FilesBackend {
     ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
             let now = Utc::now();
-            let include_archived = query.include_archived;
-            let include_retracted = query.include_retracted;
             let include_sessions = crate::query_requests_session_records(&query);
             let sort_by = query.sort_by;
             let limit = query.limit;
@@ -203,15 +201,8 @@ impl FilesBackend {
             let all_records = self.load_records()?;
             let mut hits = all_records
                 .into_iter()
-                // Exclude Archived records unless --include-archived is set.
-                .filter(|record| {
-                    !is_staged(record)
-                        && match record.state {
-                            MemoryState::Active => true,
-                            MemoryState::Archived => include_archived,
-                            MemoryState::Retracted => include_archived || include_retracted,
-                        }
-                })
+                // Exclude T4/superseded/retracted/archived unless include_history (or legacy flags) opt in.
+                .filter(|record| !is_staged(record) && query.record_matches_history(record))
                 .filter(|record| include_sessions || !crate::is_session_record(record))
                 .filter(|record| {
                     matches_node_filter(record, query.node_id.as_deref(), &query.node_ids)
@@ -298,6 +289,31 @@ impl MemoryBackend for FilesBackend {
         // Ordinary tagged recall and filter-only lookups can browse records without text overlap.
         let keep_zero = query.has_tag_filter() || query.is_filter_only();
         self.find_scored(query, move |record| score_record(record, &terms, keep_zero))
+    }
+
+    fn scan_scoped_records(
+        &self,
+        mut query: MemoryQuery,
+        _page_size: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        query.track_access = Some(false);
+        async move {
+            let include_sessions = crate::query_requests_session_records(&query);
+            let all_records = self.load_records()?;
+            Ok(all_records
+                .into_iter()
+                .filter(|record| {
+                    !is_staged(record)
+                        && query.record_matches_history(record)
+                        && (include_sessions || !crate::is_session_record(record))
+                        && matches_node_filter(record, query.node_id.as_deref(), &query.node_ids)
+                        && query.matches_tags(&record.tags)
+                        && query.matches_record_kind(record)
+                        && matches_tenancy(record, &query)
+                })
+                .collect())
+        }
+        .boxed()
     }
 
     fn find_goal_invariants(

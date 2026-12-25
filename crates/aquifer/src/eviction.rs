@@ -104,9 +104,11 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
     }
 
     // Phase 2: soft-archive Active records matching any policy.
+    // Inline control/compat records, revision heads, pending ops, and immutable records
+    // are NEVER eligible for expiry or eviction.
     let active_records: Vec<&MemoryRecord> = records
         .iter()
-        .filter(|r| r.state == MemoryState::Active)
+        .filter(|r| r.state == MemoryState::Active && !is_protected_system_record(r))
         .collect();
 
     // Compute strength for all active records once.
@@ -114,6 +116,24 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
         .iter()
         .map(|r| (*r, retrieval_strength(r, &policy.decay_config, now)))
         .collect();
+
+    // Hard `expires_at` policy (§6.1): enforced independently of `useful_count`,
+    // while never touching protected system/control/compat/revision-head/pending-op records.
+    for (record, strength) in &scored {
+        if let Some(expires_at) = parsed_expires_at(record)
+            && now >= expires_at
+            && archived_ids.insert(record.id.to_string())
+        {
+            log_entries.push(EvictionLogEntry {
+                ts: now,
+                record_id: record.id.to_string(),
+                node_id: record.node_id.clone(),
+                action: EvictionAction::Archive,
+                reason: format!("expires_at: hard expired at {}", expires_at.to_rfc3339()),
+                retrieval_strength: *strength,
+            });
+        }
+    }
 
     // TTL policy
     if let Some(ttl_days) = policy.ttl_days {
@@ -233,6 +253,68 @@ fn age_in_days(record: &MemoryRecord, now: DateTime<Utc>) -> f32 {
 
 fn utility_protected(record: &MemoryRecord, strength: f32) -> bool {
     record.useful_count > 0 && strength >= 1.0
+}
+
+/// Returns `true` for inline `control`, `compat`, revision heads, pending ops, and `immutable`
+/// records that must NEVER be expired or evicted.
+pub fn is_protected_system_record(record: &MemoryRecord) -> bool {
+    if record.id.as_str() == "__artesian_compat__" || record.node_id == "__artesian_compat__" {
+        return true;
+    }
+    if let Some(kind) = record.metadata.get("entity_kind") {
+        let lower = kind.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "control" | "compat" | "pending_op") {
+            return true;
+        }
+    }
+    if record
+        .metadata
+        .get("kind")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("compat"))
+    {
+        return true;
+    }
+    if record.metadata.contains_key("artesian.revision.head")
+        || record.metadata.contains_key("pending_op")
+        || record
+            .metadata
+            .get("artesian.revision.phase")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("staged"))
+        || record
+            .metadata
+            .get("phase")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("staged"))
+    {
+        return true;
+    }
+    if record
+        .tags
+        .iter()
+        .any(|t| matches!(t.as_str(), "revision-head" | "pending-op" | "control" | "compat"))
+    {
+        return true;
+    }
+    if record
+        .metadata
+        .get("immutable")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    crate::v2_ext::V2Ext::from_metadata(&record.metadata)
+        .ok()
+        .flatten()
+        .and_then(|ext| ext.immutable)
+        .unwrap_or(false)
+}
+
+fn parsed_expires_at(record: &MemoryRecord) -> Option<DateTime<Utc>> {
+    let raw = record
+        .metadata
+        .get(crate::v2_ext::EXPIRES_AT_METADATA_KEY)?;
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 /// Append eviction log entries to the default audit log path
@@ -370,8 +452,12 @@ mod tests {
 
     #[test]
     fn utility_weighted_eviction_keeps_old_useful_record() {
-        let old_useful = make_useful_record("old-useful", Some(180.0), 10);
-        let fresh_unused = make_record("fresh-unused", Some(1.0), 0);
+        // Under §6.2 bounded soft-decay, utility multiplies recency `r` (so ancient unused
+        // records still decay toward 0.3), while recently-active useful records beat equally
+        // aged non-useful records.
+        let mut old_useful = make_useful_record("old-useful", Some(5.0), 10);
+        old_useful.access_count = 5;
+        let fresh_unused = make_record("fresh-unused", Some(5.0), 5);
         let policy = EvictionPolicy {
             max_keep: Some(1),
             ..EvictionPolicy::default()
@@ -431,5 +517,52 @@ mod tests {
         let report = evict(&[archived], &policy);
         // The already-archived record is not an Active record → not touched by TTL.
         assert_eq!(report.archived, 0);
+    }
+
+    #[test]
+    fn hard_expires_at_expires_despite_high_useful_count_but_never_expires_system_records() {
+        let past = (Utc::now() - Duration::days(2)).to_rfc3339();
+        let mut useful_expired = make_useful_record("useful-expired", Some(0.0), 10_000);
+        useful_expired.access_count = 50;
+        useful_expired
+            .metadata
+            .insert(crate::v2_ext::EXPIRES_AT_METADATA_KEY.into(), past.clone());
+
+        let mut control = make_record("ctrl", Some(365.0), 0);
+        control
+            .metadata
+            .insert("entity_kind".into(), "control".into());
+        control
+            .metadata
+            .insert(crate::v2_ext::EXPIRES_AT_METADATA_KEY.into(), past.clone());
+
+        let mut compat = make_record("__artesian_compat__", Some(365.0), 0);
+        compat
+            .metadata
+            .insert(crate::v2_ext::EXPIRES_AT_METADATA_KEY.into(), past.clone());
+
+        let mut rev_head = make_record("rev-head", Some(365.0), 0);
+        rev_head
+            .metadata
+            .insert("artesian.revision.head".into(), "true".into());
+        rev_head
+            .metadata
+            .insert(crate::v2_ext::EXPIRES_AT_METADATA_KEY.into(), past.clone());
+
+        let mut pending = make_record("pending", Some(365.0), 0);
+        pending
+            .metadata
+            .insert("pending_op".into(), "op-123".into());
+        pending
+            .metadata
+            .insert(crate::v2_ext::EXPIRES_AT_METADATA_KEY.into(), past);
+
+        let report = evict(
+            &[useful_expired, control, compat, rev_head, pending],
+            &EvictionPolicy::default(),
+        );
+        assert_eq!(report.archived, 1);
+        assert_eq!(report.log_entries[0].record_id, "useful-expired");
+        assert!(report.log_entries[0].reason.starts_with("expires_at:"));
     }
 }

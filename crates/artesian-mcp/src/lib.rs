@@ -1684,6 +1684,184 @@ pub struct OkfVerifyRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct NeighborsRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    pub node_id: String,
+    /// Traversal depth (default 1, capped at MAX_GRAPH_HOPS=3).
+    #[serde(default)]
+    pub hops: Option<usize>,
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+    #[serde(default)]
+    pub include_retracted: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct NeighborRelation {
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    pub source_node_id: String,
+}
+
+impl From<aquifer::Relation> for NeighborRelation {
+    fn from(r: aquifer::Relation) -> Self {
+        Self {
+            subject: r.subject,
+            predicate: r.predicate,
+            object: r.object,
+            source_node_id: r.source_node_id,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct NeighborRecord {
+    pub id: String,
+    pub node_id: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub relations: Vec<NeighborRelation>,
+    pub created_at: String,
+    pub state: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct NeighborsResponse {
+    pub node_id: String,
+    pub hops: usize,
+    pub neighbors: Vec<NeighborRecord>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TimelineChainRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    pub node_id: String,
+    /// Maximum hops across supersedes/superseded_by/revision_of/derived_from (default 16, max 64).
+    #[serde(default)]
+    pub max_hops: Option<usize>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TimelineChainLink {
+    pub id: String,
+    pub node_id: String,
+    pub created_at: String,
+    pub state: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_kinds: Vec<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TimelineChainResponse {
+    pub root_node_id: String,
+    pub chain: Vec<TimelineChainLink>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SessionListRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SessionListItem {
+    pub user_id: String,
+    pub session_id: String,
+    pub task_id: String,
+    pub node_id: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_off_from: Option<String>,
+    pub entry_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_count: Option<usize>,
+}
+
+impl From<aquifer::SessionSummary> for SessionListItem {
+    fn from(s: aquifer::SessionSummary) -> Self {
+        let node_id = s.key.node_id();
+        Self {
+            user_id: s.key.user_id,
+            session_id: s.key.session_id,
+            task_id: s.key.task_id,
+            node_id,
+            updated_at: s.updated_at.to_rfc3339(),
+            handed_off_from: s.handed_off_from,
+            entry_count: s.entry_count,
+            token_count: s.token_count,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SessionListResponse {
+    pub sessions: Vec<SessionListItem>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MemorySessionLifecycleAction {
+    Status,
+    Archive,
+    Resume,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemorySessionLifecycleRequest {
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    pub session_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// Governed action: `status`, `archive` (non-destructive retract), or `resume`.
+    pub action: MemorySessionLifecycleAction,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct MemorySessionLifecycleResponse {
+    pub action: MemorySessionLifecycleAction,
+    pub session_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_count: Option<usize>,
+    pub resumed: bool,
+    pub archived: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TimelineRequest {
     #[serde(default)]
     pub collection: Option<String>,
@@ -7716,6 +7894,451 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
     }
 
     #[tool(
+        name = "memory.neighbors",
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "WHEN TO CALL: exploring scoped bidirectional graph neighbors around a memory node up to 3 hops."
+    )]
+    pub async fn memory_neighbors(
+        &self,
+        Parameters(request): Parameters<NeighborsRequest>,
+    ) -> Result<Json<NeighborsResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
+        let req_project = request
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_user = request
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        enforce_isolation(&slot, req_project, req_user, &[], "memory.neighbors", false)?;
+        let hops = request
+            .hops
+            .unwrap_or(aquifer::DEFAULT_GRAPH_HOPS)
+            .clamp(1, aquifer::MAX_GRAPH_HOPS);
+        let seed = slot
+            .backend
+            .get_node(&request.node_id)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("memory node {:?} not found", request.node_id),
+                    None,
+                )
+            })?;
+        enforce_record_tenancy(&slot, &seed, req_project, req_user, "memory.neighbors")?;
+
+        let mut scope_query = MemoryQuery::new("");
+        scope_query.project = req_project
+            .map(str::to_string)
+            .or_else(|| slot.default_project.clone());
+        scope_query.user_id = req_user.map(str::to_string);
+        scope_query.include_archived = request.include_archived.unwrap_or(false);
+        scope_query.include_retracted = request.include_retracted.unwrap_or(false);
+        scope_query.include_history = scope_query.include_archived || scope_query.include_retracted;
+        scope_query.track_access = Some(false);
+
+        let mut records = slot
+            .backend
+            .scan_scoped_records(scope_query.clone(), 256)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        if !records.iter().any(|r| r.node_id == seed.node_id) {
+            records.push(seed.clone());
+        }
+        let neighbor_ids = aquifer::graph::neighbor_node_ids(&records, &seed.node_id, hops);
+        let mut neighbors_out: Vec<NeighborRecord> =
+            aquifer::graph::records_by_node_ids(&records, neighbor_ids)
+                .into_iter()
+                .map(|r| NeighborRecord {
+                    id: r.id.to_string(),
+                    node_id: r.node_id,
+                    content: r.content,
+                    tags: r.tags,
+                    relations: r.relations.into_iter().map(NeighborRelation::from).collect(),
+                    created_at: r.created_at.to_rfc3339(),
+                    state: format!("{:?}", r.state).to_ascii_lowercase(),
+                })
+                .collect();
+        if neighbors_out.is_empty() {
+            let fallback = slot
+                .backend
+                .neighbors_scoped(&seed, hops, &scope_query)
+                .await
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            neighbors_out = fallback
+                .into_iter()
+                .filter(|r| r.node_id != seed.node_id)
+                .map(|r| NeighborRecord {
+                    id: r.id.to_string(),
+                    node_id: r.node_id,
+                    content: r.content,
+                    tags: r.tags,
+                    relations: r.relations.into_iter().map(NeighborRelation::from).collect(),
+                    created_at: r.created_at.to_rfc3339(),
+                    state: format!("{:?}", r.state).to_ascii_lowercase(),
+                })
+                .collect();
+        }
+        Ok(Json(NeighborsResponse {
+            node_id: seed.node_id,
+            hops,
+            neighbors: neighbors_out,
+        }))
+    }
+
+    #[tool(
+        name = "memory.timeline_chain",
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "WHEN TO CALL: tracing a multi-hop supersedes_id, superseded_by, revision_of, and derived_from history chain for a scoped memory node."
+    )]
+    pub async fn memory_timeline_chain(
+        &self,
+        Parameters(request): Parameters<TimelineChainRequest>,
+    ) -> Result<Json<TimelineChainResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
+        let req_project = request
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_user = request
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        enforce_isolation(
+            &slot,
+            req_project,
+            req_user,
+            &[],
+            "memory.timeline_chain",
+            false,
+        )?;
+        let max_hops = request.max_hops.unwrap_or(16).clamp(1, 64);
+
+        let mut scope_query = MemoryQuery::new("");
+        scope_query.project = req_project
+            .map(str::to_string)
+            .or_else(|| slot.default_project.clone());
+        scope_query.user_id = req_user.map(str::to_string);
+        scope_query.include_history = true;
+        scope_query.include_archived = true;
+        scope_query.include_retracted = true;
+        scope_query.track_access = Some(false);
+
+        let records = slot
+            .backend
+            .scan_scoped_records(scope_query, 256)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let by_id: HashMap<&str, &aquifer::MemoryRecord> =
+            records.iter().map(|r| (r.id.as_str(), r)).collect();
+        let by_node: HashMap<&str, &aquifer::MemoryRecord> =
+            records.iter().map(|r| (r.node_id.as_str(), r)).collect();
+        let root = by_node
+            .get(request.node_id.as_str())
+            .or_else(|| by_id.get(request.node_id.as_str()))
+            .copied()
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    format!("memory node {:?} not found in scope", request.node_id),
+                    None,
+                )
+            })?;
+        enforce_record_tenancy(
+            &slot,
+            root,
+            req_project,
+            req_user,
+            "memory.timeline_chain",
+        )?;
+
+        let mut adj: HashMap<String, Vec<(String, &'static str)>> = HashMap::new();
+        let resolve_node = |target: &str| -> Option<String> {
+            let trimmed = target.trim().strip_prefix("node:").unwrap_or(target.trim());
+            if let Some(rec) = by_node.get(target.trim()) {
+                return Some(rec.node_id.clone());
+            }
+            if let Some(rec) = by_node.get(format!("node:{trimmed}").as_str()) {
+                return Some(rec.node_id.clone());
+            }
+            if let Some(rec) = by_id.get(trimmed) {
+                return Some(rec.node_id.clone());
+            }
+            None
+        };
+        let mut add_edge = |a: &str, b: &str, kind: &'static str| {
+            if a != b {
+                adj.entry(a.to_string())
+                    .or_default()
+                    .push((b.to_string(), kind));
+                adj.entry(b.to_string())
+                    .or_default()
+                    .push((a.to_string(), kind));
+            }
+        };
+
+        for rec in &records {
+            if let Some(sup) = rec.supersedes_id.as_deref()
+                && let Some(target) = resolve_node(sup)
+            {
+                add_edge(&rec.node_id, &target, "supersedes_id");
+            }
+            for (meta_key, kind) in [
+                ("superseded_by", "superseded_by"),
+                ("revision_of", "revision_of"),
+                ("derived_from", "derived_from"),
+            ] {
+                if let Some(val) = rec.metadata.get(meta_key)
+                    && let Some(target) = resolve_node(val)
+                {
+                    add_edge(&rec.node_id, &target, kind);
+                }
+            }
+            for rel in &rec.relations {
+                let pred = rel.predicate.trim();
+                let kind = match pred {
+                    "supersedes" => Some("supersedes_id"),
+                    "superseded_by" => Some("superseded_by"),
+                    "revision_of" => Some("revision_of"),
+                    "derived_from" => Some("derived_from"),
+                    _ => None,
+                };
+                if let Some(kind) = kind
+                    && let Some(target) = resolve_node(&rel.object)
+                {
+                    add_edge(&rec.node_id, &target, kind);
+                }
+            }
+        }
+
+        let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut edge_labels: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert(root.node_id.clone());
+        queue.push_back((root.node_id.clone(), 0usize));
+
+        while let Some((current, depth)) = queue.pop_front() {
+            if depth >= max_hops {
+                continue;
+            }
+            if let Some(edges) = adj.get(&current) {
+                for (next, kind) in edges {
+                    edge_labels
+                        .entry(next.clone())
+                        .or_default()
+                        .insert((*kind).to_string());
+                    if visited.insert(next.clone()) {
+                        queue.push_back((next.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+
+        let mut chain: Vec<TimelineChainLink> = visited
+            .into_iter()
+            .filter_map(|nid| by_node.get(nid.as_str()).copied())
+            .map(|r| TimelineChainLink {
+                id: r.id.to_string(),
+                node_id: r.node_id.clone(),
+                created_at: r.created_at.to_rfc3339(),
+                state: format!("{:?}", r.state).to_ascii_lowercase(),
+                content: r.content.clone(),
+                supersedes_id: r.supersedes_id.clone(),
+                edge_kinds: edge_labels
+                    .remove(&r.node_id)
+                    .map(|set| set.into_iter().collect())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        chain.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        Ok(Json(TimelineChainResponse {
+            root_node_id: root.node_id.clone(),
+            chain,
+        }))
+    }
+
+    #[tool(
+        name = "memory.session.list",
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "WHEN TO CALL: listing governed session checkpoints within the caller's authorized scope."
+    )]
+    pub async fn memory_session_list(
+        &self,
+        Parameters(request): Parameters<SessionListRequest>,
+    ) -> Result<Json<SessionListResponse>, ErrorData> {
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), false)
+            .await?;
+        let req_project = request
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_user = request
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        enforce_isolation(
+            &slot,
+            req_project,
+            req_user,
+            &[],
+            "memory.session.list",
+            false,
+        )?;
+        let namespace = req_project
+            .map(str::to_string)
+            .or_else(|| slot.default_project.clone());
+        let store = SessionStore::new(slot.backend.clone())
+            .with_namespace(namespace.as_deref())
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let sessions: Vec<SessionListItem> = store
+            .list(aquifer::SessionListFilter {
+                namespace,
+                user_id: req_user.map(str::to_string),
+                session_id: request.session_id,
+                task_id: request.task_id,
+            })
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .into_iter()
+            .map(SessionListItem::from)
+            .collect();
+        let count = sessions.len();
+        Ok(Json(SessionListResponse { sessions, count }))
+    }
+
+    #[tool(
+        name = "memory.session.lifecycle",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        ),
+        description = "WHEN TO CALL: inspecting status, resuming, or non-destructively archiving a governed session checkpoint."
+    )]
+    pub async fn memory_session_lifecycle(
+        &self,
+        Parameters(request): Parameters<MemorySessionLifecycleRequest>,
+    ) -> Result<Json<MemorySessionLifecycleResponse>, ErrorData> {
+        let read_only = request.action != MemorySessionLifecycleAction::Archive;
+        let slot = self
+            .resolve_collection(request.collection.as_deref(), !read_only)
+            .await?;
+        let req_project = request
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_user = request
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        enforce_isolation(
+            &slot,
+            req_project,
+            req_user,
+            &[],
+            "memory.session.lifecycle",
+            false,
+        )?;
+        let namespace = req_project
+            .map(str::to_string)
+            .or_else(|| slot.default_project.clone());
+        let key = SessionKey::new(
+            req_user.map(str::to_string),
+            Some(request.session_id.clone()),
+            request.task_id.clone(),
+        );
+        let store = SessionStore::new(slot.backend.clone())
+            .with_namespace(namespace.as_deref())
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let loaded = store
+            .load(&key)
+            .await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let Some(session) = loaded else {
+            return Ok(Json(MemorySessionLifecycleResponse {
+                action: request.action,
+                session_id: request.session_id,
+                status: "missing".to_string(),
+                node_id: None,
+                updated_at: None,
+                entry_count: None,
+                resumed: false,
+                archived: false,
+            }));
+        };
+        let node_id = key.node_id();
+        let entry_count = session.entry_count();
+        let updated_at = Some(session.updated_at.to_rfc3339());
+        match request.action {
+            MemorySessionLifecycleAction::Status => Ok(Json(MemorySessionLifecycleResponse {
+                action: request.action,
+                session_id: request.session_id,
+                status: "active".to_string(),
+                node_id: Some(node_id),
+                updated_at,
+                entry_count: Some(entry_count),
+                resumed: false,
+                archived: false,
+            })),
+            MemorySessionLifecycleAction::Resume => Ok(Json(MemorySessionLifecycleResponse {
+                action: request.action,
+                session_id: request.session_id,
+                status: "active".to_string(),
+                node_id: Some(node_id),
+                updated_at,
+                entry_count: Some(entry_count),
+                resumed: true,
+                archived: false,
+            })),
+            MemorySessionLifecycleAction::Archive => {
+                let reason = request
+                    .reason
+                    .as_deref()
+                    .unwrap_or("governed session archive");
+                let archived = slot
+                    .backend
+                    .retract_with_details(&node_id, Some(reason), None)
+                    .await
+                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+                    .is_some();
+                Ok(Json(MemorySessionLifecycleResponse {
+                    action: request.action,
+                    session_id: request.session_id,
+                    status: if archived {
+                        "archived".to_string()
+                    } else {
+                        "missing".to_string()
+                    },
+                    node_id: Some(node_id),
+                    updated_at,
+                    entry_count: Some(entry_count),
+                    resumed: false,
+                    archived,
+                }))
+            }
+        }
+    }
+
+    #[tool(
         name = "memory.timeline",
         annotations(read_only_hint = true, open_world_hint = false),
         description = "WHEN TO CALL: reviewing what changed chronologically (newest first) within an optional project and time window."
@@ -8699,6 +9322,22 @@ fn tool_registry() -> &'static [RegisteredTool] {
         RegisteredTool {
             name: "okf.verify",
             description: "WHEN TO CALL: verify one concept inside an OKF v0.3 bundle for validity, trust tier, freshness, and supersession.",
+        },
+        RegisteredTool {
+            name: "memory.neighbors",
+            description: "WHEN TO CALL: explore scoped bidirectional graph neighbors around a memory node up to 3 hops.",
+        },
+        RegisteredTool {
+            name: "memory.timeline_chain",
+            description: "WHEN TO CALL: trace a multi-hop supersedes_id/superseded_by/revision_of/derived_from history chain.",
+        },
+        RegisteredTool {
+            name: "memory.session.list",
+            description: "WHEN TO CALL: list governed session checkpoints within the caller's authorized scope.",
+        },
+        RegisteredTool {
+            name: "memory.session.lifecycle",
+            description: "WHEN TO CALL: check status, resume, or non-destructively archive a governed session checkpoint.",
         },
         RegisteredTool {
             name: "memory.timeline",
@@ -10754,9 +11393,138 @@ mod tests {
             "okf.export",
             "okf.import",
             "okf.verify",
+            "memory.neighbors",
+            "memory.timeline_chain",
+            "memory.session.list",
+            "memory.session.lifecycle",
         ] {
             assert!(!is_core_eager_tool(lazy), "{lazy} must not be core_eager");
             assert_eq!(tool_exposure_tier(lazy), "secondary_lazy");
         }
+    }
+
+    #[tokio::test]
+    async fn art20_neighbors_timeline_chain_and_session_lifecycle_round_trip() {
+        let dir = artesian_test_support::TempDir::new("mcp-art20-tools");
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let server = MemoryServer::with_backend(backend.clone());
+
+        let mut a = StoreMemory::atom("root fact v1");
+        a.node_id = Some("node:a".into());
+        a.project = Some("proj-x".into());
+        a.created_at = Some(chrono::Utc::now() - chrono::Duration::hours(2));
+        let ra = backend.store(a).await.unwrap();
+
+        let mut b = StoreMemory::atom("updated fact v2");
+        b.node_id = Some("node:b".into());
+        b.project = Some("proj-x".into());
+        b.supersedes_id = Some(ra.id.to_string());
+        b.relations = vec![aquifer::Relation::new(
+            "node:b",
+            "related_to",
+            "node:a",
+            "node:b",
+        )];
+        b.created_at = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+        backend.store(b).await.unwrap();
+
+        let Json(nbrs) = server
+            .memory_neighbors(Parameters(NeighborsRequest {
+                collection: None,
+                project: Some("proj-x".into()),
+                user_id: None,
+                node_id: "node:a".into(),
+                hops: Some(1),
+                include_archived: None,
+                include_retracted: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(nbrs.neighbors.len(), 1);
+        assert_eq!(nbrs.neighbors[0].node_id, "node:b");
+
+        let Json(chain) = server
+            .memory_timeline_chain(Parameters(TimelineChainRequest {
+                collection: None,
+                project: Some("proj-x".into()),
+                user_id: None,
+                node_id: "node:b".into(),
+                max_hops: Some(8),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(chain.chain.len(), 2);
+        assert_eq!(chain.chain[0].node_id, "node:a");
+        assert_eq!(chain.chain[1].node_id, "node:b");
+
+        let session_store = SessionStore::new(backend.clone());
+        let key = SessionKey::new(
+            Some("alice".to_string()),
+            Some("sess-1".to_string()),
+            Some("task-1".to_string()),
+        );
+        let sess = aquifer::Session::new(
+            key.clone(),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!({"entries": []}),
+            vec![],
+        );
+        session_store.store(sess).await.unwrap();
+
+        let Json(listed) = server
+            .memory_session_list(Parameters(SessionListRequest {
+                collection: None,
+                project: None,
+                user_id: Some("alice".into()),
+                session_id: None,
+                task_id: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(listed.count, 1);
+
+        let Json(status) = server
+            .memory_session_lifecycle(Parameters(MemorySessionLifecycleRequest {
+                collection: None,
+                project: None,
+                user_id: Some("alice".into()),
+                session_id: "sess-1".into(),
+                task_id: Some("task-1".into()),
+                action: MemorySessionLifecycleAction::Status,
+                reason: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(status.status, "active");
+
+        let Json(resumed) = server
+            .memory_session_lifecycle(Parameters(MemorySessionLifecycleRequest {
+                collection: None,
+                project: None,
+                user_id: Some("alice".into()),
+                session_id: "sess-1".into(),
+                task_id: Some("task-1".into()),
+                action: MemorySessionLifecycleAction::Resume,
+                reason: None,
+            }))
+            .await
+            .unwrap();
+        assert!(resumed.resumed);
+
+        let Json(archived) = server
+            .memory_session_lifecycle(Parameters(MemorySessionLifecycleRequest {
+                collection: None,
+                project: None,
+                user_id: Some("alice".into()),
+                session_id: "sess-1".into(),
+                task_id: Some("task-1".into()),
+                action: MemorySessionLifecycleAction::Archive,
+                reason: Some("done".into()),
+            }))
+            .await
+            .unwrap();
+        assert!(archived.archived);
+        assert_eq!(archived.status, "archived");
     }
 }

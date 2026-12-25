@@ -83,9 +83,11 @@ impl ConsolidationClaim {
 /// Options for the consolidation pass.
 #[derive(Debug, Clone)]
 pub struct ConsolidationOptions {
-    /// Jaccard similarity threshold for grouping near-duplicates (0.0–1.0).
-    /// Default 0.6: two records sharing 60%+ of their word set are considered near-duplicates.
+    /// Jaccard similarity threshold for grouping near-duplicates when `exact_only` is `false`.
     pub similarity_threshold: f32,
+    /// When `true` (safe default per §6.1), auto-merge strictly exact verified duplicates
+    /// inside identical ownership and visibility boundaries (never naive token/numeric subset matching).
+    pub exact_only: bool,
     /// Override scope for all output claims (defaults to scope of source records).
     pub scope_override: Option<MemoryScope>,
     /// Label used as the `source` prefix in governance fields.
@@ -96,6 +98,7 @@ impl Default for ConsolidationOptions {
     fn default() -> Self {
         Self {
             similarity_threshold: 0.6,
+            exact_only: true,
             scope_override: None,
             source_label: "consolidation-pass".to_string(),
         }
@@ -136,6 +139,7 @@ pub fn consolidation_pass(
         record.is_memory_entity()
             && record.state == MemoryState::Active
             && !record.metadata.contains_key("needs_revalidation")
+            && !is_excluded_from_consolidation(record)
     }) {
         let project = record.project.as_deref().unwrap_or_default();
         let Ok(scope) = ResolvedScope::for_project(project) else {
@@ -181,6 +185,10 @@ pub fn consolidation_pass(
             .iter()
             .map(|r| normalize_words(&r.content))
             .collect();
+        let exact_keys: Vec<_> = records
+            .iter()
+            .map(|r| normalize_exact_content(&r.content))
+            .collect();
         let qualifiers: Vec<_> = records.iter().map(|r| qualifiers(&r.content)).collect();
         let mut assigned = vec![false; records.len()];
         for (i, canonical) in records.iter().enumerate() {
@@ -189,10 +197,16 @@ pub fn consolidation_pass(
             }
             let mut group = vec![*canonical];
             for j in i + 1..records.len() {
-                if !assigned[j]
-                    && qualifiers[i] == qualifiers[j]
-                    && jaccard(&normalized[i], &normalized[j]) >= options.similarity_threshold
-                {
+                if assigned[j] {
+                    continue;
+                }
+                let should_merge = if options.exact_only {
+                    exact_keys[i] == exact_keys[j]
+                } else {
+                    qualifiers[i] == qualifiers[j]
+                        && jaccard(&normalized[i], &normalized[j]) >= options.similarity_threshold
+                };
+                if should_merge {
                     group.push(records[j]);
                     assigned[j] = true;
                 }
@@ -248,6 +262,66 @@ pub fn consolidation_pass(
         footprint_tokens_after: footprint_after,
         claims,
     }
+}
+
+fn is_excluded_from_consolidation(record: &MemoryRecord) -> bool {
+    if record
+        .metadata
+        .get("immutable")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        || record
+            .metadata
+            .get("exclude_from_dream")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    crate::v2_ext::V2Ext::from_metadata(&record.metadata)
+        .ok()
+        .flatten()
+        .is_some_and(|ext| ext.immutable == Some(true) || ext.exclude_from_dream == Some(true))
+}
+
+fn normalize_exact_content(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Auto-supersede guard (§6.1): requires exact scoped `state_key`, matching ownership/project,
+/// matching `expected_head`, and monotonic temporal ordering (`new > old`).
+pub fn can_auto_supersede(
+    old: &MemoryRecord,
+    new: &MemoryRecord,
+    expected_head: Option<&str>,
+) -> bool {
+    if is_excluded_from_consolidation(old) || is_excluded_from_consolidation(new) {
+        return false;
+    }
+    if old.project != new.project || old.user_id != new.user_id {
+        return false;
+    }
+    let Some(old_key) = old
+        .metadata
+        .get(crate::v2_ext::STATE_KEY_METADATA_KEY)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(new_key) = new
+        .metadata
+        .get(crate::v2_ext::STATE_KEY_METADATA_KEY)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if old_key != new_key {
+        return false;
+    }
+    if expected_head != Some(old.id.as_str()) {
+        return false;
+    }
+    new.created_at > old.created_at
 }
 
 // shortcut: recognize explicit numeric and polarity markers, upgrade with a validated entailment model.
@@ -432,15 +506,20 @@ mod tests {
 
     #[test]
     fn near_duplicates_are_merged() {
-        // Sentences share ≥ 0.6 of their word set → merged; third is distinct.
+        // Opt-in Jaccard mode (`exact_only: false`) still merges close paraphrases.
         let records = vec![
             make_record("a", "the team chose Rust for the core crate"),
             make_record("b", "the team chose Rust for the core crates"), // one word differs
             make_record("c", "Python is a scripting language with a GIL"), // distinct
         ];
-        let report = consolidation_pass(&records, &ConsolidationOptions::default());
+        let report = consolidation_pass(
+            &records,
+            &ConsolidationOptions {
+                exact_only: false,
+                ..ConsolidationOptions::default()
+            },
+        );
         assert_eq!(report.input_records, 3);
-        // First two share ≥ 0.6 Jaccard and merge; third is distinct → 2 claims.
         assert!(
             report.output_claims <= 2,
             "near-duplicates should merge into one claim"
@@ -449,6 +528,37 @@ mod tests {
             report.dedup_removed >= 1,
             "should remove at least one near-duplicate"
         );
+    }
+
+    #[test]
+    fn exact_only_default_never_merges_swapped_numeric_assignments() {
+        let records = vec![
+            make_record("a", "A=5 B=9"),
+            make_record("b", "A=9 B=5"),
+            make_record("c", "A=5 B=9"),
+        ];
+        let report = consolidation_pass(&records, &ConsolidationOptions::default());
+        assert_eq!(report.output_claims, 2, "A=5 B=9 and A=9 B=5 must NOT merge");
+        assert_eq!(report.dedup_removed, 1, "only exact duplicate merges");
+    }
+
+    #[test]
+    fn auto_supersede_requires_state_key_expected_head_and_monotonic_time() {
+        let mut old = make_record("old", "mode=alpha");
+        let mut new = make_record("new", "mode=beta");
+        old.project = Some("proj".into());
+        new.project = Some("proj".into());
+        old.created_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        new.created_at = chrono::Utc::now() - chrono::Duration::hours(1);
+
+        assert!(!can_auto_supersede(&old, &new, Some("old")));
+        old.metadata
+            .insert(crate::v2_ext::STATE_KEY_METADATA_KEY.into(), "mode".into());
+        new.metadata
+            .insert(crate::v2_ext::STATE_KEY_METADATA_KEY.into(), "mode".into());
+        assert!(can_auto_supersede(&old, &new, Some("old")));
+        assert!(!can_auto_supersede(&old, &new, Some("wrong")));
+        assert!(!can_auto_supersede(&new, &old, Some("new")));
     }
 
     #[test]
