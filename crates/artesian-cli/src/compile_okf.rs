@@ -13,7 +13,8 @@ use serde_yaml::Value;
 
 use crate::okf::{Direction, ExchangeArgs};
 
-const COMPILER_REVISION: &str = "434e5a23054319286d79ead45ee32e511c7749ba";
+const COMPILER_VERSION: &str = "1.4.6";
+const COMPILER_REVISION: &str = "a7b246202aee57cfbda1174646aff7ea5ee2b3ca";
 const MAX_CONCEPT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, clap::Args)]
@@ -51,7 +52,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
             .context("read pinned Knowledge Compiler source")?;
         ensure!(
             git.status.success(),
-            "Knowledge Compiler checkout must contain {COMPILER_REVISION}"
+            "Knowledge Compiler checkout must contain v{COMPILER_VERSION} ({COMPILER_REVISION})"
         );
         fs::write(scripts.join(script), git.stdout)?;
     }
@@ -301,5 +302,17 @@ mod tests {
             .unwrap();
         assert!(read_approved(vault.path(), Path::new("wiki/approved.md")).is_err());
         assert!(read_approved(vault.path(), Path::new("wiki/raw/approved.md")).is_err());
+    }
+
+    #[test]
+    fn compiler_pin_matches_upstream_lockfile() {
+        let lock: toml::Value =
+            toml::from_str(include_str!("../../aquifer/okf-upstream.lock.toml"))
+                .expect("valid okf-upstream.lock.toml");
+        let kc = lock["knowledge_compiler_ref"]
+            .as_table()
+            .expect("knowledge_compiler_ref table");
+        assert_eq!(kc["version"].as_str(), Some(COMPILER_VERSION));
+        assert_eq!(kc["commit"].as_str(), Some(COMPILER_REVISION));
     }
 }

@@ -35,7 +35,12 @@ pub mod tag_schema;
 pub mod task_ref;
 pub mod text_quality;
 pub mod upkeep;
-pub use okf::{OkfBackend, OkfContext, okf_context, publication as okf_publication};
+pub use okf::{
+    ChunkReconstructStats, OkfBackend, OkfBundleExportReport, OkfBundleImportReport,
+    OkfBundleValidationReport, OkfConceptVerification, OkfContext, okf_context,
+    okf_export_bundle, okf_import_bundle, okf_validate_bundle, okf_verify_concept,
+    publication as okf_publication, reconstruct_parent_chunks,
+};
 #[cfg(feature = "pgvector")]
 mod pgvector;
 #[cfg(feature = "qdrant")]

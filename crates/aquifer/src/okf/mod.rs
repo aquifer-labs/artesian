@@ -5,6 +5,7 @@
 //! a divergent concept; application mutations require the record just read.
 
 pub(crate) mod anchors;
+mod bundle;
 mod codec;
 pub(crate) mod control_file;
 #[cfg(feature = "qdrant")]
@@ -14,6 +15,11 @@ mod links;
 pub mod publication;
 /// Exact predecessor retained alongside a revision's logical `revision_of` relation.
 pub(crate) const REVISION_PARENT_ID: &str = "artesian.okf.revision_parent_id";
+pub use bundle::{
+    ChunkReconstructStats, OkfBundleExportReport, OkfBundleImportReport,
+    OkfBundleValidationReport, OkfConceptVerification, okf_export_bundle, okf_import_bundle,
+    okf_validate_bundle, okf_verify_concept, reconstruct_parent_chunks,
+};
 pub(crate) use codec::same_okf_record;
 pub use codec::{OkfContext, okf_context};
 #[cfg(feature = "qdrant")]
@@ -103,8 +109,8 @@ fn find_node<'a>(
     Ok(first)
 }
 
-pub(crate) fn detach_previous_document(memory: &mut StoreMemory) {
-    codec::detach_previous_document(memory);
+pub(crate) fn rehome_previous_document(memory: &mut StoreMemory, new_id: &MemoryId) {
+    codec::rehome_previous_document(memory, new_id);
 }
 
 impl OkfBackend {

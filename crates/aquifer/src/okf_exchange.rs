@@ -331,6 +331,8 @@ pub async fn deliver_qdrant_okf(
     .await
     .map_err(|error| MemoryError::Backend(error.to_string()))??;
     let mut records = BTreeMap::new();
+    let mut reconstructed_bodies = BTreeMap::new();
+    let mut chunk_candidates = Vec::new();
     let mut archived = BTreeMap::new();
     let mut report = DeliveryReport::default();
     scan(
@@ -355,6 +357,13 @@ pub async fn deliver_qdrant_okf(
             } else if record.source.as_deref() == Some("artesian.retract") {
                 Some("retraction-audit")
             } else if record.metadata.contains_key("parent_node") {
+                if record.state == MemoryState::Active
+                    && record.tier != MemoryTier::L0Raw
+                    && matches!(record.scope, None | Some(MemoryScope::Shared))
+                {
+                    chunk_candidates.push((address, record));
+                    return Ok(());
+                }
                 Some("chunk")
             } else {
                 // Lifecycle-only changes remain eligible for a record with an active
@@ -391,6 +400,34 @@ pub async fn deliver_qdrant_okf(
         },
     )
     .await?;
+    if !chunk_candidates.is_empty() {
+        let mut address_by_id = BTreeMap::new();
+        let mut chunk_records = Vec::with_capacity(chunk_candidates.len());
+        for (address, record) in chunk_candidates {
+            address_by_id.insert(record.id.clone(), address);
+            chunk_records.push(record);
+        }
+        let (rebuilt, stats) = crate::okf::reconstruct_parent_chunks(chunk_records);
+        if stats.skipped_chunks > 0 {
+            *report.skipped.entry("chunk").or_default() += stats.skipped_chunks;
+            for (parent, count) in stats.skipped_chunk_parents {
+                *report.skipped_chunk_parents.entry(parent).or_default() += count;
+            }
+        }
+        for parent in rebuilt {
+            let address = address_by_id
+                .get(&parent.id)
+                .cloned()
+                .unwrap_or_else(|| Address::canonical(parent.id.as_str()));
+            let summary = SourceRecord::new(address, &parent)?;
+            reconstructed_bodies.insert(parent.id.clone(), parent);
+            if records.insert(summary.id.clone(), summary).is_some() {
+                report
+                    .conflicting
+                    .push("duplicate Qdrant record identity".into());
+            }
+        }
+    }
     let source = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(
@@ -403,6 +440,9 @@ pub async fn deliver_qdrant_okf(
         Ok(target) => {
             target
                 .reconcile(&source, records, archived, report, async |summary| {
+                    if let Some(parent) = reconstructed_bodies.get(&summary.id) {
+                        return Ok(parent.clone());
+                    }
                     let response = store
                         .client()
                         .get_points(
@@ -501,6 +541,7 @@ pub async fn export_qdrant_okf(
     validate_selection(collection, project)?;
     let mut report = ExchangeReport::default();
     let mut records = Vec::new();
+    let mut chunk_candidates = Vec::new();
     let mut identities = BTreeSet::new();
     let scope = project
         .map(crate::ResolvedScope::for_project)
@@ -545,6 +586,15 @@ pub async fn export_qdrant_okf(
         let r = decode(&address, payload)?;
         if !include_history {
             if let Some(reason) = curated_skip(&r) {
+                if reason == "chunk"
+                    && r.state == MemoryState::Active
+                    && r.tier != MemoryTier::L0Raw
+                    && matches!(r.scope, None | Some(MemoryScope::Shared))
+                    && r.metadata.contains_key("parent_node")
+                {
+                    chunk_candidates.push(r);
+                    return Ok(());
+                }
                 report.skip(reason);
                 return Ok(());
             }
@@ -556,6 +606,22 @@ pub async fn export_qdrant_okf(
         Ok(())
     })
     .await?;
+    if !chunk_candidates.is_empty() {
+        let (rebuilt, stats) = crate::okf::reconstruct_parent_chunks(chunk_candidates);
+        if stats.skipped_chunks > 0 {
+            report.skipped += stats.skipped_chunks;
+            *report
+                .skipped_by_reason
+                .entry("chunk".to_string())
+                .or_default() += stats.skipped_chunks;
+        }
+        for r in rebuilt {
+            if !identities.insert(r.id.to_string()) {
+                report.conflicts.push(r.id.to_string());
+            }
+            records.push(r);
+        }
+    }
     if report.conflicts.is_empty() {
         let batch = bundle.write_records(&records, dry_run)?;
         report.written = batch.written;

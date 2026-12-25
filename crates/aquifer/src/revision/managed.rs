@@ -736,7 +736,7 @@ fn replacement_value(
         ) && (!was_chunked || name.as_str() != "heading")
     });
     apply_intent_updates(&mut body, intent)?;
-    crate::okf::detach_previous_document(&mut body);
+    crate::okf::rehome_previous_document(&mut body, &id);
     let parent = before.id();
     let version = body
         .metadata
@@ -2274,5 +2274,111 @@ mod tests {
             r#"{"id":"frozen-id","node_id":"fixture:frozen","content":"frozen canonical body","tags":["alpha","beta"],"metadata":{},"tier":"l1-atom","created_at":"2025-01-01T00:00:00Z","scope":null,"agent_id":null,"session_id":null,"task_id":null,"user_id":"owner","project":"fixture-project","relations":[{"subject":"fixture:frozen","predicate":"extends","object":"node:base","source_node_id":"fixture:frozen"}],"access_count":0,"useful_count":0,"state":"active"}"#,
             "MemoryRecord JSON without v2 projections must stay byte-identical"
         );
+    }
+
+    #[tokio::test]
+    async fn managed_revision_preserves_original_okf_document_and_extensions() {
+        let dir = TempDir::new("managed-revision-okf-preserve");
+        let path = dir.join("policies/retention.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original_doc = concat!(
+            "---\n",
+            "type: Attested Computation\n",
+            "title: Retention policy\n",
+            "status: stable\n",
+            "generated: {by: 'team:data', at: '2025-01-01T00:00:00Z'}\n",
+            "verified:\n",
+            "  - {by: 'human:alice', at: '2025-01-02T00:00:00Z', x-review: 'approved'}\n",
+            "sources:\n",
+            "  - {resource: 'https://example.org/spec', x-origin: 'primary'}\n",
+            "executor: {resource: 'https://example.org/exec', x-runner: 'local'}\n",
+            "attester: {resource: 'https://example.org/att', x-mode: 'none'}\n",
+            "x-team: {tier: 2}\n",
+            "---\n",
+            "Retain records for 30 days.\n"
+        );
+        std::fs::write(&path, original_doc).unwrap();
+        let backend = OkfBackend::new(dir.path());
+        let initial = backend
+            .find(MemoryQuery::new("Retain records"))
+            .await
+            .unwrap()
+            .remove(0)
+            .record;
+        let node = QualifiedNode {
+            node_id: initial.node_id.clone(),
+            project: initial.project.clone(),
+            user_id: initial.user_id.clone(),
+            agent_id: initial.agent_id.clone(),
+            session_id: initial.session_id.clone(),
+            task_id: initial.task_id.clone(),
+            scope: initial.scope,
+        };
+        let receipt = revise(
+            &backend,
+            RevisionIntent {
+                node,
+                expected_generation_id: initial.id.clone(),
+                request_id: "preserve-okf-extensions".into(),
+                content: "Retain records for 90 days.\n".into(),
+                reason: Some("policy update".into()),
+                evidence: None,
+                tags: None,
+                add_tags: Vec::new(),
+                remove_tags: Vec::new(),
+                preserve_content: false,
+                tag_guard: None,
+                title: None,
+                confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+            },
+        )
+        .await
+        .unwrap();
+        let revised = backend
+            .get_node(receipt.generation_id.as_str())
+            .await
+            .unwrap()
+            .expect("revised OKF record should exist");
+        assert_eq!(revised.content, "Retain records for 90 days.\n");
+        assert!(
+            revised.metadata.contains_key("artesian.okf.original.v1"),
+            "managed revision must not detach original OKF document metadata"
+        );
+        assert_eq!(
+            revised.metadata.get("okf_type").map(String::as_str),
+            Some("Attested Computation")
+        );
+        // Prior human verification must not vouch for the modified body.
+        assert_eq!(
+            crate::okf_context(&revised, true).unwrap().trust,
+            "unverified"
+        );
+        // On-disk revision file must sit beside the original and retain nested x-* extensions.
+        let mut found_revision_file = None;
+        for entry in std::fs::read_dir(dir.join("policies")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("revision-") && name.ends_with(".md") {
+                found_revision_file = Some(std::fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+        let text = found_revision_file.expect("rehomed revision markdown file must exist");
+        assert!(text.contains("x-team:"));
+        assert!(text.contains("x-review: approved"));
+        assert!(text.contains("x-artesian-prior-verified:"));
+        assert!(text.contains("x-origin: primary"));
+        assert!(text.contains("x-runner: local"));
+        assert!(text.contains("x-mode: none"));
+        let archived_original = std::fs::read_to_string(&path).unwrap();
+        assert!(archived_original.contains("status: deprecated"));
+        assert!(archived_original.contains("state: archived"));
+        assert!(archived_original.contains("x-team:"));
+        assert!(archived_original.contains("x-review: approved"));
+        assert!(archived_original.contains("x-origin: primary"));
+        assert!(archived_original.contains("x-runner: local"));
+        assert!(archived_original.contains("x-mode: none"));
+        assert!(archived_original.contains("Retain records for 30 days."));
     }
 }

@@ -25,7 +25,14 @@ pub(super) fn local_target(source: &Path, reference: &str) -> Option<PathBuf> {
         return None;
     }
     let decoded = percent_decode_str(path).decode_utf8().ok()?;
-    if decoded.contains(['\\', '\0']) {
+    if decoded.contains(['\\', '\0'])
+        || decoded.starts_with("//")
+        || decoded
+            .split('/')
+            .next()
+            .is_some_and(|segment| segment.contains(':'))
+        || decoded.chars().any(char::is_control)
+    {
         return None;
     }
     let mut resolved = if path.starts_with('/') {
@@ -42,6 +49,44 @@ pub(super) fn local_target(source: &Path, reference: &str) -> Option<PathBuf> {
         }
     }
     Some(resolved)
+}
+
+/// Resolve an OKF URI reference with RFC 3986 lexical containment AND reject any symlink
+/// component or canonical target escaping `root`.
+pub(super) fn local_target_contained(
+    root: &Path,
+    source: &Path,
+    reference: &str,
+) -> MemoryResult<Option<PathBuf>> {
+    let Some(resolved) = local_target(source, reference) else {
+        return Ok(None);
+    };
+    let mut probe = root.to_path_buf();
+    for component in resolved.components() {
+        probe.push(component.as_os_str());
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(crate::MemoryError::InvalidFile(format!(
+                    "symlink rejected inside OKF bundle: {}",
+                    resolved.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if probe.exists() {
+        let canonical_root = std::fs::canonicalize(root)?;
+        let canonical_target = std::fs::canonicalize(&probe)?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(crate::MemoryError::InvalidFile(format!(
+                "resolved OKF path escapes bundle root: {}",
+                resolved.display()
+            )));
+        }
+    }
+    Ok(Some(resolved))
 }
 
 type LinkedTargets = BTreeMap<MemoryId, Vec<(String, String)>>;
@@ -274,6 +319,9 @@ mod tests {
             ("../../../external.md", None),
             ("../%2E%2E/%2E%2E/private.md", None),
             ("file:///tmp/other.md", None),
+            ("file%3A///tmp/other.md", None),
+            ("%2F%2Fsome-host/share.md", None),
+            ("safe%00.md", None),
             ("https://example.org/doc.md", None),
             ("//some-host/share.md", None),
             ("#heading", None),

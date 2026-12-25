@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Upstream Open Knowledge Format specification and reference compiler pins.
+# Pre-1.0 versions may introduce breaking changes in any revision; there is no
+# compatible_patch auto-accept class. Every change requires manual review.
+
+[spec]
+repo = "https://github.com/open-knowledge-format/open-knowledge-format"
+version = "0.3"
+commit = "527e81aff55992be21507e97004286789126f88c"
+spec_sha256 = "a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1"
+
+[knowledge_compiler_ref]
+repo = "https://github.com/GoogleCloudPlatform/knowledge-compiler"
+version = "1.4.6"
+commit = "a7b246202aee57cfbda1174646aff7ea5ee2b3ca"

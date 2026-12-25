@@ -115,7 +115,19 @@ fn overlaps(left: &Path, right: &Path) -> bool {
 fn read_source(source: &Path) -> MemoryResult<disk::Catalog> {
     let dir = disk::open_root(source, false)?
         .ok_or_else(|| disk::invalid("publication source has no OKF directory"))?;
-    disk::consistent_read(Some(&dir), || disk::scan(&dir, None, disk::Intent::Read))
+    let raw = disk::consistent_read(Some(&dir), || disk::scan(&dir, None, disk::Intent::Read))?;
+    let mut path_by_id: BTreeMap<crate::MemoryId, std::path::PathBuf> = raw
+        .iter()
+        .map(|(path, record)| (record.id.clone(), path.clone()))
+        .collect();
+    let (reconstructed, _) = super::bundle::reconstruct_parent_chunks(raw.into_values().collect());
+    let mut catalog = disk::Catalog::new();
+    for record in reconstructed {
+        if let Some(path) = path_by_id.remove(&record.id) {
+            catalog.insert(path, record);
+        }
+    }
+    Ok(catalog)
 }
 
 fn eligible<'a>(
@@ -123,20 +135,27 @@ fn eligible<'a>(
     project: &str,
     id: &str,
 ) -> MemoryResult<&'a MemoryRecord> {
-    let record = records.values().find(|record| record.id.as_str() == id);
+    let record = records.values().find(|record| {
+        record.id.as_str() == id
+            || (record.metadata.get("reconstructed").map(String::as_str) == Some("true")
+                && record.node_id == id)
+    });
     record
         .filter(|record| {
+            let reconstructed =
+                record.metadata.get("reconstructed").map(String::as_str) == Some("true");
             !project.is_empty()
                 && record.project.as_deref() == Some(project)
                 && record.state == MemoryState::Active
                 && record.tier != MemoryTier::L0Raw
                 && matches!(record.scope, None | Some(MemoryScope::Shared))
                 && !record.metadata.contains_key("parent_node")
-                && record
-                    .metadata
-                    .get("chunk_count")
-                    .and_then(|count| count.parse::<usize>().ok())
-                    .is_none_or(|count| count <= 1)
+                && (reconstructed
+                    || record
+                        .metadata
+                        .get("chunk_count")
+                        .and_then(|count| count.parse::<usize>().ok())
+                        .is_none_or(|count| count <= 1))
         })
         .ok_or_else(|| {
             disk::invalid("selection must identify a complete, active record in the exact project")

@@ -36,6 +36,14 @@ pub fn okf_context(record: &MemoryRecord, native_bundle: bool) -> Option<OkfCont
     context_at(record, Utc::now(), native_bundle)
 }
 
+pub(in crate::okf) fn okf_context_at(
+    record: &MemoryRecord,
+    now: DateTime<Utc>,
+    native_bundle: bool,
+) -> Option<OkfContext> {
+    context_at(record, now, native_bundle)
+}
+
 fn present(value: Option<&Value>) -> Option<&Value> {
     value.filter(|v| match v {
         Value::Null => false,

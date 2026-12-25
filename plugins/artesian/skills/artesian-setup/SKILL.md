@@ -1,28 +1,70 @@
 ---
 name: artesian-setup
-description: Configure, validate, and troubleshoot Artesian memory, MCP plugin wiring, and hooks.
+description: Configure, validate, and troubleshoot Artesian memory via the 5-branch onboarding flow, MCP plugin wiring, and hooks.
 ---
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Artesian Setup
 
-Use this skill when setting up, checking, or repairing Artesian memory for a project or user environment.
+Use this skill when onboarding a repository, updating Artesian configuration, or verifying MCP/hook wiring.
 
-## Quick Verification Flow
+## Mandatory Preview-First Workflow
 
-1. Preview onboarding changes without modifying files or configs:
+Always preview onboarding changes with `--dry-run` **before** applying any file or config writes:
 
-   ```sh
-   artesian onboard --dry-run
-   ```
+```sh
+artesian onboard <PROJECT_OR_DIRECTORY> \
+  --mode <new|brownfield|existing|migrate|ci> \
+  --storage <local|edge|docker|server> \
+  --harness <claude,codex,antigravity,pi|all|none> \
+  --tracker <none|local|markdown|jira|asana|notion|linear|trello|github|obsidian> \
+  --autonomy <advisory|assisted|autonomous> \
+  --splice <AGENTS.md,CLAUDE.md,SOUL.md,DESIGN.md,MEMORY.md|all|none> \
+  --dry-run
+```
 
-2. Verify MCP registrations, plugin bundle integrity (`rules/`, `skills/`, `hooks.json` schema, and `bin/artesian-mcp` version parity), running servers, and config resolution:
+Show the user the planned `[projects.<name>.tracker]` TOML and unified markdown splice diffs from `--dry-run`. Apply by re-running without `--dry-run` only after confirming the preview.
+
+## 5-Branch Conversational Onboarding Flow
+
+Collect one choice per branch (skip any branch already supplied by flags):
+
+1. **Storage** (`--storage`):
+   - `local` — file-backed local store (zero external services)
+   - `edge` — embedded Qdrant Edge vector store (default)
+   - `docker` — containerized Qdrant server
+   - `server` — remote Qdrant server via configured endpoint (read API key from env/file only, never inline in TOML)
+2. **Harness** (`--harness`):
+   - `claude` (Claude Code), `codex`, `antigravity`, `pi`, `all`, or `none`
+   - Hook installation merges non-destructively with existing harness hooks.
+3. **Repo Mode** (`--mode`):
+   - `new` — Greenfield repo setup (`artesian.toml`, hooks, optional instruction splice)
+   - `brownfield` — Existing repo with surgical marker splicing (`.bak` backup on first write, YAML frontmatter preserved, fails closed on malformed markers)
+   - Additional CLI branches: `existing` (attach to an existing collection), `migrate` (read-only inventory before migrating legacy notes), and `ci` (non-interactive deterministic setup)
+4. **Tracker** (`--tracker`, mapped to top-level `[projects.<name>.tracker]`):
+   - `jira` -> `provider = "jira"`
+   - `asana` -> `provider = "asana"`
+   - `notion` -> `provider = "notion"`
+   - `linear` -> `provider = "linear"`
+   - `trello` -> `provider = "trello"`
+   - `github` -> `provider = "gh"` (with `url_template` and `pr_url_template` for `gh-pr`)
+   - `obsidian` -> `provider = "obs"` (with validated `obsidian_base_url = "obsidian://open?vault=<vault>&file="`)
+   - `markdown` / `local` -> `provider = "local"`, `fallback = "headrace_markdown"`
+   - `none` -> `provider = "local"`, `fallback = "headrace_markdown"`, `auto_parse = false`
+5. **Autonomy** (`--autonomy`, controls spliced instruction blocks):
+   - `advisory` — recall-only (zero write or Stop directives)
+   - `assisted` — recall plus suggest storing durable facts and ask before revising
+   - `autonomous` — proactive store/revise/Stop memory discipline
+
+## Verification & Sync
+
+1. Verify MCP registrations, plugin bundle integrity (`rules/`, `skills/`, `hooks.json` schema, and `bin/artesian-mcp` version parity), running servers, and config resolution:
 
    ```sh
    artesian doctor --mcp
    ```
 
-3. If a native plugin is out of date or missing `rules/`, `skills/`, or valid `hooks.json`, sync it atomically:
+2. Sync native plugin assets atomically when outdated or missing files:
 
    ```sh
    artesian update
@@ -30,7 +72,8 @@ Use this skill when setting up, checking, or repairing Artesian memory for a pro
 
 ## Guardrails
 
-- Run dry-run previews before applying changes to existing configs or collections.
+- Always run `artesian onboard ... --dry-run` before applying changes.
+- Keep `MEMORY.md` as a thin compiled view/pointer rather than a parallel hand-edited log.
 - Never overwrite or delete unrelated MCP entries, hooks, or existing memory data.
-- Never commit secrets, API keys, or machine-local paths to version control.
+- Never embed secrets, API keys, bearer tokens, or machine-local/personal paths in generated TOML or committed files.
 - Do not switch an existing collection's embedding model in place; use migration workflows instead.

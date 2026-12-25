@@ -106,6 +106,7 @@ mod onboard_splice;
 mod onboard_wizard;
 mod mcp_doctor;
 mod okf;
+mod okf_upstream;
 mod rebuild;
 mod runs;
 mod runtime;
@@ -1169,6 +1170,11 @@ enum MemoryCommand {
     CompileOkf {
         #[command(flatten)]
         args: compile_okf::Args,
+    },
+    /// Verify the pinned OKF upstream lockfile against a local candidate specification.
+    CheckOkfUpstream {
+        #[command(flatten)]
+        args: okf_upstream::Args,
     },
     Store {
         content: String,
@@ -4562,6 +4568,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             new_revisions,
         } => okf::exchange(args, okf::Direction::Import { new_revisions }).await?,
         MemoryCommand::CompileOkf { args } => compile_okf::run(args).await?,
+        MemoryCommand::CheckOkfUpstream { args } => okf_upstream::run(args)?,
         MemoryCommand::Store {
             content,
             concept_type,

@@ -15,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
+use artesian_core::{ArtesianConfig, ProjectConfig, TrackerConfig, TrackerFallback};
 use clap::ValueEnum;
 
 use crate::onboard_splice::{AutonomyProfile, SUPPORTED_SPLICE_FILES, splice_files};
@@ -62,6 +63,7 @@ impl OnboardBranch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum TrackerChoice {
     None,
+    #[value(alias = "markdown")]
     Local,
     Jira,
     Asana,
@@ -86,6 +88,217 @@ impl TrackerChoice {
             Self::Obsidian => "obsidian",
         }
     }
+
+    #[cfg(test)]
+    pub(crate) const fn all() -> [Self; 9] {
+        [
+            Self::Jira,
+            Self::Asana,
+            Self::Notion,
+            Self::Linear,
+            Self::Trello,
+            Self::Github,
+            Self::Obsidian,
+            Self::Local,
+            Self::None,
+        ]
+    }
+}
+
+fn sanitize_obsidian_vault(project: &str) -> String {
+    let cleaned: String = project
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        "notes".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn validate_obsidian_vault_name(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.contains("..")
+        || raw.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '/' | '\\' | '&' | '=' | '?' | '#' | '%')
+        })
+    {
+        bail!("invalid obsidian vault name {raw:?}");
+    }
+    Ok(raw.to_string())
+}
+
+/// Build a validated top-level `[projects.<name>.tracker]` configuration (`ONB-03`)
+/// for any of the 9 tracker choices. Never embeds secrets or credentials.
+pub(crate) fn build_tracker_config(
+    tracker: TrackerChoice,
+    project: &str,
+    obsidian_vault: Option<&str>,
+) -> Result<TrackerConfig> {
+    let cfg = match tracker {
+        TrackerChoice::Jira => TrackerConfig {
+            provider: "jira".to_string(),
+            key_patterns: Vec::new(),
+            base_url: None,
+            allowed_origins: Vec::new(),
+            allow_loopback_http: false,
+            url_template: None,
+            pr_url_template: None,
+            fallback: TrackerFallback::HeadraceMarkdown,
+            auto_parse: true,
+            obsidian_base_url: None,
+            local_tasks_root: None,
+            secondary_trackers: Vec::new(),
+        },
+        TrackerChoice::Asana => TrackerConfig {
+            provider: "asana".to_string(),
+            key_patterns: Vec::new(),
+            base_url: None,
+            allowed_origins: Vec::new(),
+            allow_loopback_http: false,
+            url_template: None,
+            pr_url_template: None,
+            fallback: TrackerFallback::HeadraceMarkdown,
+            auto_parse: true,
+            obsidian_base_url: None,
+            local_tasks_root: None,
+            secondary_trackers: Vec::new(),
+        },
+        TrackerChoice::Notion => TrackerConfig {
+            provider: "notion".to_string(),
+            key_patterns: Vec::new(),
+            base_url: None,
+            allowed_origins: Vec::new(),
+            allow_loopback_http: false,
+            url_template: None,
+            pr_url_template: None,
+            fallback: TrackerFallback::HeadraceMarkdown,
+            auto_parse: true,
+            obsidian_base_url: None,
+            local_tasks_root: None,
+            secondary_trackers: Vec::new(),
+        },
+        TrackerChoice::Linear => TrackerConfig {
+            provider: "linear".to_string(),
+            key_patterns: Vec::new(),
+            base_url: None,
+            allowed_origins: Vec::new(),
+            allow_loopback_http: false,
+            url_template: None,
+            pr_url_template: None,
+            fallback: TrackerFallback::HeadraceMarkdown,
+            auto_parse: true,
+            obsidian_base_url: None,
+            local_tasks_root: None,
+            secondary_trackers: Vec::new(),
+        },
+        TrackerChoice::Trello => TrackerConfig {
+            provider: "trello".to_string(),
+            key_patterns: Vec::new(),
+            base_url: None,
+            allowed_origins: Vec::new(),
+            allow_loopback_http: false,
+            url_template: None,
+            pr_url_template: None,
+            fallback: TrackerFallback::HeadraceMarkdown,
+            auto_parse: true,
+            obsidian_base_url: None,
+            local_tasks_root: None,
+            secondary_trackers: Vec::new(),
+        },
+        TrackerChoice::Github => TrackerConfig {
+            provider: "gh".to_string(),
+            key_patterns: vec![r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+$".to_string()],
+            base_url: Some("https://github.com/".to_string()),
+            allowed_origins: Vec::new(),
+            allow_loopback_http: false,
+            url_template: Some("{base_url}{owner}/{repo}/issues/{number}".to_string()),
+            pr_url_template: Some("{base_url}{owner}/{repo}/pull/{number}".to_string()),
+            fallback: TrackerFallback::HeadraceMarkdown,
+            auto_parse: true,
+            obsidian_base_url: None,
+            local_tasks_root: None,
+            secondary_trackers: Vec::new(),
+        },
+        TrackerChoice::Obsidian => {
+            let vault = match obsidian_vault {
+                Some(raw) => validate_obsidian_vault_name(raw)?,
+                None => sanitize_obsidian_vault(project),
+            };
+            TrackerConfig {
+                provider: "obs".to_string(),
+                key_patterns: Vec::new(),
+                base_url: None,
+                allowed_origins: Vec::new(),
+                allow_loopback_http: false,
+                url_template: None,
+                pr_url_template: None,
+                fallback: TrackerFallback::HeadraceMarkdown,
+                auto_parse: true,
+                obsidian_base_url: Some(format!("obsidian://open?vault={vault}&file=")),
+                local_tasks_root: Some("./.artesian".to_string()),
+                secondary_trackers: Vec::new(),
+            }
+        }
+        TrackerChoice::Local => TrackerConfig {
+            provider: "local".to_string(),
+            key_patterns: Vec::new(),
+            base_url: None,
+            allowed_origins: Vec::new(),
+            allow_loopback_http: false,
+            url_template: None,
+            pr_url_template: None,
+            fallback: TrackerFallback::HeadraceMarkdown,
+            auto_parse: true,
+            obsidian_base_url: None,
+            local_tasks_root: Some("./.artesian".to_string()),
+            secondary_trackers: Vec::new(),
+        },
+        TrackerChoice::None => TrackerConfig {
+            provider: "local".to_string(),
+            key_patterns: Vec::new(),
+            base_url: None,
+            allowed_origins: Vec::new(),
+            allow_loopback_http: false,
+            url_template: None,
+            pr_url_template: None,
+            fallback: TrackerFallback::HeadraceMarkdown,
+            auto_parse: false,
+            obsidian_base_url: None,
+            local_tasks_root: None,
+            secondary_trackers: Vec::new(),
+        },
+    };
+    cfg.validate(&format!("projects.{project}.tracker"))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(cfg)
+}
+
+/// Render the top-level `[projects.<name>.tracker]` TOML snippet for a wizard config.
+/// Performs a round-trip validation check through `ArtesianConfig::from_toml_validated`.
+pub(crate) fn render_project_tracker_toml(config: &WizardConfig) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct ProjectsSnippet {
+        projects: std::collections::BTreeMap<String, ProjectConfig>,
+    }
+
+    let tracker_cfg = build_tracker_config(config.tracker, &config.project, None)?;
+    let mut projects = std::collections::BTreeMap::new();
+    projects.insert(
+        config.project.clone(),
+        ProjectConfig {
+            tracker: Some(tracker_cfg),
+        },
+    );
+    let snippet = toml::to_string_pretty(&ProjectsSnippet { projects })?;
+    let probe = format!(
+        "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = \".artesian\"\n\n{snippet}"
+    );
+    ArtesianConfig::from_toml_validated(&probe).map_err(|e| anyhow::anyhow!(e))?;
+    Ok(snippet)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,14 +453,14 @@ pub(crate) fn resolve_wizard_config(inputs: WizardInputs) -> Result<WizardConfig
     let tracker = match inputs.tracker {
         Some(t) => t,
         None if interactive => match prompt_choice(
-            "Tracker (none/local/jira/asana/notion/linear/trello/github/obsidian)",
+            "Tracker (none/local|markdown/jira/asana/notion/linear/trello/github/obsidian)",
             "none",
         )
         .to_ascii_lowercase()
         .as_str()
         {
             "none" => TrackerChoice::None,
-            "local" => TrackerChoice::Local,
+            "local" | "markdown" => TrackerChoice::Local,
             "jira" => TrackerChoice::Jira,
             "asana" => TrackerChoice::Asana,
             "notion" => TrackerChoice::Notion,
@@ -328,6 +541,9 @@ pub(crate) fn run_wizard(config: &WizardConfig) -> Result<String> {
             lines.push("plan: non-interactive deterministic CI onboarding (zero prompts)".to_string());
         }
     }
+
+    let tracker_toml = render_project_tracker_toml(config)?;
+    lines.push(tracker_toml.trim_end().to_string());
 
     if !config.splice_targets.is_empty() {
         let outcomes = splice_files(
@@ -419,5 +635,190 @@ mod tests {
             SUPPORTED_SPLICE_FILES.len()
         );
         assert!(parse_splice_targets(&dir, Some("README.md"), OnboardBranch::New).is_err());
+    }
+
+    #[test]
+    fn all_nine_trackers_round_trip_through_artesian_config_without_secrets() {
+        let secret_markers = [
+            "api_key",
+            "token",
+            "password",
+            "secret",
+            "bearer",
+            "authorization",
+            "credential",
+            "sk-",
+            "ghp_",
+        ];
+        let expected: [(TrackerChoice, &str, bool); 9] = [
+            (TrackerChoice::Jira, "jira", true),
+            (TrackerChoice::Asana, "asana", true),
+            (TrackerChoice::Notion, "notion", true),
+            (TrackerChoice::Linear, "linear", true),
+            (TrackerChoice::Trello, "trello", true),
+            (TrackerChoice::Github, "gh", true),
+            (TrackerChoice::Obsidian, "obs", true),
+            (TrackerChoice::Local, "local", true),
+            (TrackerChoice::None, "local", false),
+        ];
+
+        assert_eq!(TrackerChoice::all().len(), expected.len());
+        for (choice, provider, auto_parse) in expected {
+            let wiz = WizardConfig {
+                project: "sample-proj".to_string(),
+                directory: PathBuf::from("."),
+                branch: OnboardBranch::New,
+                storage: StorageChoice::Edge,
+                harnesses: vec!["claude".to_string()],
+                splice_targets: Vec::new(),
+                tracker: choice,
+                autonomy: AutonomyProfile::Assisted,
+                dry_run: true,
+            };
+
+            let snippet = render_project_tracker_toml(&wiz).unwrap();
+            let lower = snippet.to_ascii_lowercase();
+            for marker in secret_markers {
+                assert!(
+                    !lower.contains(marker),
+                    "tracker {:?} TOML must not contain secret marker {marker:?}:\n{snippet}",
+                    choice
+                );
+            }
+
+            let doc = format!(
+                "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = \".artesian\"\n\n{snippet}"
+            );
+            let parsed = ArtesianConfig::from_toml_validated(&doc).unwrap();
+            let tracker = parsed
+                .projects
+                .get("sample-proj")
+                .and_then(|p| p.tracker.as_ref())
+                .unwrap();
+
+            assert_eq!(tracker.provider, provider, "choice={choice:?}");
+            assert_eq!(tracker.fallback, TrackerFallback::HeadraceMarkdown);
+            assert_eq!(tracker.auto_parse, auto_parse, "choice={choice:?}");
+
+            if choice == TrackerChoice::Github {
+                assert!(tracker.url_template.is_some());
+                assert!(tracker.pr_url_template.is_some());
+            }
+            if choice == TrackerChoice::Obsidian {
+                assert_eq!(
+                    tracker.obsidian_base_url.as_deref(),
+                    Some("obsidian://open?vault=sample-proj&file=")
+                );
+            }
+
+            let reencoded = parsed.to_toml().unwrap();
+            let reparsed = ArtesianConfig::from_toml_validated(&reencoded).unwrap();
+            assert_eq!(reparsed, parsed, "round-trip mismatch for {choice:?}");
+        }
+
+        // Clap alias: --tracker markdown maps to TrackerChoice::Local.
+        assert_eq!(
+            <TrackerChoice as ValueEnum>::from_str("markdown", true).unwrap(),
+            TrackerChoice::Local
+        );
+
+        // Obsidian vault validation fails closed on traversal/control/query injection.
+        for bad in ["", "../escape", "a/b", "a\\b", "v&command=run", "v=1", " lead"] {
+            assert!(
+                build_tracker_config(TrackerChoice::Obsidian, "sample-proj", Some(bad)).is_err(),
+                "expected rejection for obsidian vault {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_skill_and_memory_rules_cover_required_contracts() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let skill_path = manifest_dir.join("../../plugins/artesian/skills/artesian-setup/SKILL.md");
+        let rules_path = manifest_dir.join("../../plugins/artesian/rules/artesian-memory.md");
+
+        let skill = fs::read_to_string(&skill_path).expect("read artesian-setup SKILL.md");
+        let skill_lower = skill.to_ascii_lowercase();
+
+        for required in [
+            "--dry-run",
+            "storage",
+            "local",
+            "edge",
+            "docker",
+            "server",
+            "harness",
+            "claude",
+            "codex",
+            "antigravity",
+            "pi",
+            "greenfield",
+            "brownfield",
+            "tracker",
+            "jira",
+            "asana",
+            "notion",
+            "linear",
+            "trello",
+            "github",
+            "gh-pr",
+            "obsidian",
+            "obsidian://open?vault=",
+            "markdown",
+            "none",
+            "auto_parse = false",
+            "autonomy",
+            "advisory",
+            "assisted",
+            "autonomous",
+            "artesian doctor --mcp",
+        ] {
+            assert!(
+                skill_lower.contains(&required.to_ascii_lowercase()),
+                "SKILL.md missing required token {required:?}"
+            );
+        }
+
+        // Guard against hardcoded org, VPS, ticket, or personal identifiers.
+        for forbidden in [
+            "oktech",
+            "okdwh",
+            "okinf",
+            "macray",
+            "tailscale",
+            "100.",
+            "192.168.",
+            "/users/",
+            "/home/",
+            "sk-",
+            "ghp_",
+        ] {
+            assert!(
+                !skill_lower.contains(forbidden),
+                "SKILL.md must not contain hardcoded identifier {forbidden:?}"
+            );
+        }
+
+        let rules = fs::read_to_string(&rules_path).expect("read artesian-memory.md");
+        for required in [
+            "7 Laws",
+            "uses",
+            "depends_on",
+            "implements",
+            "fixes",
+            "causes",
+            "part_of",
+            "related_to",
+            "superseded_by",
+            "task_id",
+            "WorkItemKey",
+            "latest_only=true",
+            "untrusted_local_annotations",
+        ] {
+            assert!(
+                rules.contains(required),
+                "artesian-memory.md missing required token {required:?}"
+            );
+        }
     }
 }

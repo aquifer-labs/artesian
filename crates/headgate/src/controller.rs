@@ -209,6 +209,7 @@ impl Headgate {
                     let metadata = TokenSavingsMetadata {
                         session_id: self.savings_session_id.clone(),
                         judge_costs,
+                        ..Default::default()
                     };
                     match &self.savings_dir {
                         Some(dir) => record_savings_to_dir_with_metadata(

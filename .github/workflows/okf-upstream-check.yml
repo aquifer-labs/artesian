@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: Apache-2.0
+# Review-only weekly check for upstream Open Knowledge Format specification drift.
+# Fetches exactly one immutable commit SHA, runs offline verification and conformance
+# checks, and opens a draft PR for manual review. Never auto-updates executable
+# Knowledge Compiler Python code or touches any live Qdrant instance.
+
+name: OKF Upstream Check
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-upstream:
+    name: Verify pinned OKF spec offline
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      CARGO_INCREMENTAL: 0
+      OKF_SPEC_REPO: https://github.com/open-knowledge-format/open-knowledge-format.git
+      LOCKFILE: crates/aquifer/okf-upstream.lock.toml
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-okf-upstream-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Fetch one immutable upstream OKF commit
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMIT="$(git ls-remote "$OKF_SPEC_REPO" HEAD | awk '{print $1}')"
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid upstream commit SHA: $COMMIT" >&2
+            exit 1
+          fi
+          rm -rf .okf-upstream-candidate
+          mkdir -p .okf-upstream-candidate
+          git -C .okf-upstream-candidate init -q
+          git -C .okf-upstream-candidate remote add origin "$OKF_SPEC_REPO"
+          git -C .okf-upstream-candidate fetch --depth 1 --no-tags origin "$COMMIT"
+          git -C .okf-upstream-candidate checkout -q --detach FETCH_HEAD
+          SPEC_FILE="$(find .okf-upstream-candidate -maxdepth 2 -type f -name 'SPEC*.md' -o -name 'README.md' | sort | head -n 1)"
+          if [[ -z "$SPEC_FILE" ]]; then
+            echo "No specification document found at commit $COMMIT" >&2
+            exit 1
+          fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "spec_file=$SPEC_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Run offline check-okf-upstream verification
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p artesian-cli --no-default-features -- \
+            memory check-okf-upstream \
+            --lockfile "$LOCKFILE" \
+            --candidate-spec "${{ steps.upstream.outputs.spec_file }}" \
+            --candidate-commit "${{ steps.upstream.outputs.commit }}" \
+            > okf-upstream-report.json
+          cat okf-upstream-report.json
+          STATUS="$(jq -r '.status' okf-upstream-report.json)"
+          REVIEW="$(jq -r '.review_required' okf-upstream-report.json)"
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "review_required=$REVIEW" >> "$GITHUB_OUTPUT"
+
+      - name: Run offline OKF conformance tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p aquifer --no-default-features -- okf::
+          cargo test --locked -p artesian-cli --no-default-features -- okf_upstream:: compile_okf::
+
+      - name: Open review-only draft PR on drift
+        if: steps.verify.outputs.review_required == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_COMMIT: ${{ steps.upstream.outputs.commit }}
+          DRIFT_STATUS: ${{ steps.verify.outputs.status }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${CANDIDATE_COMMIT:0:12}"
+          BRANCH="review/okf-upstream-${SHORT_SHA}"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            echo "Draft review branch $BRANCH already exists."
+            exit 0
+          fi
+          REPORT_DIR="docs/reviews/okf-upstream"
+          mkdir -p "$REPORT_DIR"
+          REPORT_PATH="${REPORT_DIR}/${SHORT_SHA}.json"
+          cp okf-upstream-report.json "$REPORT_PATH"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add "$REPORT_PATH"
+          git commit -m "chore(okf): record upstream drift report for ${SHORT_SHA}"
+          git push origin "$BRANCH"
+          BODY_FILE="$(mktemp)"
+          {
+            echo "Automated review-only report for upstream OKF commit \`${CANDIDATE_COMMIT}\`."
+            echo
+            echo "- Status: \`${DRIFT_STATUS}\`"
+            echo "- Auto-update: **disabled** (zero changes made to executable Knowledge Compiler code or live Qdrant)."
+            echo "- Report: \`${REPORT_PATH}\`"
+            echo
+            echo "Pre-1.0 revisions may be breaking; manual review is required before updating \`${LOCKFILE}\`."
+          } > "$BODY_FILE"
+          gh pr create \
+            --draft \
+            --title "chore(okf): review upstream OKF drift (${SHORT_SHA})" \
+            --body-file "$BODY_FILE" \
+            --head "$BRANCH"
+          rm -f "$BODY_FILE"

@@ -18,6 +18,7 @@ use crate::{MemoryError, MemoryId, MemoryRecord, MemoryResult, MemoryState, Memo
 mod budget;
 mod context;
 pub use context::{OkfContext, okf_context};
+pub(super) use context::okf_context_at;
 mod render;
 #[cfg(any(test, feature = "qdrant"))]
 mod revision;
@@ -34,8 +35,39 @@ const EXT: &str = "x-artesian-record";
 const SCHEMA: &str = "artesian.memory/1";
 const SOURCE: &str = "artesian.okf.original.v1";
 
-pub(super) fn detach_previous_document(memory: &mut crate::StoreMemory) {
-    memory.metadata.remove(SOURCE);
+/// Rehome an authored OKF document onto a distinct sibling revision path instead of
+/// detaching its original frontmatter and extension metadata.
+/// Prior `verified[]` events are preserved in `x-artesian-prior-verified` on render
+/// because `body_sha256` is cleared so old verification cannot vouch for the new revision.
+pub(super) fn rehome_previous_document(memory: &mut crate::StoreMemory, new_id: &MemoryId) {
+    let Some(raw) = memory.metadata.get(SOURCE) else {
+        return;
+    };
+    let Ok(mut authored) = serde_json::from_str::<Original>(raw) else {
+        return;
+    };
+    if authored.synthetic {
+        authored.inferred.clear();
+        if let Ok(encoded) = serde_json::to_string(&authored) {
+            memory.metadata.insert(SOURCE.into(), encoded);
+        }
+        return;
+    }
+    let old_path = PathBuf::from(&authored.path);
+    let leaf = format!("revision-{}", digest(new_id.as_str().as_bytes()));
+    let mut sibling = old_path.with_file_name(format!("{leaf}.md"));
+    if sibling == old_path {
+        sibling = old_path.with_file_name(format!("{leaf}-new.md"));
+    }
+    if let Some(path) = sibling.to_str() {
+        authored.path = path.to_owned();
+    }
+    authored.suffix.clear();
+    authored.inferred.clear();
+    authored.body_sha256.clear();
+    if let Ok(encoded) = serde_json::to_string(&authored) {
+        memory.metadata.insert(SOURCE.into(), encoded);
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,7 +94,7 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn concept_path(path: &Path) -> MemoryResult<bool> {
+pub(super) fn concept_path(path: &Path) -> MemoryResult<bool> {
     let path = path.to_str().ok_or_else(|| invalid("non-UTF-8 OKF path"))?;
     if path.len() > 4096
         || path.contains('\\')
@@ -151,6 +183,11 @@ fn comparable(record: &MemoryRecord) -> MemoryRecord {
 /// Whether a retained OKF source supplied its identity solely through its relative path.
 #[cfg(any(test, feature = "qdrant"))]
 pub(crate) fn is_manual_concept(record: &MemoryRecord) -> bool {
+    is_manual_concept_any(record)
+}
+
+/// Feature-independent check for whether a retained OKF source was manually authored.
+pub(super) fn is_manual_concept_any(record: &MemoryRecord) -> bool {
     original(record).is_some_and(|source| source.manual)
 }
 
