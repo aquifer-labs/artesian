@@ -71,6 +71,238 @@ const DEFAULT_MAX_COMPACTION_FILES = 30;
 const DEFAULT_MAX_PREV_SUMMARY_CHARS = 6000;
 const DEFAULT_DREAM_KEEP = 5;
 const DEFAULT_DREAM_COOLDOWN_SEC = 1800;
+const DEFAULT_PROMPT_RECALL_MAX_TOKENS = 350;
+const DEFAULT_PROMPT_RECALL_TIMEOUT_MS = 2500;
+const CANDIDATE_QUEUE_MAX_ENTRIES = 200;
+const CANDIDATE_QUEUE_MAX_BYTES = 512 * 1024;
+const CANDIDATE_QUEUE_TTL_MS = 14 * 86_400 * 1000;
+const CANDIDATE_MAX_CHARS = 1500;
+
+export interface CandidateQueueScope {
+  collection: string;
+  project: string;
+  boundaryId: string;
+}
+
+export interface CandidateEntry {
+  seq: number;
+  id: string;
+  scope_hash: string;
+  content_hash: string;
+  collection: string;
+  project: string;
+  boundary_id: string;
+  harness: string;
+  event: string;
+  kind: string;
+  content: string;
+  session_id?: string;
+  created_at: string;
+}
+
+export function computeCandidateScopeHash(scope: CandidateQueueScope): string {
+  return createHash("sha256")
+    .update(`${scope.collection}\0${scope.project}\0${scope.boundaryId}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export function resolveCandidateQueuePath(
+  scope: CandidateQueueScope,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const statsDir = env.ARTESIAN_STATS_DIR?.trim();
+  const xdgState = env.XDG_STATE_HOME?.trim();
+  const base = statsDir
+    ? statsDir
+    : xdgState
+      ? path.join(xdgState, "artesian")
+      : path.join(os.homedir(), ".artesian");
+  return path.join(base, "candidates", `${computeCandidateScopeHash(scope)}.jsonl`);
+}
+
+const KNOWN_SECRET_PREFIX_RE =
+  /^(?:sk-|sk-ant-|sk-proj-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|AKIA|ASIA|xox[baprs]-|AIza|glpat-|npm_|pypi-|hf_).{8,}$/;
+
+/** Fail-closed secret detector matching crates/artesian-cli/src/candidate_queue.rs. */
+export function isSecretOrUncertain(text: string): boolean {
+  const lower = (text ?? "").toLowerCase();
+  if (lower.includes("-----begin ") && lower.includes("private key-----")) return true;
+  if (lower.includes("bearer ") || lower.includes("authorization: basic ")) return true;
+  if (/[a-z][a-z0-9+.-]*:\/\/[^/\s?#]*:[^/\s?#@]*@/i.test(text ?? "")) return true;
+  for (const line of (text ?? "").split(/\r?\n/)) {
+    const ll = line.toLowerCase();
+    const hasKey = /(?:password|passwd|api_key|apikey|api key|client_secret|access_key|secret_key|private_key|auth_token|access_token|refresh_token|x-api-key|secret|credential|token)/.test(ll);
+    if (hasKey && (ll.includes("=") || ll.includes(":"))) {
+      const idx = ll.indexOf("=") >= 0 ? ll.indexOf("=") : ll.indexOf(":");
+      const val = line.slice(idx + 1).trim().toLowerCase();
+      if (val && val !== "none" && val !== "null" && val !== "redacted" && val !== "[redacted]") {
+        return true;
+      }
+    }
+  }
+  for (const rawTok of (text ?? "").split(/[\s"',;()[\]{}]+/)) {
+    const tok = rawTok.replace(/^[.`<>]+|[.`<>]+$/g, "");
+    if (!tok) continue;
+    if (KNOWN_SECRET_PREFIX_RE.test(tok)) return true;
+    if (tok.startsWith("eyJ") && tok.length >= 32 && tok.split(".").length === 3) return true;
+    if (
+      tok.length >= 32 &&
+      !tok.startsWith("http://") &&
+      !tok.startsWith("https://") &&
+      !(tok.includes("/") && !tok.includes("+") && !tok.includes("=")) &&
+      /^[A-Za-z0-9_+\-/=]+$/.test(tok)
+    ) {
+      const mixed = /[A-Z]/.test(tok) && /[a-z]/.test(tok) && /[0-9]/.test(tok);
+      const longHex = tok.length >= 40 && /^[0-9a-fA-F]+$/.test(tok);
+      const distinct = new Set(tok).size;
+      if ((mixed || longHex) && distinct >= 14) return true;
+    }
+  }
+  return false;
+}
+
+export function detectCandidateSalience(raw: string): string | undefined {
+  if (!raw || isNonAnchorPrompt(raw)) return undefined;
+  const cleaned = stripHostPromptWrappers(raw).trim();
+  if (cleaned.length < 24 || isTrivialAck(cleaned)) return undefined;
+  if (!cleaned.includes("\n") && cleaned.endsWith("?") && !cleaned.includes(".")) return undefined;
+  const lower = cleaned.toLowerCase();
+  const rules: Array<[string, readonly string[]]> = [
+    ["invariant", ["invariant", "must never", "always use", "never use", "never dump", "fail closed", "fail-closed", "hard rule", "инвариант", "никогда не", "всегда используй"]],
+    ["decision", ["decided to", "decision:", "we chose", "agreed to", "standardize on", "canonical format", "решили ", "решение:", "выбрали "]],
+    ["fix", ["root cause", "fixed by", "fix was", "resolved by", "regression test", "verified fix", "причина:", "исправили через", "корневая причина"]],
+    ["rejected", ["rejected ", "ruled out", "won't work", "did not work", "avoid using", "deprecated ", "отклонили", "не подходит"]],
+    ["gotcha", ["gotcha", "workaround", "caveat", "watch out", "silently fails", "pitfall", "подводный камень", "обходной путь"]],
+    ["config", ["timeout =", "timeout=", "default_port", "port =", "port=", "threshold", "cap =", "max_entries", "ttl =", "0600", "0700"]],
+  ];
+  for (const [kind, needles] of rules) {
+    if (needles.some((n) => lower.includes(n))) return kind;
+  }
+  return undefined;
+}
+
+/** Append a candidate entry to the scope-bound 0600 JSONL queue (fail-closed on secrets). */
+export function appendScopedCandidate(opts: {
+  scope: CandidateQueueScope;
+  event: string;
+  content: string;
+  harness?: string;
+  sessionId?: string;
+  env?: Record<string, string | undefined>;
+  now?: Date;
+  forceKind?: string;
+}): { status: "enqueued" | "duplicate" | "dropped_secret" | "dropped_not_salient"; path: string; entry?: CandidateEntry } {
+  const queuePath = resolveCandidateQueuePath(opts.scope, opts.env ?? process.env);
+  const cleaned = stripHostPromptWrappers(opts.content).trim().slice(0, CANDIDATE_MAX_CHARS);
+  if (!cleaned) return { status: "dropped_not_salient", path: queuePath };
+  if (isSecretOrUncertain(cleaned)) return { status: "dropped_secret", path: queuePath };
+  const kind = opts.forceKind ?? detectCandidateSalience(cleaned);
+  if (!kind) return { status: "dropped_not_salient", path: queuePath };
+
+  const dir = path.dirname(queuePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Ignore on non-POSIX filesystems.
+  }
+
+  const now = opts.now ?? new Date();
+  const cutoffMs = now.getTime() - CANDIDATE_QUEUE_TTL_MS;
+  const scopeHash = computeCandidateScopeHash(opts.scope);
+  const normalized = cleaned.replace(/\s+/g, " ").toLowerCase();
+  const contentHash = createHash("sha256").update(normalized).digest("hex").slice(0, 32);
+
+  let entries: CandidateEntry[] = [];
+  if (fs.existsSync(queuePath)) {
+    const raw = fs.readFileSync(queuePath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        const parsed = JSON.parse(t) as CandidateEntry;
+        const ts = Date.parse(parsed.created_at);
+        if (Number.isFinite(ts) && ts >= cutoffMs) entries.push(parsed);
+      } catch {
+        // Ignore corrupt trailing line.
+      }
+    }
+  }
+
+  if (entries.some((e) => e.scope_hash === scopeHash && e.content_hash === contentHash)) {
+    return { status: "duplicate", path: queuePath };
+  }
+
+  const maxSeq = entries.reduce((m, e) => (e.seq > m ? e.seq : m), 0);
+  const entry: CandidateEntry = {
+    seq: maxSeq + 1,
+    id: `cand-${scopeHash}-${maxSeq + 1}`,
+    scope_hash: scopeHash,
+    content_hash: contentHash,
+    collection: opts.scope.collection,
+    project: opts.scope.project,
+    boundary_id: opts.scope.boundaryId,
+    harness: opts.harness ?? "pi",
+    event: opts.event,
+    kind,
+    content: cleaned,
+    ...(opts.sessionId ? { session_id: opts.sessionId } : {}),
+    created_at: now.toISOString(),
+  };
+  entries.push(entry);
+  if (entries.length > CANDIDATE_QUEUE_MAX_ENTRIES) {
+    entries = entries.slice(entries.length - CANDIDATE_QUEUE_MAX_ENTRIES);
+  }
+  let serialized = "";
+  while (entries.length > 0) {
+    serialized = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+    if (Buffer.byteLength(serialized, "utf8") <= CANDIDATE_QUEUE_MAX_BYTES) break;
+    entries.shift();
+  }
+
+  const tmpPath = path.join(dir, `.${path.basename(queuePath)}.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tmpPath, serialized, { mode: 0o600 });
+  try {
+    fs.chmodSync(tmpPath, 0o600);
+  } catch {
+    // Ignore on non-POSIX filesystems.
+  }
+  fs.renameSync(tmpPath, queuePath);
+  try {
+    fs.chmodSync(queuePath, 0o600);
+  } catch {
+    // Ignore on non-POSIX filesystems.
+  }
+  return { status: "enqueued", path: queuePath, entry };
+}
+
+export function buildPromptRecallArgs(query: string, configPath?: string, project?: string): string[] {
+  return [
+    "memory",
+    "context",
+    "--limit",
+    "4",
+    "--index-chars",
+    String(DEFAULT_PROMPT_RECALL_MAX_TOKENS * 4),
+    ...(project ? ["--project", project] : []),
+    ...(configPath ? ["--config", configPath] : []),
+    boundText(query, 240),
+  ];
+}
+
+/** Empty-suppressed, token-bounded formatter for before_agent_start recall (<=350 tokens). */
+export function formatBoundedRecall(
+  rawStdout: string,
+  maxTokens: number = DEFAULT_PROMPT_RECALL_MAX_TOKENS,
+): string | undefined {
+  if (!rawStdout || !hasMeaningfulOutput(rawStdout)) return undefined;
+  const cleaned = filterSessionSnapshotsFromText(rawStdout);
+  if (!cleaned || !hasMeaningfulOutput(cleaned)) return undefined;
+  const maxChars = Math.max(0, maxTokens * 4);
+  if (maxChars === 0) return undefined;
+  return boundText(cleaned, maxChars);
+}
 
 export interface ArtesianCliResult {
   ok: boolean;
@@ -865,6 +1097,7 @@ export function boundPreviousSummary(
 const SYNTHETIC_CUSTOM_TYPES = new Set([
   "artesian-session-anchor",
   "artesian-compaction-recovery",
+  "artesian-prompt-recall",
 ]);
 
 function isSyntheticCustomMessage(msg: unknown): boolean {
@@ -1100,21 +1333,65 @@ export default function registerArtesian(pi: ExtensionAPI) {
     });
   }
 
-  if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_PRIMARY_MEMORY === "1") {
-    pi.on("before_agent_start" as any, async (event: unknown) => {
-      const guidelines = (event as { systemPromptOptions?: { promptGuidelines?: unknown } })
-        ?.systemPromptOptions?.promptGuidelines;
-      if (!Array.isArray(guidelines)) return;
-      const guideline = hostMcpProvider
-        ? buildPrimaryMemoryGuideline(discoverHostMcpProvider(pi, hostMcpProvider))
-        : buildPrimaryMemoryGuideline();
-      if (guideline && !guidelines.includes(guideline)) {
-        guidelines.push(guideline);
+  if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_LIFECYCLE !== "0") {
+    const queueScope: CandidateQueueScope = {
+      collection: process.env.ARTESIAN_COLLECTION?.trim() || "default",
+      project: explicitProject || "shared",
+      boundaryId,
+    };
+
+    pi.on("before_agent_start" as any, async (event: unknown, ctx?: SessionContext) => {
+      if (process.env.ARTESIAN_PI_PRIMARY_MEMORY === "1") {
+        const guidelines = (event as { systemPromptOptions?: { promptGuidelines?: unknown } })
+          ?.systemPromptOptions?.promptGuidelines;
+        if (Array.isArray(guidelines)) {
+          const guideline = hostMcpProvider
+            ? buildPrimaryMemoryGuideline(discoverHostMcpProvider(pi, hostMcpProvider))
+            : buildPrimaryMemoryGuideline();
+          if (guideline && !guidelines.includes(guideline)) {
+            guidelines.push(guideline);
+          }
+        }
+      }
+      if (!cliAvailable || process.env.ARTESIAN_PI_PROMPT_RECALL === "0") return;
+      const rawPrompt = extractContentText(
+        (event as { prompt?: unknown; userMessage?: unknown; message?: unknown })?.prompt ??
+          (event as { userMessage?: unknown })?.userMessage ??
+          (event as { message?: { content?: unknown } })?.message?.content,
+      );
+      const cleanedPrompt = stripHostPromptWrappers(rawPrompt);
+      if (!cleanedPrompt || isTrivialAck(cleanedPrompt) || isNonAnchorPrompt(cleanedPrompt)) return;
+      try {
+        appendScopedCandidate({
+          scope: queueScope,
+          event: "before_agent_start",
+          content: cleanedPrompt,
+          sessionId: ctx?.sessionManager?.getSessionId?.(),
+        });
+      } catch {
+        // Fail-open when candidate queue cannot be written.
+      }
+      const timeoutMs = parsePositiveInt(
+        process.env.ARTESIAN_PI_RECALL_TIMEOUT_MS,
+        DEFAULT_PROMPT_RECALL_TIMEOUT_MS,
+      );
+      const recallRes = await runArtesianCli(
+        binary,
+        buildPromptRecallArgs(cleanedPrompt, configPath, explicitProject),
+        timeoutMs,
+      );
+      if (!recallRes.ok) return;
+      const bounded = formatBoundedRecall(recallRes.stdout, DEFAULT_PROMPT_RECALL_MAX_TOKENS);
+      if (!bounded) return;
+      if (typeof pi.sendMessage === "function") {
+        pi.sendMessage({
+          customType: "artesian-prompt-recall",
+          content: bounded,
+          display: false,
+        });
       }
     });
-  }
 
-  if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_LIFECYCLE !== "0") {
     pi.on("session_start", async (event, ctx) => {
       if (event?.reason !== "startup" && event?.reason !== "resume") return;
       if (hostMcpProvider) {
@@ -1203,6 +1480,16 @@ export default function registerArtesian(pi: ExtensionAPI) {
       pi.on("agent_end" as any, async (event: unknown, ctx?: { sessionManager?: { getSessionId?: () => string } }) => {
         const summary = summarizeAgentEndMessages((event as { messages?: unknown })?.messages);
         if (!summary) return;
+        try {
+          appendScopedCandidate({
+            scope: queueScope,
+            event: "agent_end",
+            content: `${summary.currentTask}\n${summary.nextStep}`,
+            sessionId: ctx?.sessionManager?.getSessionId?.(),
+          });
+        } catch {
+          // Fail-open when candidate queue cannot be written.
+        }
         if (store) {
           store.upsertAnchor({
             ...anchorKey(ctx),
@@ -1301,6 +1588,18 @@ export default function registerArtesian(pi: ExtensionAPI) {
       const compactSummaryText = compactEntry?.summary;
       const distilled = summarizeCompactionEntry(compactSummaryText);
       const sessionId = ctx?.sessionManager?.getSessionId?.() || "pi-session";
+      if (distilled) {
+        try {
+          appendScopedCandidate({
+            scope: queueScope,
+            event: "session_compact",
+            content: `${distilled.currentTask}\n${distilled.nextStep}`,
+            sessionId,
+          });
+        } catch {
+          // Fail-open when candidate queue cannot be written.
+        }
+      }
 
       if (store) {
         const key = anchorKey(ctx);

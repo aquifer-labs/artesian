@@ -37,6 +37,7 @@ pub enum HistoryValue {
 pub enum ProjectionChange {
     Activate,
     Retire,
+    Retract,
 }
 
 impl ProjectionChange {
@@ -47,12 +48,272 @@ impl ProjectionChange {
                 MemoryState::Active
             }
             Self::Retire if staged || record.state == MemoryState::Active => MemoryState::Archived,
+            Self::Retract if staged || record.state != MemoryState::Retracted => {
+                record.metadata.insert(
+                    crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(),
+                    crate::v2_ext::LifecycleState::Retracted.as_str().into(),
+                );
+                MemoryState::Retracted
+            }
             _ => return false,
         };
         record.state = next;
         record.metadata.remove(PHASE);
         true
     }
+}
+
+#[cfg(feature = "vector")]
+pub(crate) fn is_retracted_record_metadata(metadata: &std::collections::BTreeMap<String, String>) -> bool {
+    metadata
+        .get(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY)
+        .is_some_and(|v| v == crate::v2_ext::LifecycleState::Retracted.as_str())
+        || metadata.contains_key("retracted_at")
+}
+
+#[cfg(feature = "vector")]
+pub(crate) struct LinkCommit {
+    pub new_id: MemoryId,
+    pub old_ids: Vec<MemoryId>,
+    pub body: StoreMemory,
+}
+
+/// Commit a relation link mutation through the durable `ControlJournal` using CAS.
+/// Returns the new generation ID, predecessor row IDs to retire, and frozen body.
+#[cfg(feature = "vector")]
+pub(crate) async fn commit_link_journal(
+    journal: &ControlJournal,
+    node: &QualifiedNode,
+    head_record: &MemoryRecord,
+    relation: &crate::Relation,
+    linked_at: &str,
+) -> MemoryResult<LinkCommit> {
+    let key = node.control_key();
+    for _ in 0..4 {
+        let head = journal.head(&key).await?;
+        let (mut body, before) = if let Some(head) = &head {
+            let value = read_value(journal, &key, head).await?;
+            if is_retracted_record_metadata(&value.body.metadata) {
+                return Err(invalid("cannot link a retracted memory"));
+            }
+            (value.body, Predecessor::Managed(value.id))
+        } else {
+            (
+                body_from_record(head_record),
+                Predecessor::Legacy {
+                    chosen: head_record.id.clone(),
+                    retired: vec![head_record.id.clone()],
+                },
+            )
+        };
+        let old_ids = match &before {
+            Predecessor::Managed(id) => vec![id.clone()],
+            Predecessor::Legacy { retired, .. } => retired.clone(),
+        };
+        if body.relations.contains(relation) {
+            return Ok(LinkCommit {
+                new_id: before.id().clone(),
+                old_ids: Vec::new(),
+                body,
+            });
+        }
+        if body.relations.len() >= crate::graph::MAX_RELATIONS_PER_RECORD {
+            return Err(invalid(&format!(
+                "node {:?} already has the maximum {} relations",
+                node.node_id,
+                crate::graph::MAX_RELATIONS_PER_RECORD
+            )));
+        }
+        body.relations = crate::graph::normalize_relations(
+            body.relations
+                .iter()
+                .cloned()
+                .chain(std::iter::once(relation.clone())),
+            &node.node_id,
+        );
+        body.metadata.insert("linked_at".into(), linked_at.into());
+        body.metadata.remove(GROUP);
+        body.metadata.remove(PHASE);
+        let parent = before.id().clone();
+        let version = body
+            .metadata
+            .get("artesian.ocf_version")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1)
+            .saturating_add(1);
+        body.metadata
+            .insert("artesian.ocf_version".into(), version.to_string());
+        body.metadata
+            .insert(crate::okf::REVISION_PARENT_ID.into(), parent.to_string());
+        let edge_hash = digest("memory-link-edge", &(&parent, relation))?;
+        let request_id = format!("link:{}:{}", parent.as_str(), &edge_hash[..16]);
+        let fingerprint = digest("link-intent", &(&key, &parent, relation))?;
+        let id = projection_id(
+            node,
+            digest("memory-link-projection", &(&key, &request_id))?,
+        )?;
+        let value = RevisionValue {
+            id: id.clone(),
+            before: Some(before),
+            body: body.clone(),
+            reason: Some(format!("link {}", relation.predicate)),
+            evidence: None,
+        };
+        let (reference, prepared) = prepare(journal, &key, &request_id, &fingerprint, &value).await?;
+        let outcome = journal
+            .commit(
+                &key,
+                ControlRequest {
+                    expected: head.map(|h| h.id),
+                    request_id,
+                    fingerprint,
+                    value_ref: reference,
+                    recorded_at: prepared.body.created_at,
+                    visible_until: None,
+                },
+            )
+            .await?;
+        if !matches!(outcome, ControlOutcome::Conflict { .. }) {
+            return Ok(LinkCommit {
+                new_id: prepared.id,
+                old_ids,
+                body: prepared.body,
+            });
+        }
+    }
+    Err(invalid(
+        "link conflicted repeatedly with concurrent revisions; retry after refreshing head",
+    ))
+}
+
+/// Commit a retraction mutation through the durable `ControlJournal` using CAS.
+/// Returns the predecessor row IDs that must be transitioned to `MemoryState::Retracted`.
+#[cfg(feature = "vector")]
+pub(crate) async fn commit_retract_journal(
+    journal: &ControlJournal,
+    node: &QualifiedNode,
+    sources: &[MemoryRecord],
+    reason: Option<&str>,
+    superseded_by: Option<&str>,
+    supersede_relation: &crate::Relation,
+    retracted_at: DateTime<Utc>,
+) -> MemoryResult<Vec<MemoryId>> {
+    let key = node.control_key();
+    let first = sources
+        .first()
+        .ok_or_else(|| invalid("retract requires at least one source record"))?;
+    for _ in 0..4 {
+        let head = journal.head(&key).await?;
+        let (mut body, before, affected_ids) = if let Some(head) = &head {
+            let value = read_value(journal, &key, head).await?;
+            if is_retracted_record_metadata(&value.body.metadata) {
+                let ids: Vec<_> = sources.iter().map(|r| r.id.clone()).collect();
+                return Ok(ids);
+            }
+            let mut ids = vec![value.id.clone()];
+            for source in sources {
+                if !ids.contains(&source.id) {
+                    ids.push(source.id.clone());
+                }
+            }
+            (value.body, Predecessor::Managed(value.id), ids)
+        } else {
+            let ids: Vec<_> = sources.iter().map(|r| r.id.clone()).collect();
+            (
+                body_from_record(first),
+                Predecessor::Legacy {
+                    chosen: first.id.clone(),
+                    retired: ids.clone(),
+                },
+                ids,
+            )
+        };
+        body.metadata
+            .insert("retracted_at".into(), retracted_at.to_rfc3339());
+        body.metadata.insert(
+            crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(),
+            crate::v2_ext::LifecycleState::Retracted.as_str().into(),
+        );
+        if let Some(reason) = reason {
+            body.metadata.insert("retracted_reason".into(), reason.into());
+        }
+        if let Some(target) = superseded_by {
+            body.metadata.insert("superseded_by".into(), target.into());
+        }
+        body.relations = crate::graph::normalize_relations(
+            body.relations
+                .iter()
+                .cloned()
+                .chain(std::iter::once(supersede_relation.clone())),
+            &node.node_id,
+        );
+        body.metadata.remove(GROUP);
+        body.metadata.remove(PHASE);
+        let parent = before.id().clone();
+        let version = body
+            .metadata
+            .get("artesian.ocf_version")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1)
+            .saturating_add(1);
+        body.metadata
+            .insert("artesian.ocf_version".into(), version.to_string());
+        body.metadata
+            .insert(crate::okf::REVISION_PARENT_ID.into(), parent.to_string());
+        let request_id = format!("retract:{}", parent.as_str());
+        let fingerprint = digest(
+            "retract-intent",
+            &(&key, &parent, reason, superseded_by, supersede_relation),
+        )?;
+        let id = projection_id(
+            node,
+            digest("memory-retract-projection", &(&key, &request_id))?,
+        )?;
+        let value = RevisionValue {
+            id,
+            before: Some(before),
+            body,
+            reason: reason.map(str::to_string),
+            evidence: None,
+        };
+        let (reference, _) = prepare(journal, &key, &request_id, &fingerprint, &value).await?;
+        let outcome = journal
+            .commit(
+                &key,
+                ControlRequest {
+                    expected: head.map(|h| h.id),
+                    request_id,
+                    fingerprint,
+                    value_ref: reference,
+                    recorded_at: Some(retracted_at),
+                    visible_until: None,
+                },
+            )
+            .await?;
+        if !matches!(outcome, ControlOutcome::Conflict { .. }) {
+            return Ok(affected_ids);
+        }
+    }
+    Err(invalid(
+        "retract conflicted repeatedly with concurrent revisions; retry after refreshing head",
+    ))
+}
+
+/// Replay the latest accepted journal head for `node` into the projection store.
+/// Never resurrects a retracted head as active.
+#[cfg(feature = "vector")]
+pub(crate) async fn project_latest_for_node(
+    backend: &dyn MemoryBackend,
+    node: &QualifiedNode,
+) -> MemoryResult<MemoryRecord> {
+    let journal = required_journal(backend)?;
+    let key = node.control_key();
+    let current = journal
+        .head(&key)
+        .await?
+        .ok_or_else(|| invalid("the accepted revision has no current head"))?;
+    let value = read_value(&journal, &key, &current).await?;
+    project(backend, node, &value).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -817,6 +1078,49 @@ async fn project(
     node: &QualifiedNode,
     value: &RevisionValue,
 ) -> MemoryResult<MemoryRecord> {
+    #[cfg(feature = "vector")]
+    if is_retracted_record_metadata(&value.body.metadata) {
+        let mut ids = Vec::new();
+        if let Some(previous) = &value.before {
+            match previous {
+                Predecessor::Legacy { retired, .. } => ids.extend(retired.iter().cloned()),
+                Predecessor::Managed(id) => {
+                    for record in backend.revision_records(node.clone()).await? {
+                        if record
+                            .metadata
+                            .get(GROUP)
+                            .is_some_and(|group| group == id.as_str())
+                        {
+                            ids.push(record.id);
+                        }
+                    }
+                }
+            }
+        }
+        let existing_records = backend.revision_records(node.clone()).await?;
+        for record in &existing_records {
+            if record.state == MemoryState::Active && !ids.contains(&record.id) {
+                ids.push(record.id.clone());
+            }
+        }
+        let sources = backend
+            .transition_revision(node.clone(), ids, ProjectionChange::Retract)
+            .await?;
+        backend.invalidate_derivations(sources.clone()).await?;
+        let mut representative = sources
+            .into_iter()
+            .next()
+            .or_else(|| existing_records.into_iter().next())
+            .ok_or_else(|| invalid("retracted revision projection has no readable record"))?;
+        representative.state = MemoryState::Retracted;
+        representative.metadata.insert(
+            crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(),
+            crate::v2_ext::LifecycleState::Retracted.as_str().into(),
+        );
+        representative.node_id = node.node_id.clone();
+        representative.content.clone_from(&value.body.content);
+        return Ok(representative);
+    }
     let stage = backend
         .stage_revision(value.id.clone(), value.body.clone())
         .await?;
@@ -1879,6 +2183,96 @@ mod tests {
         assert_eq!(
             updated.metadata.get(GROUP).map(String::as_str),
             Some(meta_receipt.generation_id.as_str())
+        );
+    }
+
+    #[test]
+    fn frozen_canonical_write_fingerprints_and_projection_bytes() {
+        let mut memory = StoreMemory::atom("frozen canonical body");
+        memory.node_id = Some("fixture:frozen".into());
+        memory.project = Some("fixture-project".into());
+        memory.user_id = Some("owner".into());
+        memory.tags = vec!["alpha".into(), "beta".into()];
+        memory.relations = vec![crate::Relation::new(
+            "fixture:frozen",
+            "extends",
+            "node:base",
+            "fixture:frozen",
+        )];
+
+        let initial_fp = initial_write_fingerprint(&memory, None).unwrap();
+        let parent_id = MemoryId::new("parent-gen-1");
+        let mut with_parent = memory.clone();
+        with_parent
+            .metadata
+            .insert(crate::okf::REVISION_PARENT_ID.into(), parent_id.to_string());
+        with_parent
+            .metadata
+            .insert("artesian.ocf_version".into(), "2".into());
+        with_parent.supersedes_id = Some(parent_id.to_string());
+        with_parent.relations.push(crate::Relation::new(
+            "fixture:frozen",
+            "revision_of",
+            parent_id.as_str(),
+            "fixture:frozen",
+        ));
+        let initial_parent_fp = initial_write_fingerprint(&with_parent, Some(&parent_id)).unwrap();
+
+        let intent = RevisionIntent {
+            node: QualifiedNode::from_store(&memory).unwrap(),
+            expected_generation_id: MemoryId::new("gen-1"),
+            request_id: "req-frozen".into(),
+            content: "frozen replacement body".into(),
+            preserve_content: false,
+            reason: Some("frozen test".into()),
+            evidence: None,
+            tag_guard: None,
+            tags: None,
+            add_tags: Vec::new(),
+            remove_tags: Vec::new(),
+            title: None,
+            confidence: None,
+            record_kind: None,
+            evidence_ref: None,
+        };
+        let intent_fp = intent.fingerprint().unwrap();
+        let relation_json = serde_json::to_string(&memory.relations[0]).unwrap();
+        let mut record = MemoryRecord::new(
+            MemoryId::new("frozen-id"),
+            "fixture:frozen",
+            "frozen canonical body",
+            vec!["alpha".into(), "beta".into()],
+            Default::default(),
+            crate::MemoryTier::L1Atom,
+        );
+        record.created_at = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        record.project = Some("fixture-project".into());
+        record.user_id = Some("owner".into());
+        record.relations = memory.relations.clone();
+        let record_json = serde_json::to_string(&record).unwrap();
+
+        assert_eq!(initial_fp, initial_parent_fp, "generated parent fields must strip identically");
+        assert_eq!(
+            initial_fp,
+            "def1681e2120a389c7d75f35ac08baec1b3bcff644482b6850f8ea093379f5ba",
+            "StoreMemory initial_write_fingerprint must stay byte-identical for legacy records"
+        );
+        assert_eq!(
+            intent_fp,
+            "7cae720c5b49c9acfe1f6b0762c6020aec0d6f27944e478c8f0bd19e956de247",
+            "RevisionIntent fingerprint must stay byte-identical for legacy records"
+        );
+        assert_eq!(
+            relation_json,
+            r#"{"subject":"fixture:frozen","predicate":"extends","object":"node:base","source_node_id":"fixture:frozen"}"#,
+            "Relation 4-field wire JSON must stay byte-identical"
+        );
+        assert_eq!(
+            record_json,
+            r#"{"id":"frozen-id","node_id":"fixture:frozen","content":"frozen canonical body","tags":["alpha","beta"],"metadata":{},"tier":"l1-atom","created_at":"2025-01-01T00:00:00Z","scope":null,"agent_id":null,"session_id":null,"task_id":null,"user_id":"owner","project":"fixture-project","relations":[{"subject":"fixture:frozen","predicate":"extends","object":"node:base","source_node_id":"fixture:frozen"}],"access_count":0,"useful_count":0,"state":"active"}"#,
+            "MemoryRecord JSON without v2 projections must stay byte-identical"
         );
     }
 }

@@ -10,7 +10,7 @@ use qdrant_client::qdrant::{
     UpsertPointsBuilder, point_id::PointIdOptions, vectors_config,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -85,8 +85,8 @@ impl Address {
 struct Transport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<Address>,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    extra: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    extra: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     original: Option<String>,
 }
@@ -170,7 +170,7 @@ fn decode(address: &Address, payload: Value) -> MemoryResult<MemoryRecord> {
             TRANSPORT.to_string(),
             serde_json::to_string(&Transport {
                 address: foreign,
-                extra,
+                extra: extra.into_iter().collect(),
                 original,
             })?,
         );
@@ -236,7 +236,17 @@ impl Incoming {
                 .get("entity_kind")
                 .map_or("memory", String::as_str),
         );
-        if self.transport.is_none() {
+        let transport_allows_scope = match &self.transport {
+            None => true,
+            Some(transport) => {
+                transport.address.is_none()
+                    && !transport.extra.contains_key("namespace_path")
+                    && !transport.extra.contains_key("boundary_id")
+                    && !transport.extra.contains_key("tenant_partition")
+                    && !transport.extra.contains_key("point_digest")
+            }
+        };
+        if transport_allows_scope {
             if let Some(scope) = self
                 .record
                 .project

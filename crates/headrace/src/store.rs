@@ -89,7 +89,7 @@ impl Task {
                 tasks
                     .iter()
                     .find(|candidate| candidate.id == *blocker)
-                    .is_some_and(|candidate| candidate.status.is_terminal())
+                    .is_some_and(|candidate| candidate.status == TaskStatus::Done)
             })
     }
 }

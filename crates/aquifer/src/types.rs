@@ -485,6 +485,10 @@ pub struct MemoryQuery {
     /// Sort order override for returned hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_by: Option<MemorySort>,
+    /// When `true`, include untrusted local annotations from `metadata["artesian.v2.ext"]`.
+    /// Default `false` (excluded from default recall to avoid prompt-injection leakage).
+    #[serde(default)]
+    pub with_annotations: bool,
 }
 
 impl MemoryQuery {
@@ -507,6 +511,7 @@ impl MemoryQuery {
             include_retracted: false,
             track_access: None,
             sort_by: None,
+            with_annotations: false,
         }
     }
 

@@ -1771,11 +1771,22 @@ fn ensure_qdrant_field_name(field: &str) -> String {
     qdrant_payload_field(field).into_owned()
 }
 
+/// Return the explicit Qdrant `payload_schema` type name for an indexed payload field.
+pub fn payload_schema_type(field: &str) -> &'static str {
+    match payload_index_field_type(field) {
+        FieldType::Text => "text",
+        FieldType::Datetime => "datetime",
+        FieldType::Integer => "integer",
+        _ => "keyword",
+    }
+}
+
 fn payload_index_field_type(field: &str) -> FieldType {
     match field {
         "content" => FieldType::Text,
         "project" => FieldType::Keyword,
-        "created_at" | "updated_at" | "committed_at" => FieldType::Datetime,
+        "created_at" | "updated_at" | "committed_at" | "event_start" | "stale_after"
+        | "expires_at" => FieldType::Datetime,
         "tokens" | "token_count" => FieldType::Integer,
         _ => FieldType::Keyword,
     }
@@ -3047,5 +3058,58 @@ mod tests {
         .unwrap();
         assert_eq!(empty_count, 0);
         assert!(empty_calls.is_empty(), "empty batch must skip barrier");
+    }
+
+    #[test]
+    fn payload_schema_maps_temporal_fields_to_datetime_and_required_indexes_explicitly() {
+        use super::{FieldType, payload_index_field_type, payload_schema_type};
+        for field in [
+            "created_at",
+            "updated_at",
+            "committed_at",
+            "event_start",
+            "stale_after",
+            "expires_at",
+        ] {
+            assert_eq!(
+                payload_index_field_type(field),
+                FieldType::Datetime,
+                "{field} must use explicit datetime index"
+            );
+            assert_eq!(payload_schema_type(field), "datetime");
+        }
+        for field in [
+            "state",
+            "record_kind",
+            "tags",
+            "okf_type",
+            "trust_tier",
+            "lifecycle_state",
+            "state_key",
+            "supersedes_id",
+            "entity_refs",
+            "project",
+            "namespace_path",
+            "tenant_partition",
+        ] {
+            assert_eq!(
+                payload_index_field_type(field),
+                FieldType::Keyword,
+                "{field} must use explicit keyword index"
+            );
+            assert_eq!(payload_schema_type(field), "keyword");
+            assert!(
+                crate::REQUIRED_PAYLOAD_INDEXES.contains(&field),
+                "{field} must be listed in REQUIRED_PAYLOAD_INDEXES"
+            );
+        }
+        for dt in ["event_start", "stale_after", "expires_at"] {
+            assert!(
+                crate::REQUIRED_PAYLOAD_INDEXES.contains(&dt),
+                "{dt} must be listed in REQUIRED_PAYLOAD_INDEXES"
+            );
+        }
+        assert_eq!(payload_schema_type("content"), "text");
+        assert_eq!(payload_schema_type("token_count"), "integer");
     }
 }

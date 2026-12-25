@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 artesian-core = { path = "../artesian-core" }
 chrono.workspace = true
+fs2 = "0.4.3"
 futures-util.workspace = true
 aquifer = { path = "../aquifer" }
 serde.workspace = true

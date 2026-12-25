@@ -1144,6 +1144,513 @@ pub struct AccLlmConfig {
     pub args: Vec<String>,
 }
 
+/// Top-level per-project configuration (`[projects.<name>]`), separate from
+/// `[memory.projects.<name>]` (`IsolationPolicy`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker: Option<TrackerConfig>,
+}
+
+/// Fallback mode when no external tracker pattern matches a bare local task ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerFallback {
+    #[default]
+    HeadraceMarkdown,
+    None,
+}
+
+/// Secondary tracker pattern rule declared under `[projects.<name>.tracker.secondary_trackers]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecondaryTrackerConfig {
+    pub provider: String,
+    #[serde(default)]
+    pub key_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url_template: Option<String>,
+}
+
+/// Per-project tracker configuration (`[projects.<name>.tracker]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackerConfig {
+    pub provider: String,
+    #[serde(default)]
+    pub key_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_origins: Vec<String>,
+    /// Permit `http://127.0.0.1[:port]`, `http://localhost[:port]`, or `http://[::1][:port]` ONLY.
+    /// Defaults to `false` (never general plaintext `http://`).
+    #[serde(default)]
+    pub allow_loopback_http: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url_template: Option<String>,
+    #[serde(default)]
+    pub fallback: TrackerFallback,
+    #[serde(default = "default_true")]
+    pub auto_parse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obsidian_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_tasks_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_trackers: Vec<SecondaryTrackerConfig>,
+}
+
+impl TrackerConfig {
+    /// Validate provider name, regexes, non-overlapping patterns, and final parsed URLs
+    /// for `base_url`, `allowed_origins[]`, `obsidian_base_url`, and synthetic template renders.
+    pub fn validate(&self, context: &str) -> Result<(), String> {
+        validate_tracker_provider(&self.provider, context)?;
+
+        // Collect all (label, provider, pattern_str, compiled_regex) to check validity & overlap.
+        let mut compiled: Vec<(String, String, String, regex::Regex)> = Vec::new();
+        for raw in &self.key_patterns {
+            let re = regex::Regex::new(raw).map_err(|e| {
+                format!("invalid key_pattern {raw:?} in {context}: {e}")
+            })?;
+            compiled.push((context.to_string(), self.provider.to_ascii_lowercase(), raw.clone(), re));
+        }
+
+        let mut origins = self.allowed_origins.clone();
+        for (idx, origin) in self.allowed_origins.iter().enumerate() {
+            validate_config_url(
+                origin,
+                &format!("{context}.allowed_origins[{idx}]"),
+                &[],
+                self.allow_loopback_http,
+                false,
+            )?;
+        }
+        if let Some(ref base) = self.base_url {
+            let parsed_base = validate_config_url(
+                base,
+                &format!("{context}.base_url"),
+                &[],
+                self.allow_loopback_http,
+                false,
+            )?;
+            let origin = format_origin(&parsed_base)?;
+            if !origins.iter().any(|o| parse_origin(o).ok().as_deref() == Some(origin.as_str())) {
+                origins.push(origin);
+            }
+        }
+        if let Some(ref obs_base) = self.obsidian_base_url {
+            validate_config_url(
+                obs_base,
+                &format!("{context}.obsidian_base_url"),
+                &[],
+                self.allow_loopback_http,
+                true,
+            )?;
+        }
+
+        validate_synthetic_templates(
+            &self.provider,
+            self.base_url.as_deref(),
+            self.url_template.as_deref(),
+            self.pr_url_template.as_deref(),
+            &origins,
+            self.allow_loopback_http,
+            context,
+        )?;
+
+        for (idx, sec) in self.secondary_trackers.iter().enumerate() {
+            let sec_ctx = format!("{context}.secondary_trackers[{idx}]");
+            validate_tracker_provider(&sec.provider, &sec_ctx)?;
+            let mut sec_origins = sec.allowed_origins.clone();
+            for (oidx, origin) in sec.allowed_origins.iter().enumerate() {
+                validate_config_url(
+                    origin,
+                    &format!("{sec_ctx}.allowed_origins[{oidx}]"),
+                    &[],
+                    self.allow_loopback_http,
+                    false,
+                )?;
+            }
+            if let Some(ref base) = sec.base_url {
+                let parsed_base = validate_config_url(
+                    base,
+                    &format!("{sec_ctx}.base_url"),
+                    &[],
+                    self.allow_loopback_http,
+                    false,
+                )?;
+                let origin = format_origin(&parsed_base)?;
+                if !sec_origins
+                    .iter()
+                    .any(|o| parse_origin(o).ok().as_deref() == Some(origin.as_str()))
+                {
+                    sec_origins.push(origin);
+                }
+            }
+            if sec.url_template.is_some() || sec.pr_url_template.is_some() || sec.base_url.is_some() {
+                validate_synthetic_templates(
+                    &sec.provider,
+                    sec.base_url.as_deref(),
+                    sec.url_template.as_deref(),
+                    sec.pr_url_template.as_deref(),
+                    &sec_origins,
+                    self.allow_loopback_http,
+                    &sec_ctx,
+                )?;
+            }
+            for raw in &sec.key_patterns {
+                let re = regex::Regex::new(raw).map_err(|e| {
+                    format!("invalid key_pattern {raw:?} in {sec_ctx}: {e}")
+                })?;
+                compiled.push((sec_ctx.clone(), sec.provider.to_ascii_lowercase(), raw.clone(), re));
+            }
+        }
+
+        // Check duplicate / overlapping key_patterns within the same project.
+        let mut witnesses_per_pattern: Vec<Vec<String>> = compiled
+            .iter()
+            .map(|(_, _, raw, re)| generate_pattern_witnesses(raw, re))
+            .collect();
+        // Add every pattern's witnesses into the shared probe pool for cross-testing.
+        let all_witnesses: Vec<String> = witnesses_per_pattern
+            .iter()
+            .flat_map(|ws| ws.iter().cloned())
+            .collect();
+        for (i, (ctx_i, prov_i, raw_i, re_i)) in compiled.iter().enumerate() {
+            for (j, (ctx_j, prov_j, raw_j, re_j)) in compiled.iter().enumerate().skip(i + 1) {
+                if raw_i == raw_j {
+                    return Err(format!(
+                        "overlapping tracker key_pattern {raw_i:?} duplicated between {ctx_i} ({prov_i}) and {ctx_j} ({prov_j})"
+                    ));
+                }
+                if let Some(witness) = all_witnesses
+                    .iter()
+                    .find(|w| re_i.is_match(w) && re_j.is_match(w))
+                {
+                    return Err(format!(
+                        "overlapping tracker key_patterns {raw_i:?} ({ctx_i}/{prov_i}) and {raw_j:?} ({ctx_j}/{prov_j}) both match {witness:?}"
+                    ));
+                }
+            }
+            let _ = &mut witnesses_per_pattern[i];
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_tracker_provider(provider: &str, context: &str) -> Result<(), String> {
+    let trimmed = provider.trim();
+    if trimmed.is_empty() || trimmed != provider {
+        return Err(format!(
+            "invalid tracker provider {provider:?} in {context}: must be non-empty without surrounding whitespace"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let re = regex::Regex::new(r"^[a-z0-9]+(?:-[a-z0-9]+)*$").expect("valid provider regex");
+    if !re.is_match(&lower) {
+        return Err(format!(
+            "invalid tracker provider {provider:?} in {context}: use lowercase letters, digits, and single hyphens"
+        ));
+    }
+    Ok(())
+}
+
+fn format_origin(url: &url::Url) -> Result<String, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("URL {url} missing host"))?
+        .to_ascii_lowercase();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| format!("URL {url} missing port"))?;
+    Ok(format!("{}://{host}:{port}", url.scheme().to_ascii_lowercase()))
+}
+
+fn parse_origin(raw: &str) -> Result<String, String> {
+    let url = url::Url::parse(raw).map_err(|e| format!("invalid origin URL {raw:?}: {e}"))?;
+    format_origin(&url)
+}
+
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn validate_config_url(
+    raw: &str,
+    context: &str,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+    obsidian_only: bool,
+) -> Result<url::Url, String> {
+    if raw.is_empty() {
+        return Err(format!("invalid URL in {context}: must not be empty"));
+    }
+    if raw.chars().any(|ch| ch.is_control() || ch == '\\') {
+        return Err(format!(
+            "invalid URL {raw:?} in {context}: contains forbidden control character or backslash"
+        ));
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("%2e%2e")
+        || lower.contains("%2f..")
+        || lower.contains("..%2f")
+        || lower.contains("%5c")
+        || lower.contains("%0d")
+        || lower.contains("%0a")
+        || lower.contains("%00")
+    {
+        return Err(format!(
+            "invalid URL {raw:?} in {context}: contains forbidden encoded traversal or control sequence"
+        ));
+    }
+    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid URL {raw:?} in {context}: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "invalid URL {raw:?} in {context}: userinfo/credentials are forbidden"
+        ));
+    }
+
+    match parsed.scheme() {
+        "obsidian" => {
+            if parsed.host_str() != Some("open") {
+                return Err(format!(
+                    "invalid obsidian URL {raw:?} in {context}: only obsidian://open is allowed"
+                ));
+            }
+            if parsed.port().is_some() {
+                return Err(format!(
+                    "invalid obsidian URL {raw:?} in {context}: port is forbidden"
+                ));
+            }
+            let path = parsed.path();
+            if !path.is_empty() && path != "/" {
+                return Err(format!(
+                    "invalid obsidian URL {raw:?} in {context}: path component is forbidden"
+                ));
+            }
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "vault" => {
+                        if v.is_empty() || v.contains("..") || v.contains('/') || v.contains('\\') {
+                            return Err(format!(
+                                "invalid obsidian vault parameter in {context}"
+                            ));
+                        }
+                    }
+                    "file" => {
+                        if v.starts_with('/')
+                            || v.contains('\\')
+                            || v.split('/').any(|seg| seg == "..")
+                        {
+                            return Err(format!(
+                                "invalid obsidian file parameter in {context}"
+                            ));
+                        }
+                    }
+                    "heading" => {
+                        if v.chars().any(char::is_control) {
+                            return Err(format!(
+                                "invalid obsidian heading parameter in {context}"
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "disallowed obsidian query key {other:?} in {context}; allowed: vault, file, heading"
+                        ));
+                    }
+                }
+            }
+            Ok(parsed)
+        }
+        "https" if !obsidian_only => {
+            validate_url_path_traversal(&parsed, raw, context)?;
+            if !allowed_origins.is_empty() {
+                let origin = format_origin(&parsed)?;
+                if !allowed_origins
+                    .iter()
+                    .any(|o| parse_origin(o).ok().as_deref() == Some(origin.as_str()))
+                {
+                    return Err(format!(
+                        "URL {raw:?} in {context} origin {origin} is not in allowed_origins"
+                    ));
+                }
+            }
+            Ok(parsed)
+        }
+        "http" if !obsidian_only => {
+            if !allow_loopback_http {
+                return Err(format!(
+                    "plaintext http:// URL {raw:?} in {context} is forbidden unless allow_loopback_http = true"
+                ));
+            }
+            if !is_loopback_host(&parsed) {
+                return Err(format!(
+                    "http:// URL {raw:?} in {context} must target a loopback host (127.0.0.1, localhost, [::1])"
+                ));
+            }
+            validate_url_path_traversal(&parsed, raw, context)?;
+            if !allowed_origins.is_empty() {
+                let origin = format_origin(&parsed)?;
+                if !allowed_origins
+                    .iter()
+                    .any(|o| parse_origin(o).ok().as_deref() == Some(origin.as_str()))
+                {
+                    return Err(format!(
+                        "URL {raw:?} in {context} origin {origin} is not in allowed_origins"
+                    ));
+                }
+            }
+            Ok(parsed)
+        }
+        other => Err(format!(
+            "forbidden URL scheme {other:?} in {context}: {raw:?}"
+        )),
+    }
+}
+
+fn validate_url_path_traversal(parsed: &url::Url, raw: &str, context: &str) -> Result<(), String> {
+    if let Some(segments) = parsed.path_segments() {
+        for seg in segments {
+            let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+            if seg == ".." || decoded == ".." || (decoded.contains("..") && decoded.contains('/')) {
+                return Err(format!(
+                    "invalid URL {raw:?} in {context}: path traversal segment '..' is forbidden"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_synthetic_templates(
+    provider: &str,
+    base_url: Option<&str>,
+    url_template: Option<&str>,
+    pr_url_template: Option<&str>,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+    context: &str,
+) -> Result<(), String> {
+    let base = match base_url {
+        Some(b) => b,
+        None => {
+            if url_template.is_some() || pr_url_template.is_some() {
+                return Err(format!(
+                    "{context}: url_template/pr_url_template requires base_url"
+                ));
+            }
+            return Ok(());
+        }
+    };
+    let is_obs = base.starts_with("obsidian://") || provider.eq_ignore_ascii_case("obs");
+    if is_obs {
+        if let Some(tmpl) = url_template {
+            let rendered = tmpl
+                .replace("{base_url}", base)
+                .replace("{key}", "projects%2Fsample");
+            validate_config_url(&rendered, &format!("{context}.url_template"), allowed_origins, allow_loopback_http, true)?;
+        }
+        return Ok(());
+    }
+
+    if let Some(tmpl) = url_template {
+        let rendered = tmpl
+            .replace("{base_url}", base)
+            .replace("{key}", "SAMPLE-1")
+            .replace("{owner}", "owner")
+            .replace("{repo}", "repo")
+            .replace("{number}", "1");
+        validate_config_url(
+            &rendered,
+            &format!("{context}.url_template"),
+            allowed_origins,
+            allow_loopback_http,
+            false,
+        )?;
+    }
+    if let Some(tmpl) = pr_url_template {
+        let rendered = tmpl
+            .replace("{base_url}", base)
+            .replace("{key}", "SAMPLE-1")
+            .replace("{owner}", "owner")
+            .replace("{repo}", "repo")
+            .replace("{number}", "1");
+        validate_config_url(
+            &rendered,
+            &format!("{context}.pr_url_template"),
+            allowed_origins,
+            allow_loopback_http,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+/// Generate candidate witness strings from a tracker key regex so pairwise overlap checks
+/// catch common collisions like `^BOT-\d+$` vs `^(BOT|GRO)-\d+$`, `^OKDWH-\d+$` vs
+/// `^OK[A-Z]+-\d+$`, and `^T-\d+$` vs `^T-\d{3}$`.
+fn generate_pattern_witnesses(raw: &str, re: &regex::Regex) -> Vec<String> {
+    let mut candidates = vec![
+        "OKDWH-1".to_string(),
+        "OKDWH-123".to_string(),
+        "DPT-1".to_string(),
+        "BOT-1".to_string(),
+        "GRO-1".to_string(),
+        "ENG-1".to_string(),
+        "BOARD-1".to_string(),
+        "T-1".to_string(),
+        "T-001".to_string(),
+        "T-123".to_string(),
+        "ABC-1".to_string(),
+        "owner/repo#1".to_string(),
+        "owner/repo#123".to_string(),
+    ];
+
+    // Extract simple literal prefix / alternation tokens before `-` or `#`.
+    let core = raw
+        .trim_start_matches('^')
+        .trim_end_matches('$');
+    if let Some((prefix_part, _)) = core.split_once('-') {
+        let cleaned = prefix_part
+            .trim_start_matches('(')
+            .trim_end_matches(')');
+        for alt in cleaned.split('|') {
+            let trimmed = alt.trim();
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                candidates.push(format!("{trimmed}-1"));
+                candidates.push(format!("{trimmed}-001"));
+                candidates.push(format!("{trimmed}-123"));
+            }
+        }
+    }
+    if let Some((repo_part, _)) = core.split_once('#') {
+        candidates.push(format!("{repo_part}#1"));
+    }
+
+    candidates
+        .into_iter()
+        .filter(|c| re.is_match(c))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ArtesianConfig {
     pub mode: Mode,
@@ -1155,6 +1662,10 @@ pub struct ArtesianConfig {
     pub coordination: CoordinationConfig,
     #[serde(default)]
     pub acc: AccConfig,
+    /// Optional top-level per-project configuration (`[projects.<name>.tracker]`).
+    /// Deliberately separate from `[memory.projects.<name>]` (`IsolationPolicy`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectConfig>,
     /// When `true`, the Claude `PreCompact` hook spawns an offline dream consolidation
     /// pass **after** the synchronous session checkpoint completes and returns.  The
     /// dream runs fully detached (fire-and-forget) so it never delays the compaction or
@@ -1207,8 +1718,32 @@ impl ArtesianConfig {
             agents,
             coordination: CoordinationConfig::default(),
             acc: AccConfig::default(),
+            projects: BTreeMap::new(),
             dream_on_compact: false,
         }
+    }
+
+    /// Validate top-level `[projects.<name>.tracker]` entries (regexes, overlaps, final URLs).
+    pub fn validate_projects(&self) -> Result<(), String> {
+        for (project_name, project_cfg) in &self.projects {
+            if project_name.is_empty() || project_name.trim() != project_name {
+                return Err(format!(
+                    "invalid project name {project_name:?} in [projects]: use a non-empty name without surrounding whitespace"
+                ));
+            }
+            if let Some(ref tracker) = project_cfg.tracker {
+                tracker.validate(&format!("projects.{project_name}.tracker"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse TOML and validate `[projects.<name>.tracker]` and `[memory]` collections.
+    pub fn from_toml_validated(input: &str) -> Result<Self, String> {
+        let config = Self::from_toml(input).map_err(|e| e.to_string())?;
+        config.memory.resolved_collections()?;
+        config.validate_projects()?;
+        Ok(config)
     }
 
     pub fn from_toml(input: &str) -> Result<Self, toml::de::Error> {

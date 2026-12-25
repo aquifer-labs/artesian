@@ -189,6 +189,7 @@ dependencies = [
  "pulldown-cmark",
  "qdrant-client",
  "qdrant-edge",
+ "regex",
  "reqwest",
  "rusqlite",
  "schemars 1.2.1",
@@ -202,6 +203,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "toml",
+ "url",
 ]
 
 [[package]]
@@ -278,12 +280,15 @@ dependencies = [
  "chrono",
  "futures-core",
  "futures-util",
+ "percent-encoding",
+ "regex",
  "schemars 1.2.1",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "toml",
+ "url",
 ]
 
 [[package]]
@@ -1916,6 +1921,7 @@ dependencies = [
  "artesian-core",
  "artesian-test-support",
  "chrono",
+ "fs2",
  "futures-util",
  "serde",
  "serde_json",

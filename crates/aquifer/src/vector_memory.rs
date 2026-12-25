@@ -26,13 +26,14 @@ use crate::{
     files::matches_tenancy,
     goal::GoalEvidence,
     graph::{
-        GRAPH_EXPANSION_LIMIT, MAX_GRAPH_HOPS, direct_target_candidates, extract_entity_relations,
-        graph_node_key, is_retraction_tombstone, node_link_endpoint, normalize_relations,
+        GRAPH_EXPANSION_LIMIT, MAX_GRAPH_HOPS, direct_target_candidates, graph_node_key,
+        is_retraction_tombstone, node_link_endpoint, normalize_relations,
+        validate_curated_predicate,
     },
     identity::{stable_memory_id, stable_memory_id_for},
     revision::{
-        GROUP, ProjectionChange, QualifiedNode, is_staged, projection_point_id, stage_record,
-        validate_projection,
+        GROUP, PHASE, ProjectionChange, QualifiedNode, commit_link_journal,
+        commit_retract_journal, is_staged, projection_point_id, stage_record, validate_projection,
     },
     rrf::fuse_channels,
     session::{
@@ -43,6 +44,42 @@ use crate::{
 };
 
 pub const PINNED_FASTEMBED_MODEL: &str = "intfloat/multilingual-e5-small";
+
+/// Payload fields unconditionally indexed by `ensure_ready()` (ART-06).
+pub const REQUIRED_PAYLOAD_INDEXES: &[&str] = &[
+    "node_id",
+    "scope",
+    "agent_id",
+    "session_id",
+    "task_id",
+    "user_id",
+    "author_id",
+    "project",
+    "namespace_path",
+    "tenant_partition",
+    "entity_kind",
+    "state",
+    "record_kind",
+    "tags",
+    "okf_type",
+    "trust_tier",
+    "lifecycle_state",
+    "state_key",
+    "supersedes_id",
+    "entity_refs",
+    // Indexed for time-range and recency filtering (datetime index on Qdrant, JSON
+    // expression index on SQLite) so temporal decay/supersession need not full-scan.
+    "created_at",
+    "event_start",
+    "stale_after",
+    "expires_at",
+    // Indexed so small-to-big sibling lookups (filter by parent) hit an index
+    // instead of scanning the whole collection.
+    "metadata.parent_node",
+    // Indexed so graph entity/link expansion queries avoid full collection scans.
+    "relations.subject",
+    "relations.object",
+];
 pub const PINNED_FASTEMBED_DIMENSIONS: usize = 384;
 
 pub trait TextEmbedder: Send + Sync {
@@ -627,33 +664,12 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 quantization: self.config.quantization,
             })
             .await?;
-        for field in [
-            "node_id",
-            "scope",
-            "agent_id",
-            "session_id",
-            "task_id",
-            "user_id",
-            "author_id",
-            "project",
-            "namespace_path",
-            "tenant_partition",
-            "entity_kind",
-            // Indexed for time-range and recency filtering (datetime index on Qdrant, JSON
-            // expression index on SQLite) so temporal decay/supersession need not full-scan.
-            "created_at",
-            // Indexed so small-to-big sibling lookups (filter by parent) hit an index
-            // instead of scanning the whole collection.
-            "metadata.parent_node",
-            // Indexed so graph entity/link expansion queries avoid full collection scans.
-            "relations.subject",
-            "relations.object",
-        ] {
+        for field in REQUIRED_PAYLOAD_INDEXES {
             self.store
                 .ensure_payload_index(
                     &self.config.collection,
                     PayloadIndex {
-                        field: field.to_string(),
+                        field: (*field).to_string(),
                     },
                 )
                 .await?;
@@ -1348,6 +1364,13 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             .collect::<Vec<_>>();
         annotate_session_distances(&mut hits, &telemetry_corpus, query.session_id.as_deref());
 
+        // Strip untrusted local annotations from returned hits unless explicitly opted in (ART-09).
+        if !query.with_annotations {
+            for hit in &mut hits {
+                crate::v2_ext::strip_annotations_from_metadata(&mut hit.record.metadata);
+            }
+        }
+
         // Access tracking is best effort; a failed telemetry write must not fail the recall.
         // Checking `self.config.track_access` first guarantees read-only collections never write
         // even if a caller passes `track_access: Some(true)`.
@@ -1725,14 +1748,13 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             }
             let mut base = stage_record(generation.clone(), body)?;
             if self.config.relation_extraction {
-                base.relations = normalize_relations(
-                    base.relations.into_iter().chain(extract_entity_relations(
-                        &base.content,
-                        &base.tags,
-                        &node.node_id,
-                    )),
-                    &node.node_id,
-                );
+                let extracted = crate::v2_ext::extract_entity_refs(&base.content, &base.tags);
+                if !extracted.is_empty() {
+                    let mut ext =
+                        crate::v2_ext::V2Ext::from_metadata(&base.metadata)?.unwrap_or_default();
+                    ext.add_entity_refs(extracted);
+                    ext.apply_to_metadata(&mut base.metadata)?;
+                }
             }
             base.content.clear();
             let mut observed = Vec::new();
@@ -2060,15 +2082,16 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 .node_id
                 .clone()
                 .unwrap_or_else(|| format!("node:{base_id}"));
-            let mut base_relations = memory.relations.clone();
+            let base_relations = normalize_relations(memory.relations.clone(), &base_node);
             if self.config.relation_extraction {
-                base_relations.extend(extract_entity_relations(
-                    &memory.content,
-                    &memory.tags,
-                    &base_node,
-                ));
+                let extracted = crate::v2_ext::extract_entity_refs(&memory.content, &memory.tags);
+                if !extracted.is_empty() {
+                    let mut ext =
+                        crate::v2_ext::V2Ext::from_metadata(&memory.metadata)?.unwrap_or_default();
+                    ext.add_entity_refs(extracted);
+                    ext.apply_to_metadata(&mut memory.metadata)?;
+                }
             }
-            let base_relations = normalize_relations(base_relations, &base_node);
             let created_at = memory.created_at.unwrap_or_else(Utc::now);
             let chunks = storage_chunks(&memory);
             let single = chunks.len() == 1;
@@ -2362,12 +2385,12 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             if points.is_empty() {
                 return Ok(None);
             }
-            let sources = points
+            let sources: Vec<MemoryRecord> = points
                 .iter()
                 .cloned()
                 .map(point_to_record)
                 .collect::<MemoryResult<_>>()?;
-            self.invalidate_derivations(sources).await?;
+            self.invalidate_derivations(sources.clone()).await?;
             let now = Utc::now();
             let supersede_node = superseded_by
                 .clone()
@@ -2378,12 +2401,86 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 supersede_node.clone(),
                 supersede_node.clone(),
             );
-            let mut updated = self
-                .rewrite_record_points(points, |record| {
+            let mut updated = if let Some(journal) = self.control_journal() {
+                let node = QualifiedNode::from_record(&sources[0]);
+                let affected_ids = commit_retract_journal(
+                    &journal,
+                    &node,
+                    &sources,
+                    reason.as_deref(),
+                    superseded_by.as_deref(),
+                    &supersede_relation,
+                    now,
+                )
+                .await?;
+                let mut rows = Vec::new();
+                for id in affected_ids {
+                    let Some(point) = self.store.get(&self.config.collection, id.as_str()).await?
+                    else {
+                        continue;
+                    };
+                    let mut record = point_to_record(point)?;
+                    let expected_state = record.state;
+                    let expected_staged = is_staged(&record);
+                    record.state = MemoryState::Retracted;
+                    record.metadata.remove(PHASE);
+                    record
+                        .metadata
+                        .insert("retracted_at".to_string(), now.to_rfc3339());
+                    record.metadata.insert(
+                        crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                        crate::v2_ext::LifecycleState::Retracted
+                            .as_str()
+                            .to_string(),
+                    );
+                    if let Some(ref reason) = reason {
+                        record
+                            .metadata
+                            .insert("retracted_reason".to_string(), reason.clone());
+                    }
+                    if let Some(ref target) = superseded_by {
+                        record
+                            .metadata
+                            .insert("superseded_by".to_string(), target.clone());
+                    }
+                    record.relations = normalize_relations(
+                        record
+                            .relations
+                            .iter()
+                            .cloned()
+                            .chain(std::iter::once(supersede_relation.clone())),
+                        &record.node_id,
+                    );
+                    let patched = serde_json::json!({
+                        "state": record.state,
+                        "lifecycle_state": crate::v2_ext::LifecycleState::Retracted.as_str(),
+                        "metadata": record.metadata,
+                        "relations": record.relations,
+                    });
+                    self.store
+                        .compare_revision_state(
+                            &self.config.collection,
+                            id.as_str(),
+                            expected_state,
+                            expected_staged,
+                            patched,
+                        )
+                        .await?;
+                    rows.push(record);
+                }
+                rows
+            } else {
+                self.rewrite_record_points(points, |record| {
                     record.state = MemoryState::Retracted;
                     record
                         .metadata
                         .insert("retracted_at".to_string(), now.to_rfc3339());
+                    record.metadata.insert(
+                        crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                        crate::v2_ext::LifecycleState::Retracted
+                            .as_str()
+                            .to_string(),
+                    );
                     if let Some(ref reason) = reason {
                         record
                             .metadata
@@ -2403,7 +2500,8 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         &record.node_id,
                     );
                 })
-                .await?;
+                .await?
+            };
             let Some(retracted) = updated.pop() else {
                 return Ok(None);
             };
@@ -2661,6 +2759,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     "link requires non-empty from_node_id, predicate, and to_node_id".into(),
                 ));
             }
+            validate_curated_predicate(&predicate)?;
             let source_endpoint = node_link_endpoint(&from_node_id);
             let target_endpoint_hint = node_link_endpoint(&to_node_id);
             if source_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
@@ -2724,6 +2823,52 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 )));
             }
             let linked_at = Utc::now().to_rfc3339();
+            if let Some(journal) = self.control_journal() {
+                let node = QualifiedNode::from_record(&head_record);
+                let commit =
+                    commit_link_journal(&journal, &node, &head_record, &relation, &linked_at)
+                        .await?;
+                if commit.old_ids.is_empty() {
+                    return Ok(head_record);
+                }
+                let mut staged = stage_record(commit.new_id.clone(), commit.body)?;
+                staged.node_id = head_record.node_id.clone();
+                let staged_id = staged.id.to_string();
+                if self
+                    .store
+                    .get(&self.config.collection, &staged_id)
+                    .await?
+                    .is_none()
+                {
+                    let vector = if head.vector.is_empty() {
+                        self.embedder.embed_passage(searchable_content(&staged))?
+                    } else {
+                        head.vector.clone()
+                    };
+                    self.store
+                        .insert_revision_points(
+                            &self.config.collection,
+                            vec![VectorPoint {
+                                id: staged_id.clone(),
+                                vector,
+                                payload: serde_json::to_value(MemoryPayload::from(&staged))?,
+                            }],
+                        )
+                        .await?;
+                }
+                self.transition_revision(node.clone(), commit.old_ids, ProjectionChange::Retire)
+                    .await?;
+                let mut activated = self
+                    .transition_revision(
+                        node,
+                        vec![commit.new_id],
+                        ProjectionChange::Activate,
+                    )
+                    .await?;
+                return activated.pop().ok_or_else(|| {
+                    MemoryError::Backend("failed to persist linked record".into())
+                });
+            }
             let mut updated = self
                 .rewrite_record_points(vec![head], |record| {
                     record.relations = normalize_relations(
@@ -2845,15 +2990,22 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     .node_id
                     .clone()
                     .unwrap_or_else(|| format!("node:{base_id}"));
-                let mut base_relations = memory.relations.clone();
+                let base_relations = normalize_relations(memory.relations.clone(), &base_node);
                 if self.config.relation_extraction {
-                    base_relations.extend(extract_entity_relations(
-                        &memory.content,
-                        &memory.tags,
-                        &base_node,
-                    ));
+                    let extracted =
+                        crate::v2_ext::extract_entity_refs(&memory.content, &memory.tags);
+                    if !extracted.is_empty() {
+                        let mut ext = crate::v2_ext::V2Ext::from_metadata(&memory.metadata)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        ext.add_entity_refs(extracted);
+                        if let Err(error) = ext.apply_to_metadata(&mut memory.metadata) {
+                            failures.push((base_id.to_string(), error.to_string()));
+                            continue;
+                        }
+                    }
                 }
-                let base_relations = normalize_relations(base_relations, &base_node);
                 let created_at = memory.created_at.unwrap_or_else(Utc::now);
                 let chunks = storage_chunks(&memory);
                 let single = chunks.len() == 1;
@@ -3150,6 +3302,24 @@ struct MemoryPayload {
     /// Lifecycle state. Serde-default `Active` for backward-compat with old payloads.
     #[serde(default)]
     state: MemoryState,
+    // Minimal indexed v2 top-level projections (ART-05). Always omitted when absent so
+    // legacy payloads serialize byte-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    okf_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lifecycle_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stale_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entity_refs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3183,6 +3353,24 @@ impl From<&MemoryRecord> for MemoryPayload {
             .as_deref()
             .and_then(|path| crate::ResolvedScope::parse(path).ok());
         let boundary = scope.as_ref().and_then(|scope| scope.boundary_id.clone());
+        let non_empty_meta = |key: &str| {
+            record
+                .metadata
+                .get(key)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let lifecycle_state = non_empty_meta(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY);
+        let projected_state = lifecycle_state
+            .as_deref()
+            .and_then(|s| s.parse::<crate::v2_ext::LifecycleState>().ok())
+            .map(|ls| ls.legacy_state())
+            .unwrap_or(record.state);
+        let entity_refs = {
+            let refs = crate::v2_ext::entity_refs_from_metadata(&record.metadata);
+            (!refs.is_empty()).then_some(refs)
+        };
         Self {
             entity_kind: record
                 .metadata
@@ -3216,7 +3404,15 @@ impl From<&MemoryRecord> for MemoryPayload {
             last_access: record.last_access,
             access_count: record.access_count,
             useful_count: record.useful_count,
-            state: record.state,
+            state: projected_state,
+            okf_type: non_empty_meta(crate::v2_ext::OKF_TYPE_METADATA_KEY),
+            trust_tier: non_empty_meta(crate::v2_ext::TRUST_TIER_METADATA_KEY),
+            lifecycle_state,
+            state_key: non_empty_meta(crate::v2_ext::STATE_KEY_METADATA_KEY),
+            event_start: non_empty_meta(crate::v2_ext::EVENT_START_METADATA_KEY),
+            stale_after: non_empty_meta(crate::v2_ext::STALE_AFTER_METADATA_KEY),
+            expires_at: non_empty_meta(crate::v2_ext::EXPIRES_AT_METADATA_KEY),
+            entity_refs,
         }
     }
 }
@@ -3228,6 +3424,43 @@ impl From<MemoryPayload> for MemoryRecord {
                 .metadata
                 .insert("entity_kind".into(), payload.entity_kind);
         }
+        for (key, value) in [
+            (crate::v2_ext::OKF_TYPE_METADATA_KEY, payload.okf_type),
+            (crate::v2_ext::TRUST_TIER_METADATA_KEY, payload.trust_tier),
+            (
+                crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY,
+                payload.lifecycle_state.clone(),
+            ),
+            (crate::v2_ext::STATE_KEY_METADATA_KEY, payload.state_key),
+            (crate::v2_ext::EVENT_START_METADATA_KEY, payload.event_start),
+            (crate::v2_ext::STALE_AFTER_METADATA_KEY, payload.stale_after),
+            (crate::v2_ext::EXPIRES_AT_METADATA_KEY, payload.expires_at),
+        ] {
+            if let Some(value) = value {
+                payload
+                    .metadata
+                    .entry(key.to_string())
+                    .or_insert(value);
+            }
+        }
+        if let Some(refs) = payload.entity_refs
+            && !refs.is_empty()
+        {
+            if let Ok(mut ext) = crate::v2_ext::V2Ext::from_metadata(&payload.metadata)
+                .map(|opt| opt.unwrap_or_default())
+            {
+                if ext.entity_refs.is_empty() {
+                    ext.add_entity_refs(refs);
+                    let _ = ext.apply_to_metadata(&mut payload.metadata);
+                }
+            }
+        }
+        let state = payload
+            .lifecycle_state
+            .as_deref()
+            .and_then(|s| s.parse::<crate::v2_ext::LifecycleState>().ok())
+            .map(|ls| ls.legacy_state())
+            .unwrap_or(payload.state);
         Self {
             id: payload.id,
             node_id: payload.node_id,
@@ -3252,7 +3485,7 @@ impl From<MemoryPayload> for MemoryRecord {
             last_access: payload.last_access,
             access_count: payload.access_count,
             useful_count: payload.useful_count,
-            state: payload.state,
+            state,
         }
     }
 }
@@ -4179,7 +4412,7 @@ mod tests {
         // #92: link() attaches a direct node:<id> edge without re-embedding.
         let before_embeds = embedder.passages.load(Ordering::SeqCst);
         let linked = backend
-            .link("node-a", "supersedes_context", "custom-c")
+            .link("node-a", "supersedes", "custom-c")
             .await
             .expect("link");
         let after_embeds = embedder.passages.load(Ordering::SeqCst);
@@ -4188,15 +4421,23 @@ mod tests {
             linked
                 .relations
                 .iter()
-                .any(|r| r.predicate == "supersedes_context" && r.object == "node:custom-c")
+                .any(|r| r.predicate == "supersedes" && r.object == "node:custom-c")
         );
 
         // Idempotent duplicate link.
         let linked_again = backend
-            .link("node-a", "supersedes_context", "custom-c")
+            .link("node-a", "supersedes", "custom-c")
             .await
             .expect("duplicate link");
         assert_eq!(linked_again.relations.len(), linked.relations.len());
+
+        // Non-curated predicate is rejected on new links.
+        assert!(
+            backend
+                .link("node-a", "supersedes_context", "custom-c")
+                .await
+                .is_err()
+        );
 
         // Outbound traversal from node-a reaches custom-c AND entity neighbor zzz-node-b.
         let out_neighbors = backend.neighbors("node-a", 1).await.expect("outbound");
@@ -4523,6 +4764,481 @@ mod tests {
         assert_eq!(
             listed_ids,
             std::collections::BTreeSet::from(["auth-seed", "auth-neighbor"])
+        );
+    }
+
+    #[test]
+    fn memory_payload_keeps_legacy_bytes_identical_and_projects_v2_fields() {
+        let mut legacy = MemoryRecord::new(
+            MemoryId::new("legacy-id"),
+            "node:legacy",
+            "legacy payload body",
+            vec!["tag".into()],
+            std::collections::BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        legacy.created_at = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let value = serde_json::to_value(MemoryPayload::from(&legacy)).unwrap();
+        for key in [
+            "okf_type",
+            "trust_tier",
+            "lifecycle_state",
+            "state_key",
+            "event_start",
+            "stale_after",
+            "expires_at",
+            "entity_refs",
+        ] {
+            assert!(
+                value.get(key).is_none(),
+                "legacy payload must omit absent projection {key}"
+            );
+        }
+        assert!(
+            value["metadata"]
+                .as_object()
+                .unwrap()
+                .get(crate::v2_ext::V2_EXT_METADATA_KEY)
+                .is_none(),
+            "empty artesian.v2.ext must be omitted"
+        );
+
+        // V2 projections serialize at top level and map lifecycle_state -> legacy state.
+        let mut v2 = legacy.clone();
+        v2.metadata
+            .insert(crate::v2_ext::OKF_TYPE_METADATA_KEY.into(), "decision".into());
+        v2.metadata
+            .insert(crate::v2_ext::TRUST_TIER_METADATA_KEY.into(), "verified".into());
+        v2.metadata.insert(
+            crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(),
+            "superseded".into(),
+        );
+        v2.metadata
+            .insert(crate::v2_ext::STATE_KEY_METADATA_KEY.into(), "cfg.region".into());
+        v2.metadata.insert(
+            crate::v2_ext::EVENT_START_METADATA_KEY.into(),
+            "2025-01-01T00:00:00Z".into(),
+        );
+        v2.metadata.insert(
+            crate::v2_ext::STALE_AFTER_METADATA_KEY.into(),
+            "2025-02-01T00:00:00Z".into(),
+        );
+        v2.metadata.insert(
+            crate::v2_ext::EXPIRES_AT_METADATA_KEY.into(),
+            "2025-03-01T00:00:00Z".into(),
+        );
+        let mut ext = crate::v2_ext::V2Ext::default();
+        ext.add_entity_refs(vec!["Qdrant".into(), "Artesian".into()]);
+        ext.apply_to_metadata(&mut v2.metadata).unwrap();
+        let v2_val = serde_json::to_value(MemoryPayload::from(&v2)).unwrap();
+        assert_eq!(v2_val["okf_type"], "decision");
+        assert_eq!(v2_val["trust_tier"], "verified");
+        assert_eq!(v2_val["lifecycle_state"], "superseded");
+        assert_eq!(v2_val["state"], "archived");
+        assert_eq!(v2_val["state_key"], "cfg.region");
+        assert_eq!(v2_val["event_start"], "2025-01-01T00:00:00Z");
+        assert_eq!(v2_val["stale_after"], "2025-02-01T00:00:00Z");
+        assert_eq!(v2_val["expires_at"], "2025-03-01T00:00:00Z");
+        assert_eq!(v2_val["entity_refs"], serde_json::json!(["Artesian", "Qdrant"]));
+
+        // Round-trip back into MemoryRecord preserves everything cleanly.
+        let payload: MemoryPayload = serde_json::from_value(v2_val).unwrap();
+        let decoded = MemoryRecord::from(payload);
+        assert_eq!(decoded.state, MemoryState::Archived);
+        assert_eq!(
+            crate::v2_ext::entity_refs_from_metadata(&decoded.metadata),
+            vec!["Artesian", "Qdrant"]
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_cas_store_revise_link_retract_restart_replay_and_annotations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MemControlStorage {
+            entries: Mutex<std::collections::BTreeMap<String, String>>,
+        }
+
+        impl crate::control::ControlStorage for MemControlStorage {
+            fn read<'a>(
+                &'a self,
+                address: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Option<String>>> {
+                let value = self.entries.lock().expect("lock").get(address).cloned();
+                async move { Ok(value) }.boxed()
+            }
+
+            fn compare_exchange<'a>(
+                &'a self,
+                address: &'a str,
+                expected: Option<&'a str>,
+                replacement: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<crate::control::WriteAck>> {
+                let mut map = self.entries.lock().expect("lock");
+                let matches = map.get(address).map(String::as_str) == expected;
+                if matches {
+                    map.insert(address.to_string(), replacement.to_string());
+                }
+                async { Ok(crate::control::WriteAck::Received) }.boxed()
+            }
+
+            fn list_head_addresses<'a>(
+                &'a self,
+                namespace: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+                let keys = self
+                    .entries
+                    .lock()
+                    .expect("lock")
+                    .keys()
+                    .filter(|k| k.starts_with(namespace))
+                    .cloned()
+                    .collect();
+                async move { Ok(keys) }.boxed()
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct JournalMemStore {
+            points: Arc<Mutex<std::collections::BTreeMap<String, VectorPoint>>>,
+            journal_storage: Arc<MemControlStorage>,
+        }
+
+        impl VectorStore for JournalMemStore {
+            fn control_journal(&self, _collection: &str) -> Option<crate::control::ControlJournal> {
+                Some(crate::control::ControlJournal::new(ArcStorage(
+                    self.journal_storage.clone(),
+                )))
+            }
+            fn ensure_collection(
+                &self,
+                _collection: VectorCollection,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_index(
+                &self,
+                _collection: &str,
+                _index: PayloadIndex,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn upsert(
+                &self,
+                _collection: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.points.lock().expect("lock");
+                for point in points {
+                    map.insert(point.id.clone(), point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn insert_revision_points(
+                &self,
+                _collection: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.points.lock().expect("lock");
+                for point in points {
+                    map.entry(point.id.clone()).or_insert(point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn compare_revision_state(
+                &self,
+                _collection: &str,
+                id: &str,
+                expected: MemoryState,
+                staged: bool,
+                replacement: serde_json::Value,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.points.lock().expect("lock");
+                if let Some(point) = map.get_mut(id) {
+                    let current_state: MemoryState = point
+                        .payload
+                        .get("state")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or(MemoryState::Active);
+                    let current_staged = point
+                        .payload
+                        .get("metadata")
+                        .and_then(|m| m.get(PHASE))
+                        .and_then(|v| v.as_str())
+                        == Some(crate::revision::STAGED);
+                    if current_state == expected
+                        && current_staged == staged
+                        && let (Some(dst), Some(src)) =
+                            (point.payload.as_object_mut(), replacement.as_object())
+                    {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn search(
+                &self,
+                _collection: &str,
+                search: VectorSearch,
+            ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+                let map = self.points.lock().expect("lock");
+                let hits = map
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &search.filter))
+                    .take(search.limit)
+                    .map(|p| VectorSearchHit {
+                        point: p.clone(),
+                        score: 1.0,
+                    })
+                    .collect();
+                async move { Ok(hits) }.boxed()
+            }
+            fn get(
+                &self,
+                _collection: &str,
+                id: &str,
+            ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+                let point = self.points.lock().expect("lock").get(id).cloned();
+                async move { Ok(point) }.boxed()
+            }
+            fn visit_payloads<'a>(
+                &'a self,
+                _collection: &str,
+                filter: Filter,
+                visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                let points: Vec<_> = self
+                    .points
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &filter))
+                    .cloned()
+                    .collect();
+                async move {
+                    for p in points {
+                        visit(p)?;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                crate::VectorStoreCapabilities::default()
+            }
+        }
+
+        struct ArcStorage(Arc<MemControlStorage>);
+        impl crate::control::ControlStorage for ArcStorage {
+            fn read<'a>(
+                &'a self,
+                address: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Option<String>>> {
+                self.0.read(address)
+            }
+            fn compare_exchange<'a>(
+                &'a self,
+                address: &'a str,
+                expected: Option<&'a str>,
+                replacement: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<crate::control::WriteAck>> {
+                self.0.compare_exchange(address, expected, replacement)
+            }
+            fn list_head_addresses<'a>(
+                &'a self,
+                namespace: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+                self.0.list_head_addresses(namespace)
+            }
+        }
+
+        #[derive(Default)]
+        struct CountEmbedder(AtomicUsize);
+        impl TextEmbedder for CountEmbedder {
+            fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+            fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+        }
+
+        let make_backend = |store: JournalMemStore, embedder: Arc<CountEmbedder>| {
+            let mut cfg = VectorMemoryConfig::new("cas-test");
+            cfg.dimensions = 3;
+            cfg.embedding_model = "synthetic-cas".into();
+            cfg.relation_extraction = true;
+            VectorMemoryBackend::with_embedder(store, cfg, embedder).unwrap()
+        };
+
+        let store = JournalMemStore::default();
+        let embedder = Arc::new(CountEmbedder::default());
+        let backend = make_backend(store.clone(), embedder.clone());
+
+        // Store target node (for link) and source node with untrusted annotation & acronyms.
+        let mut target = StoreMemory::atom("Target deployment doc for API");
+        target.node_id = Some("target-1".into());
+        target.project = Some("proj".into());
+        crate::revision::store_canonical(&backend, target)
+            .await
+            .unwrap();
+
+        let mut source = StoreMemory::atom("Source note mentioning LAN, API, and DNS.");
+        source.node_id = Some("source-1".into());
+        source.project = Some("proj".into());
+        source.tags = vec!["infra".into()];
+        crate::v2_ext::record_annotation(
+            &mut source.metadata,
+            "untrusted local note",
+            Some("local".into()),
+        )
+        .unwrap();
+        let stored = crate::revision::store_canonical(&backend, source)
+            .await
+            .unwrap();
+        let node = QualifiedNode::from_record(&stored);
+
+        // relation_extraction writes acronyms/tags to entity_refs[], NEVER relations[].
+        assert!(stored.relations.is_empty());
+        let refs = crate::v2_ext::entity_refs_from_metadata(&stored.metadata);
+        assert!(refs.contains(&"API".to_string()) && refs.contains(&"LAN".to_string()));
+
+        // Default recall excludes untrusted annotations; opt-in returns them.
+        let default_hits = backend
+            .find(MemoryQuery::new("").with_project("proj").with_limit(10))
+            .await
+            .unwrap();
+        let src_default = default_hits
+            .iter()
+            .find(|h| h.record.node_id == "source-1")
+            .unwrap();
+        assert!(
+            crate::v2_ext::V2Ext::from_metadata(&src_default.record.metadata)
+                .unwrap()
+                .is_none_or(|e| e.annotations.is_empty()),
+            "default recall must exclude untrusted annotations"
+        );
+        let mut opt_in = MemoryQuery::new("").with_project("proj").with_limit(10);
+        opt_in.with_annotations = true;
+        let opt_hits = backend.find(opt_in).await.unwrap();
+        let src_opt = opt_hits
+            .iter()
+            .find(|h| h.record.node_id == "source-1")
+            .unwrap();
+        assert_eq!(
+            crate::v2_ext::V2Ext::from_metadata(&src_opt.record.metadata)
+                .unwrap()
+                .unwrap()
+                .annotations
+                .len(),
+            1
+        );
+
+        // Revise (gen 2) via ControlJournal.
+        let rev = crate::revision::revise(
+            &backend,
+            crate::revision::RevisionIntent {
+                node: node.clone(),
+                expected_generation_id: stored.id.clone(),
+                request_id: "rev-2".into(),
+                content: "Revised source note for API and DNS.".into(),
+                preserve_content: false,
+                reason: Some("update".into()),
+                evidence: None,
+                tag_guard: None,
+                tags: None,
+                add_tags: Vec::new(),
+                remove_tags: Vec::new(),
+                title: None,
+                confidence: None,
+                record_kind: None,
+                evidence_ref: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Link (gen 3) via journal-backed CAS WITHOUT re-embedding!
+        let embeds_before_link = embedder.0.load(Ordering::SeqCst);
+        let linked = backend
+            .link("source-1", "extends", "target-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            embedder.0.load(Ordering::SeqCst),
+            embeds_before_link,
+            "journal-backed link must not re-embed"
+        );
+        assert!(
+            linked
+                .relations
+                .iter()
+                .any(|r| r.predicate == "extends" && r.object == "node:target-1")
+        );
+
+        // Retract (gen 4) via journal-backed CAS.
+        let retracted = backend
+            .retract_with_details("source-1", Some("obsolete"), Some("target-1"))
+            .await
+            .unwrap()
+            .expect("retract report");
+        assert_eq!(retracted.retracted.state, MemoryState::Retracted);
+        assert_eq!(
+            retracted
+                .retracted
+                .metadata
+                .get(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY)
+                .map(String::as_str),
+            Some("retracted")
+        );
+
+        // Restart: new backend instance over same storage + journal.
+        drop(backend);
+        let restarted = make_backend(store, embedder);
+
+        // Replay must keep retracted state (NEVER resurrect gen 2 or gen 3 as active!).
+        let replayed = crate::revision::project_latest_for_node(&restarted, &node)
+            .await
+            .unwrap();
+        assert_eq!(replayed.state, MemoryState::Retracted);
+
+        // History retains all 4 accepted journal generations: store -> revise -> link -> retract.
+        let hist = crate::revision::history(&restarted, &node, 10)
+            .await
+            .unwrap();
+        assert_eq!(hist.len(), 4, "expected store/revise/link/retract history");
+
+        // Stale revise against gen 2 fails closed.
+        assert!(
+            crate::revision::revise(
+                &restarted,
+                crate::revision::RevisionIntent {
+                    node,
+                    expected_generation_id: rev.generation_id,
+                    request_id: "stale-after-retract".into(),
+                    content: "must fail".into(),
+                    preserve_content: false,
+                    reason: None,
+                    evidence: None,
+                    tag_guard: None,
+                    tags: None,
+                    add_tags: Vec::new(),
+                    remove_tags: Vec::new(),
+                    title: None,
+                    confidence: None,
+                    record_kind: None,
+                    evidence_ref: None,
+                },
+            )
+            .await
+            .is_err()
         );
     }
 }

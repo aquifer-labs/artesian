@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -34,6 +34,13 @@ const {
   isArtesianCliAvailable,
   discoverHostMcpProvider,
   buildPrimaryMemoryGuideline,
+  computeCandidateScopeHash,
+  resolveCandidateQueuePath,
+  isSecretOrUncertain,
+  detectCandidateSalience,
+  appendScopedCandidate,
+  formatBoundedRecall,
+  buildPromptRecallArgs,
 } = mod;
 const stateMod = await import(new URL("./plugins/artesian/pi/state-store.ts", root));
 const { pruneDreamDirectories } = stateMod;
@@ -1216,6 +1223,170 @@ test("the Pi lifecycle emits a non-retryable failure and cancels the next compac
       });
       handlers.get("session_shutdown")();
     });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("TRIG-04: scoped 0600 candidate queue parity, secret drop, caps, and dedup", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-cand-"));
+  try {
+    const scope = { collection: "col-a", project: "proj-x", boundaryId: "b1" };
+    const env = { ARTESIAN_STATS_DIR: dir, XDG_STATE_HOME: undefined };
+    const qpath = resolveCandidateQueuePath(scope, env);
+    assert.equal(qpath, path.join(dir, "candidates", `${computeCandidateScopeHash(scope)}.jsonl`));
+    assert.equal(computeCandidateScopeHash(scope).length, 16);
+    assert.notEqual(
+      computeCandidateScopeHash(scope),
+      computeCandidateScopeHash({ ...scope, project: "proj-y" }),
+    );
+
+    const xdgPath = resolveCandidateQueuePath(scope, { ARTESIAN_STATS_DIR: undefined, XDG_STATE_HOME: dir });
+    assert.equal(xdgPath, path.join(dir, "artesian", "candidates", `${computeCandidateScopeHash(scope)}.jsonl`));
+
+    // Fail-closed secret drops
+    for (const secretText of [
+      "Decision: use token sk-1234567890abcdefghijklmnop in prod",
+      "Decision: github ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+      "Decision: password = supersecretvalue123",
+      "Decision: connect https://alice:pass@example.com/db",
+      "Decision: -----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----",
+      "Decision: uncertain A9b8C7d6E5f4G3h2I1j0K9l8M7n6O5p4Q3r2",
+    ]) {
+      assert.equal(isSecretOrUncertain(secretText), true, secretText);
+      const drop = appendScopedCandidate({ scope, event: "agent_end", content: secretText, env });
+      assert.equal(drop.status, "dropped_secret");
+    }
+    assert.equal(detectCandidateSalience("ok thanks"), undefined);
+
+    // Enqueue + 0700/0600 permissions + dedup
+    const now = new Date("2026-12-25T12:00:00Z");
+    const first = appendScopedCandidate({
+      scope,
+      event: "agent_end",
+      content: "Decision: enforce 0600 mode on the scoped candidate queue.",
+      sessionId: "s1",
+      env,
+      now,
+    });
+    assert.equal(first.status, "enqueued");
+    const dup = appendScopedCandidate({
+      scope,
+      event: "agent_end",
+      content: "Decision:   enforce 0600 mode on the scoped candidate queue.",
+      sessionId: "s1",
+      env,
+      now,
+    });
+    assert.equal(dup.status, "duplicate");
+
+    if (process.platform !== "win32") {
+      const dirMode = (await stat(path.dirname(qpath))).mode & 0o777;
+      const fileMode = (await stat(qpath)).mode & 0o777;
+      assert.equal(dirMode, 0o700);
+      assert.equal(fileMode, 0o600);
+    }
+
+    // Ring cap (200) and TTL (14d)
+    const expired = new Date(now.getTime() - 15 * 86_400 * 1000);
+    appendScopedCandidate({
+      scope,
+      event: "agent_end",
+      content: "Decision: stale expired candidate should be purged.",
+      env,
+      now: expired,
+    });
+    for (let i = 0; i < 210; i++) {
+      appendScopedCandidate({
+        scope,
+        event: "agent_end",
+        content: `Decision: queue ring cap entry number ${i}.`,
+        env,
+        now,
+      });
+    }
+    const lines = (await readFile(qpath, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(lines.length, 200);
+    assert.equal(lines.some((e) => e.content.includes("stale expired")), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("TRIG-04: before_agent_start empty-suppresses, caps at 350 tokens, fails open, and honors ARTESIAN_PI_LIFECYCLE=0", async () => {
+  // Empty suppression & token cap
+  assert.equal(formatBoundedRecall(""), undefined);
+  assert.equal(formatBoundedRecall("{}"), undefined);
+  assert.equal(formatBoundedRecall("source=artesian-session\tsession:abc-123"), undefined);
+  const longText = "invariant rule: keep recall bounded. ".repeat(100);
+  const bounded = formatBoundedRecall(longText, 350);
+  assert.ok(bounded && bounded.length <= 350 * 4);
+  assert.ok(buildPromptRecallArgs("test query", "artesian.toml", "demo").includes("--project"));
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-lifecycle-"));
+  try {
+    // ARTESIAN_PI_LIFECYCLE=0 disables ALL lifecycle hooks including before_agent_start
+    const offHandlers = new Map();
+    await withEnv({
+      ARTESIAN_PI_NO_MCP: "1",
+      ARTESIAN_PI_LIFECYCLE: "0",
+      ARTESIAN_PI_PRIMARY_MEMORY: "1",
+      PIADUCT_SUBAGENT: undefined,
+      ARTESIAN_STATS_DIR: dir,
+    }, async () => {
+      register({ on: (name, handler) => offHandlers.set(name, handler) });
+    });
+    assert.equal(offHandlers.size, 0);
+
+    // Timeout / missing binary fails open with zero injected messages
+    const sent = [];
+    const onHandlers = new Map();
+    await withEnv({
+      ARTESIAN_BIN: path.join(dir, "does-not-exist"),
+      ARTESIAN_PI_NO_MCP: "1",
+      ARTESIAN_PI_LIFECYCLE: "1",
+      ARTESIAN_PI_PRIMARY_MEMORY: undefined,
+      ARTESIAN_PI_RECALL_TIMEOUT_MS: "200",
+      ARTESIAN_STATS_DIR: dir,
+      PIADUCT_SUBAGENT: undefined,
+    }, async () => {
+      register({
+        on: (name, handler) => onHandlers.set(name, handler),
+        sendMessage: (msg) => sent.push(msg),
+      });
+      await onHandlers.get("before_agent_start")({
+        prompt: "Decision: test fail-open recall on missing binary.",
+      });
+    });
+    assert.equal(sent.length, 0);
+
+    // Non-empty recall injects bounded artesian-prompt-recall message
+    const fakeBin = path.join(dir, "fake-artesian.sh");
+    await writeFile(fakeBin, "#!/bin/sh\necho 'Invariant: always pass project on recall.'\n", "utf8");
+    await chmod(fakeBin, 0o755);
+    const hitSent = [];
+    const hitHandlers = new Map();
+    await withEnv({
+      ARTESIAN_BIN: fakeBin,
+      ARTESIAN_PI_NO_MCP: "1",
+      ARTESIAN_PI_LIFECYCLE: "1",
+      ARTESIAN_PI_PRIMARY_MEMORY: undefined,
+      ARTESIAN_STATS_DIR: dir,
+      PIADUCT_SUBAGENT: undefined,
+    }, async () => {
+      register({
+        on: (name, handler) => hitHandlers.set(name, handler),
+        sendMessage: (msg) => hitSent.push(msg),
+      });
+      await hitHandlers.get("before_agent_start")({
+        prompt: "Implement the scoped candidate queue with strict 0600 mode.",
+      });
+      // Trivial ack is suppressed
+      await hitHandlers.get("before_agent_start")({ prompt: "ok thanks" });
+    });
+    assert.equal(hitSent.length, 1);
+    assert.equal(hitSent[0].customType, "artesian-prompt-recall");
+    assert.ok(hitSent[0].content.includes("always pass project"));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -500,3 +500,60 @@ fn import_keeps_newer_destination_telemetry_and_detects_conflicting_content() {
     remote.content.push_str("Unrelated correction.");
     assert!(!represented_by(&source, remote).unwrap());
 }
+
+#[test]
+fn scoped_record_with_extension_fields_preserves_identity_on_roundtrip() {
+    let scope = crate::ResolvedScope::parse("memories/owner/personal/project").unwrap();
+    let boundary = scope.boundary_id.clone().expect("boundary");
+    let id = scope.point_digest("logical-ext-1").unwrap();
+    let address = Address::canonical(&id);
+    let payload = json!({
+        "id": id,
+        "node_id": "node:ext-1",
+        "content": "Scoped memory with extension fields.",
+        "tags": ["schema"],
+        "metadata": {
+            TRANSPORT: "user-owned-transport-value"
+        },
+        "tier": "l1-atom",
+        "created_at": "2025-02-03T04:05:06Z",
+        "project": scope.namespace_path,
+        "user_id": scope.owner,
+        "entity_kind": "memory",
+        "namespace_path": scope.namespace_path,
+        "boundary_id": boundary,
+        "tenant_partition": boundary,
+        "point_digest": id,
+        "okf_type": "decision",
+        "lifecycle_state": "active",
+        "entity_refs": ["Qdrant", "Artesian"],
+        "v2_future_field": {"nested": [1, true, "ok"]}
+    });
+
+    let exported = decode(&address, payload.clone()).expect("decode scoped with extensions");
+    assert!(
+        exported.metadata.contains_key(TRANSPORT),
+        "extension fields must populate transport envelope"
+    );
+    let incoming = Incoming::new(exported.clone()).expect("reimport with transport envelope");
+    assert_eq!(incoming.address, address);
+    let restored = incoming.payload().expect("restored payload");
+    for field in [
+        "namespace_path",
+        "boundary_id",
+        "tenant_partition",
+        "point_digest",
+        "okf_type",
+        "lifecycle_state",
+        "entity_refs",
+        "v2_future_field",
+    ] {
+        assert_eq!(
+            restored.get(field),
+            payload.get(field),
+            "field {field} must survive scoped transport round-trip"
+        );
+    }
+    assert_eq!(restored["metadata"][TRANSPORT], "user-owned-transport-value");
+    assert_eq!(decode(&address, restored).expect("re-decode"), exported);
+}

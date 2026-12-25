@@ -305,6 +305,7 @@ fn load_runtime_config(args: &Args) -> anyhow::Result<(ArtesianConfig, flume::Ro
             agents: Vec::new(),
             coordination: Default::default(),
             acc: Default::default(),
+            projects: Default::default(),
             dream_on_compact: false,
         },
         flume::RoutingConfig::default(),

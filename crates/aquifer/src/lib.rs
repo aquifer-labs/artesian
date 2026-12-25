@@ -32,6 +32,7 @@ mod okf;
 pub mod okf_exchange;
 pub mod provenance;
 pub mod tag_schema;
+pub mod task_ref;
 pub mod text_quality;
 pub mod upkeep;
 pub use okf::{OkfBackend, OkfContext, okf_context, publication as okf_publication};
@@ -55,6 +56,7 @@ pub mod temporal;
 pub mod txn;
 mod types;
 mod upgrade;
+pub mod v2_ext;
 #[cfg(feature = "vector")]
 mod vector;
 #[cfg(feature = "vector")]
@@ -86,8 +88,13 @@ pub use files::{
 };
 #[allow(deprecated)]
 pub use graph::{
-    DEFAULT_GRAPH_HOPS, GRAPH_EXPANSION_LIMIT, GRAPH_SCAN_LIMIT, MAX_GRAPH_HOPS, Relation,
-    expand_hits_with_neighbors, expand_scoped_neighbors,
+    CURATED_PREDICATES, ComputedWorkItemEdge, DEFAULT_GRAPH_HOPS, FallbackMatch,
+    FallbackMatchReason, FallbackPageRequest, GRAPH_EXPANSION_LIMIT, GRAPH_SCAN_LIMIT,
+    MAX_GRAPH_HOPS, MAX_RELATIONS_PER_RECORD, Relation, WORK_ITEM_PREDICATES,
+    WorkItemFallbackPage, expand_hits_with_neighbors, expand_scoped_neighbors,
+    expand_scoped_neighbors_with_options, inverse_work_item_predicate, is_curated_predicate,
+    is_work_item_predicate, is_work_item_record, scan_work_item_refs_page,
+    validate_curated_predicate, validate_two_layer_relation, work_item_edges_for_key,
 };
 pub use harness_import::{
     HarnessKind, HarnessMemoryCandidate, HarnessParseReport, parse_harness_candidates,
@@ -106,7 +113,7 @@ pub use provenance::{PROVENANCE_METADATA_KEY, WriteProvenance, stamp_provenance}
 pub use qdrant::{
     EvidencePointer, QdrantBackend, QdrantCollectionPreflight, QdrantEndpoints,
     QdrantPreflightReport, QdrantVectorStore, QdrantVectorStoreConfig, ReplicateReport,
-    preflight_qdrant, preflight_qdrant_collection, replicate_collection,
+    payload_schema_type, preflight_qdrant, preflight_qdrant_collection, replicate_collection,
     replicate_collection_incremental,
 };
 #[cfg(feature = "qdrant-edge")]
@@ -156,6 +163,23 @@ pub use upgrade::{
     HeadwaterExportReport, HeadwaterVerifyReport, MigrationReport, SnapshotReport,
     export_headwater_bundle, migration_manifest_path, verify_headwater_bundle,
 };
+pub use task_ref::{
+    BUILTIN_PROVIDERS, LEGACY_TASK_PREFIX, MAX_PARSE_INPUT_BYTES, MAX_TASK_REF_CHARS,
+    MAX_WORK_ITEM_NODE_CHARS, ParseTaskRefsConfig, ParsedTaskRefs, TaskRef, TrackerPatternRule,
+    UrlValidationPolicy, WORK_ITEM_PREFIX, WorkItemKey, encode_path_segment, encode_query_value,
+    is_work_item_or_task_target, parse_task_refs, render_task_url, validate_external_url,
+    validate_work_item_node_id,
+};
+pub use v2_ext::{
+    EVENT_START_METADATA_KEY, EXPIRES_AT_METADATA_KEY, FeedbackKind, FeedbackReason,
+    GENERATED_BY_METADATA_KEY, INDEXED_TASK_REFS_LIMIT, InferMode, LIFECYCLE_STATE_METADATA_KEY,
+    LifecycleState, LocalAnnotation, MAX_SECONDARY_REFS_PER_RECORD, MAX_WORK_ITEM_TITLE_CHARS,
+    OKF_TYPE_METADATA_KEY, STALE_AFTER_METADATA_KEY, STATE_KEY_METADATA_KEY,
+    TRUST_TIER_METADATA_KEY, V2_EXT_METADATA_KEY, V2_EXT_VERSION, V2Ext, WORK_ITEM_STATUSES,
+    WorkItemExt, WorkItemRef, WriteHygieneOptions, WriteHygieneReport, extract_entity_refs,
+    format_untrusted_annotations, record_annotation, record_feedback,
+    strip_annotations_from_metadata, validate_write_hygiene,
+};
 #[cfg(feature = "vector")]
 pub use upgrade::{
     MigrationPlan, VectorCollectionAdmin, default_migration_collection, migrate_headwater_bundle,
@@ -178,8 +202,8 @@ pub use vector::{
 #[cfg(feature = "vector")]
 pub use vector_memory::{
     CollectionCompatibility, FastembedTextEmbedder, PINNED_FASTEMBED_DIMENSIONS,
-    PINNED_FASTEMBED_MODEL, TextEmbedder, VectorMemoryBackend, VectorMemoryConfig,
-    inspect_collection_compatibility,
+    PINNED_FASTEMBED_MODEL, REQUIRED_PAYLOAD_INDEXES, TextEmbedder, VectorMemoryBackend,
+    VectorMemoryConfig, inspect_collection_compatibility,
 };
 pub const HEADWATER_VERSION: &str = "1";
 #[deprecated(note = "renamed to HEADWATER_VERSION")]

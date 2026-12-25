@@ -1349,6 +1349,16 @@ pub(crate) fn matches_node_filter(
 }
 
 pub(crate) fn matches_tenancy(record: &MemoryRecord, query: &MemoryQuery) -> bool {
+    matches_tenancy_with_work_items(record, query, false)
+}
+
+pub(crate) fn matches_tenancy_with_work_items(
+    record: &MemoryRecord,
+    query: &MemoryQuery,
+    allow_work_items: bool,
+) -> bool {
+    let entity_ok = record.is_memory_entity()
+        || (allow_work_items && crate::graph::is_work_item_record(record));
     query.scope.is_none_or(|scope| record.scope == Some(scope))
         && query
             .agent_id
@@ -1366,7 +1376,7 @@ pub(crate) fn matches_tenancy(record: &MemoryRecord, query: &MemoryQuery) -> boo
             .user_id
             .as_ref()
             .is_none_or(|user_id| record.user_id.as_ref() == Some(user_id))
-        && record.is_memory_entity()
+        && entity_ok
         && !record.metadata.contains_key("needs_revalidation")
         && crate::scope::matches_project(record, query.effective_project())
 }

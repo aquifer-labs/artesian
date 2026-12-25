@@ -75,6 +75,8 @@ const CLAUDE_SESSION_START_COMMAND: &str =
 const CLAUDE_PRE_COMPACT_COMMAND: &str =
     "artesian hooks claude pre-compact --config artesian.toml --root .artesian";
 const HOOK_RECOVERY_MAX_CHARS: usize = 1200;
+const HOOK_PROMPT_RECALL_MAX_TOKENS: usize = 350;
+const HOOK_PROMPT_RECALL_TIMEOUT_MS: u64 = 2500;
 const HOOK_TRANSCRIPT_TAIL_BYTES: u64 = 65_536;
 const HOOK_WORKSPACE_ANCHOR_MAX_AGE_SECS: i64 = 86_400;
 const CLAUDE_ARTESIAN_LOOP_SKILL: &str = r#"---
@@ -96,8 +98,12 @@ Use the `artesian-memory` MCP server and its `memory.find`, `memory.store`, `mem
 "#;
 
 mod artesiand;
+mod candidate_queue;
 mod compile_okf;
+mod hook_filters;
 mod import;
+mod onboard_splice;
+mod onboard_wizard;
 mod mcp_doctor;
 mod okf;
 mod rebuild;
@@ -340,7 +346,7 @@ enum Command {
     },
     Onboard {
         #[arg(value_name = "PROJECT_OR_DIRECTORY")]
-        project_or_directory: String,
+        project_or_directory: Option<String>,
         #[arg(value_name = "DIRECTORY")]
         directory: Option<PathBuf>,
         #[arg(long = "project")]
@@ -375,6 +381,30 @@ enum Command {
         /// If no LLM is configured, prints a note and continues without failing.
         #[arg(long)]
         consolidate: bool,
+        /// Run the interactive 5-branch guided onboarding wizard.
+        #[arg(long)]
+        guided: bool,
+        /// Storage profile for guided/non-interactive onboarding.
+        #[arg(long, value_enum)]
+        storage: Option<onboard_wizard::StorageChoice>,
+        /// Harnesses to configure (comma-separated: claude,codex,antigravity,pi,all,none).
+        #[arg(long)]
+        harness: Option<String>,
+        /// Onboarding branch (new, brownfield, existing, migrate, ci).
+        #[arg(long = "mode", value_enum)]
+        onboard_mode: Option<onboard_wizard::OnboardBranch>,
+        /// Markdown files to splice (comma-separated AGENTS.md,CLAUDE.md,SOUL.md,DESIGN.md,MEMORY.md, all, or none).
+        #[arg(long)]
+        splice: Option<String>,
+        /// Task tracker integration choice.
+        #[arg(long, value_enum)]
+        tracker: Option<onboard_wizard::TrackerChoice>,
+        /// Autonomy profile for spliced instruction blocks (advisory, assisted, autonomous).
+        #[arg(long, value_enum)]
+        autonomy: Option<onboard_splice::AutonomyProfile>,
+        /// Preview planned onboarding actions and splice diffs without writing any files.
+        #[arg(long)]
+        dry_run: bool,
     },
     Consolidate {
         #[arg(long, default_value = DEFAULT_CONFIG)]
@@ -683,7 +713,23 @@ enum HarnessHookCommand {
         #[arg(long, value_enum)]
         backend: Option<BackendArg>,
     },
+    PromptSubmit {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
     PreCompact {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+    Stop {
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -696,6 +742,22 @@ enum HarnessHookCommand {
 #[derive(Debug, Subcommand)]
 enum AntigravityHookCommand {
     SessionStart {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+    PromptSubmit {
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value = ".artesian")]
+        root: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+    },
+    PreCompact {
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1125,6 +1187,18 @@ enum MemoryCommand {
         /// Record or node ID that this memory supersedes.
         #[arg(long)]
         supersedes_id: Option<String>,
+        /// Stable state key for latest-wins supersession tracking.
+        #[arg(long)]
+        state_key: Option<String>,
+        /// Text production mode stored in metadata["artesian.v2.ext"] (extract or verbatim).
+        #[arg(long, value_enum)]
+        infer_mode: Option<InferModeArg>,
+        /// RFC 3339 expiration timestamp stored in metadata["expires_at"].
+        #[arg(long)]
+        expires_at: Option<String>,
+        /// RFC 3339 event start timestamp stored in metadata["event_start"].
+        #[arg(long)]
+        event_start: Option<String>,
         /// Typed edge as JSON with subject, predicate and object. Repeat for multiple edges.
         #[arg(long = "relation", value_parser = parse_relation)]
         relations: Vec<aquifer::Relation>,
@@ -1234,6 +1308,18 @@ enum MemoryCommand {
         /// Filter to records with this OKF concept type (case-insensitive).
         #[arg(long = "okf-type", alias = "concept-type")]
         okf_type: Option<String>,
+        /// Filter to records with this exact state_key metadata value.
+        #[arg(long)]
+        state_key: Option<String>,
+        /// Filter to records with this infer_mode (extract or verbatim).
+        #[arg(long, value_enum)]
+        infer_mode: Option<InferModeArg>,
+        /// Filter to records with this exact expires_at timestamp.
+        #[arg(long)]
+        expires_at: Option<String>,
+        /// Filter to records with this exact event_start timestamp.
+        #[arg(long)]
+        event_start: Option<String>,
         /// Expand results one hop through explicit entity-relation links.
         #[arg(long)]
         expand: bool,
@@ -1770,6 +1856,21 @@ enum ScopeArg {
     Task,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InferModeArg {
+    Extract,
+    Verbatim,
+}
+
+impl From<InferModeArg> for aquifer::InferMode {
+    fn from(value: InferModeArg) -> Self {
+        match value {
+            InferModeArg::Extract => Self::Extract,
+            InferModeArg::Verbatim => Self::Verbatim,
+        }
+    }
+}
+
 impl From<ScopeArg> for MemoryScope {
     fn from(value: ScopeArg) -> Self {
         match value {
@@ -2004,35 +2105,125 @@ async fn main() -> Result<()> {
             config,
             no_link,
             consolidate,
+            guided,
+            storage,
+            harness,
+            onboard_mode,
+            splice,
+            tracker,
+            autonomy,
+            dry_run,
         } => {
-            let target = onboard_target(project_or_directory, directory, default_project);
-            let projects = normalize_known_projects(projects, &target.project);
-            let memory_root = project_memory_root(memory_root, None);
-            let collection = project_collection(collection, None);
-            onboard(
-                target.project.clone(),
-                target.directory,
-                InitOptions {
-                    memory_root,
-                    backend,
-                    collection,
-                    qdrant_url,
-                    qdrant_rest_url,
-                    qdrant_api_key_env,
-                    qdrant_api_key_file,
-                    register_mcp: true,
-                    claude_desktop: false,
-                    force: false,
-                    project: target.project,
-                    explicit_project: true,
-                    projects,
-                },
-                config,
-                user_id,
-                no_link,
-                consolidate,
-            )
-            .await
+            let wizard_requested = guided
+                || storage.is_some()
+                || harness.is_some()
+                || onboard_mode.is_some()
+                || splice.is_some()
+                || tracker.is_some()
+                || autonomy.is_some()
+                || dry_run;
+            if wizard_requested {
+                let raw_target = project_or_directory.unwrap_or_else(|| ".".to_string());
+                let target = onboard_target(raw_target, directory, default_project);
+                let cfg = onboard_wizard::resolve_wizard_config(onboard_wizard::WizardInputs {
+                    project: target.project.clone(),
+                    directory: target.directory.clone(),
+                    guided,
+                    storage,
+                    harness,
+                    branch: onboard_mode,
+                    splice,
+                    tracker,
+                    autonomy,
+                    dry_run,
+                })?;
+                let report = onboard_wizard::run_wizard(&cfg)?;
+                println!("{report}");
+                if !cfg.dry_run
+                    && matches!(
+                        cfg.branch,
+                        onboard_wizard::OnboardBranch::New
+                            | onboard_wizard::OnboardBranch::Brownfield
+                            | onboard_wizard::OnboardBranch::Ci
+                    )
+                    && matches!(
+                        cfg.storage,
+                        onboard_wizard::StorageChoice::Local
+                            | onboard_wizard::StorageChoice::Edge
+                            | onboard_wizard::StorageChoice::Docker
+                            | onboard_wizard::StorageChoice::Server
+                    )
+                {
+                    let projects = normalize_known_projects(projects, &cfg.project);
+                    let memory_root = project_memory_root(memory_root, None);
+                    let collection = project_collection(collection, None);
+                    let effective_backend = match cfg.storage {
+                        onboard_wizard::StorageChoice::Local => BackendArg::Files,
+                        onboard_wizard::StorageChoice::Edge
+                        | onboard_wizard::StorageChoice::Docker
+                        | onboard_wizard::StorageChoice::Server => backend,
+                    };
+                    onboard(
+                        cfg.project.clone(),
+                        cfg.directory,
+                        InitOptions {
+                            memory_root,
+                            backend: effective_backend,
+                            collection,
+                            qdrant_url,
+                            qdrant_rest_url,
+                            qdrant_api_key_env,
+                            qdrant_api_key_file,
+                            register_mcp: true,
+                            claude_desktop: false,
+                            force: false,
+                            project: cfg.project,
+                            explicit_project: true,
+                            projects,
+                        },
+                        config,
+                        user_id,
+                        no_link,
+                        consolidate,
+                    )
+                    .await?;
+                }
+                Ok(())
+            } else {
+                let Some(project_or_directory) = project_or_directory else {
+                    bail!(
+                        "missing <PROJECT_OR_DIRECTORY>; pass a directory/project or use --guided"
+                    );
+                };
+                let target = onboard_target(project_or_directory, directory, default_project);
+                let projects = normalize_known_projects(projects, &target.project);
+                let memory_root = project_memory_root(memory_root, None);
+                let collection = project_collection(collection, None);
+                onboard(
+                    target.project.clone(),
+                    target.directory,
+                    InitOptions {
+                        memory_root,
+                        backend,
+                        collection,
+                        qdrant_url,
+                        qdrant_rest_url,
+                        qdrant_api_key_env,
+                        qdrant_api_key_file,
+                        register_mcp: true,
+                        claude_desktop: false,
+                        force: false,
+                        project: target.project,
+                        explicit_project: true,
+                        projects,
+                    },
+                    config,
+                    user_id,
+                    no_link,
+                    consolidate,
+                )
+                .await
+            }
         }
         Command::Consolidate {
             config,
@@ -3317,6 +3508,7 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
     let config = ArtesianConfig {
         mode: artesian_core::Mode::Memory,
         plugin_toolset: None,
+        projects: std::collections::BTreeMap::new(),
         memory: MemoryConfig {
             backend: options.backend.into(),
             root: options.memory_root.display().to_string(),
@@ -3623,11 +3815,21 @@ async fn hooks(command: HooksCommand) -> Result<()> {
                 root,
                 backend,
             } => harness_session_start("claude-code", config, root, backend).await?,
+            HarnessHookCommand::PromptSubmit {
+                config,
+                root,
+                backend,
+            } => harness_prompt_submit("claude-code", config, root, backend).await?,
             HarnessHookCommand::PreCompact {
                 config,
                 root,
                 backend,
             } => harness_pre_compact("claude-code", config, root, backend).await?,
+            HarnessHookCommand::Stop {
+                config,
+                root,
+                backend,
+            } => harness_stop("claude-code", config, root, backend).await?,
         },
         HooksCommand::Codex { command } => match command {
             HarnessHookCommand::SessionStart {
@@ -3635,11 +3837,21 @@ async fn hooks(command: HooksCommand) -> Result<()> {
                 root,
                 backend,
             } => harness_session_start("codex", config, root, backend).await?,
+            HarnessHookCommand::PromptSubmit {
+                config,
+                root,
+                backend,
+            } => harness_prompt_submit("codex", config, root, backend).await?,
             HarnessHookCommand::PreCompact {
                 config,
                 root,
                 backend,
             } => harness_pre_compact("codex", config, root, backend).await?,
+            HarnessHookCommand::Stop {
+                config,
+                root,
+                backend,
+            } => harness_stop("codex", config, root, backend).await?,
         },
         HooksCommand::Antigravity { command } => match command {
             AntigravityHookCommand::SessionStart {
@@ -3647,6 +3859,16 @@ async fn hooks(command: HooksCommand) -> Result<()> {
                 root,
                 backend,
             } => antigravity_session_start(config, root, backend).await?,
+            AntigravityHookCommand::PromptSubmit {
+                config,
+                root,
+                backend,
+            } => harness_prompt_submit("antigravity", config, root, backend).await?,
+            AntigravityHookCommand::PreCompact {
+                config,
+                root,
+                backend,
+            } => harness_pre_compact("antigravity", config, root, backend).await?,
             AntigravityHookCommand::Stop {
                 config,
                 root,
@@ -3700,7 +3922,9 @@ fn install_claude_hooks_with_config_at(
     let mut root = read_json_object(&settings_path)?;
     let original = root.clone();
     let start_cmd = build_hook_command("claude", "session-start", config);
+    let prompt_cmd = build_hook_command("claude", "prompt-submit", config);
     let compact_cmd = build_hook_command("claude", "pre-compact", config);
+    let stop_cmd = build_hook_command("claude", "stop", config);
     ensure_hook_command_with_matcher(
         &mut root,
         "SessionStart",
@@ -3710,10 +3934,24 @@ fn install_claude_hooks_with_config_at(
     )?;
     ensure_hook_command_with_matcher(
         &mut root,
+        "UserPromptSubmit",
+        None,
+        "artesian hooks claude prompt-submit",
+        &prompt_cmd,
+    )?;
+    ensure_hook_command_with_matcher(
+        &mut root,
         "PreCompact",
         None,
         "artesian hooks claude pre-compact",
         &compact_cmd,
+    )?;
+    ensure_hook_command_with_matcher(
+        &mut root,
+        "Stop",
+        None,
+        "artesian hooks claude stop",
+        &stop_cmd,
     )?;
     let settings_changed = root != original;
     if settings_changed {
@@ -3736,7 +3974,9 @@ fn install_codex_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Result<bo
     let mut root = read_json_object(hooks_path)?;
     let original = root.clone();
     let start_cmd = build_hook_command("codex", "session-start", config);
+    let prompt_cmd = build_hook_command("codex", "prompt-submit", config);
     let compact_cmd = build_hook_command("codex", "pre-compact", config);
+    let stop_cmd = build_hook_command("codex", "stop", config);
     ensure_hook_command_with_matcher(
         &mut root,
         "SessionStart",
@@ -3746,10 +3986,24 @@ fn install_codex_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Result<bo
     )?;
     ensure_hook_command_with_matcher(
         &mut root,
+        "UserPromptSubmit",
+        None,
+        "artesian hooks codex prompt-submit",
+        &prompt_cmd,
+    )?;
+    ensure_hook_command_with_matcher(
+        &mut root,
         "PreCompact",
         None,
         "artesian hooks codex pre-compact",
         &compact_cmd,
+    )?;
+    ensure_hook_command_with_matcher(
+        &mut root,
+        "Stop",
+        None,
+        "artesian hooks codex stop",
+        &stop_cmd,
     )?;
     let changed = root != original;
     if changed {
@@ -3903,8 +4157,12 @@ fn install_antigravity_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Res
         map.remove("artesian-memory");
     }
     let start_cmd = build_antigravity_hook_command("session-start", config);
+    let prompt_cmd = build_antigravity_hook_command("prompt-submit", config);
+    let compact_cmd = build_antigravity_hook_command("pre-compact", config);
     let stop_cmd = build_antigravity_hook_command("stop", config);
     ensure_hook_command_with_timeout(&mut root, "SessionStart", "session-start", &start_cmd, 10)?;
+    ensure_hook_command_with_timeout(&mut root, "UserPromptSubmit", "prompt-submit", &prompt_cmd, 5)?;
+    ensure_hook_command_with_timeout(&mut root, "PreCompact", "pre-compact", &compact_cmd, 10)?;
     ensure_hook_command_with_timeout(&mut root, "Stop", "stop", &stop_cmd, 10)?;
     let changed = root != original;
     if changed {
@@ -4311,6 +4569,10 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             record_kind,
             evidence_ref,
             supersedes_id,
+            state_key,
+            infer_mode,
+            expires_at,
+            event_start,
             relations,
             tags,
             node_id,
@@ -4350,6 +4612,13 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 &mut metadata,
                 aquifer::WriteProvenance::new("cli:memory.store", None, None),
             );
+            apply_v2_store_metadata(
+                &mut metadata,
+                state_key.as_deref(),
+                infer_mode.map(Into::into),
+                expires_at.as_deref(),
+                event_start.as_deref(),
+            )?;
             let memory = qualify_session_store(
                 StoreMemory {
                     content,
@@ -4474,6 +4743,10 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             evidence_ref,
             supersedes_id,
             okf_type,
+            state_key,
+            infer_mode,
+            expires_at,
+            event_start,
             expand,
             mmr,
             mmr_lambda,
@@ -4490,8 +4763,14 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let backend = open_memory_backend(&memory_config)?;
             let diversify = mmr || mmr_lambda.is_some();
-            let has_post_filter =
-                evidence_ref.is_some() || supersedes_id.is_some() || okf_type.is_some();
+            let infer_mode_filter: Option<aquifer::InferMode> = infer_mode.map(Into::into);
+            let has_post_filter = evidence_ref.is_some()
+                || supersedes_id.is_some()
+                || okf_type.is_some()
+                || state_key.is_some()
+                || infer_mode_filter.is_some()
+                || expires_at.is_some()
+                || event_start.is_some();
             // For MMR or post-filters, fetch a larger pool so re-ranking/filtering retains hits.
             let fetch_limit = if has_post_filter {
                 limit.saturating_mul(8).max(256).max(limit)
@@ -4536,6 +4815,40 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                         .metadata
                         .get("okf_type")
                         .is_some_and(|v| v.eq_ignore_ascii_case(expected))
+                });
+            }
+            if let Some(ref expected) = state_key {
+                hits.retain(|hit| {
+                    hit.record
+                        .metadata
+                        .get(aquifer::STATE_KEY_METADATA_KEY)
+                        .is_some_and(|v| v == expected.trim())
+                });
+            }
+            if let Some(expected) = infer_mode_filter {
+                hits.retain(|hit| {
+                    let actual = aquifer::V2Ext::from_metadata(&hit.record.metadata)
+                        .ok()
+                        .flatten()
+                        .and_then(|ext| ext.infer_mode)
+                        .unwrap_or(aquifer::InferMode::Extract);
+                    actual == expected
+                });
+            }
+            if let Some(ref expected) = expires_at {
+                hits.retain(|hit| {
+                    hit.record
+                        .metadata
+                        .get(aquifer::EXPIRES_AT_METADATA_KEY)
+                        .is_some_and(|v| timestamps_match(v, expected))
+                });
+            }
+            if let Some(ref expected) = event_start {
+                hits.retain(|hit| {
+                    hit.record
+                        .metadata
+                        .get(aquifer::EVENT_START_METADATA_KEY)
+                        .is_some_and(|v| timestamps_match(v, expected))
                 });
             }
             if has_post_filter && !diversify {
@@ -5621,27 +5934,52 @@ fn is_subagent_input(input: &HookInput) -> bool {
 }
 
 fn is_non_anchor_prompt(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.chars().count() < 4 {
+    hook_filters::is_non_anchor_prompt(text)
+}
+
+fn apply_v2_store_metadata(
+    metadata: &mut BTreeMap<String, String>,
+    state_key: Option<&str>,
+    infer_mode: Option<aquifer::InferMode>,
+    expires_at: Option<&str>,
+    event_start: Option<&str>,
+) -> Result<()> {
+    if let Some(key) = state_key.map(str::trim).filter(|s| !s.is_empty()) {
+        metadata.insert(aquifer::STATE_KEY_METADATA_KEY.to_string(), key.to_string());
+    }
+    if let Some(raw) = event_start.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = aquifer::v2_ext::validate_rfc3339(aquifer::EVENT_START_METADATA_KEY, raw)?;
+        metadata.insert(
+            aquifer::EVENT_START_METADATA_KEY.to_string(),
+            parsed.to_rfc3339(),
+        );
+    }
+    if let Some(raw) = expires_at.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = aquifer::v2_ext::validate_rfc3339(aquifer::EXPIRES_AT_METADATA_KEY, raw)?;
+        metadata.insert(
+            aquifer::EXPIRES_AT_METADATA_KEY.to_string(),
+            parsed.to_rfc3339(),
+        );
+    }
+    if let Some(mode) = infer_mode {
+        let mut ext = aquifer::V2Ext::from_metadata(metadata)?.unwrap_or_default();
+        ext.infer_mode = Some(mode);
+        ext.apply_to_metadata(metadata)?;
+    }
+    Ok(())
+}
+
+fn timestamps_match(stored: &str, expected: &str) -> bool {
+    if stored.trim() == expected.trim() {
         return true;
     }
-    let lower = trimmed.to_lowercase();
-    if matches!(
-        lower.as_str(),
-        "ok" | "okay" | "yes" | "no" | "да" | "нет" | "no_reply" | "heartbeat" | "ping"
+    match (
+        chrono::DateTime::parse_from_rfc3339(stored.trim()),
+        chrono::DateTime::parse_from_rfc3339(expected.trim()),
     ) {
-        return true;
+        (Ok(a), Ok(b)) => a.with_timezone(&chrono::Utc) == b.with_timezone(&chrono::Utc),
+        _ => false,
     }
-    [
-        "tidy-up: tidy your memory",
-        "look around: find what is waiting on your owner",
-        "[orca sent this automation run.]",
-        "[orca: item ",
-        "[routine:",
-        "[automation:",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix) || lower.contains(prefix))
 }
 
 fn bound_hook_text(text: &str, max_chars: usize) -> String {
@@ -5948,6 +6286,13 @@ async fn harness_pre_compact(
             let _ = SessionStore::new(backend_handle).store(session).await;
         }
     }
+    enqueue_hook_candidate(
+        &memory,
+        harness_name,
+        "pre-compact",
+        &anchor.current_task,
+        input.session_id.as_deref(),
+    );
 
     println!("{{}}");
 
@@ -5956,6 +6301,177 @@ async fn harness_pre_compact(
         spawn_detached_dream(&config, &root);
     }
 
+    Ok(())
+}
+
+fn enqueue_hook_candidate(
+    memory: &MemoryConfig,
+    harness_name: &str,
+    event: &str,
+    raw_text: &str,
+    session_id: Option<&str>,
+) {
+    let Ok(queue_dir) = candidate_queue::resolve_queue_dir() else {
+        return;
+    };
+    let project = memory
+        .project
+        .as_deref()
+        .unwrap_or(SHARED_PROJECT);
+    let boundary = env::var("ARTESIAN_BOUNDARY_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let scope = candidate_queue::QueueScope::new(&memory.collection, project, boundary);
+    let _ = candidate_queue::enqueue_candidate(
+        &queue_dir,
+        &scope,
+        harness_name,
+        event,
+        raw_text,
+        session_id,
+        chrono::Utc::now(),
+        None,
+    );
+}
+
+fn format_bounded_prompt_recall(hits: &[SearchHit], max_tokens: usize) -> Option<String> {
+    if hits.is_empty() || max_tokens == 0 {
+        return None;
+    }
+    let mut lines = vec!["[Artesian memory context]".to_string()];
+    for hit in hits.iter().take(4) {
+        if hit.record.tags.iter().any(|t| t == "artesian-session")
+            || hit.record.source.as_deref() == Some("artesian-session")
+            || hit.record.node_id.starts_with("session:")
+        {
+            continue;
+        }
+        let snippet = bound_hook_text(&hit.record.content, 240);
+        if snippet.is_empty() {
+            continue;
+        }
+        let candidate = format!("- {snippet}");
+        lines.push(candidate);
+        if count_tokens(&lines.join("\n")) > max_tokens {
+            lines.pop();
+            break;
+        }
+    }
+    if lines.len() <= 1 {
+        return None;
+    }
+    let joined = lines.join("\n");
+    if count_tokens(&joined) <= max_tokens {
+        Some(joined)
+    } else {
+        None
+    }
+}
+
+async fn harness_prompt_submit(
+    harness_name: &str,
+    config: PathBuf,
+    root: PathBuf,
+    backend: Option<BackendArg>,
+) -> Result<()> {
+    let input = read_hook_input().unwrap_or_default();
+    if is_subagent_input(&input) {
+        println!("{{}}");
+        return Ok(());
+    }
+    let raw_prompt = input.last_user_input.as_deref().unwrap_or("");
+    let cleaned = hook_filters::strip_host_prompt_wrappers(raw_prompt);
+    if cleaned.is_empty()
+        || hook_filters::is_trivial_ack(&cleaned)
+        || hook_filters::is_non_anchor_prompt(&cleaned)
+    {
+        println!("{{}}");
+        return Ok(());
+    }
+    let _ = enter_hook_cwd(&input);
+    let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
+    let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend) else {
+        println!("{{}}");
+        return Ok(());
+    };
+    enqueue_hook_candidate(
+        &memory,
+        harness_name,
+        "prompt-submit",
+        &cleaned,
+        input.session_id.as_deref(),
+    );
+
+    // Bounded, empty-suppressed recall; fail open to `{}` on timeout or backend error.
+    let recall_context = match open_memory_backend(&memory) {
+        Ok(backend_handle) => {
+            let mut query = MemoryQuery::new(bound_hook_text(&cleaned, 240)).with_limit(4);
+            query.track_access = Some(false);
+            let project = effective_project(None, &memory);
+            apply_project_scope(&mut query, &project);
+            match tokio::time::timeout(
+                Duration::from_millis(HOOK_PROMPT_RECALL_TIMEOUT_MS),
+                backend_handle.find(query),
+            )
+            .await
+            {
+                Ok(Ok(hits)) => format_bounded_prompt_recall(&hits, HOOK_PROMPT_RECALL_MAX_TOKENS),
+                _ => None,
+            }
+        }
+        Err(_) => None,
+    };
+
+    let Some(context) = recall_context else {
+        println!("{{}}");
+        return Ok(());
+    };
+    if harness_name == "antigravity" {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "injectSteps": [{ "systemMessage": { "systemMessage": context } }]
+            }))?
+        );
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": context
+                }
+            }))?
+        );
+    }
+    Ok(())
+}
+
+async fn harness_stop(
+    harness_name: &str,
+    config: PathBuf,
+    root: PathBuf,
+    backend: Option<BackendArg>,
+) -> Result<()> {
+    let input = read_hook_input().unwrap_or_default();
+    let prompt = input.last_user_input.as_deref().unwrap_or("");
+    if is_subagent_input(&input) || is_non_anchor_prompt(prompt) {
+        println!("{{}}");
+        return Ok(());
+    }
+    let _ = enter_hook_cwd(&input);
+    let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
+    if let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend) {
+        enqueue_hook_candidate(
+            &memory,
+            harness_name,
+            "stop",
+            prompt,
+            input.session_id.as_deref(),
+        );
+    }
+    println!("{{}}");
     Ok(())
 }
 
@@ -6023,6 +6539,13 @@ async fn antigravity_stop(
             .unwrap_or_else(|| SessionAnchor::new("", "continue from last user task"));
         anchor.current_task = bound_hook_text(prompt, 240);
         let _ = anchor_store.set_for_session(&key, anchor).await;
+        enqueue_hook_candidate(
+            &memory,
+            "antigravity",
+            "stop",
+            prompt,
+            input.session_id.as_deref(),
+        );
     }
     println!("{{\"decision\":\"\"}}");
     Ok(())
@@ -8858,6 +9381,22 @@ mod tests {
             ),
             1
         );
+        assert_eq!(
+            count_hook_command(
+                &codex_val,
+                "UserPromptSubmit",
+                "artesian hooks codex prompt-submit --config /tmp/test-artesian.toml --root .artesian"
+            ),
+            1
+        );
+        assert_eq!(
+            count_hook_command(
+                &codex_val,
+                "Stop",
+                "artesian hooks codex stop --config /tmp/test-artesian.toml --root .artesian"
+            ),
+            1
+        );
 
         assert!(install_antigravity_hooks_at(&agy_hooks, Some(cfg)).unwrap());
         assert!(!install_antigravity_hooks_at(&agy_hooks, Some(cfg)).unwrap());
@@ -9415,6 +9954,244 @@ agent = "claude-code"
                         assert_eq!(okf_type.as_deref(), Some("Runbook"));
                     }
                     _ => panic!("expected MemoryCommand::Find"),
+                }
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+
+    #[test]
+    fn cli_v2_flags_and_four_hook_parity_and_onboard_positional_regression() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                // ART-04b: store & find accept --state-key, --infer-mode, --expires-at, --event-start.
+                let store_cli = Cli::try_parse_from([
+                    "artesian",
+                    "memory",
+                    "store",
+                    "deploy region pinned",
+                    "--state-key",
+                    "deploy.region",
+                    "--infer-mode",
+                    "verbatim",
+                    "--expires-at",
+                    "2027-01-01T00:00:00Z",
+                    "--event-start",
+                    "2026-01-01T00:00:00Z",
+                ])
+                .expect("parse v2 store flags");
+                match store_cli.command {
+                    Command::Memory {
+                        command:
+                            MemoryCommand::Store {
+                                state_key,
+                                infer_mode,
+                                expires_at,
+                                event_start,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(state_key.as_deref(), Some("deploy.region"));
+                        assert_eq!(infer_mode, Some(InferModeArg::Verbatim));
+                        assert_eq!(expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+                        assert_eq!(event_start.as_deref(), Some("2026-01-01T00:00:00Z"));
+                        let mut md = BTreeMap::new();
+                        apply_v2_store_metadata(
+                            &mut md,
+                            state_key.as_deref(),
+                            infer_mode.map(Into::into),
+                            expires_at.as_deref(),
+                            event_start.as_deref(),
+                        )
+                        .expect("apply v2 metadata");
+                        assert_eq!(
+                            md.get(aquifer::STATE_KEY_METADATA_KEY).map(String::as_str),
+                            Some("deploy.region")
+                        );
+                        let ext = aquifer::V2Ext::from_metadata(&md).unwrap().unwrap();
+                        assert_eq!(ext.infer_mode, Some(aquifer::InferMode::Verbatim));
+                    }
+                    _ => panic!("expected MemoryCommand::Store"),
+                }
+
+                // Omitting v2 flags leaves artesian.v2.ext omitted (frozen fingerprint contract).
+                let mut empty_md = BTreeMap::new();
+                apply_v2_store_metadata(&mut empty_md, None, None, None, None).unwrap();
+                assert!(!empty_md.contains_key(aquifer::V2_EXT_METADATA_KEY));
+
+                let find_cli = Cli::try_parse_from([
+                    "artesian",
+                    "memory",
+                    "find",
+                    "region",
+                    "--state-key",
+                    "deploy.region",
+                    "--infer-mode",
+                    "extract",
+                    "--expires-at",
+                    "2027-01-01T00:00:00Z",
+                    "--event-start",
+                    "2026-01-01T00:00:00Z",
+                ])
+                .expect("parse v2 find flags");
+                match find_cli.command {
+                    Command::Memory {
+                        command:
+                            MemoryCommand::Find {
+                                state_key,
+                                infer_mode,
+                                expires_at,
+                                event_start,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(state_key.as_deref(), Some("deploy.region"));
+                        assert_eq!(infer_mode, Some(InferModeArg::Extract));
+                        assert_eq!(expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+                        assert_eq!(event_start.as_deref(), Some("2026-01-01T00:00:00Z"));
+                    }
+                    _ => panic!("expected MemoryCommand::Find"),
+                }
+
+                // TRIG-03: 4 hook events parse cleanly for claude, codex, and antigravity.
+                for harness in ["claude", "codex", "antigravity"] {
+                    for event in ["session-start", "prompt-submit", "pre-compact", "stop"] {
+                        Cli::try_parse_from(["artesian", "hooks", harness, event])
+                            .unwrap_or_else(|e| panic!("parse {harness} {event}: {e}"));
+                    }
+                }
+
+                // TRIG-03: Orca-preserving ~/.codex/hooks.json merge.
+                let tmp = temp_path("codex-orca-preserve");
+                let codex_path = tmp.join(".codex/hooks.json");
+                fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+                fs::write(
+                    &codex_path,
+                    serde_json::to_string_pretty(&json!({
+                        "hooks": {
+                            "UserPromptSubmit": [{
+                                "hooks": [{"type": "command", "command": "orca hook prompt-submit"}]
+                            }],
+                            "Stop": [{
+                                "hooks": [{"type": "command", "command": "orca hook stop"}]
+                            }]
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                assert!(install_codex_hooks_at(&codex_path, None).unwrap());
+                assert!(!install_codex_hooks_at(&codex_path, None).unwrap());
+                let merged: Value =
+                    serde_json::from_str(&fs::read_to_string(&codex_path).unwrap()).unwrap();
+                assert_eq!(
+                    count_hook_command(&merged, "UserPromptSubmit", "orca hook prompt-submit"),
+                    1
+                );
+                assert_eq!(count_hook_command(&merged, "Stop", "orca hook stop"), 1);
+                assert_eq!(
+                    count_hook_command(
+                        &merged,
+                        "UserPromptSubmit",
+                        "artesian hooks codex prompt-submit --config artesian.toml --root .artesian"
+                    ),
+                    1
+                );
+                assert_eq!(
+                    count_hook_command(
+                        &merged,
+                        "Stop",
+                        "artesian hooks codex stop --config artesian.toml --root .artesian"
+                    ),
+                    1
+                );
+                let _ = fs::remove_dir_all(&tmp);
+
+                // TRIG-03: empty suppression & <=350-token cap.
+                assert!(format_bounded_prompt_recall(&[], HOOK_PROMPT_RECALL_MAX_TOKENS).is_none());
+                let long_hits: Vec<SearchHit> = (0..6)
+                    .map(|i| {
+                        let rec = MemoryRecord::new(
+                            aquifer::MemoryId::new(format!("id-{i}")),
+                            format!("node-{i}"),
+                            format!("decision {i}: ").repeat(40),
+                            vec!["invariant".to_string()],
+                            BTreeMap::new(),
+                            MemoryTier::L1Atom,
+                        );
+                        SearchHit::keyword(rec, 1.0)
+                    })
+                    .collect();
+                let formatted =
+                    format_bounded_prompt_recall(&long_hits, HOOK_PROMPT_RECALL_MAX_TOKENS)
+                        .expect("bounded recall text");
+                assert!(
+                    count_tokens(&formatted) <= HOOK_PROMPT_RECALL_MAX_TOKENS,
+                    "recall exceeded 350 tokens: {}",
+                    count_tokens(&formatted)
+                );
+
+                // ONB-01: positional regression `artesian onboard <PROJECT_OR_DIRECTORY> [DIRECTORY]`.
+                let pos_cli = Cli::try_parse_from(["artesian", "onboard", "myproj", "./docs"])
+                    .expect("parse positional onboard");
+                match pos_cli.command {
+                    Command::Onboard {
+                        project_or_directory,
+                        directory,
+                        guided,
+                        dry_run,
+                        ..
+                    } => {
+                        assert_eq!(project_or_directory.as_deref(), Some("myproj"));
+                        assert_eq!(directory.as_deref(), Some(Path::new("./docs")));
+                        assert!(!guided);
+                        assert!(!dry_run);
+                    }
+                    _ => panic!("expected Command::Onboard"),
+                }
+                let guided_cli = Cli::try_parse_from([
+                    "artesian",
+                    "onboard",
+                    "--guided",
+                    "--storage",
+                    "edge",
+                    "--harness",
+                    "claude,codex",
+                    "--mode",
+                    "ci",
+                    "--splice",
+                    "AGENTS.md",
+                    "--tracker",
+                    "local",
+                    "--autonomy",
+                    "advisory",
+                    "--dry-run",
+                ])
+                .expect("parse guided onboard flags");
+                match guided_cli.command {
+                    Command::Onboard {
+                        guided,
+                        storage,
+                        harness,
+                        onboard_mode,
+                        splice,
+                        tracker,
+                        autonomy,
+                        dry_run,
+                        ..
+                    } => {
+                        assert!(guided);
+                        assert_eq!(storage, Some(onboard_wizard::StorageChoice::Edge));
+                        assert_eq!(harness.as_deref(), Some("claude,codex"));
+                        assert_eq!(onboard_mode, Some(onboard_wizard::OnboardBranch::Ci));
+                        assert_eq!(splice.as_deref(), Some("AGENTS.md"));
+                        assert_eq!(tracker, Some(onboard_wizard::TrackerChoice::Local));
+                        assert_eq!(autonomy, Some(onboard_splice::AutonomyProfile::Advisory));
+                        assert!(dry_run);
+                    }
+                    _ => panic!("expected Command::Onboard"),
                 }
             })
             .expect("spawn test thread")

@@ -987,3 +987,111 @@ fn explicit_lane_lock_dir_overrides_root_under_read_only_cwd() {
     assert!(!writable_root.join("locks").exists());
     assert!(!readonly_cwd.join(".artesian").exists());
 }
+
+fn assert_exposure_and_descriptions(tools: &[Value], separator: char, expected_core: &[&str]) {
+    use std::collections::BTreeSet;
+
+    let map_name = |name: &str| name.replace('.', &separator.to_string());
+    let expected_core_set: BTreeSet<String> = expected_core.iter().map(|n| map_name(n)).collect();
+    let mut core_eager = BTreeSet::new();
+    let mut secondary_lazy = BTreeSet::new();
+
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap().to_owned();
+        let meta = tool["_meta"]
+            .as_object()
+            .unwrap_or_else(|| panic!("missing _meta on {name}"));
+        let is_core = meta["core_eager"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("missing boolean _meta.core_eager on {name}"));
+        let exposure = meta["exposure"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing string _meta.exposure on {name}"));
+        if is_core {
+            assert_eq!(exposure, "core_eager", "{name}");
+            core_eager.insert(name);
+        } else {
+            assert_eq!(exposure, "secondary_lazy", "{name}");
+            secondary_lazy.insert(name);
+        }
+    }
+
+    assert_eq!(core_eager, expected_core_set);
+    assert_eq!(
+        secondary_lazy.len(),
+        tools.len() - core_eager.len(),
+        "secondary lazy count must equal total registered tools minus core eager tools"
+    );
+
+    for name in &expected_core_set {
+        let tool = tools.iter().find(|t| t["name"] == *name).unwrap();
+        let desc = tool["description"].as_str().unwrap();
+        for required in ["WHEN TO CALL", "DO NOT CALL", "task_id", "project"] {
+            assert!(
+                desc.contains(required),
+                "{name} description missing {required:?}: {desc}"
+            );
+        }
+    }
+
+    if separator == '_' {
+        let store_desc = tools
+            .iter()
+            .find(|t| t["name"] == "memory_store")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(store_desc.contains("memory_revise"), "{store_desc}");
+        assert!(!store_desc.contains("memory.revise"), "{store_desc}");
+        let revise_desc = tools
+            .iter()
+            .find(|t| t["name"] == "memory_revise")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(revise_desc.contains("memory_store"), "{revise_desc}");
+        assert!(!revise_desc.contains("memory.store"), "{revise_desc}");
+    }
+
+    for secondary in [
+        "memory.mark_used",
+        "memory.session.resume_by_task",
+        "memory.link",
+        "memory.retract",
+        "memory.history",
+    ] {
+        let mapped = map_name(secondary);
+        if let Some(tool) = tools.iter().find(|t| t["name"] == mapped) {
+            let desc = tool["description"].as_str().unwrap();
+            assert!(
+                desc.contains("WHEN TO CALL:"),
+                "{mapped} description missing 'WHEN TO CALL:': {desc}"
+            );
+        }
+    }
+}
+
+#[test]
+fn core_eager_exposure_and_directive_descriptions_hold_across_toolsets() {
+    const CORE_EAGER: [&str; 4] = [
+        "memory.context",
+        "memory.store",
+        "memory.revise",
+        "memory.find",
+    ];
+    for (client, separator) in [("codex", '.'), (ANTIGRAVITY, '_')] {
+        let mut mcp = Mcp::start(&["--plugin-memory"], None);
+        mcp.initialize(client);
+        let list = mcp.call("tools/list", json!({}));
+        let tools = list["tools"].as_array().unwrap();
+        assert!(tools.len() > CORE_EAGER.len());
+        assert_exposure_and_descriptions(tools, separator, &CORE_EAGER);
+    }
+
+    let mut minimal = Mcp::start(&["--plugin-memory", "--plugin-toolset", "minimal"], None);
+    minimal.initialize("codex");
+    let list = minimal.call("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_exposure_and_descriptions(tools, '.', &["memory.find", "memory.store"]);
+}

@@ -1,12 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Single-host POSIX file-backed task store (`headrace`).
+//!
+//! ## Supported Filesystem Scope
+//! Concurrent multi-process `local:T-NNN` minting, permanent ID reservations
+//! (`.reservations/<id>` via `O_CREAT | O_EXCL`), advisory locking (`.lock` via `flock`),
+//! and no-clobber publication (`link(2)` / `std::fs::hard_link`) apply **strictly to
+//! single-host POSIX local filesystems** (APFS, ext4, tmpfs).
+//!
+//! **Distributed, network, or cloud-synced filesystems (NFS, SMB, iCloud Drive,
+//! Obsidian Sync, Dropbox) are explicitly NOT supported for concurrent multi-writer
+//! minting.** Use a single writer or an external tracker / centralized Artesian MCP
+//! server on those filesystems.
+
 use std::{
     collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
+use aquifer::task_ref::TaskRef;
 use chrono::{DateTime, Utc};
+use fs2::FileExt;
 use futures_util::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,6 +36,9 @@ use crate::{
     ClaimRequest, NewTask, Task, TaskError, TaskKind, TaskResult, TaskStatus, TaskStore,
     TransitionTask,
 };
+
+const MAX_LOCAL_MINT_RETRIES: usize = 64;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskImportOutcome {
@@ -31,6 +55,242 @@ impl TaskImportOutcome {
 
     pub const fn imported(&self) -> bool {
         matches!(self, Self::Imported(_))
+    }
+}
+
+/// Durable marker under `tasks/.reservations/.pending-sync/<id>` written before
+/// updating Qdrant and removed only after upsert succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSyncEntry {
+    pub id: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Parsed Obsidian task item (`### T-12 Title` or `- [ ] Title ^T-12`) mapped to
+/// canonical `obs:<path>#<ANCHOR>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObsidianTaskRef {
+    pub task_ref: String,
+    pub status: TaskStatus,
+    pub title: String,
+    pub path: String,
+    pub anchor: String,
+}
+
+/// Parse Obsidian heading and checkbox tasks from `markdown` located at `vault_rel_path`,
+/// producing canonical `obs:<path>#<ANCHOR>` references with status mapped from checkbox
+/// state (`[ ]` -> `Todo`, `[/]` -> `Doing`, `[x]` -> `Done`, `[-]` -> `Blocked`).
+pub fn parse_obsidian_tasks(vault_rel_path: &str, markdown: &str) -> Vec<ObsidianTaskRef> {
+    let clean_path = vault_rel_path
+        .trim()
+        .strip_suffix(".md")
+        .unwrap_or(vault_rel_path.trim());
+    if clean_path.is_empty() || clean_path.starts_with('/') || clean_path.contains('\\') {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if let Some(parsed) = parse_obsidian_checkbox_line(clean_path, trimmed) {
+            out.push(parsed);
+            continue;
+        }
+        if let Some(parsed) = parse_obsidian_heading_line(clean_path, trimmed) {
+            out.push(parsed);
+        }
+    }
+    out
+}
+
+/// Format an [`ObsidianTaskRef`] back into a canonical Obsidian checkbox line for round-trips.
+pub fn format_obsidian_task_line(task: &ObsidianTaskRef) -> String {
+    let mark = match task.status {
+        TaskStatus::Todo => " ",
+        TaskStatus::Doing => "/",
+        TaskStatus::Done => "x",
+        TaskStatus::Blocked => "-",
+    };
+    format!("- [{mark}] {} ^{}", task.title, task.anchor)
+}
+
+fn parse_obsidian_checkbox_line(clean_path: &str, line: &str) -> Option<ObsidianTaskRef> {
+    let after_bullet = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))?;
+    let (status, rest) = if let Some(r) = after_bullet.strip_prefix("[ ] ") {
+        (TaskStatus::Todo, r)
+    } else if let Some(r) = after_bullet.strip_prefix("[/] ") {
+        (TaskStatus::Doing, r)
+    } else if let Some(r) = after_bullet
+        .strip_prefix("[x] ")
+        .or_else(|| after_bullet.strip_prefix("[X] "))
+    {
+        (TaskStatus::Done, r)
+    } else if let Some(r) = after_bullet.strip_prefix("[-] ") {
+        (TaskStatus::Blocked, r)
+    } else {
+        return None;
+    };
+
+    let (title_part, anchor_raw) = rest.rsplit_once(" ^")?;
+    let anchor_raw = anchor_raw.trim();
+    if anchor_raw.is_empty() || anchor_raw.contains(char::is_whitespace) {
+        return None;
+    }
+    let parsed = TaskRef::from_parts("obs", &format!("{clean_path}#{anchor_raw}")).ok()?;
+    let (path, anchor) = parsed.obsidian_parts()?;
+    Some(ObsidianTaskRef {
+        task_ref: parsed.canonical.clone(),
+        status,
+        title: title_part.trim().to_string(),
+        path: path.to_string(),
+        anchor: anchor.to_string(),
+    })
+}
+
+fn parse_obsidian_heading_line(clean_path: &str, line: &str) -> Option<ObsidianTaskRef> {
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = line[hashes..].strip_prefix(' ')?.trim();
+    let (id_token, title_raw) = rest.split_once(char::is_whitespace)?;
+    let id_clean = id_token.trim_end_matches(':');
+    // Match heading anchors shaped like T-12 / t-04.
+    let digits = id_clean
+        .strip_prefix("T-")
+        .or_else(|| id_clean.strip_prefix("t-"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let title_trimmed = title_raw.trim_start_matches(['-', ':', ' ']).trim();
+    let (status, title) = if let Some(r) = title_trimmed.strip_prefix("[x] ").or_else(|| title_trimmed.strip_prefix("[X] ")) {
+        (TaskStatus::Done, r.trim())
+    } else if let Some(r) = title_trimmed.strip_prefix("[/] ") {
+        (TaskStatus::Doing, r.trim())
+    } else if let Some(r) = title_trimmed.strip_prefix("[-] ") {
+        (TaskStatus::Blocked, r.trim())
+    } else if let Some(r) = title_trimmed.strip_prefix("[ ] ") {
+        (TaskStatus::Todo, r.trim())
+    } else {
+        (TaskStatus::Todo, title_trimmed)
+    };
+    let parsed = TaskRef::from_parts("obs", &format!("{clean_path}#{id_clean}")).ok()?;
+    let (path, anchor) = parsed.obsidian_parts()?;
+    Some(ObsidianTaskRef {
+        task_ref: parsed.canonical.clone(),
+        status,
+        title: title.to_string(),
+        path: path.to_string(),
+        anchor: anchor.to_string(),
+    })
+}
+
+/// Write `contents` to `dest` via temp file + `fsync` + POSIX `link(2)` (`hard_link`).
+///
+/// Never overwrites an existing file: if `dest` already exists (`EEXIST` / `AlreadyExists`),
+/// removes the temp file and returns `TaskError::InvalidFile` instead of clobbering.
+pub fn publish_file_no_clobber(dest: &Path, contents: &[u8]) -> TaskResult<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| TaskError::InvalidFile(format!("destination missing parent: {}", dest.display())))?;
+    std::fs::create_dir_all(parent)?;
+
+    let tmp_path = unique_temp_path(parent);
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+    }
+
+    let link_res = std::fs::hard_link(&tmp_path, dest);
+    let _ = std::fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => {
+            sync_dir(parent)?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
+            TaskError::InvalidFile(format!(
+                "refusing to clobber existing task file: {}",
+                dest.display()
+            )),
+        ),
+        Err(error) => Err(TaskError::Io(error)),
+    }
+}
+
+fn replace_file_atomic(dest: &Path, contents: &[u8]) -> TaskResult<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| TaskError::InvalidFile(format!("destination missing parent: {}", dest.display())))?;
+    std::fs::create_dir_all(parent)?;
+
+    let tmp_path = unique_temp_path(parent);
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(TaskError::Io(error));
+    }
+    sync_dir(parent)?;
+    Ok(())
+}
+
+fn unique_temp_path(parent: &Path) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(".tmp.{}.{seq}.{nanos}", std::process::id()))
+}
+
+fn sync_dir(dir: &Path) -> TaskResult<()> {
+    let f = File::open(dir)?;
+    let _ = f.sync_all();
+    Ok(())
+}
+
+fn reservation_file_name(id: &str) -> String {
+    id.replace([':', '/', '\\'], "-")
+}
+
+fn task_file_stem(id: &str) -> &str {
+    id.strip_prefix("local:").unwrap_or(id)
+}
+
+fn parse_local_number(raw: &str) -> Option<u64> {
+    let stripped = raw
+        .strip_prefix("local:")
+        .or_else(|| raw.strip_prefix("LOCAL:"))
+        .unwrap_or(raw);
+    let digits = stripped
+        .strip_prefix("T-")
+        .or_else(|| stripped.strip_prefix("t-"))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+struct FileLockGuard {
+    file: File,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -56,36 +316,210 @@ impl FilesTaskStore {
         self.root.join("tasks")
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.tasks_dir().join(".lock")
+    }
+
+    fn reservations_dir(&self) -> PathBuf {
+        self.tasks_dir().join(".reservations")
+    }
+
+    fn pending_sync_dir(&self) -> PathBuf {
+        self.reservations_dir().join(".pending-sync")
+    }
+
     fn status_dir(&self, status: TaskStatus) -> PathBuf {
         self.tasks_dir().join(status.directory())
     }
 
     fn task_path(&self, status: TaskStatus, id: &str) -> PathBuf {
-        self.status_dir(status).join(format!("{id}.md"))
+        self.status_dir(status)
+            .join(format!("{}.md", task_file_stem(id)))
     }
 
     fn ensure_dirs(&self) -> TaskResult<()> {
-        for status in [
-            TaskStatus::Todo,
-            TaskStatus::Doing,
-            TaskStatus::Done,
-            TaskStatus::Blocked,
-        ] {
+        for status in Self::STATUSES {
             std::fs::create_dir_all(self.status_dir(status))?;
         }
+        std::fs::create_dir_all(self.reservations_dir())?;
+        std::fs::create_dir_all(self.pending_sync_dir())?;
         Ok(())
+    }
+
+    /// Acquire the persistent cross-process advisory `flock` at `tasks/.lock`.
+    fn acquire_cross_process_lock(&self) -> TaskResult<FileLockGuard> {
+        self.ensure_dirs()?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path())?;
+        file.lock_exclusive()?;
+        Ok(FileLockGuard { file })
+    }
+
+    /// Atomically create a permanent reservation marker `.reservations/<id>` using
+    /// `O_CREAT | O_EXCL` (`create_new(true)`). Reservation markers are never deleted,
+    /// guaranteeing monotonic non-reusable IDs across slug renames and deletions.
+    fn reserve_id(&self, id: &str) -> TaskResult<()> {
+        let dir = self.reservations_dir();
+        std::fs::create_dir_all(&dir)?;
+        let marker = dir.join(reservation_file_name(id));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+        {
+            Ok(mut file) => {
+                writeln!(file, "{id}")?;
+                file.sync_all()?;
+                sync_dir(&dir)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
+                TaskError::InvalidFile(format!("task id already reserved: {id}")),
+            ),
+            Err(error) => Err(TaskError::Io(error)),
+        }
+    }
+
+    /// Scan all 4 status dirs and `.reservations/` for the highest `^(local:)?T-(\d+)$`
+    /// numeric suffix, then claim the next `local:T-NNN` via permanent `O_CREAT | O_EXCL`
+    /// reservation (bounded retry budget of 64 attempts).
+    fn mint_next_local_id_locked(&self) -> TaskResult<String> {
+        let mut max_n: u64 = 0;
+
+        for status in Self::STATUSES {
+            let Ok(entries) = std::fs::read_dir(self.status_dir(status)) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry?.path();
+                if path.extension().is_none_or(|ext| ext != "md") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let prefix = stem.split('-').take(2).collect::<Vec<_>>().join("-");
+                    if let Some(n) = parse_local_number(&prefix) {
+                        max_n = max_n.max(n);
+                    }
+                }
+                if let Ok(task) = Self::read_task_at(&path) {
+                    if let Some(n) = parse_local_number(&task.id) {
+                        max_n = max_n.max(n);
+                    }
+                }
+            }
+        }
+
+        if let Ok(entries) = std::fs::read_dir(self.reservations_dir()) {
+            for entry in entries {
+                let name = entry?.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let normalized = name.strip_prefix("local-").unwrap_or(&name);
+                if let Some(n) = parse_local_number(normalized) {
+                    max_n = max_n.max(n);
+                }
+            }
+        }
+
+        for attempt in 1..=MAX_LOCAL_MINT_RETRIES {
+            let candidate_num = max_n.saturating_add(attempt as u64);
+            let candidate = if candidate_num < 1000 {
+                format!("local:T-{candidate_num:03}")
+            } else {
+                format!("local:T-{candidate_num}")
+            };
+            let marker = self
+                .reservations_dir()
+                .join(reservation_file_name(&candidate));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)
+            {
+                Ok(mut file) => {
+                    writeln!(file, "{candidate}")?;
+                    file.sync_all()?;
+                    sync_dir(&self.reservations_dir())?;
+                    return Ok(candidate);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(TaskError::Io(error)),
+            }
+        }
+
+        Err(TaskError::InvalidFile(format!(
+            "exhausted {MAX_LOCAL_MINT_RETRIES} retries minting next local:T-NNN id"
+        )))
+    }
+
+    /// Mint and permanently reserve the next canonical `local:T-NNN` ID across processes.
+    pub fn mint_next_local_id(&self) -> TaskResult<String> {
+        let _thread_guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|error| TaskError::InvalidFile(error.to_string()))?;
+        let _file_guard = self.acquire_cross_process_lock()?;
+        self.mint_next_local_id_locked()
+    }
+
+    /// Record a durable crash-recovery journal entry prior to Qdrant upsert.
+    pub fn record_pending_sync(&self, task: &Task) -> TaskResult<()> {
+        let dir = self.pending_sync_dir();
+        std::fs::create_dir_all(&dir)?;
+        let entry = PendingSyncEntry {
+            id: task.id.clone(),
+            updated_at: task.updated_at,
+        };
+        let dest = dir.join(reservation_file_name(&task.id));
+        replace_file_atomic(&dest, &serde_json::to_vec(&entry)?)
+    }
+
+    /// Clear a crash-recovery journal entry after Qdrant confirms upsert.
+    pub fn clear_pending_sync(&self, id: &str) -> TaskResult<()> {
+        let dest = self.pending_sync_dir().join(reservation_file_name(id));
+        match std::fs::remove_file(&dest) {
+            Ok(()) => {
+                sync_dir(&self.pending_sync_dir())?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(TaskError::Io(error)),
+        }
+    }
+
+    /// List all pending sync markers awaiting replay from authoritative Markdown files.
+    pub fn pending_sync_entries(&self) -> TaskResult<Vec<PendingSyncEntry>> {
+        let dir = self.pending_sync_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path)?;
+            if let Ok(parsed) = serde_json::from_str::<PendingSyncEntry>(&raw) {
+                out.push(parsed);
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
     }
 
     fn read_task_at(path: &Path) -> TaskResult<Task> {
         parse_task(&std::fs::read_to_string(path)?)
-    }
-
-    fn write_task_at(path: &Path, task: &Task) -> TaskResult<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, render_task(task)?)?;
-        Ok(())
     }
 
     const STATUSES: [TaskStatus; 4] = [
@@ -97,11 +531,7 @@ impl FilesTaskStore {
 
     /// Locate the file holding `id`, whatever it is called.
     ///
-    /// `list` reads every `.md` in the status directories regardless of file name,
-    /// so a task this store can see must also be one it can act on. Assuming
-    /// `<id>.md` broke that: a hand-authored `0034-some-slug.md` listed fine and
-    /// was judged dispatch-eligible, then could not be claimed or transitioned,
-    /// because the path built from the id pointed at a file that never existed.
+    /// Front matter `id` is authoritative; the file name is not.
     fn find_path(&self, id: &str) -> TaskResult<Option<(TaskStatus, PathBuf)>> {
         // Fast path: the canonical name this store writes for itself.
         for status in Self::STATUSES {
@@ -110,8 +540,7 @@ impl FilesTaskStore {
                 return Ok(Some((status, path)));
             }
         }
-        // Otherwise ask the files themselves. The front matter is authoritative;
-        // the file name is not.
+        // Otherwise ask the files themselves.
         for status in Self::STATUSES {
             let Ok(entries) = std::fs::read_dir(self.status_dir(status)) else {
                 continue;
@@ -130,15 +559,11 @@ impl FilesTaskStore {
     }
 
     /// Where a task file lands when its status changes, keeping its current name.
-    ///
-    /// Task files are commonly named `<id>-<slug>.md`; rewriting that to `<id>.md`
-    /// on the first transition would discard the only part of the name a human
-    /// reads in a directory listing.
     fn moved_path(&self, status: TaskStatus, current: &Path, id: &str) -> PathBuf {
         let name = current
             .file_name()
             .map(std::ffi::OsString::from)
-            .unwrap_or_else(|| std::ffi::OsString::from(format!("{id}.md")));
+            .unwrap_or_else(|| std::ffi::OsString::from(format!("{}.md", task_file_stem(id))));
         self.status_dir(status).join(name)
     }
 
@@ -166,16 +591,17 @@ impl FilesTaskStore {
     }
 
     pub async fn import_task(&self, task: Task) -> TaskResult<TaskImportOutcome> {
-        let _guard = self
+        let _thread_guard = self
             .mutation_lock
             .lock()
             .map_err(|error| TaskError::InvalidFile(error.to_string()))?;
-        self.ensure_dirs()?;
+        let _file_guard = self.acquire_cross_process_lock()?;
         if let Some((_, path)) = self.find_path(&task.id)? {
             return Self::read_task_at(&path).map(TaskImportOutcome::SkippedDuplicate);
         }
+        self.reserve_id(&task.id)?;
         let path = self.task_path(task.status, &task.id);
-        Self::write_task_at(&path, &task)?;
+        publish_file_no_clobber(&path, render_task(&task)?.as_bytes())?;
         Ok(TaskImportOutcome::Imported(task))
     }
 }
@@ -183,16 +609,26 @@ impl FilesTaskStore {
 impl TaskStore for FilesTaskStore {
     fn create(&self, task: NewTask) -> BoxFuture<'_, TaskResult<Task>> {
         async move {
-            let _guard = self
+            let _thread_guard = self
                 .mutation_lock
                 .lock()
                 .map_err(|error| TaskError::InvalidFile(error.to_string()))?;
-            self.ensure_dirs()?;
+            let _file_guard = self.acquire_cross_process_lock()?;
             let now = Utc::now();
+            let id = match task.id {
+                Some(explicit) => {
+                    if self.find_path(&explicit)?.is_some() {
+                        return Err(TaskError::InvalidFile(format!(
+                            "task already exists: {explicit}"
+                        )));
+                    }
+                    self.reserve_id(&explicit)?;
+                    explicit
+                }
+                None => self.mint_next_local_id_locked()?,
+            };
             let task = Task {
-                id: task
-                    .id
-                    .unwrap_or_else(|| generated_task_id(&task.title, now)),
+                id,
                 title: task.title,
                 description: task.description,
                 role: task.role,
@@ -207,13 +643,7 @@ impl TaskStore for FilesTaskStore {
                 extra: BTreeMap::new(),
             };
             let path = self.task_path(TaskStatus::Todo, &task.id);
-            if path.exists() {
-                return Err(TaskError::InvalidFile(format!(
-                    "task already exists: {}",
-                    task.id
-                )));
-            }
-            Self::write_task_at(&path, &task)?;
+            publish_file_no_clobber(&path, render_task(&task)?.as_bytes())?;
             Ok(task)
         }
         .boxed()
@@ -221,11 +651,11 @@ impl TaskStore for FilesTaskStore {
 
     fn claim(&self, request: ClaimRequest) -> BoxFuture<'_, TaskResult<Option<Task>>> {
         async move {
-            let _guard = self
+            let _thread_guard = self
                 .mutation_lock
                 .lock()
                 .map_err(|error| TaskError::InvalidFile(error.to_string()))?;
-            self.ensure_dirs()?;
+            let _file_guard = self.acquire_cross_process_lock()?;
             let tasks = self.list_blocking()?;
             let candidate = tasks
                 .iter()
@@ -247,25 +677,35 @@ impl TaskStore for FilesTaskStore {
             task.status = TaskStatus::Doing;
             task.claimed_by = Some(request.claimant);
             task.updated_at = Utc::now();
-            match std::fs::rename(&old_path, &new_path) {
-                Ok(()) => {
-                    Self::write_task_at(&new_path, &task)?;
-                    Ok(Some(task))
+            let payload = render_task(&task)?;
+
+            if old_path == new_path {
+                replace_file_atomic(&new_path, payload.as_bytes())?;
+            } else {
+                // No-clobber link(2) publication: fails closed on EEXIST instead of overwriting.
+                publish_file_no_clobber(&new_path, payload.as_bytes())?;
+                match std::fs::remove_file(&old_path) {
+                    Ok(()) => {
+                        if let Some(old_parent) = old_path.parent() {
+                            sync_dir(old_parent)?;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(TaskError::Io(error)),
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(TaskError::Io(error)),
             }
+            Ok(Some(task))
         }
         .boxed()
     }
 
     fn transition(&self, transition: TransitionTask) -> BoxFuture<'_, TaskResult<Task>> {
         async move {
-            let _guard = self
+            let _thread_guard = self
                 .mutation_lock
                 .lock()
                 .map_err(|error| TaskError::InvalidFile(error.to_string()))?;
-            self.ensure_dirs()?;
+            let _file_guard = self.acquire_cross_process_lock()?;
             let Some((old_status, old_path)) = self.find_path(&transition.id)? else {
                 return Err(TaskError::NotFound(transition.id));
             };
@@ -273,10 +713,23 @@ impl TaskStore for FilesTaskStore {
             task.status = transition.status;
             task.updated_at = Utc::now();
             let new_path = self.moved_path(task.status, &old_path, &task.id);
-            if old_status != task.status {
-                std::fs::rename(&old_path, &new_path)?;
+            let payload = render_task(&task)?;
+
+            if old_status == task.status {
+                replace_file_atomic(&new_path, payload.as_bytes())?;
+            } else {
+                // No-clobber link(2) publication: fails closed on EEXIST instead of overwriting.
+                publish_file_no_clobber(&new_path, payload.as_bytes())?;
+                match std::fs::remove_file(&old_path) {
+                    Ok(()) => {
+                        if let Some(old_parent) = old_path.parent() {
+                            sync_dir(old_parent)?;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(TaskError::Io(error)),
+                }
             }
-            Self::write_task_at(&new_path, &task)?;
             Ok(task)
         }
         .boxed()
@@ -321,12 +774,7 @@ impl FilesTaskStore {
     fn list_blocking(&self) -> TaskResult<Vec<Task>> {
         self.ensure_dirs()?;
         let mut tasks = Vec::new();
-        for status in [
-            TaskStatus::Todo,
-            TaskStatus::Doing,
-            TaskStatus::Done,
-            TaskStatus::Blocked,
-        ] {
+        for status in Self::STATUSES {
             let dir = self.status_dir(status);
             for entry in std::fs::read_dir(dir)? {
                 let path = entry?.path();
@@ -478,14 +926,6 @@ fn status_from_path(path: &Path) -> Option<TaskStatus> {
 fn stable_imported_task_id(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-    format!("task-{}", &digest[..12])
-}
-
-fn generated_task_id(title: &str, now: DateTime<Utc>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(title.as_bytes());
-    hasher.update(now.to_rfc3339().as_bytes());
     let digest = format!("{:x}", hasher.finalize());
     format!("task-{}", &digest[..12])
 }

@@ -97,6 +97,43 @@ use aquifer::{SqliteVecVectorStore, SqliteVecVectorStoreConfig};
 
 const TOOL_INSTRUCTIONS: &str =
     "ALWAYS search the project memory before non-trivial work; store durable, reusable learnings.";
+/// Exact 4-tool core eager surface loaded unconditionally for low-friction recall and writes.
+/// All remaining tools in `PluginToolset::Memory` (including future additions) stay secondary
+/// lazy so the eager core never expands beyond these 4 tools.
+pub const CORE_EAGER_TOOLS: &[&str] = &[
+    "memory.context",
+    "memory.store",
+    "memory.revise",
+    "memory.find",
+];
+
+/// Returns `true` if `name` (canonical dotted name or underscore alias) is in `CORE_EAGER_TOOLS`.
+pub fn is_core_eager_tool(name: &str) -> bool {
+    let sanitized = sanitize_name(name);
+    CORE_EAGER_TOOLS
+        .iter()
+        .any(|core| *core == name || sanitize_name(core) == sanitized)
+}
+
+/// Exposure tier label emitted in MCP tool `_meta`.
+pub fn tool_exposure_tier(name: &str) -> &'static str {
+    if is_core_eager_tool(name) {
+        "core_eager"
+    } else {
+        "secondary_lazy"
+    }
+}
+
+fn apply_exposure_meta(tool: &mut Tool, canonical_name: &str) {
+    let core_eager = is_core_eager_tool(canonical_name);
+    let meta = tool.meta.get_or_insert_with(Meta::new);
+    meta.0
+        .insert("core_eager".to_string(), serde_json::Value::Bool(core_eager));
+    meta.0.insert(
+        "exposure".to_string(),
+        serde_json::Value::String(tool_exposure_tier(canonical_name).to_string()),
+    );
+}
 const INVARIANT_TAG: &str = "invariant";
 const GOAL_INVARIANT_LIMIT: usize = 8;
 const TEAM_TASK_AWAIT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -3781,7 +3818,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.find",
         annotations(read_only_hint = false),
-        description = "Find durable project memories by query. ALWAYS search the project memory before non-trivial work."
+        description = "WHEN TO CALL: targeted lookup of specific prior decisions, facts, node_ids, or tags; always pass project and narrow with task_id or latest_only=true (when available). DO NOT CALL: dumping chat history, textbook/general facts, or un-scoped broad scans."
     )]
     pub async fn memory_find(
         &self,
@@ -3866,7 +3903,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.collections",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List configured and dynamically discovered memory collections, their default projects, access policies, and sources."
+        description = "WHEN TO CALL: discovering allowed collections, default projects, and access policies before cross-collection operations."
     )]
     pub async fn memory_collections(&self) -> Json<CollectionsResponse> {
         let mut collections: Vec<CollectionInfo> = std::iter::once(self.default_slot())
@@ -3908,7 +3945,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.projects",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List distinct project partition values present in the memory collection."
+        description = "WHEN TO CALL: discovering exact project partition names in the collection before scoping recall or writes."
     )]
     async fn memory_projects_tool(
         &self,
@@ -3931,7 +3968,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.tags",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List exact stored tags and counts of active logical memories within the project and user scope."
+        description = "WHEN TO CALL: checking exact stored tag names and counts of active logical memories before filtering recall."
     )]
     pub async fn memory_tags(
         &self,
@@ -3966,7 +4003,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.answer",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Answer one question from committed project memory. Uses retrieved chunks as grounding and cites source node_ids; without a configured LLM it returns an extractive answer."
+        description = "WHEN TO CALL: answering one bounded question directly from committed memory with node_id citations (extractive when no LLM is configured)."
     )]
     pub async fn memory_answer(
         &self,
@@ -3989,7 +4026,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.qualify",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Run the ACC qualify-gate on one candidate without storing it. Returns admitted/rejected plus audited deterministic signals, raw agreement, kappa/alpha chance-corrected agreement, confidence, and reason for use as a PreToolUse-style gate."
+        description = "WHEN TO CALL: dry-run checking one candidate claim against the ACC qualify-gate before storing it; returns admitted/rejected plus audited signals."
     )]
     pub async fn memory_qualify(
         &self,
@@ -4012,7 +4049,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.context",
         annotations(read_only_hint = false),
-        description = "Return a task-ranked index and targeted memory.find hits."
+        description = "WHEN TO CALL: start of a non-trivial task, bug investigation, architecture decision, or resume; always pass project and task_id (e.g. jira:OKDWH-17540 or local:T-001) to load index + ranked memory.find hits. DO NOT CALL: trivial acknowledgements, pure formatting edits, or steps where memory context was already injected."
     )]
     pub async fn memory_context(
         &self,
@@ -4144,7 +4181,7 @@ impl MemoryServer {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Store durable, reusable learnings in project memory."
+        description = "WHEN TO CALL: immediately after a durable learning (decision, invariant, verified fix, rejected approach, exact config/number, or task outcome); write one atomic claim <=1,500 chars and pass project, tags, and task_id. DO NOT CALL: secrets, raw transcripts, acknowledgements, guesses, or replacements for an existing node (use memory.revise)."
     )]
     pub async fn memory_store(
         &self,
@@ -4220,7 +4257,7 @@ impl MemoryServer {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Explicitly replace an exact node's current text using its expected generation and a stable request ID."
+        description = "WHEN TO CALL: when an existing exact node is superseded, corrected, or refined; pass project, node selector (node_id), expected_generation_id, stable request_id, and task_id. DO NOT CALL: brand-new unrelated facts (use memory.store) or immutable historical incidents."
     )]
     pub async fn memory_revise(
         &self,
@@ -4326,7 +4363,7 @@ impl MemoryServer {
     #[tool(
         name = "memory.history",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Read accepted revisions for one exact project and owner, newest first."
+        description = "WHEN TO CALL: inspecting accepted revisions of an exact node_id (newest first) before calling memory.revise or auditing drift."
     )]
     pub async fn memory_history(
         &self,
@@ -4380,9 +4417,7 @@ impl MemoryServer {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Run one ACC commit-loop cycle: recall, qualify-gate, and admit relevant \
-non-redundant knowledge into a bounded, schema-governed committed context. Returns the committed \
-context to read plus per-cycle control metrics (admitted, rejected, footprint)."
+        description = "WHEN TO CALL: running one ACC commit-loop cycle (recall, qualify-gate, admit) to build a bounded committed context snapshot with control metrics."
     )]
     pub async fn memory_commit(
         &self,
@@ -4442,7 +4477,7 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
     #[tool(
         name = "memory.anchor.get",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Read the current session anchor from local storage before resuming work."
+        description = "WHEN TO CALL: resuming local work when you need the last saved task, plan pointer, decisions, and next step anchor."
     )]
     async fn memory_anchor_get_tool(
         &self,
@@ -4471,7 +4506,7 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Save the current task, plan pointer, decisions, and next step as a session anchor."
+        description = "WHEN TO CALL: saving the current task, plan pointer, decisions, and next step as the local session anchor at a pause or milestone."
     )]
     pub async fn memory_anchor_set(
         &self,
@@ -4504,9 +4539,7 @@ context to read plus per-cycle control metrics (admitted, rejected, footprint)."
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Checkpoint the current resumable session before yielding to another agent. \
-Addresses the bundle by user_id/session_id/task_id, records this producer as handed_off_from, and \
-stores the committed OCF snapshot for memory.session.resume."
+        description = "WHEN TO CALL: pausing, compacting, or yielding to another agent; checkpoints the OCF snapshot by user_id/session_id/task_id for memory.session.resume."
     )]
     async fn memory_session_checkpoint_wire(
         &self,
@@ -4636,7 +4669,7 @@ stores the committed OCF snapshot for memory.session.resume."
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Explicitly promote one curated fact through the durable memory gate using an admitted checkpoint entry as evidence."
+        description = "WHEN TO CALL: promoting one curated fact from an admitted checkpoint entry into durable memory with evidence."
     )]
     async fn memory_session_promote(
         &self,
@@ -4655,8 +4688,7 @@ stores the committed OCF snapshot for memory.session.resume."
     #[tool(
         name = "memory.session.resume",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Resume a committed cross-agent session by session_id plus optional user_id \
-and task_id. Restores the OCF snapshot without re-qualifying and never matches on agent_id."
+        description = "WHEN TO CALL: resuming a committed cross-agent session when you know the exact session_id (plus optional user_id/task_id); never matches on agent_id."
     )]
     async fn memory_session_resume_wire(
         &self,
@@ -4729,10 +4761,7 @@ and task_id. Restores the OCF snapshot without re-qualifying and never matches o
     #[tool(
         name = "memory.session.resume_by_task",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Resume a cross-agent session by fuzzy task query (case-insensitive substring \
-match on task_id, most recent checkpoint first). The operator says 'continue the DPT-4477 work' and the \
-agent resumes the right session WITHOUT knowing the session_id. Returns the full resume packet plus \
-the matched task/session ids and any alternative matches."
+        description = "WHEN TO CALL: continuing prior work when the user names a task/ticket (e.g. DPT-4477) without a session_id; fuzzy-matches task_id, newest checkpoint first."
     )]
     async fn memory_session_resume_by_task_wire(
         &self,
@@ -4818,11 +4847,7 @@ the matched task/session ids and any alternative matches."
     #[tool(
         name = "memory.savings",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Return cumulative token-savings statistics: how many tokens Artesian's \
-targeted recall saved vs loading the full source records. Baseline assumption: each hit's full \
-record content token count is the baseline; the actual response payload is the returned count; \
-saved = max(0, baseline - returned). Includes per-session savings and per-judge token-cost \
-rollups when available. Pass `since` (ISO 8601) for a time-windowed view."
+        description = "WHEN TO CALL: auditing cumulative token savings and per-judge cost rollups from targeted recall (optional ISO 8601 since window)."
     )]
     pub async fn memory_savings(
         &self,
@@ -4858,8 +4883,7 @@ rollups when available. Pass `since` (ISO 8601) for a time-windowed view."
     #[tool(
         name = "memory.kit.get",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Return the loop memory kit: vision.md, agents.md, and last session anchor. \
-Load at session start so the agent has immediate context without re-reading all memory."
+        description = "WHEN TO CALL: loading the loop memory kit (vision.md, agents.md, last anchor) at project startup without scanning all records."
     )]
     async fn memory_kit_get_tool(
         &self,
@@ -4903,8 +4927,7 @@ Load at session start so the agent has immediate context without re-reading all 
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Update the loop memory kit vision (writes kit/vision.md). \
-Call when the project vision or current phase changes."
+        description = "WHEN TO CALL: updating the loop memory kit vision (kit/vision.md) when the project vision or current phase changes."
     )]
     pub async fn memory_kit_set(
         &self,
@@ -4945,7 +4968,7 @@ Call when the project vision or current phase changes."
     #[tool(
         name = "tools.find",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Opt-in router: return only MCP tools relevant to a task and estimate prompt-token savings."
+        description = "WHEN TO CALL: opt-in tool router is enabled and you need only MCP tools relevant to a task plus token-savings estimates."
     )]
     pub async fn tools_find(
         &self,
@@ -6620,10 +6643,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Bundle-to-bundle OCF memory consolidation: read all committed records, \
-score by access signals (access_count / last_access / recency / richness), and write a new \
-OCF bundle to `out` without mutating the source collection. Every admit/reject/merge/supersede/\
-decay decision is logged in qualify.jsonl. Opt-in — run on a schedule or at compaction boundaries."
+        description = "WHEN TO CALL: scheduled or compaction-boundary consolidation; writes a new consolidated OCF bundle to out without mutating the source collection."
     )]
     pub async fn memory_dream(
         &self,
@@ -6690,12 +6710,7 @@ decay decision is logged in qualify.jsonl. Opt-in — run on a schedule or at co
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Commit a curated GOVERNED SKILL memory record with provenance tracking. \
-Unlike flat-file skill stores (Hermes /learn, deepagents Skills), Artesian skill records carry \
-provenance (sources), usage signals (access_count), and participate in the normal decay/eviction \
-lifecycle. DISCIPLINE: commit a curated skill — clear title, polished body, explicit sources. \
-Re-learning the same title+content is idempotent (content-hash node_id dedup). \
-Optional procedure steps enable guarded replay without per-step model calls."
+        description = "WHEN TO CALL: saving a reusable governed skill record with clear title, polished procedure, and explicit sources (idempotent content-hash dedup)."
     )]
     pub async fn memory_learn(
         &self,
@@ -6791,10 +6806,7 @@ Optional procedure steps enable guarded replay without per-step model calls."
     #[tool(
         name = "memory.skills",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List all learned skill records (memories tagged `skill`) with title, \
-usage count (access_count), provenance (source), and last retrieval timestamp. Includes both \
-manually committed skills (`memory.learn`) and skills auto-committed by the loop on verified \
-goal success. Pass by_usage=true to sort by most-used first."
+        description = "WHEN TO CALL: checking existing learned skill records (tagged skill) before inventing a procedure; pass by_usage=true for most-used first."
     )]
     pub async fn memory_skills(
         &self,
@@ -6852,9 +6864,7 @@ goal success. Pass by_usage=true to sort by most-used first."
             destructive_hint = true,
             open_world_hint = true
         ),
-        description = "Preview a learned skill's guarded procedure without running commands. \
-Execution requires both local stdio operator opt-in and execute=true. When enabled, a failed \
-guard stops replay."
+        description = "WHEN TO CALL: previewing a learned skill's guarded procedure (execution requires local stdio operator opt-in and execute=true; failed guard stops replay)."
     )]
     pub async fn memory_skill_replay(
         &self,
@@ -6889,7 +6899,7 @@ guard stops replay."
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Add a direct node:<from> -(predicate)-> node:<to> relation between two active records without rewriting content or re-embedding."
+        description = "WHEN TO CALL: adding a direct node:<from> -(predicate)-> node:<to> relation between two active records without rewriting content or re-embedding."
     )]
     pub async fn memory_link(
         &self,
@@ -6960,7 +6970,7 @@ guard stops replay."
             destructive_hint = true,
             open_world_hint = false
         ),
-        description = "Retract a memory node (marking it retracted with optional reason and superseded_by reference). Invariant-tagged records require confirm=true when guard is enabled."
+        description = "WHEN TO CALL: retiring an obsolete or invalidated memory node with optional reason and superseded_by (invariant-tagged records require confirm=true when guarded)."
     )]
     pub async fn memory_retract(
         &self,
@@ -7046,7 +7056,7 @@ guard stops replay."
             destructive_hint = true,
             open_world_hint = false
         ),
-        description = "Permanently delete a specific memory node (all chunks/revisions) and record a content-free audit entry. Requires confirm=true when guard is enabled."
+        description = "WHEN TO CALL: explicitly and permanently deleting a specific memory node (all chunks/revisions) with a content-free audit entry; requires confirm=true when guarded."
     )]
     pub async fn memory_forget(
         &self,
@@ -7116,7 +7126,7 @@ guard stops replay."
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Increment useful_count for a recalled memory node that proved helpful downstream."
+        description = "WHEN TO CALL: immediately after a recalled memory node proved useful downstream; increments useful_count to improve future ranking."
     )]
     pub async fn memory_mark_used(
         &self,
@@ -7168,7 +7178,7 @@ guard stops replay."
     #[tool(
         name = "memory.timeline",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List memories ordered chronologically (newest first) within an optional project and time window."
+        description = "WHEN TO CALL: reviewing what changed chronologically (newest first) within an optional project and time window."
     )]
     pub async fn memory_timeline(
         &self,
@@ -7249,7 +7259,7 @@ guard stops replay."
     #[tool(
         name = "memory.upkeep.status",
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Inspect autonomous memory upkeep configuration and last persisted run status."
+        description = "WHEN TO CALL: inspecting autonomous memory upkeep configuration and the last persisted run status."
     )]
     pub async fn memory_upkeep_status(
         &self,
@@ -7432,9 +7442,11 @@ impl ServerHandler for MemoryServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_router
-            .get(self.canonical_tool_name(name))
-            .cloned()
+        let canonical = self.canonical_tool_name(name);
+        self.tool_router.get(canonical).cloned().map(|mut tool| {
+            apply_exposure_meta(&mut tool, canonical);
+            tool
+        })
     }
 
     async fn call_tool(
@@ -7474,6 +7486,8 @@ impl MemoryServer {
         });
         let mut tools = self.tool_router.list_all();
         for tool in &mut tools {
+            let canonical = tool.name.clone();
+            apply_exposure_meta(tool, canonical.as_ref());
             if underscore {
                 tool.name = sanitize_name(&tool.name).into();
                 tool.description = tool
@@ -8068,27 +8082,27 @@ fn tool_registry() -> &'static [RegisteredTool] {
         },
         RegisteredTool {
             name: "memory.find",
-            description: "Find durable project memories by query before non-trivial work.",
+            description: "WHEN TO CALL: targeted lookup (pass project, task_id, latest_only=true). DO NOT CALL: chat dumps or textbook facts.",
         },
         RegisteredTool {
             name: "memory.store",
-            description: "Store durable reusable learnings in project memory.",
+            description: "WHEN TO CALL: durable atomic learning <=1,500 chars (pass project, tags, task_id). DO NOT CALL: secrets, transcripts, or replacements.",
         },
         RegisteredTool {
             name: "memory.revise",
-            description: "Revise an exact logical memory with its expected generation.",
+            description: "WHEN TO CALL: supersede/correct exact node (project, node_id, expected_generation_id, request_id, task_id). DO NOT CALL: brand-new facts.",
         },
         RegisteredTool {
             name: "memory.history",
-            description: "Read accepted versions of an exact logical memory.",
+            description: "WHEN TO CALL: inspect accepted revisions of an exact node_id before revising or auditing drift.",
         },
         RegisteredTool {
             name: "memory.answer",
-            description: "Answer one question from committed memory with node_id citations.",
+            description: "WHEN TO CALL: answer one bounded question from committed memory with node_id citations.",
         },
         RegisteredTool {
             name: "memory.context",
-            description: "Read index.md first, then return a targeted memory.find slice.",
+            description: "WHEN TO CALL: start of non-trivial task/bug/arch/resume (pass project, task_id). DO NOT CALL: trivial acks or already-injected steps.",
         },
         RegisteredTool {
             name: "memory.anchor.get",
