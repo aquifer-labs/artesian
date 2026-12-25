@@ -51,7 +51,7 @@ impl TaskStatus {
     }
 
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Done | Self::Blocked)
+        matches!(self, Self::Done)
     }
 }
 

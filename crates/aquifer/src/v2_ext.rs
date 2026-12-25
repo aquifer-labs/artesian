@@ -534,6 +534,39 @@ pub fn entity_refs_from_metadata(metadata: &BTreeMap<String, String>) -> Vec<Str
         .unwrap_or_default()
 }
 
+/// Derive the bounded `task_refs` keyword-index projection (`<= INDEXED_TASK_REFS_LIMIT`)
+/// from `metadata["artesian.v2.ext"].work_item` (primary ref first, then deduplicated
+/// secondary refs). Sets `work_item.has_overflow_refs = true` when total unique refs exceed
+/// [`INDEXED_TASK_REFS_LIMIT`]. Returns an empty `Vec` when no `work_item` is present so
+/// legacy payloads remain byte-identical.
+pub fn indexed_task_refs_from_metadata(metadata: &mut BTreeMap<String, String>) -> Vec<String> {
+    let Ok(Some(mut ext)) = V2Ext::from_metadata(metadata) else {
+        return Vec::new();
+    };
+    let Some(ref mut work_item) = ext.work_item else {
+        return Vec::new();
+    };
+    let mut ordered = Vec::new();
+    let mut seen = BTreeSet::new();
+    let primary = work_item.primary_ref.trim();
+    if !primary.is_empty() && seen.insert(primary.to_string()) {
+        ordered.push(primary.to_string());
+    }
+    for sec in &work_item.secondary_refs {
+        let trimmed = sec.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            ordered.push(trimmed.to_string());
+        }
+    }
+    let overflow = ordered.len() > INDEXED_TASK_REFS_LIMIT;
+    if overflow && !work_item.has_overflow_refs {
+        work_item.has_overflow_refs = true;
+        let _ = ext.apply_to_metadata(metadata);
+    }
+    ordered.truncate(INDEXED_TASK_REFS_LIMIT);
+    ordered
+}
+
 /// Append an untrusted local annotation into `metadata["artesian.v2.ext"]`.
 pub fn record_annotation(
     metadata: &mut BTreeMap<String, String>,

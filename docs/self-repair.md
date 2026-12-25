@@ -50,10 +50,16 @@ with plan pointer, decisions, and next step intact — no human "re-read the mar
 
 ## Dream-on-compact (optional offline consolidation)
 
-The `PreCompact` hook can optionally trigger an offline [dream](../crates/aquifer/src/dream.rs)
-consolidation pass immediately after the synchronous checkpoint.  Dreams are bundle-to-bundle
-operations: they read the committed store, score records by access signals, and write a new OCF
-bundle — the live store and anchor are **never mutated**.
+The `PreCompact` hook can optionally trigger an offline
+[dream](https://github.com/aquifer-labs/artesian/blob/main/crates/aquifer/src/dream.rs)
+consolidation pass immediately after the synchronous checkpoint. Dreams are proposal-first
+operations running with `track_access = false`: they read the committed store, score records via
+the unified `S_dream` gate, and write proposals/bundles — the live store and anchor are **never
+mutated** by the hook. The companion `Stop` hook writes distilled candidates into a redacted,
+scope-bound `0700`/`0600` queue (`~/.artesian/candidates/<sha256_scope>.jsonl`, capped at `200`
+entries / `512 KiB` / `14d` ring with `(scope, content_hash)` dedup and `fs2` locking) — raw
+transcripts are never dumped directly to LTM. See
+[lifecycle-and-dreaming.md](lifecycle-and-dreaming.md).
 
 ### Coexistence guarantees
 

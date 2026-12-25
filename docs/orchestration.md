@@ -80,7 +80,7 @@ run log.
 one authority):
 
 - **Task allocation** — role bindings by default; optional capability routing via the
-  [Router](#router--agent-routing-and-tool-selection-token-saver); an optional **Contract-Net**
+  [Router](#router-agent-routing-and-tool-selection-token-saver); an optional **Contract-Net**
   mode (announce → workers bid → award) for capability markets.
 - **Synchronization** — the task DAG encodes dependencies; a **barrier** (a synthesis task) waits
   for all parallel sub-tasks before proceeding; claim/complete are events.

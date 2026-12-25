@@ -316,9 +316,9 @@ pub trait MemoryBackend: Send + Sync {
     }
 }
 
-/// Delegating impl so a type-erased `Arc<dyn MemoryBackend>` can be used wherever a
+/// Delegating impl so an `Arc<T>` (including `Arc<dyn MemoryBackend>`) can be used wherever a
 /// `MemoryBackend` is expected (e.g. wrapping a runtime-selected backend in an adapter).
-impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
+impl<T: MemoryBackend + ?Sized> MemoryBackend for std::sync::Arc<T> {
     fn control_journal(&self) -> Option<crate::control::ControlJournal> {
         (**self).control_journal()
     }
@@ -436,6 +436,15 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
         (**self).neighbors_for_record(record, hops)
     }
 
+    fn neighbors_scoped<'a>(
+        &'a self,
+        record: &'a MemoryRecord,
+        hops: usize,
+        query: &'a MemoryQuery,
+    ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
+        (**self).neighbors_scoped(record, hops, query)
+    }
+
     fn by_entity(&self, entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         (**self).by_entity(entity)
     }
@@ -463,5 +472,93 @@ impl MemoryBackend for std::sync::Arc<dyn MemoryBackend> {
         batch_size: usize,
     ) -> BoxFuture<'a, BulkStoreReport> {
         (**self).bulk_store(memories, batch_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    struct ScopedSpyBackend {
+        scoped_called: Arc<AtomicBool>,
+        unscoped_called: Arc<AtomicBool>,
+        observed_project: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl MemoryBackend for ScopedSpyBackend {
+        fn find(&self, _: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+            async { Ok(Vec::new()) }.boxed()
+        }
+        fn store(&self, _: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+            async { Err(MemoryError::Backend("unused".into())) }.boxed()
+        }
+        fn get_node(&self, _: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+            async { Ok(None) }.boxed()
+        }
+        fn neighbors_for_record(
+            &self,
+            _: &MemoryRecord,
+            _: usize,
+        ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+            self.unscoped_called.store(true, Ordering::SeqCst);
+            async { Ok(Vec::new()) }.boxed()
+        }
+        fn neighbors_scoped<'a>(
+            &'a self,
+            _: &'a MemoryRecord,
+            _: usize,
+            query: &'a MemoryQuery,
+        ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
+            self.scoped_called.store(true, Ordering::SeqCst);
+            *self.observed_project.lock().unwrap() = query.project.clone();
+            async { Ok(Vec::new()) }.boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn arc_forwards_neighbors_scoped_without_unscoped_fallback() {
+        let scoped_called = Arc::new(AtomicBool::new(false));
+        let unscoped_called = Arc::new(AtomicBool::new(false));
+        let observed_project = Arc::new(std::sync::Mutex::new(None));
+        let concrete = Arc::new(ScopedSpyBackend {
+            scoped_called: Arc::clone(&scoped_called),
+            unscoped_called: Arc::clone(&unscoped_called),
+            observed_project: Arc::clone(&observed_project),
+        });
+        let erased: Arc<dyn MemoryBackend> = concrete.clone();
+
+        let seed = MemoryRecord::new(
+            MemoryId::new("seed-1"),
+            "node:seed",
+            "seed",
+            vec![],
+            Default::default(),
+            crate::MemoryTier::L1Atom,
+        );
+        let mut query = MemoryQuery::new("q");
+        query.project = Some("personal/alice/work/acme/projA".into());
+
+        let _ = concrete.neighbors_scoped(&seed, 1, &query).await.unwrap();
+        assert!(scoped_called.load(Ordering::SeqCst));
+        assert!(!unscoped_called.load(Ordering::SeqCst));
+        assert_eq!(
+            observed_project.lock().unwrap().as_deref(),
+            Some("personal/alice/work/acme/projA")
+        );
+
+        scoped_called.store(false, Ordering::SeqCst);
+        *observed_project.lock().unwrap() = None;
+        let _ = erased.neighbors_scoped(&seed, 2, &query).await.unwrap();
+        assert!(scoped_called.load(Ordering::SeqCst));
+        assert!(!unscoped_called.load(Ordering::SeqCst));
+        assert_eq!(
+            observed_project.lock().unwrap().as_deref(),
+            Some("personal/alice/work/acme/projA")
+        );
     }
 }

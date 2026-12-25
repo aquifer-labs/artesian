@@ -229,7 +229,8 @@ no siblings, so expansion is a **no-op** for them — small-document recall is u
 
 Recall is therefore bounded by **budget × distinct sources**, not by record size, and there is no
 content truncation on the read path: the relevant passage is returned inside coherent surrounding
-context, never an arbitrary prefix. This is why the [benchmark](../benchmarks/README.md) keeps
+context, never an arbitrary prefix. This is why the
+[benchmark](https://github.com/aquifer-labs/artesian/blob/main/benchmarks/README.md) keeps
 per-query cost bounded — small-to-big windows, not whole documents — even as the durable memory
 grows past a million tokens.
 
@@ -485,6 +486,14 @@ pass (never on the agent's critical path; not active in plain memory mode unless
 
 Default stance stays non-intrusive: with consolidation off, memory is an append-and-retrieve
 store; turning it on adds curation without changing how the agent is driven.
+
+> **Target `v1.0.0` note:** For the 4 orthogonal data planes, 7 Fundamental Laws, curated
+> 8-predicate vocabulary (`entity_refs[]` vs `relations[]`, external `evidenced_by` vs `part_of`),
+> and copy-paste rules, see [memory-constitution.md](memory-constitution.md). For the bounded soft
+> decay formula (`[0.3×..1.5×]`, `1.0×` exempt T3 & cold start), `S_dream`, and proposal-first
+> dreaming, see [lifecycle-and-dreaming.md](lifecycle-and-dreaming.md). For
+> `metadata["artesian.v2.ext"]`, 27 unconditional Qdrant payload indexes, and inline control
+> filtering, see [qdrant-schema.md](qdrant-schema.md).
 
 ## References
 

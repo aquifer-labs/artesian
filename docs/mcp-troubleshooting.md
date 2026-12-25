@@ -160,7 +160,7 @@ and that make the client-side resume issue diagnosable in isolation:
 ## Collection routing errors
 
 Use `memory.collections` (`memory_collections` in Antigravity) to see the configured names,
-default projects, and access policies. It is available in the `memory` (31 tools) and `full`
+default projects, and access policies. It is available in the `memory` (**41 tools**: `4` Core Eager + `37` Secondary Lazy) and `full` (**61 tools**)
 (51 tools) toolsets. The `minimal` toolset has two tools, both with optional `collection` routing.
 
 An explicit collection name must exactly match `memory.collection` or an entry under

@@ -27,9 +27,10 @@ use crate::{
     goal::GoalEvidence,
     graph::{
         GRAPH_EXPANSION_LIMIT, MAX_GRAPH_HOPS, direct_target_candidates, graph_node_key,
-        is_retraction_tombstone, node_link_endpoint, normalize_relations,
-        validate_curated_predicate,
+        is_retraction_tombstone, is_work_item_predicate, node_link_endpoint, normalize_relations,
+        validate_two_layer_relation,
     },
+    task_ref::{WORK_ITEM_PREFIX, is_work_item_or_task_target},
     identity::{stable_memory_id, stable_memory_id_for},
     revision::{
         GROUP, PHASE, ProjectionChange, QualifiedNode, commit_link_journal,
@@ -52,6 +53,7 @@ pub const REQUIRED_PAYLOAD_INDEXES: &[&str] = &[
     "agent_id",
     "session_id",
     "task_id",
+    "task_refs",
     "user_id",
     "author_id",
     "project",
@@ -1316,6 +1318,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         let mut updated_points = Vec::with_capacity(points.len());
         let mut updated_records = Vec::with_capacity(points.len());
         for point in points {
+            let physical_id = physical_point_lookup_id(&point);
             let mut record = point_to_record(point.clone())?;
             mutate(&mut record);
             let vector = if point.vector.is_empty() {
@@ -1324,7 +1327,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 point.vector
             };
             updated_points.push(VectorPoint {
-                id: record.id.to_string(),
+                id: physical_id,
                 vector,
                 payload: serde_json::to_value(MemoryPayload::from(&record))?,
             });
@@ -1849,8 +1852,30 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         observed = Some(record);
                         break;
                     }
-                    let patched =
+                    // Synchronize lifecycle_state metadata with monotone physical transitions so
+                    // retired/retracted rows are never overridden back to Active on reload.
+                    if change == ProjectionChange::Retire
+                        && record
+                            .metadata
+                            .get(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY)
+                            .and_then(|v| v.trim().parse::<crate::v2_ext::LifecycleState>().ok())
+                            .is_some_and(|ls| ls.legacy_state() == MemoryState::Active)
+                    {
+                        record.metadata.insert(
+                            crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(),
+                            crate::v2_ext::LifecycleState::Archived.as_str().into(),
+                        );
+                    }
+                    let mut patched =
                         serde_json::json!({"state": record.state, "metadata": record.metadata});
+                    if let Some(lifecycle) = record
+                        .metadata
+                        .get(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY)
+                        .map(|v| v.trim())
+                        .filter(|v| !v.is_empty())
+                    {
+                        patched["lifecycle_state"] = serde_json::json!(lifecycle);
+                    }
                     self.store
                         .compare_revision_state(collection, id.as_str(), state, staged, patched)
                         .await?;
@@ -2440,28 +2465,43 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             let _guard = SessionLaneLock::default_rooted()
                 .acquire(&self.config.collection, Some("__mutation"))
                 .await?;
-            let points = self.points_for_node_or_parent(&node_id).await?;
+            let mut points = self.points_for_node_or_parent(&node_id).await?;
             if points.is_empty() {
                 return Ok(None);
             }
-            let sources: Vec<MemoryRecord> = points
-                .iter()
-                .cloned()
-                .map(point_to_record)
-                .collect::<MemoryResult<_>>()?;
+            // If the caller targeted a chunk ID, expand to the complete parent generation so
+            // sibling chunks are never split across journal keys or retracted partially.
+            let parent_node_id = parent_node_for_points(&points, &node_id)?;
+            if parent_node_id != node_id {
+                let expanded = self.points_for_node_or_parent(&parent_node_id).await?;
+                if !expanded.is_empty() {
+                    points = expanded;
+                }
+            }
+            sort_points_by_chunk_index(&mut points);
+            let mut physical_ids: std::collections::HashMap<String, String> =
+                std::collections::HashMap::with_capacity(points.len());
+            let mut sources: Vec<MemoryRecord> = Vec::with_capacity(points.len());
+            for point in &points {
+                let physical_id = physical_point_lookup_id(point);
+                let record = point_to_record(point.clone())?;
+                physical_ids.insert(record.id.to_string(), physical_id);
+                sources.push(record);
+            }
             self.invalidate_derivations(sources.clone()).await?;
             let now = Utc::now();
             let supersede_node = superseded_by
                 .clone()
-                .unwrap_or_else(|| format!("retract:{node_id}"));
+                .unwrap_or_else(|| format!("retract:{parent_node_id}"));
             let supersede_relation = Relation::new(
-                node_id.clone(),
+                parent_node_id.clone(),
                 "superseded_by",
                 supersede_node.clone(),
                 supersede_node.clone(),
             );
             let mut updated = if let Some(journal) = self.control_journal() {
-                let node = QualifiedNode::from_record(&sources[0]);
+                let mut node = QualifiedNode::from_record(&sources[0]);
+                node.node_id = parent_node_id.clone();
                 let affected_ids = commit_retract_journal(
                     &journal,
                     &node,
@@ -2474,58 +2514,97 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 .await?;
                 let mut rows = Vec::new();
                 for id in affected_ids {
-                    let Some(point) = self.store.get(&self.config.collection, id.as_str()).await?
-                    else {
-                        continue;
-                    };
-                    let mut record = point_to_record(point)?;
-                    let expected_state = record.state;
-                    let expected_staged = is_staged(&record);
-                    record.state = MemoryState::Retracted;
-                    record.metadata.remove(PHASE);
-                    record
-                        .metadata
-                        .insert("retracted_at".to_string(), now.to_rfc3339());
-                    record.metadata.insert(
-                        crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.to_string(),
-                        crate::v2_ext::LifecycleState::Retracted
-                            .as_str()
-                            .to_string(),
-                    );
-                    if let Some(ref reason) = reason {
+                    let physical_id = physical_ids
+                        .get(id.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| id.to_string());
+                    let mut observed = None;
+                    for _ in 0..4 {
+                        let Some(point) = self
+                            .store
+                            .get(&self.config.collection, &physical_id)
+                            .await?
+                        else {
+                            return Err(MemoryError::Backend(format!(
+                                "retract target point {} ({physical_id}) was not found during projection",
+                                id.as_str()
+                            )));
+                        };
+                        let mut record = point_to_record(point)?;
+                        if record.state == MemoryState::Retracted && !is_staged(&record) {
+                            observed = Some(record);
+                            break;
+                        }
+                        let expected_state = record.state;
+                        let expected_staged = is_staged(&record);
+                        record.state = MemoryState::Retracted;
+                        record.metadata.remove(PHASE);
                         record
                             .metadata
-                            .insert("retracted_reason".to_string(), reason.clone());
+                            .insert("retracted_at".to_string(), now.to_rfc3339());
+                        record.metadata.insert(
+                            crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                            crate::v2_ext::LifecycleState::Retracted
+                                .as_str()
+                                .to_string(),
+                        );
+                        if let Some(ref reason) = reason {
+                            record
+                                .metadata
+                                .insert("retracted_reason".to_string(), reason.clone());
+                        }
+                        if let Some(ref target) = superseded_by {
+                            record
+                                .metadata
+                                .insert("superseded_by".to_string(), target.clone());
+                        }
+                        record.relations = normalize_relations(
+                            record
+                                .relations
+                                .iter()
+                                .cloned()
+                                .chain(std::iter::once(supersede_relation.clone())),
+                            &record.node_id,
+                        );
+                        let patched = serde_json::json!({
+                            "state": record.state,
+                            "lifecycle_state": crate::v2_ext::LifecycleState::Retracted.as_str(),
+                            "metadata": record.metadata,
+                            "relations": record.relations,
+                        });
+                        self.store
+                            .compare_revision_state(
+                                &self.config.collection,
+                                &physical_id,
+                                expected_state,
+                                expected_staged,
+                                patched,
+                            )
+                            .await?;
+                        let after = self
+                            .store
+                            .get(&self.config.collection, &physical_id)
+                            .await?
+                            .ok_or_else(|| {
+                                MemoryError::Backend(format!(
+                                    "retract target point {} ({physical_id}) disappeared after CAS",
+                                    id.as_str()
+                                ))
+                            })?;
+                        let after_record = point_to_record(after)?;
+                        if after_record.state == MemoryState::Retracted
+                            && !is_staged(&after_record)
+                        {
+                            observed = Some(after_record);
+                            break;
+                        }
                     }
-                    if let Some(ref target) = superseded_by {
-                        record
-                            .metadata
-                            .insert("superseded_by".to_string(), target.clone());
-                    }
-                    record.relations = normalize_relations(
-                        record
-                            .relations
-                            .iter()
-                            .cloned()
-                            .chain(std::iter::once(supersede_relation.clone())),
-                        &record.node_id,
-                    );
-                    let patched = serde_json::json!({
-                        "state": record.state,
-                        "lifecycle_state": crate::v2_ext::LifecycleState::Retracted.as_str(),
-                        "metadata": record.metadata,
-                        "relations": record.relations,
-                    });
-                    self.store
-                        .compare_revision_state(
-                            &self.config.collection,
-                            id.as_str(),
-                            expected_state,
-                            expected_staged,
-                            patched,
-                        )
-                        .await?;
-                    rows.push(record);
+                    rows.push(observed.ok_or_else(|| {
+                        MemoryError::Backend(format!(
+                            "retract CAS did not complete for point {} ({physical_id})",
+                            id.as_str()
+                        ))
+                    })?);
                 }
                 rows
             } else {
@@ -2818,27 +2897,78 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     "link requires non-empty from_node_id, predicate, and to_node_id".into(),
                 ));
             }
-            validate_curated_predicate(&predicate)?;
-            let source_endpoint = node_link_endpoint(&from_node_id);
-            let target_endpoint_hint = node_link_endpoint(&to_node_id);
-            if source_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
-                || target_endpoint_hint.chars().count() > crate::graph::MAX_ENTITY_CHARS
-                || predicate.chars().count() > crate::graph::MAX_PREDICATE_CHARS
+            // Reject forbidden evidenced_by targets before any wrapping or storage access.
+            let raw_target_stripped = to_node_id
+                .strip_prefix("node:")
+                .unwrap_or(&to_node_id);
+            if predicate == "evidenced_by"
+                && (is_work_item_or_task_target(&to_node_id)
+                    || is_work_item_or_task_target(raw_target_stripped))
             {
-                return Err(MemoryError::InvalidFile(
-                    "link endpoint or predicate exceeds maximum length".into(),
-                ));
+                return Err(MemoryError::InvalidFile(format!(
+                    "evidenced_by target {to_node_id:?} is forbidden: evidenced_by is reserved for validated external evidence references, never logical work_item: or task: nodes"
+                )));
             }
             let _guard = SessionLaneLock::default_rooted()
                 .acquire(&self.config.collection, Some("__mutation"))
                 .await?;
-            let points = self.points_for_node_or_parent(&from_node_id).await?;
+            let mut points = self.points_for_node_or_parent(&from_node_id).await?;
             if points.is_empty() {
                 return Err(MemoryError::InvalidFile(format!(
                     "source node {from_node_id:?} not found"
                 )));
             }
-            let Some(target) = self.get_node(&to_node_id).await? else {
+            // Expand chunked source nodes to the complete parent generation before deriving
+            // journal keys or committing a link revision.
+            let parent_node_id = parent_node_for_points(&points, &from_node_id)?;
+            if parent_node_id != from_node_id {
+                let expanded = self.points_for_node_or_parent(&parent_node_id).await?;
+                if !expanded.is_empty() {
+                    points = expanded;
+                }
+            }
+            sort_points_by_chunk_index(&mut points);
+            let sibling_records: Vec<MemoryRecord> = points
+                .iter()
+                .cloned()
+                .map(point_to_record)
+                .collect::<MemoryResult<_>>()?;
+            let head = points[0].clone();
+            let head_record = sibling_records[0].clone();
+            if head_record.state != MemoryState::Active {
+                return Err(MemoryError::InvalidFile(format!(
+                    "source node {from_node_id:?} is not active"
+                )));
+            }
+            let entity_kind = head_record.metadata.get("entity_kind").map(String::as_str);
+            let is_work_item_source = entity_kind.map(str::trim) == Some("work_item");
+            let asserting_node_id = if is_work_item_source {
+                head_record.node_id.clone()
+            } else {
+                parent_node_id.clone()
+            };
+
+            // Validate raw caller endpoints through the Two-Layer Graph gate BEFORE wrapping.
+            let raw_relation = Relation::new(
+                asserting_node_id.clone(),
+                predicate.clone(),
+                to_node_id.clone(),
+                asserting_node_id.clone(),
+            );
+            validate_two_layer_relation(entity_kind, &asserting_node_id, &raw_relation)?;
+
+            let target = if let Some(target) = self.get_node(&to_node_id).await? {
+                target
+            } else if to_node_id.starts_with(WORK_ITEM_PREFIX) {
+                let mut target_points = self.points_for_node_or_parent(&to_node_id).await?;
+                sort_points_by_chunk_index(&mut target_points);
+                let Some(point) = target_points.into_iter().next() else {
+                    return Err(MemoryError::InvalidFile(format!(
+                        "target node {to_node_id:?} not found"
+                    )));
+                };
+                point_to_record(point)?
+            } else {
                 return Err(MemoryError::InvalidFile(format!(
                     "target node {to_node_id:?} not found"
                 )));
@@ -2848,30 +2978,44 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     "target node {to_node_id:?} is not active"
                 )));
             }
-            // Attach the edge to the primary/head point without rewriting content or re-embedding.
-            let mut primary = points;
-            primary.sort_by_key(|point| {
-                point
-                    .payload
-                    .get("metadata")
-                    .and_then(|m| m.get("chunk_index"))
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1)
-            });
-            let head = primary.into_iter().next().expect("points is non-empty");
-            let head_record = point_to_record(head.clone())?;
-            if head_record.state != MemoryState::Active {
+            if predicate == "evidenced_by"
+                && (target.metadata.get("entity_kind").map(String::as_str) == Some("work_item")
+                    || is_work_item_or_task_target(&target.node_id))
+            {
                 return Err(MemoryError::InvalidFile(format!(
-                    "source node {from_node_id:?} is not active"
+                    "evidenced_by target {:?} is forbidden: cannot cite a work_item/task as external evidence",
+                    target.node_id
                 )));
+            }
+
+            let source_endpoint = if is_work_item_source {
+                head_record.node_id.clone()
+            } else {
+                node_link_endpoint(&parent_node_id)
+            };
+            let target_endpoint = if is_work_item_source
+                || (predicate == "part_of" && target.node_id.starts_with(WORK_ITEM_PREFIX))
+                || is_work_item_predicate(&predicate)
+            {
+                target.node_id.clone()
+            } else {
+                node_link_endpoint(&target.node_id)
+            };
+            if source_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
+                || target_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
+                || predicate.chars().count() > crate::graph::MAX_PREDICATE_CHARS
+            {
+                return Err(MemoryError::InvalidFile(
+                    "link endpoint or predicate exceeds maximum length".into(),
+                ));
             }
             let relation = Relation::new(
                 source_endpoint,
                 predicate.clone(),
-                node_link_endpoint(&target.node_id),
-                head_record.node_id.clone(),
+                target_endpoint,
+                asserting_node_id.clone(),
             );
+            validate_two_layer_relation(entity_kind, &asserting_node_id, &relation)?;
             if !head_record.relations.contains(&relation)
                 && head_record.relations.len() >= crate::graph::MAX_RELATIONS_PER_RECORD
             {
@@ -2883,48 +3027,110 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             }
             let linked_at = Utc::now().to_rfc3339();
             if let Some(journal) = self.control_journal() {
-                let node = QualifiedNode::from_record(&head_record);
+                let mut node = QualifiedNode::from_record(&head_record);
+                node.node_id = parent_node_id.clone();
+                let journal_source = if sibling_records.len() > 1
+                    && !head_record.metadata.contains_key(GROUP)
+                {
+                    let mut reconstructed =
+                        reconstruct_parent_record(&parent_node_id, sibling_records.clone());
+                    reconstructed.metadata.remove("reconstructed");
+                    reconstructed.metadata.remove("chunk_count");
+                    reconstructed
+                } else {
+                    head_record.clone()
+                };
                 let commit =
-                    commit_link_journal(&journal, &node, &head_record, &relation, &linked_at)
+                    commit_link_journal(&journal, &node, &journal_source, &relation, &linked_at)
                         .await?;
-                if commit.old_ids.is_empty() {
+                let is_legacy_already_linked = commit.old_ids.is_empty()
+                    && !head_record.metadata.contains_key(GROUP)
+                    && commit.new_id == head_record.id
+                    && head_record.relations.contains(&relation);
+                if is_legacy_already_linked {
                     return Ok(head_record);
                 }
-                let mut staged = stage_record(commit.new_id.clone(), commit.body)?;
-                staged.node_id = head_record.node_id.clone();
-                let staged_id = staged.id.to_string();
-                if self
-                    .store
-                    .get(&self.config.collection, &staged_id)
-                    .await?
-                    .is_none()
+                // Replay the committed projection on BOTH fresh commits and retries after
+                // journal commit + failed projection (P1 #4, P1 #5).
+                let chunks = storage_chunks(&commit.body);
+                if chunks.len() == 1
+                    && !head.vector.is_empty()
+                    && self
+                        .store
+                        .get(&self.config.collection, commit.new_id.as_str())
+                        .await?
+                        .is_none()
                 {
-                    let vector = if head.vector.is_empty() {
-                        self.embedder.embed_passage(searchable_content(&staged))?
-                    } else {
-                        head.vector.clone()
-                    };
+                    let mut staged = stage_record(commit.new_id.clone(), commit.body.clone())?;
+                    staged.node_id = parent_node_id.clone();
                     self.store
                         .insert_revision_points(
                             &self.config.collection,
                             vec![VectorPoint {
-                                id: staged_id.clone(),
-                                vector,
+                                id: staged.id.to_string(),
+                                vector: head.vector.clone(),
                                 payload: serde_json::to_value(MemoryPayload::from(&staged))?,
                             }],
                         )
                         .await?;
                 }
-                self.transition_revision(node.clone(), commit.old_ids, ProjectionChange::Retire)
+                let staged_rows = self
+                    .stage_revision(commit.new_id.clone(), commit.body)
                     .await?;
-                let mut activated = self
-                    .transition_revision(
-                        node,
-                        vec![commit.new_id],
-                        ProjectionChange::Activate,
-                    )
-                    .await?;
-                return activated.pop().ok_or_else(|| {
+                let mut retire_ids: Vec<MemoryId> = Vec::new();
+                let mut seen_retire = std::collections::BTreeSet::new();
+                for existing in self.revision_records(node.clone()).await? {
+                    let in_new_gen = existing
+                        .metadata
+                        .get(GROUP)
+                        .is_some_and(|group| group == commit.new_id.as_str());
+                    if !in_new_gen
+                        && (existing.state == MemoryState::Active || is_staged(&existing))
+                        && seen_retire.insert(existing.id.clone())
+                    {
+                        retire_ids.push(existing.id);
+                    }
+                }
+                for old_id in commit.old_ids {
+                    if old_id != commit.new_id && seen_retire.insert(old_id.clone()) {
+                        retire_ids.push(old_id);
+                    }
+                }
+                for sibling in &sibling_records {
+                    let in_new_gen = sibling
+                        .metadata
+                        .get(GROUP)
+                        .is_some_and(|group| group == commit.new_id.as_str());
+                    if !in_new_gen
+                        && (sibling.state == MemoryState::Active || is_staged(sibling))
+                        && seen_retire.insert(sibling.id.clone())
+                    {
+                        retire_ids.push(sibling.id.clone());
+                    }
+                }
+                if !retire_ids.is_empty() {
+                    self.transition_revision(node.clone(), retire_ids, ProjectionChange::Retire)
+                        .await?;
+                }
+                let staged_to_activate: Vec<MemoryId> = staged_rows
+                    .iter()
+                    .filter(|row| is_staged(row))
+                    .map(|row| row.id.clone())
+                    .collect();
+                let mut activated = if !staged_to_activate.is_empty() {
+                    self.transition_revision(node, staged_to_activate, ProjectionChange::Activate)
+                        .await?
+                } else {
+                    staged_rows
+                };
+                activated.sort_by_key(|record| {
+                    record
+                        .metadata
+                        .get("chunk_index")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1)
+                });
+                return activated.into_iter().next().ok_or_else(|| {
                     MemoryError::Backend("failed to persist linked record".into())
                 });
             }
@@ -3379,6 +3585,8 @@ struct MemoryPayload {
     expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entity_refs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3407,32 +3615,55 @@ fn memory_entity_kind() -> String {
 
 impl From<&MemoryRecord> for MemoryPayload {
     fn from(record: &MemoryRecord) -> Self {
+        let mut metadata = record.metadata.clone();
         let scope = record
             .project
             .as_deref()
             .and_then(|path| crate::ResolvedScope::parse(path).ok());
         let boundary = scope.as_ref().and_then(|scope| scope.boundary_id.clone());
-        let non_empty_meta = |key: &str| {
-            record
-                .metadata
-                .get(key)
+        let non_empty_meta = |meta: &std::collections::BTreeMap<String, String>, key: &str| {
+            meta.get(key)
                 .map(|v| v.trim())
                 .filter(|v| !v.is_empty())
                 .map(str::to_string)
         };
-        let lifecycle_state = non_empty_meta(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY);
-        let projected_state = lifecycle_state
-            .as_deref()
-            .and_then(|s| s.parse::<crate::v2_ext::LifecycleState>().ok())
-            .map(|ls| ls.legacy_state())
-            .unwrap_or(record.state);
+        let staged = crate::revision::is_staged(record);
+        let raw_lifecycle_state = non_empty_meta(&metadata, crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY);
+        let projected_state =
+            effective_legacy_state(record.state, raw_lifecycle_state.as_deref(), staged);
+        let lifecycle_state = if !staged {
+            match (projected_state, raw_lifecycle_state.as_deref()) {
+                (MemoryState::Retracted, Some(_)) => {
+                    let s = crate::v2_ext::LifecycleState::Retracted
+                        .as_str()
+                        .to_string();
+                    metadata.insert(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(), s.clone());
+                    Some(s)
+                }
+                (MemoryState::Archived, Some(ls))
+                    if ls
+                        .parse::<crate::v2_ext::LifecycleState>()
+                        .ok()
+                        .is_some_and(|parsed| parsed.legacy_state() == MemoryState::Active) =>
+                {
+                    let s = crate::v2_ext::LifecycleState::Archived
+                        .as_str()
+                        .to_string();
+                    metadata.insert(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(), s.clone());
+                    Some(s)
+                }
+                _ => raw_lifecycle_state,
+            }
+        } else {
+            raw_lifecycle_state
+        };
         let entity_refs = {
-            let refs = crate::v2_ext::entity_refs_from_metadata(&record.metadata);
+            let refs = crate::v2_ext::entity_refs_from_metadata(&metadata);
             (!refs.is_empty()).then_some(refs)
         };
+        let task_refs = crate::v2_ext::indexed_task_refs_from_metadata(&mut metadata);
         Self {
-            entity_kind: record
-                .metadata
+            entity_kind: metadata
                 .get("entity_kind")
                 .cloned()
                 .unwrap_or_else(memory_entity_kind),
@@ -3444,7 +3675,14 @@ impl From<&MemoryRecord> for MemoryPayload {
             node_id: record.node_id.clone(),
             content: record.content.clone(),
             tags: record.tags.clone(),
-            metadata: record.metadata.clone(),
+            okf_type: non_empty_meta(&metadata, crate::v2_ext::OKF_TYPE_METADATA_KEY),
+            trust_tier: non_empty_meta(&metadata, crate::v2_ext::TRUST_TIER_METADATA_KEY),
+            lifecycle_state,
+            state_key: non_empty_meta(&metadata, crate::v2_ext::STATE_KEY_METADATA_KEY),
+            event_start: non_empty_meta(&metadata, crate::v2_ext::EVENT_START_METADATA_KEY),
+            stale_after: non_empty_meta(&metadata, crate::v2_ext::STALE_AFTER_METADATA_KEY),
+            expires_at: non_empty_meta(&metadata, crate::v2_ext::EXPIRES_AT_METADATA_KEY),
+            metadata,
             tier: record.tier,
             created_at: record.created_at,
             scope: record.scope,
@@ -3464,14 +3702,8 @@ impl From<&MemoryRecord> for MemoryPayload {
             access_count: record.access_count,
             useful_count: record.useful_count,
             state: projected_state,
-            okf_type: non_empty_meta(crate::v2_ext::OKF_TYPE_METADATA_KEY),
-            trust_tier: non_empty_meta(crate::v2_ext::TRUST_TIER_METADATA_KEY),
-            lifecycle_state,
-            state_key: non_empty_meta(crate::v2_ext::STATE_KEY_METADATA_KEY),
-            event_start: non_empty_meta(crate::v2_ext::EVENT_START_METADATA_KEY),
-            stale_after: non_empty_meta(crate::v2_ext::STALE_AFTER_METADATA_KEY),
-            expires_at: non_empty_meta(crate::v2_ext::EXPIRES_AT_METADATA_KEY),
             entity_refs,
+            task_refs,
         }
     }
 }
@@ -3514,12 +3746,15 @@ impl From<MemoryPayload> for MemoryRecord {
                 }
             }
         }
-        let state = payload
-            .lifecycle_state
-            .as_deref()
-            .and_then(|s| s.parse::<crate::v2_ext::LifecycleState>().ok())
-            .map(|ls| ls.legacy_state())
-            .unwrap_or(payload.state);
+        let staged = payload
+            .metadata
+            .get(PHASE)
+            .is_some_and(|phase| phase == crate::revision::STAGED);
+        let state = effective_legacy_state(
+            payload.state,
+            payload.lifecycle_state.as_deref(),
+            staged,
+        );
         Self {
             id: payload.id,
             node_id: payload.node_id,
@@ -3547,6 +3782,80 @@ impl From<MemoryPayload> for MemoryRecord {
             state,
         }
     }
+}
+
+fn effective_legacy_state(
+    physical: MemoryState,
+    lifecycle_state: Option<&str>,
+    staged: bool,
+) -> MemoryState {
+    if staged {
+        return MemoryState::Archived;
+    }
+    match physical {
+        MemoryState::Retracted => MemoryState::Retracted,
+        MemoryState::Archived => match lifecycle_state
+            .and_then(|s| s.parse::<crate::v2_ext::LifecycleState>().ok())
+            .map(|ls| ls.legacy_state())
+        {
+            Some(MemoryState::Retracted) => MemoryState::Retracted,
+            _ => MemoryState::Archived,
+        },
+        MemoryState::Active => lifecycle_state
+            .and_then(|s| s.parse::<crate::v2_ext::LifecycleState>().ok())
+            .map(|ls| ls.legacy_state())
+            .unwrap_or(MemoryState::Active),
+    }
+}
+
+fn physical_point_lookup_id(point: &VectorPoint) -> String {
+    #[cfg(feature = "qdrant")]
+    if let Some(physical) = point
+        .payload
+        .get(crate::qdrant::PHYSICAL_ID_FIELD)
+        .and_then(serde_json::Value::as_str)
+    {
+        if !physical.is_empty() {
+            return physical.to_string();
+        }
+    }
+    point.id.clone()
+}
+
+fn sort_points_by_chunk_index(points: &mut [VectorPoint]) {
+    points.sort_by_key(|point| {
+        point
+            .payload
+            .get("metadata")
+            .and_then(|m| m.get("chunk_index"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+    });
+}
+
+fn parent_node_for_points(points: &[VectorPoint], fallback: &str) -> MemoryResult<String> {
+    let mut parents = std::collections::BTreeSet::new();
+    for point in points {
+        let parent = point
+            .payload
+            .get("metadata")
+            .and_then(|m| m.get("parent_node"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| point.payload.get("node_id").and_then(|v| v.as_str()))
+            .unwrap_or(fallback);
+        parents.insert(parent.to_string());
+    }
+    if parents.len() > 1 {
+        return Err(MemoryError::InvalidFile(
+            "selected points span multiple parent nodes".into(),
+        ));
+    }
+    Ok(parents
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| fallback.to_string()))
 }
 
 fn is_internal_point_payload(payload: &serde_json::Value) -> bool {
@@ -4851,6 +5160,7 @@ mod tests {
             "stale_after",
             "expires_at",
             "entity_refs",
+            "task_refs",
         ] {
             assert!(
                 value.get(key).is_none(),
@@ -5300,6 +5610,621 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_payload_preserves_staged_retired_and_retracted_physical_state_and_indexes_task_refs() {
+        let mut staged = MemoryRecord::new(
+            MemoryId::new("staged-1"),
+            "node:staged",
+            "staged body",
+            vec![],
+            std::collections::BTreeMap::from([
+                (PHASE.to_string(), crate::revision::STAGED.to_string()),
+                (
+                    crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                    "active".to_string(),
+                ),
+            ]),
+            MemoryTier::L1Atom,
+        );
+        staged.state = MemoryState::Archived;
+        let staged_json = serde_json::to_value(MemoryPayload::from(&staged)).unwrap();
+        assert_eq!(
+            staged_json["state"], "archived",
+            "lifecycle_state=active must NEVER override staged physical state"
+        );
+        let staged_decoded = MemoryRecord::from(
+            serde_json::from_value::<MemoryPayload>(staged_json).unwrap(),
+        );
+        assert_eq!(staged_decoded.state, MemoryState::Archived);
+
+        let mut retired = MemoryRecord::new(
+            MemoryId::new("retired-1"),
+            "node:retired",
+            "retired body",
+            vec![],
+            std::collections::BTreeMap::from([(
+                crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                "active".to_string(),
+            )]),
+            MemoryTier::L1Atom,
+        );
+        retired.state = MemoryState::Archived;
+        let retired_json = serde_json::to_value(MemoryPayload::from(&retired)).unwrap();
+        assert_eq!(retired_json["state"], "archived");
+        assert_eq!(retired_json["lifecycle_state"], "archived");
+        let retired_decoded = MemoryRecord::from(
+            serde_json::from_value::<MemoryPayload>(retired_json).unwrap(),
+        );
+        assert_eq!(retired_decoded.state, MemoryState::Archived);
+
+        let mut retracted = retired.clone();
+        retracted.state = MemoryState::Retracted;
+        let retracted_json = serde_json::to_value(MemoryPayload::from(&retracted)).unwrap();
+        assert_eq!(retracted_json["state"], "retracted");
+        assert_eq!(retracted_json["lifecycle_state"], "retracted");
+        let retracted_decoded = MemoryRecord::from(
+            serde_json::from_value::<MemoryPayload>(retracted_json).unwrap(),
+        );
+        assert_eq!(retracted_decoded.state, MemoryState::Retracted);
+
+        // ART-22: task_refs keyword projection caps at 16 and sets has_overflow_refs = true.
+        let mut work_record = MemoryRecord::new(
+            MemoryId::new("wi-1"),
+            "work_item:local:T-001",
+            "work item body",
+            vec![],
+            std::collections::BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        let primary = crate::TaskRef::parse("local:T-001").unwrap();
+        let mut wi = crate::v2_ext::WorkItemRef::new(&primary);
+        wi.set_secondary_refs((2..=18).map(|i| format!("local:T-{i:03}")))
+            .unwrap();
+        let mut ext = crate::v2_ext::V2Ext::default();
+        ext.work_item = Some(wi);
+        ext.apply_to_metadata(&mut work_record.metadata).unwrap();
+
+        let wi_payload = MemoryPayload::from(&work_record);
+        assert_eq!(wi_payload.task_refs.len(), crate::v2_ext::INDEXED_TASK_REFS_LIMIT);
+        assert_eq!(wi_payload.task_refs[0], "local:T-001");
+        let decoded_ext = crate::v2_ext::V2Ext::from_metadata(&wi_payload.metadata)
+            .unwrap()
+            .unwrap();
+        assert!(decoded_ext.work_item.unwrap().has_overflow_refs);
+        assert!(REQUIRED_PAYLOAD_INDEXES.contains(&"task_refs"));
+    }
+
+    #[tokio::test]
+    async fn link_enforces_two_layer_graph_gate_before_wrapping() {
+        struct ConstEmbedder;
+        impl TextEmbedder for ConstEmbedder {
+            fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+            fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+        }
+        #[derive(Clone, Default)]
+        struct SimpleStore(Arc<Mutex<std::collections::BTreeMap<String, VectorPoint>>>);
+        impl VectorStore for SimpleStore {
+            fn ensure_collection(
+                &self,
+                _: VectorCollection,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_index(
+                &self,
+                _: &str,
+                _: PayloadIndex,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn upsert(
+                &self,
+                _: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.0.lock().expect("lock");
+                for point in points {
+                    map.insert(point.id.clone(), point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn get(
+                &self,
+                _: &str,
+                point_id: &str,
+            ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+                let v = self.0.lock().expect("lock").get(point_id).cloned();
+                async move { Ok(v) }.boxed()
+            }
+            fn search(
+                &self,
+                _: &str,
+                search: VectorSearch,
+            ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+                let hits = self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &search.filter))
+                    .take(search.limit)
+                    .map(|p| VectorSearchHit {
+                        point: p.clone(),
+                        score: 1.0,
+                    })
+                    .collect();
+                async move { Ok(hits) }.boxed()
+            }
+            fn visit_payloads<'a>(
+                &'a self,
+                _: &str,
+                filter: Filter,
+                visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                let points: Vec<_> = self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &filter))
+                    .cloned()
+                    .collect();
+                for point in points {
+                    if let Err(err) = visit(point) {
+                        return async move { Err(err) }.boxed();
+                    }
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                crate::VectorStoreCapabilities::default()
+            }
+            fn delete_points(&self, _: &str, ids: &[String]) -> BoxFuture<'_, MemoryResult<usize>> {
+                let mut map = self.0.lock().expect("lock");
+                let mut n = 0;
+                for id in ids {
+                    if map.remove(id).is_some() {
+                        n += 1;
+                    }
+                }
+                async move { Ok(n) }.boxed()
+            }
+        }
+        let store = SimpleStore::default();
+        let embedder = Arc::new(ConstEmbedder);
+        let mut cfg = VectorMemoryConfig::new("two-layer-link");
+        cfg.dimensions = 3;
+        cfg.embedding_model = "fixed".into();
+        let backend = VectorMemoryBackend::with_embedder(store, cfg, embedder).unwrap();
+
+        let mut mem = StoreMemory::atom("semantic memory");
+        mem.node_id = Some("mem-1".into());
+        backend.store(mem).await.unwrap();
+
+        let mut t1 = StoreMemory::atom("task body");
+        t1.node_id = Some("work_item:local:T-001".into());
+        backend.store(t1).await.unwrap();
+
+        let mut t2 = StoreMemory::atom("work item entity");
+        t2.node_id = Some("work_item:local:T-002".into());
+        t2.metadata.insert("entity_kind".into(), "work_item".into());
+        backend.store(t2).await.unwrap();
+
+        assert!(
+            backend
+                .link("mem-1", "evidenced_by", "work_item:local:T-001")
+                .await
+                .is_err(),
+            "evidenced_by against work_item: must be rejected"
+        );
+        assert!(
+            backend
+                .link("mem-1", "evidenced_by", "task:T-001")
+                .await
+                .is_err(),
+            "evidenced_by against task: must be rejected"
+        );
+        assert!(
+            backend
+                .link("mem-1", "evidenced_by", "work_item:local:T-002")
+                .await
+                .is_err(),
+            "evidenced_by against entity_kind=work_item must be rejected"
+        );
+        assert!(
+            backend
+                .link("mem-1", "blocks", "work_item:local:T-002")
+                .await
+                .is_err(),
+            "Layer 2 predicate blocks must be rejected on non-work_item nodes"
+        );
+        let bridged = backend
+            .link("mem-1", "part_of", "work_item:local:T-002")
+            .await
+            .expect("part_of work_item bridge must succeed");
+        assert!(
+            bridged
+                .relations
+                .iter()
+                .any(|r| r.predicate == "part_of" && r.object == "work_item:local:T-002"),
+            "part_of work_item target must remain unwrapped (got {:?})",
+            bridged.relations
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_link_retry_replays_projection_and_chunked_retract_covers_parent_generation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct MemControlStorage {
+            entries: Mutex<std::collections::BTreeMap<String, String>>,
+        }
+
+        impl crate::control::ControlStorage for MemControlStorage {
+            fn read<'a>(
+                &'a self,
+                address: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Option<String>>> {
+                let value = self.entries.lock().expect("lock").get(address).cloned();
+                async move { Ok(value) }.boxed()
+            }
+            fn compare_exchange<'a>(
+                &'a self,
+                address: &'a str,
+                expected: Option<&'a str>,
+                replacement: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<crate::control::WriteAck>> {
+                let mut map = self.entries.lock().expect("lock");
+                if map.get(address).map(String::as_str) == expected {
+                    map.insert(address.to_string(), replacement.to_string());
+                }
+                async { Ok(crate::control::WriteAck::Received) }.boxed()
+            }
+            fn list_head_addresses<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+                let out = self
+                    .entries
+                    .lock()
+                    .expect("lock")
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                async move { Ok(out) }.boxed()
+            }
+        }
+
+        struct ArcControlStorage(Arc<MemControlStorage>);
+        impl crate::control::ControlStorage for ArcControlStorage {
+            fn read<'a>(
+                &'a self,
+                address: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Option<String>>> {
+                self.0.read(address)
+            }
+            fn compare_exchange<'a>(
+                &'a self,
+                address: &'a str,
+                expected: Option<&'a str>,
+                replacement: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<crate::control::WriteAck>> {
+                self.0.compare_exchange(address, expected, replacement)
+            }
+            fn list_head_addresses<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+                self.0.list_head_addresses(prefix)
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct FlakyJournalStore {
+            points: Arc<Mutex<std::collections::BTreeMap<String, VectorPoint>>>,
+            storage: Arc<MemControlStorage>,
+            fail_next_insert: Arc<AtomicBool>,
+            drop_retract_cas: Arc<AtomicBool>,
+        }
+
+        impl VectorStore for FlakyJournalStore {
+            fn control_journal(&self, _collection: &str) -> Option<crate::control::ControlJournal> {
+                Some(crate::control::ControlJournal::new(ArcControlStorage(
+                    self.storage.clone(),
+                )))
+            }
+            fn ensure_collection(
+                &self,
+                _collection: VectorCollection,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_index(
+                &self,
+                _collection: &str,
+                _index: PayloadIndex,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn upsert(
+                &self,
+                _collection: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.points.lock().expect("lock");
+                for point in points {
+                    map.insert(point.id.clone(), point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn insert_revision_points(
+                &self,
+                _collection: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                if self.fail_next_insert.swap(false, Ordering::SeqCst) {
+                    return async {
+                        Err(MemoryError::Backend("injected insert failure".into()))
+                    }
+                    .boxed();
+                }
+                let mut map = self.points.lock().expect("lock");
+                for point in points {
+                    map.entry(point.id.clone()).or_insert(point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn compare_revision_state(
+                &self,
+                _collection: &str,
+                id: &str,
+                expected: MemoryState,
+                staged: bool,
+                replacement: serde_json::Value,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                if self.drop_retract_cas.load(Ordering::SeqCst)
+                    && replacement.get("state").and_then(|v| v.as_str()) == Some("retracted")
+                {
+                    return async { Ok(()) }.boxed();
+                }
+                let mut map = self.points.lock().expect("lock");
+                if let Some(point) = map.get_mut(id) {
+                    let current_state: MemoryState = point
+                        .payload
+                        .get("state")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or(MemoryState::Active);
+                    let current_staged = point
+                        .payload
+                        .get("metadata")
+                        .and_then(|m| m.get(PHASE))
+                        .and_then(|v| v.as_str())
+                        == Some(crate::revision::STAGED);
+                    if current_state == expected
+                        && current_staged == staged
+                        && let (Some(dst), Some(src)) =
+                            (point.payload.as_object_mut(), replacement.as_object())
+                    {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn get(
+                &self,
+                _collection: &str,
+                point_id: &str,
+            ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+                let value = self.points.lock().expect("lock").get(point_id).cloned();
+                async move { Ok(value) }.boxed()
+            }
+            fn search(
+                &self,
+                _collection: &str,
+                search: VectorSearch,
+            ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+                let hits = self
+                    .points
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &search.filter))
+                    .take(search.limit)
+                    .map(|p| VectorSearchHit {
+                        point: p.clone(),
+                        score: 1.0,
+                    })
+                    .collect();
+                async move { Ok(hits) }.boxed()
+            }
+            fn visit_payloads<'a>(
+                &'a self,
+                _collection: &str,
+                filter: Filter,
+                visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                let points: Vec<_> = self
+                    .points
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &filter))
+                    .cloned()
+                    .collect();
+                for point in points {
+                    if let Err(err) = visit(point) {
+                        return async move { Err(err) }.boxed();
+                    }
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                crate::VectorStoreCapabilities::default()
+            }
+            fn delete_points(
+                &self,
+                _collection: &str,
+                ids: &[String],
+            ) -> BoxFuture<'_, MemoryResult<usize>> {
+                let mut map = self.points.lock().expect("lock");
+                let mut removed = 0;
+                for id in ids {
+                    if map.remove(id).is_some() {
+                        removed += 1;
+                    }
+                }
+                async move { Ok(removed) }.boxed()
+            }
+        }
+
+        struct ConstEmbedder;
+        impl TextEmbedder for ConstEmbedder {
+            fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+            fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+        }
+        let store = FlakyJournalStore::default();
+        let embedder = Arc::new(ConstEmbedder);
+        let mut cfg = VectorMemoryConfig::new("chunked-journal");
+        cfg.dimensions = 3;
+        cfg.embedding_model = "fixed".into();
+        let backend = VectorMemoryBackend::with_embedder(store.clone(), cfg, embedder).unwrap();
+
+        let long_body = format!(
+            "First paragraph {}\n\nSecond paragraph {}",
+            "alpha ".repeat(260),
+            "beta ".repeat(260)
+        );
+        let mut src_mem = StoreMemory::atom(long_body);
+        src_mem.node_id = Some("doc-chunked".into());
+        src_mem.project = Some("proj".into());
+        let source = crate::revision::store_canonical(&backend, src_mem)
+            .await
+            .unwrap();
+        let node = QualifiedNode::from_record(&source);
+        let initial_rows = backend.revision_records(node.clone()).await.unwrap();
+        assert!(
+            initial_rows.len() > 1,
+            "fixture must produce multiple chunks, got {}",
+            initial_rows.len()
+        );
+        let mut tgt_mem = StoreMemory::atom("target doc");
+        tgt_mem.node_id = Some("target-doc".into());
+        tgt_mem.project = Some("proj".into());
+        crate::revision::store_canonical(&backend, tgt_mem)
+            .await
+            .unwrap();
+
+        // Fail projection right after journal commits the link on a chunk ID.
+        store.fail_next_insert.store(true, Ordering::SeqCst);
+        assert!(
+            backend
+                .link("doc-chunked#chunk-1", "extends", "target-doc")
+                .await
+                .is_err(),
+            "first link attempt should fail during projection"
+        );
+
+        // Retry MUST replay the committed projection instead of returning the stale unlinked head.
+        let linked = backend
+            .link("doc-chunked#chunk-1", "extends", "target-doc")
+            .await
+            .expect("retry link must replay committed projection");
+        assert!(
+            linked
+                .relations
+                .iter()
+                .any(|r| r.predicate == "extends" && r.object == "node:target-doc"),
+            "replayed link must include the committed edge"
+        );
+        let after_link = backend.revision_records(node.clone()).await.unwrap();
+        let active_groups: std::collections::BTreeSet<_> = after_link
+            .iter()
+            .filter(|r| r.state == MemoryState::Active)
+            .filter_map(|r| r.metadata.get(GROUP).cloned())
+            .collect();
+        assert_eq!(
+            active_groups.len(),
+            1,
+            "chunked link must never split active sibling chunks across generations: {active_groups:?}"
+        );
+
+        // Dropped CAS on retract must fail loudly instead of silently reporting success.
+        store.drop_retract_cas.store(true, Ordering::SeqCst);
+        assert!(
+            backend
+                .retract_with_details("doc-chunked#chunk-2", Some("obsolete"), None)
+                .await
+                .is_err(),
+            "retract must verify physical CAS completion"
+        );
+
+        // Retry after CAS stops dropping retracts ALL sibling chunks of the parent generation.
+        store.drop_retract_cas.store(false, Ordering::SeqCst);
+        let report = backend
+            .retract_with_details("doc-chunked#chunk-2", Some("obsolete"), None)
+            .await
+            .unwrap()
+            .expect("retract report");
+        assert_eq!(report.retracted.state, MemoryState::Retracted);
+        let after_retract = backend.revision_records(node.clone()).await.unwrap();
+        assert!(
+            after_retract
+                .iter()
+                .filter(|r| r.metadata.get(GROUP) == active_groups.iter().next())
+                .all(|r| r.state == MemoryState::Retracted),
+            "every sibling chunk of the active parent generation must be retracted"
+        );
+        // Only the parent node key should exist in the journal (never doc-chunked#chunk-1/#chunk-2).
+        let raw_entries = store.storage.entries.lock().expect("lock").clone();
+        assert!(
+            !raw_entries.is_empty(),
+            "expected journal entries to be persisted"
+        );
+        let chunk_node_key = QualifiedNode {
+            node_id: "doc-chunked#chunk-1".into(),
+            ..node.clone()
+        };
+        let chunk_node_key_2 = QualifiedNode {
+            node_id: "doc-chunked#chunk-2".into(),
+            ..node.clone()
+        };
+        assert!(
+            crate::revision::history(&backend, &chunk_node_key, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "chunk-1 must have no split journal history"
+        );
+        assert!(
+            crate::revision::history(&backend, &chunk_node_key_2, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "chunk-2 must have no split journal history"
+        );
+        assert!(
+            crate::revision::history(&backend, &node, 10)
+                .await
+                .unwrap()
+                .len()
+                == 3,
+            "parent node must own the complete store/link/retract journal history"
         );
     }
 }

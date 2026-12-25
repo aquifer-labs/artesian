@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 704 28" width="704" height="28" role="img" aria-label="Artesian badges">
   <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="11.5" font-weight="600" style="font-variant-numeric: tabular-nums;">
     <rect x="0.5" y="2" width="72" height="24" rx="6" fill="#0C2D42" stroke="#0284C7"/>
-    <text x="36.5" y="18" text-anchor="middle" fill="#7DD3FC">v0.7.0</text>
+    <text x="36.5" y="18" text-anchor="middle" fill="#7DD3FC">v1.0.0</text>
 
     <rect x="80.5" y="2" width="84" height="24" rx="6" fill="#1E293B" stroke="#475569"/>
     <text x="122.5" y="18" text-anchor="middle" fill="#CBD5E1">Rust 2024</text>

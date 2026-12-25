@@ -35,7 +35,10 @@ const {
   discoverHostMcpProvider,
   buildPrimaryMemoryGuideline,
   computeCandidateScopeHash,
+  parseArtesianConfigScope,
+  resolveActiveConfigPath,
   resolveCandidateQueuePath,
+  resolveCandidateQueueScope,
   isSecretOrUncertain,
   detectCandidateSalience,
   appendScopedCandidate,
@@ -1250,12 +1253,24 @@ test("TRIG-04: scoped 0600 candidate queue parity, secret drop, caps, and dedup"
       "Decision: github ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
       "Decision: password = supersecretvalue123",
       "Decision: connect https://alice:pass@example.com/db",
+      "Decision: clone https://shorttoken@github.com/org/repo.git",
+      "Decision: push https://x-access-token@example.internal/repo",
+      "Decision: connect https://:onlypass@db.internal/app",
+      "Decision: connect https://user@domain@example.com/api",
       "Decision: -----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----",
       "Decision: uncertain A9b8C7d6E5f4G3h2I1j0K9l8M7n6O5p4Q3r2",
     ]) {
       assert.equal(isSecretOrUncertain(secretText), true, secretText);
       const drop = appendScopedCandidate({ scope, event: "agent_end", content: secretText, env });
       assert.equal(drop.status, "dropped_secret");
+    }
+    for (const cleanText of [
+      "Decision: reference https://github.com/org/repo for details.",
+      "Decision: view profile at https://example.com/@alice/notes.",
+      "Decision: query endpoint https://example.com/search?user=a@b.",
+      'Decision: quote "https://example.com","contact@example.com" in docs.',
+    ]) {
+      assert.equal(isSecretOrUncertain(cleanText), false, cleanText);
     }
     assert.equal(detectCandidateSalience("ok thanks"), undefined);
 
@@ -1387,6 +1402,119 @@ test("TRIG-04: before_agent_start empty-suppresses, caps at 350 tokens, fails op
     assert.equal(hitSent.length, 1);
     assert.equal(hitSent[0].customType, "artesian-prompt-recall");
     assert.ok(hitSent[0].content.includes("always pass project"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1 #17: candidate queue resolves active artesian.toml or skips when scope is unresolved", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-scope-cfg-"));
+  const repoA = path.join(dir, "repo-a");
+  const nestedA = path.join(repoA, "packages", "app");
+  const repoB = path.join(dir, "repo-b");
+  const repoUnconfigured = path.join(dir, "repo-unconfigured");
+  const statsDir = path.join(dir, "stats");
+  const emptyHome = path.join(dir, "empty-home");
+  await mkdir(nestedA, { recursive: true });
+  await mkdir(repoB, { recursive: true });
+  await mkdir(repoUnconfigured, { recursive: true });
+  await mkdir(emptyHome, { recursive: true });
+
+  await writeFile(
+    path.join(repoA, "artesian.toml"),
+    `[memory]\ncollection = "homelab" # inline comment\nproject = "alpha"\n\n[memory.collections.other]\ncollection = "ignored"\n`,
+    "utf8",
+  );
+  await writeFile(
+    path.join(repoB, "artesian.toml"),
+    `[memory]\ncollection = 'homelab'\nproject = 'beta'\n`,
+    "utf8",
+  );
+  const partialCfg = path.join(dir, "partial.toml");
+  await writeFile(partialCfg, `[memory]\ncollection = "homelab"\n`, "utf8");
+
+  try {
+    assert.deepEqual(
+      parseArtesianConfigScope(`[memory]\ncollection = "col1"\nproject = "proj1"\nboundary_id = "b1"\n`),
+      { collection: "col1", project: "proj1", boundaryId: "b1" },
+    );
+
+    const baseEnv = {
+      ARTESIAN_CONFIG: undefined,
+      ARTESIAN_COLLECTION: undefined,
+      ARTESIAN_PROJECT: undefined,
+      ARTESIAN_BOUNDARY_ID: undefined,
+      XDG_CONFIG_HOME: path.join(dir, "no-xdg"),
+      HOME: emptyHome,
+      ARTESIAN_STATS_DIR: statsDir,
+    };
+
+    assert.equal(resolveActiveConfigPath(baseEnv, nestedA), path.join(repoA, "artesian.toml"));
+    const scopeA = resolveCandidateQueueScope({ env: baseEnv, cwd: nestedA });
+    const scopeB = resolveCandidateQueueScope({ env: baseEnv, cwd: repoB });
+    assert.ok(scopeA && scopeB);
+    assert.equal(scopeA.collection, "homelab");
+    assert.equal(scopeA.project, "alpha");
+    assert.equal(scopeB.collection, "homelab");
+    assert.equal(scopeB.project, "beta");
+    assert.notEqual(computeCandidateScopeHash(scopeA), computeCandidateScopeHash(scopeB));
+    assert.notEqual(scopeA.boundaryId, "legacy");
+    assert.notEqual(scopeB.boundaryId, "legacy");
+
+    // Unconfigured project without env overrides skips enqueueing instead of using default/shared/legacy.
+    assert.equal(resolveCandidateQueueScope({ env: baseEnv, cwd: repoUnconfigured }), undefined);
+
+    // Partial config missing project also returns undefined.
+    assert.equal(
+      resolveCandidateQueueScope({
+        env: { ...baseEnv, ARTESIAN_CONFIG: partialCfg },
+        cwd: repoA,
+      }),
+      undefined,
+    );
+
+    // Explicit $ARTESIAN_CONFIG pointing at repo B overrides ancestor repo A config.
+    const overrideScope = resolveCandidateQueueScope({
+      env: { ...baseEnv, ARTESIAN_CONFIG: path.join(repoB, "artesian.toml") },
+      cwd: nestedA,
+    });
+    assert.equal(overrideScope?.project, "beta");
+
+    // Verify lifecycle hook writes ZERO candidate files when scope is unresolved.
+    const handlers = new Map();
+    const fakeBin = path.join(dir, "fake-artesian.sh");
+    await writeFile(fakeBin, "#!/bin/sh\necho ''\n", "utf8");
+    await chmod(fakeBin, 0o755);
+    await withEnv(
+      {
+        ...baseEnv,
+        ARTESIAN_BIN: fakeBin,
+        ARTESIAN_PI_NO_MCP: "1",
+        ARTESIAN_PI_LIFECYCLE: "1",
+        PIADUCT_SUBAGENT: undefined,
+      },
+      async () => {
+        const savedCwd = process.cwd();
+        process.chdir(repoUnconfigured);
+        try {
+          register({ on: (name, handler) => handlers.set(name, handler) });
+          await handlers.get("before_agent_start")({
+            prompt: "Decision: unconfigured project must not write into shared legacy queue.",
+          });
+        } finally {
+          process.chdir(savedCwd);
+        }
+      },
+    );
+    let hasCandidates = false;
+    try {
+      const files = await readdir(path.join(statsDir, "candidates"));
+      hasCandidates = files.length > 0;
+    } catch {
+      hasCandidates = false;
+    }
+    assert.equal(hasCandidates, false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

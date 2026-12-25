@@ -12,7 +12,7 @@ Flume is not a separate product or a rewrite. It composes primitives Artesian al
 task board, the EventEnvelope message pool, the Basin role loop, supervised process spawning,
 and Aquifer memory.
 
-![Flume team architecture](diagrams/flume-team.png)
+![Flume team architecture](diagrams/wellfield-team.png)
 
 ## Where it fits: a topology, not a new mode
 
@@ -101,7 +101,7 @@ Every teammate reads and writes **one shared persistent memory** (Aquifer), scop
 survives across sessions and context compaction — the gap in current team systems, where teammates
 do not inherit each other's history and nothing persists between runs. `memory.context` returns each
 teammate just the slice it needs, which is where the token saving comes from
-([benchmark](../benchmarks/README.md)).
+([benchmark](https://github.com/aquifer-labs/artesian/blob/main/benchmarks/README.md)).
 
 ## Integration depths — use as little or as much as you want
 

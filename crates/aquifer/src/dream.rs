@@ -562,6 +562,36 @@ pub fn dream(
         }
     }
 
+    // Aggregate contradiction blockers across ALL duplicate/claim sources onto their
+    // canonical replacement BEFORE dedup drops absorbed sources.
+    let mut node_by_id: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for record in records {
+        node_by_id.insert(record.id.as_str(), record.node_id.as_str());
+    }
+    let mut aggregated_contradictions = contradictions_by_node;
+    for (source_id, canonical_id) in &sources {
+        if source_id == canonical_id {
+            continue;
+        }
+        let (Some(&source_node), Some(&canonical_node)) =
+            (node_by_id.get(source_id), node_by_id.get(canonical_id))
+        else {
+            continue;
+        };
+        if let Some(source_contras) = aggregated_contradictions.get(source_node).cloned() {
+            let entry = aggregated_contradictions
+                .entry(canonical_node.to_string())
+                .or_default();
+            for contra in source_contras {
+                if !entry.iter().any(|existing| {
+                    existing.counterpart == contra.counterpart && existing.node_id == contra.node_id
+                }) {
+                    entry.push(contra);
+                }
+            }
+        }
+    }
+
     let links = link_counts(records);
 
     // Step 2: score each record using the single §6.1 S_dream formula.
@@ -620,20 +650,9 @@ pub fn dream(
         let unit_ref = record.node_id.clone();
         let ts = now;
 
-        if sources[record.id.as_str()] != record.id.as_str() {
-            qualify.push(DreamQualifyRecord {
-                ts,
-                unit_ref,
-                decision: DreamDecision::Supersede,
-                score: *score,
-                reason: Some("absorbed into an exact verified duplicate claim".to_string()),
-            });
-            rejected += 1;
-            continue;
-        }
-
-        // Unresolved contradicts block promotion loudly (>7d flagged overdue).
-        if let Some(contras) = contradictions_by_node.get(&record.node_id) {
+        // Unresolved contradicts (including blockers aggregated from duplicate sources)
+        // block promotion loudly (>7d flagged overdue) BEFORE dedup can drop a source.
+        if let Some(contras) = aggregated_contradictions.get(&record.node_id) {
             let overdue_any = contras.iter().any(|c| c.overdue);
             let label = if overdue_any {
                 "OVERDUE_CONTRADICTION (>7d)"
@@ -651,6 +670,18 @@ pub fn dream(
                 decision: DreamDecision::Blocked,
                 score: *score,
                 reason: Some(format!("{label} blocks promotion (counterparts: {peers})")),
+            });
+            rejected += 1;
+            continue;
+        }
+
+        if sources[record.id.as_str()] != record.id.as_str() {
+            qualify.push(DreamQualifyRecord {
+                ts,
+                unit_ref,
+                decision: DreamDecision::Supersede,
+                score: *score,
+                reason: Some("absorbed into an exact verified duplicate claim".to_string()),
             });
             rejected += 1;
             continue;
@@ -1275,6 +1306,55 @@ mod tests {
         assert!(
             !has_supersede,
             "non-exact paraphrase must not auto-supersede under §6.1"
+        );
+    }
+
+    #[test]
+    fn duplicate_source_overdue_contradiction_blocks_canonical_promotion() {
+        let mut canonical = make_accessed_record("canon", "the exact shared decision", 12);
+        canonical.useful_count = 5;
+
+        let mut duplicate = make_accessed_record("dup-contradicted", "the exact shared decision", 1);
+        duplicate.created_at = Utc::now() - chrono::Duration::days(10);
+        duplicate.relations.push(crate::Relation::new(
+            duplicate.node_id.clone(),
+            "contradicts",
+            "node:counter",
+            duplicate.node_id.clone(),
+        ));
+
+        let mut counter = make_accessed_record("counter", "opposing claim", 2);
+        counter.created_at = Utc::now() - chrono::Duration::days(10);
+
+        let result = dream(
+            &[canonical, duplicate, counter],
+            &DreamOptions::default(),
+            None,
+        )
+        .unwrap();
+
+        let canon_entry = result
+            .qualify
+            .iter()
+            .find(|q| q.unit_ref == "node:canon")
+            .expect("canonical record must appear in qualify log");
+        assert_eq!(
+            canon_entry.decision,
+            DreamDecision::Blocked,
+            "canonical duplicate must be blocked when any absorbed source has an overdue contradiction"
+        );
+        assert!(
+            canon_entry
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("OVERDUE_CONTRADICTION")),
+            "expected OVERDUE_CONTRADICTION reason, got {:?}",
+            canon_entry.reason
+        );
+        assert_eq!(
+            result.entries.len(),
+            0,
+            "blocked canonical duplicate must not be emitted into snapshot entries"
         );
     }
 }

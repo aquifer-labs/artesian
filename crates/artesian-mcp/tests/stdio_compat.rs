@@ -1125,3 +1125,98 @@ fn core_eager_exposure_and_directive_descriptions_hold_across_toolsets() {
     assert_eq!(tools.len(), 2);
     assert_exposure_and_descriptions(tools, '.', &["memory.find", "memory.store"]);
 }
+
+#[test]
+fn readme_matches_registered_tool_counts_cli_defaults_and_okf_lockfile() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repo root");
+    let readme = fs::read_to_string(repo_root.join("README.md")).expect("read README.md");
+    let lock_text = fs::read_to_string(repo_root.join("crates/aquifer/okf-upstream.lock.toml"))
+        .expect("read okf-upstream.lock.toml");
+
+    let mut minimal_mcp = Mcp::start(&["--plugin-memory", "--plugin-toolset", "minimal"], None);
+    minimal_mcp.initialize("codex");
+    let minimal_count = minimal_mcp.call("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .len();
+
+    let mut memory_mcp = Mcp::start(&["--plugin-memory"], None);
+    memory_mcp.initialize("codex");
+    let memory_tools = memory_mcp.call("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let memory_count = memory_tools.len();
+    let core_eager_count = memory_tools
+        .iter()
+        .filter(|tool| tool["_meta"]["core_eager"].as_bool() == Some(true))
+        .count();
+    let secondary_lazy_count = memory_tools
+        .iter()
+        .filter(|tool| tool["_meta"]["exposure"].as_str() == Some("secondary_lazy"))
+        .count();
+    assert_eq!(core_eager_count + secondary_lazy_count, memory_count);
+
+    let mut full_mcp = Mcp::start(&["--plugin-memory", "--plugin-toolset", "full"], None);
+    full_mcp.initialize("codex");
+    let full_count = full_mcp.call("tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .len();
+
+    for needle in [
+        format!("| `minimal` | **{minimal_count}** |"),
+        format!("| `memory` *(default)* | **{memory_count}** | **{core_eager_count} Core Eager**"),
+        format!("+ **{secondary_lazy_count} Secondary Lazy**"),
+        format!("| `full` | **{full_count}** |"),
+        format!("All `{memory_count}` memory/OKF tools + `{}`", full_count - memory_count),
+        "default backend = Files".to_string(),
+        "default backend = Qdrant".to_string(),
+        "crates/aquifer/okf-upstream.lock.toml".to_string(),
+    ] {
+        assert!(
+            readme.contains(&needle),
+            "README.md missing registry-derived parity string {needle:?}"
+        );
+    }
+
+    for stale in ["25 local memory tools", "full (45)", "31 tools"] {
+        assert!(
+            !readme.contains(stale),
+            "README.md contains stale tool count string {stale:?}"
+        );
+    }
+
+    let mut section = "";
+    for raw_line in lock_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = &line[1..line.len() - 1];
+            continue;
+        }
+        if let Some((key, raw_val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = raw_val.trim().trim_matches('"');
+            if matches!(
+                (section, key),
+                ("spec", "version")
+                    | ("spec", "commit")
+                    | ("spec", "spec_sha256")
+                    | ("knowledge_compiler_ref", "version")
+                    | ("knowledge_compiler_ref", "commit")
+            ) {
+                assert!(
+                    readme.contains(val),
+                    "README.md missing okf-upstream.lock.toml pin [{section}].{key} = {val:?}"
+                );
+            }
+        }
+    }
+}

@@ -8,7 +8,7 @@ that underlies Artesian's working-context kits, session handoffs, and governance
 OCF is defined as an open specification so that any tool — not just Artesian — can read,
 write, verify, and audit agent memory.
 
-**Specification repository:** [github.com/aquifer-labs/ocf](https://github.com/aquifer-labs/ocf)
+**Specification repository:** [github.com/aquifer-labs/ocf](https://github.com/aquifer-labs/ocf) (sibling target version **`v0.2.1`**)
 
 ---
 
@@ -107,12 +107,11 @@ cat artesian.working-context/snapshot.md
 
 ---
 
-## Relationship to Google's OKF
+## Relationship to Google's OKF v0.3
 
-Artesian's headwater file layer aligns where useful with Google's **[Open Knowledge Format
-(OKF)](https://github.com/GoogleCloudPlatform/knowledge-catalog)** (`knowledge-catalog`,
-Apache-2.0). Google's OKF defines a human-readable markdown+YAML format for organizational
-knowledge records. OCF composes with that adjacent layer by adding:
+Artesian's compiled knowledge layer follows **[Open Knowledge Format (OKF) v0.3](okf.md)**
+(pinned at `527e81aff55992be21507e97004286789126f88c` in `crates/aquifer/okf-upstream.lock.toml`).
+OCF `v0.2.1` composes cleanly with OKF v0.3 and `metadata["artesian.v2.ext"]` by adding:
 
 - Versioned bundle manifests
 - A structured qualify trail (governance log)

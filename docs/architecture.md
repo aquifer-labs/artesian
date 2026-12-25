@@ -2,58 +2,71 @@
 
 # Architecture Overview
 
-Artesian is a multi-agent context orchestration system: pluggable **memory**, optional
-**orchestration** (master/worker/judge), optional **task tracking**, and optional **sandboxing** —
-all **non-intrusive**. It integrates with agents over **MCP**, so any MCP-capable tool (Claude
-Code, Codex, Zed, opencode, …) gains Artesian's capabilities without changing how it is driven. You
-adopt only what you want via [modes](modes.md).
-
-This page is the map; each concern has its own doc.
+Artesian is a multi-agent context governor and boundary-isolated memory engine from **Aquifer Labs**
+(`Headgate Spillway` identity): pluggable **memory**, optional **orchestration**
+(`master`/`worker`/`judge`), Two-Layer **task tracking** (`headrace`), and optional **sandboxing**.
+It integrates with agents over **MCP** (`Minimal = 2`, `Memory = 41` with `4` Core Eager + `37`
+Secondary Lazy, `Full = 61`).
 
 ## System map
 
 [![System map](diagrams/system-map.png)](diagrams/system-map.mmd)
 
-## Crates (strict boundaries, trait seams)
+## Four orthogonal data planes
+
+See [memory-constitution.md](memory-constitution.md) for the complete specification.
+
+| Plane | `entity_kind` | Storage | Lifecycle |
+| --- | --- | --- | --- |
+| **A. Immutable Raw Evidence** | `evidence_chunk` | External store (DuckLake / files); pointer-only in Qdrant | Immutable append-only |
+| **B. Compiled Knowledge (`OKF v0.3`)** | `okf_concept` | Git OKF v0.3 bundle ↔ curated Qdrant mirror | Trust-tiered, `stale_after`, human-gated T3 |
+| **C. Experiential Memory** | `memory` / `work_item` | Qdrant / SQLite / Files via `ResolvedScope` | ADD-only hot path, T1→T4, bounded soft decay |
+| **D. Inline Runtime Control** | `control` / `__artesian_compat` | **Inline per collection** (no `_artesian_control`) | Zero TTL; hidden from all memory APIs |
+
+## Workspace crates (14 members, strict boundaries)
 
 | Crate | Responsibility |
-|---|---|
-| `artesian-core` | roles (master/worker/judge), task-queue types (Job/Queue/CompletedJob), config, modes, the `Agent` adapter trait, the event envelope |
-| `aquifer` | memory: `MemoryBackend`, the `VectorStore` seam, `VectorMemoryBackend<V>`, RRF, tiers, headwater files (formerly called OKF inside this project; not to be confused with Google's Open Knowledge Format, an adjacent organizational-knowledge layer our OCF spec composes with) |
-| `headgate` | ACC control plane: `RecallStore` data-plane seam, `QualifyGate`, bounded `CommittedContextState`, commit-loop controller, `GaugeMetrics`; feature `llm` adds the LLM judge-eval gate, `CouncilJudge` (panel + arbiter), LLM compressors, and local provider aliases (Ollama/LM Studio/mlx); feature `headroom` adds `HeadroomCompressor` adapter |
-| `headrace` | task tracking: `TaskStore` (Files/Vector/External), the task DAG |
-| `artesian-mcp` | exposes tools over MCP (`memory.*`, `tools.find`, task tools); the agent integration point |
-| `artesian-cli` / `artesiand` | user entrypoint + optional daemon (init, memory ops, spawn, pooling) |
-| `gauge` | evaluation harness: LoCoMo/LongMemEval recall benchmarks, agentic task scoring (memory-guides-action), footprint/accuracy/token metrics, LLM-as-judge eval (see [acc-bench.md](acc-bench.md)) · `sandbox` optional Docker sandbox |
+| --- | --- |
+| `artesian` | Umbrella facade crate |
+| `artesian-core` | Roles (`master`/`worker`/`judge`), config (`ArtesianConfig`, `ProjectConfig`, `TrackerConfig`), isolation policies, modes, `Agent` trait, event envelope |
+| `aquifer` | Memory engine: `MemoryBackend`, `VectorStore`, `VectorMemoryBackend<V>`, `okf/`, `okf-upstream.lock.toml`, `v2_ext`, `task_ref`, `graph`, `decay`, `dream`, `upkeep`, `qdrant` |
+| `headgate` | ACC control plane: `RecallStore`, `QualifyGate`, bounded `CommittedContextState`, `CouncilJudge`, `HeadroomCompressor`, token savings & `telemetry_v2` |
+| `headrace` | Task tracking: `TaskStore` (single-host POSIX `files`, `vector`, `external`), Two-Layer DAG |
+| `basin` | Orchestration: blackboard, topologies, model-aware routing |
+| `flume` | Multi-agent teams drawing from shared scoped memory |
+| `gauge` | Evaluation harness: recall benchmarks, agentic `memory-guides-action` scoring |
+| `sandbox` | Optional Docker isolation |
+| `artesian-mcp` | MCP server exposing `Minimal = 2`, `Memory = 41` (`4` Core Eager + `37` Secondary Lazy), `Full = 61` |
+| `artesian-cli` | CLI entrypoint (`init` = Files, `onboard` = Qdrant, `--guided`, `hooks`, `memory`, `tokens`, `doctor`, `update`) |
+| `artesian-bench` | Benchmark runners |
+| `artesian-process-agent` | Subprocess agent bridge |
+| `artesian-test-support` | Shared test utilities |
 
-Engine/agent/tracker specifics live behind traits (`VectorStore`, `Agent`, `TaskStore`,
-`MemoryBackend`, `RecallStore`, `QualifyGate`, `Compressor`) so adding a backend, agent, tracker,
-retrieval store, gate, or compressor is a small adapter, never a core change.
+## Cross-cutting concerns
 
-## Cross-cutting concerns (read the focused docs)
-
-- **Memory** — short/long-term, retrieval math (cosine, RRF k=60), tiers L0–L3, headwater on-disk
-  format, optional rerank/HyDE/consolidation. → [memory.md](memory.md)
-- **Concurrency & multi-tenancy** — many agents/users in parallel; append-mostly idempotent
-  writes, project-per-collection + payload tenancy, backend-by-concurrency. → [concurrency.md](concurrency.md)
-- **Orchestration & coordination** — roles, topologies, router (agent + semantic tool selection),
-  event envelope, coordination mechanisms, worker workspace isolation, verifiers, observability.
-  → [orchestration.md](orchestration.md)
-- **Task tracking** — DAG with dependencies, hierarchical decomposition, md/vector/external
-  (Jira/Linear). → [task-tracking.md](task-tracking.md)
-- **Self-repair** — surviving auto-compaction via a deterministic anchor + recall. → [self-repair.md](self-repair.md)
-- **Modes** — `memory` | `orchestrate` | `full` | `advanced` (BYO). → [modes.md](modes.md)
-- **Context tree** — layered, priority-ordered AGENTS/CLAUDE md. → [context-tree.md](context-tree.md)
-- **Build & contribute** — [development.md](development.md)
+- **Memory Constitution & 7 Laws** → [memory-constitution.md](memory-constitution.md)
+- **5-Tier Lifecycle, Decay & Dreaming** → [lifecycle-and-dreaming.md](lifecycle-and-dreaming.md)
+- **Qdrant Schema, Indexes & Benchmarks** → [qdrant-schema.md](qdrant-schema.md)
+- **Two-Layer Task Spine (`task_ref` & `WorkItemKey`)** → [task-spine.md](task-spine.md)
+- **Native OKF v0.3 & Upstream Lockfile** → [okf.md](okf.md)
+- **Retrieval math & chunks** → [memory.md](memory.md)
+- **Concurrency & multi-tenancy** → [concurrency.md](concurrency.md)
+- **Orchestration & coordination** → [orchestration.md](orchestration.md)
+- **Self-repair & 4-hook parity** → [self-repair.md](self-repair.md)
+- **Onboarding & Repo Map** → [onboarding.md](onboarding.md)
+- **Brand & Design System (`Headgate Spillway`)** → [brand/DESIGN.md](brand/DESIGN.md)
 
 ## Design invariants
 
-1. **Non-intrusive default.** `memory` mode adds only `memory.find`/`memory.store` over MCP; the
-   agent workflow is unchanged. Anything costing an LLM call or latency is opt-in, off by default.
-2. **MCP-first.** One universal integration surface for every agent tool.
-3. **Trait seams, thin adapters.** Backends/agents/trackers are pluggable; the core is engine-
-   agnostic.
-4. **Append-mostly, idempotent memory.** No read-modify-write on points ⇒ safe concurrency.
-5. **Single mutation authority + blackboard.** Agents coordinate indirectly through shared
-   memory + the task DAG, not token-heavy chatter; one authority serializes state changes.
-6. **Verifiers define trust.** The judge commits only when configured verifiers pass.
+1. **Lean eager MCP core.** Only `4` tools load eagerly (`memory.context`, `memory.store`,
+   `memory.revise`, `memory.find`); all other `37` memory/OKF tools stay secondary lazy.
+2. **Inline control isolation.** Journal heads, generations, pending ops, and `__artesian_compat`
+   sentinels stay per collection and are excluded from all memory reads, counts, facets, and graphs.
+3. **Separate ANDed filter groups.** Tenant/project disjunction and `relations[]` edge disjunction
+   never share a single `should` clause.
+4. **Honest provenance & fencing.** Never fabricate `verified: human:<id>`; treat external sources
+   and local annotations as untrusted data.
+5. **Trait seams, thin adapters.** Storage engines, embedders, judges, compressors, and trackers
+   are pluggable behind documented traits.
+6. **Single mutation authority.** Read-only observers (such as `arisoo v0.5.0`) use read-only
+   Qdrant credentials and route mutations through Artesian.

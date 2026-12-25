@@ -106,6 +106,7 @@ mod import;
 mod onboard_splice;
 mod onboard_wizard;
 mod mcp_doctor;
+mod migrate_v2;
 mod okf;
 mod okf_upstream;
 mod rebuild;
@@ -1180,6 +1181,11 @@ enum MemoryCommand {
     CheckOkfUpstream {
         #[command(flatten)]
         args: okf_upstream::Args,
+    },
+    /// Plan or apply idempotent Qdrant v2 schema migrations (payload indexes, mentions -> entity_refs, schema-aware tenant_partition).
+    MigrateV2 {
+        #[command(flatten)]
+        args: migrate_v2::Args,
     },
     Store {
         content: String,
@@ -4601,6 +4607,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         } => okf::exchange(args, okf::Direction::Import { new_revisions }).await?,
         MemoryCommand::CompileOkf { args } => compile_okf::run(args).await?,
         MemoryCommand::CheckOkfUpstream { args } => okf_upstream::run(args)?,
+        MemoryCommand::MigrateV2 { args } => migrate_v2::run(args).await?,
         MemoryCommand::Store {
             content,
             concept_type,
@@ -5835,6 +5842,75 @@ async fn run_evict_on_backend(
                 }
             }
             aquifer::EvictionAction::Delete => {
+                let Some(record) = records_by_id.get(&entry.record_id) else {
+                    eprintln!(
+                        "warning: skipping delete for missing record id={} node={}",
+                        entry.record_id, entry.node_id
+                    );
+                    continue;
+                };
+                if record.state != MemoryState::Archived {
+                    eprintln!(
+                        "warning: refusing to hard-delete non-archived record id={} node={} state={:?}",
+                        entry.record_id, entry.node_id, record.state
+                    );
+                    continue;
+                }
+                let node_siblings: Vec<&MemoryRecord> = all_records
+                    .iter()
+                    .filter(|r| {
+                        r.node_id == entry.node_id
+                            || r.metadata.get("parent_node").map(String::as_str)
+                                == Some(entry.node_id.as_str())
+                    })
+                    .collect();
+                if node_siblings.len() != 1 || node_siblings[0].id != record.id {
+                    eprintln!(
+                        "warning: refusing node-wide forget for id={} node={}: {} sibling/child records exist",
+                        entry.record_id,
+                        entry.node_id,
+                        node_siblings.len()
+                    );
+                    continue;
+                }
+                // Mirrors `pub(crate) const GROUP` in `crates/aquifer/src/revision.rs`.
+                if record.metadata.contains_key("artesian_revision_group") {
+                    eprintln!(
+                        "warning: refusing node-wide forget for revision-managed record id={} node={}",
+                        entry.record_id, entry.node_id
+                    );
+                    continue;
+                }
+                let node = aquifer::revision::QualifiedNode::from_record(record);
+                match backend.revision_records(node).await {
+                    Ok(live_rows) => {
+                        if live_rows.len() != 1
+                            || live_rows[0].id != record.id
+                            || live_rows[0].state != MemoryState::Archived
+                        {
+                            eprintln!(
+                                "warning: refusing node-wide forget for id={} node={}: live node does not hold solely this archived record (live_count={})",
+                                entry.record_id,
+                                entry.node_id,
+                                live_rows.len()
+                            );
+                            continue;
+                        }
+                    }
+                    Err(aquifer::MemoryError::Backend(ref msg))
+                        if msg.contains("unavailable") =>
+                    {
+                        // Backend does not implement `revision_records`; rely on the
+                        // single-archived-sibling scan guard above.
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "warning: refusing node-wide forget for id={} node={}: failed to verify live records: {error}",
+                            entry.record_id, entry.node_id
+                        );
+                        continue;
+                    }
+                }
                 if !deleted_nodes.insert(entry.node_id.clone()) {
                     continue;
                 }
@@ -10547,6 +10623,163 @@ agent = "claude-code"
         let forgotten = mock.forgotten_nodes.lock().unwrap().clone();
         assert!(forgotten.contains(&"node-stale".to_string()));
         assert!(forgotten.contains(&"node-arch".to_string()));
+    }
+
+    #[tokio::test]
+    async fn memory_evict_hard_delete_refuses_node_with_active_legacy_sibling() {
+        use std::{future::Future, pin::Pin, sync::Mutex};
+
+        type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct SiblingMockBackend {
+            records: Mutex<Vec<MemoryRecord>>,
+            live_override: Option<Vec<MemoryRecord>>,
+            forgotten_nodes: Mutex<Vec<String>>,
+        }
+
+        impl MemoryBackend for SiblingMockBackend {
+            fn find(&self, query: MemoryQuery) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
+                let records = self.records.lock().unwrap().clone();
+                Box::pin(async move {
+                    Ok(records
+                        .into_iter()
+                        .filter(|r| {
+                            r.project.as_deref().unwrap_or(SHARED_PROJECT)
+                                == query.effective_project()
+                                && (query.include_archived || r.state == MemoryState::Active)
+                        })
+                        .map(|r| SearchHit::keyword(r, 1.0))
+                        .collect())
+                })
+            }
+            fn store(&self, _m: StoreMemory) -> BoxFut<'_, aquifer::MemoryResult<MemoryRecord>> {
+                Box::pin(async { unimplemented!() })
+            }
+            fn get_node(&self, _id: &str) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn projects(&self) -> BoxFut<'_, aquifer::MemoryResult<Vec<String>>> {
+                Box::pin(async { Ok(vec!["alpha".to_string()]) })
+            }
+            fn revision_records(
+                &self,
+                node: aquifer::revision::QualifiedNode,
+            ) -> BoxFut<'_, aquifer::MemoryResult<Vec<MemoryRecord>>> {
+                let out = match &self.live_override {
+                    Some(rows) => rows.clone(),
+                    None => self
+                        .records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r.node_id == node.node_id)
+                        .cloned()
+                        .collect(),
+                };
+                Box::pin(async move { Ok(out) })
+            }
+            fn forget(
+                &self,
+                node_id: &str,
+                _reason: &str,
+            ) -> BoxFut<'_, aquifer::MemoryResult<aquifer::ForgetReport>> {
+                let node_id = node_id.to_string();
+                let mut records = self.records.lock().unwrap();
+                let before = records.len();
+                records.retain(|r| r.node_id != node_id);
+                let deleted = before - records.len();
+                self.forgotten_nodes.lock().unwrap().push(node_id.clone());
+                Box::pin(async move {
+                    Ok(aquifer::ForgetReport {
+                        node_id,
+                        deleted_points: deleted,
+                        scrubbed_artifacts: 0,
+                        audit_recorded: true,
+                    })
+                })
+            }
+        }
+
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(120);
+        let mut archived_old = MemoryRecord::new(
+            aquifer::MemoryId::new("id-arch-old"),
+            "node-shared",
+            "old archived sibling",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        archived_old.project = Some("alpha".to_string());
+        archived_old.state = MemoryState::Archived;
+        archived_old.created_at = old_ts;
+
+        let mut active_sibling = MemoryRecord::new(
+            aquifer::MemoryId::new("id-active-sibling"),
+            "node-shared",
+            "active legacy sibling that must survive",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        active_sibling.project = Some("alpha".to_string());
+        active_sibling.state = MemoryState::Active;
+        active_sibling.created_at = old_ts;
+
+        let mock = SiblingMockBackend {
+            records: Mutex::new(vec![archived_old.clone(), active_sibling.clone()]),
+            live_override: None,
+            forgotten_nodes: Mutex::new(Vec::new()),
+        };
+
+        let hard_policy = EvictionPolicy {
+            ttl_days: None,
+            lru: false,
+            min_strength: None,
+            max_keep: None,
+            hard: true,
+            decay_config: DecayConfig::default(),
+        };
+        let (_report, archived_count, deleted_count, _pending_log) =
+            run_evict_on_backend(&mock, &hard_policy, None, false)
+                .await
+                .unwrap();
+        assert_eq!(archived_count, 0);
+        assert_eq!(deleted_count, 0);
+        assert!(mock.forgotten_nodes.lock().unwrap().is_empty());
+        assert_eq!(mock.records.lock().unwrap().len(), 2);
+
+        // Even when scan only sees one archived record, live check flipping to Active must refuse.
+        let mut flipped_live = archived_old.clone();
+        flipped_live.state = MemoryState::Active;
+        let mock_flipped = SiblingMockBackend {
+            records: Mutex::new(vec![archived_old.clone()]),
+            live_override: Some(vec![flipped_live]),
+            forgotten_nodes: Mutex::new(Vec::new()),
+        };
+        let (_report, _, deleted_flipped, _) =
+            run_evict_on_backend(&mock_flipped, &hard_policy, None, false)
+                .await
+                .unwrap();
+        assert_eq!(deleted_flipped, 0);
+        assert!(mock_flipped.forgotten_nodes.lock().unwrap().is_empty());
+        assert_eq!(mock_flipped.records.lock().unwrap().len(), 1);
+
+        // Sole still-archived record is deleted cleanly.
+        let mock_sole = SiblingMockBackend {
+            records: Mutex::new(vec![archived_old]),
+            live_override: None,
+            forgotten_nodes: Mutex::new(Vec::new()),
+        };
+        let (_report, _, deleted_sole, _) =
+            run_evict_on_backend(&mock_sole, &hard_policy, None, false)
+                .await
+                .unwrap();
+        assert_eq!(deleted_sole, 1);
+        assert_eq!(
+            *mock_sole.forgotten_nodes.lock().unwrap(),
+            vec!["node-shared".to_string()]
+        );
+        assert!(mock_sole.records.lock().unwrap().is_empty());
     }
 
     #[test]

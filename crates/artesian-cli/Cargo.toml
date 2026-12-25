@@ -26,6 +26,7 @@ nix = { workspace = true, features = ["user"] }
 sha2.workspace = true
 serde_yaml.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
+reqwest.workspace = true
 tempfile = "3.27"
 tokio.workspace = true
 toml.workspace = true

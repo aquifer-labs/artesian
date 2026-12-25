@@ -242,7 +242,7 @@ pub(crate) fn detect_secret_or_uncertain(text: &str) -> Option<&'static str> {
         return Some("private_key_block");
     }
 
-    // URL with embedded userinfo credentials (scheme://user:pass@host).
+    // URL with any embedded userinfo credentials (scheme://user:pass@host or scheme://token@host).
     if has_url_userinfo(text) {
         return Some("url_userinfo_credentials");
     }
@@ -313,13 +313,24 @@ pub(crate) fn detect_secret_or_uncertain(text: &str) -> Option<&'static str> {
 fn has_url_userinfo(text: &str) -> bool {
     let mut rest = text;
     while let Some(idx) = rest.find("://") {
+        let before = &rest[..idx];
+        let scheme_start = before
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '.' | '-'))
+            .map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+        let scheme = &before[scheme_start..];
+        let valid_scheme = scheme
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic());
         let after = &rest[idx + 3..];
-        let auth_end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
-            .unwrap_or(after.len());
-        let authority = &after[..auth_end];
-        if let Some(at) = authority.find('@') {
-            if authority[..at].contains(':') {
+        if valid_scheme {
+            let auth_end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+                .unwrap_or(after.len());
+            let authority = &after[..auth_end];
+            if let Some(at) = authority.rfind('@')
+                && !authority[..at].is_empty()
+            {
                 return true;
             }
         }
@@ -577,6 +588,10 @@ mod tests {
             "Decision: header Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef.ghijkl",
             "Decision: password = super_secret_value_123",
             "Decision: connect to https://admin:s3cr3t@db.internal:5432/app",
+            "Decision: clone from https://shorttoken@github.com/org/repo.git",
+            "Decision: push via https://x-access-token@example.internal/repo",
+            "Decision: connect to https://:onlypass@db.internal/app",
+            "Decision: connect to https://user@domain@example.com/api",
             "Decision: -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----",
             "Decision: uncertain blob A9b8C7d6E5f4G3h2I1j0K9l8M7n6O5p4Q3r2",
         ];
@@ -599,6 +614,20 @@ mod tests {
             );
         }
         assert!(!queue_file_path(&qdir, &scope).exists());
+
+        // Plain URLs with `@` only in path/query or mailto addresses must not false-positive.
+        for clean in [
+            "Decision: reference https://github.com/org/repo for details.",
+            "Decision: view profile at https://example.com/@alice/notes.",
+            "Decision: query endpoint https://example.com/search?user=a@b.",
+            "Decision: quote \"https://example.com\",\"contact@example.com\" in docs.",
+        ] {
+            assert_eq!(
+                detect_secret_or_uncertain(clean),
+                None,
+                "clean URL text must not trigger secret drop: {clean}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -87,9 +87,11 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
     let mut archived_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     // Phase 1: hard-delete already-archived records if requested.
+    // Protected system/control/compat/revision-head/pending-op/staged/immutable records
+    // are NEVER eligible for hard deletion.
     if policy.hard {
         for record in records {
-            if record.state == MemoryState::Archived {
+            if record.state == MemoryState::Archived && !is_protected_system_record(record) {
                 let strength = retrieval_strength(record, &policy.decay_config, now);
                 log_entries.push(EvictionLogEntry {
                     ts: now,
@@ -258,7 +260,7 @@ fn utility_protected(record: &MemoryRecord, strength: f32) -> bool {
 /// Returns `true` for inline `control`, `compat`, revision heads, pending ops, and `immutable`
 /// records that must NEVER be expired or evicted.
 pub fn is_protected_system_record(record: &MemoryRecord) -> bool {
-    if record.id.as_str() == "__artesian_compat__" || record.node_id == "__artesian_compat__" {
+    if record.id.as_str() == crate::COMPAT_POINT_ID || record.node_id == crate::COMPAT_POINT_ID {
         return true;
     }
     if let Some(kind) = record.metadata.get("entity_kind") {
@@ -274,7 +276,8 @@ pub fn is_protected_system_record(record: &MemoryRecord) -> bool {
     {
         return true;
     }
-    if record.metadata.contains_key("artesian.revision.head")
+    if crate::revision::is_staged(record)
+        || record.metadata.contains_key("artesian.revision.head")
         || record.metadata.contains_key("pending_op")
         || record
             .metadata
@@ -536,7 +539,7 @@ mod tests {
             .metadata
             .insert(crate::v2_ext::EXPIRES_AT_METADATA_KEY.into(), past.clone());
 
-        let mut compat = make_record("__artesian_compat__", Some(365.0), 0);
+        let mut compat = make_record(crate::COMPAT_POINT_ID, Some(365.0), 0);
         compat
             .metadata
             .insert(crate::v2_ext::EXPIRES_AT_METADATA_KEY.into(), past.clone());
@@ -564,5 +567,46 @@ mod tests {
         assert_eq!(report.archived, 1);
         assert_eq!(report.log_entries[0].record_id, "useful-expired");
         assert!(report.log_entries[0].reason.starts_with("expires_at:"));
+    }
+
+    #[test]
+    fn hard_delete_skips_protected_system_and_staged_records() {
+        let mut ordinary = make_archived("ordinary-archived");
+
+        let mut compat = make_archived(crate::COMPAT_POINT_ID);
+        compat.node_id = crate::COMPAT_POINT_ID.into();
+
+        let mut staged = make_archived("staged-rev");
+        staged
+            .metadata
+            .insert(crate::revision::PHASE.into(), crate::revision::STAGED.into());
+
+        let mut control = make_archived("ctrl-archived");
+        control
+            .metadata
+            .insert("entity_kind".into(), "control".into());
+
+        let mut immutable = make_archived("immutable-archived");
+        immutable
+            .metadata
+            .insert("immutable".into(), "true".into());
+
+        let mut rev_head = make_archived("rev-head-archived");
+        rev_head
+            .metadata
+            .insert("artesian.revision.head".into(), "true".into());
+
+        ordinary.state = MemoryState::Archived;
+        let report = evict(
+            &[ordinary, compat, staged, control, immutable, rev_head],
+            &EvictionPolicy {
+                hard: true,
+                ..EvictionPolicy::default()
+            },
+        );
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.log_entries.len(), 1);
+        assert_eq!(report.log_entries[0].record_id, "ordinary-archived");
+        assert_eq!(report.log_entries[0].action, EvictionAction::Delete);
     }
 }

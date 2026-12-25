@@ -15,9 +15,10 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::{File, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -262,6 +263,87 @@ fn sync_dir(dir: &Path) -> TaskResult<()> {
     Ok(())
 }
 
+fn validate_safe_task_id(raw: &str) -> TaskResult<()> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(TaskError::InvalidFile("task id must not be empty".into()));
+    }
+    if raw != raw.trim() {
+        return Err(TaskError::InvalidFile(format!(
+            "task id must not have leading or trailing whitespace: {raw:?}"
+        )));
+    }
+    if raw.starts_with('.') {
+        return Err(TaskError::InvalidFile(format!(
+            "task id must not start with '.': {raw:?}"
+        )));
+    }
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(TaskError::InvalidFile(format!(
+            "task id must not contain NUL or control characters: {raw:?}"
+        )));
+    }
+    if raw.contains('/') || raw.contains('\\') {
+        return Err(TaskError::InvalidFile(format!(
+            "task id must not contain path separators: {raw:?}"
+        )));
+    }
+    if raw.contains("..") {
+        return Err(TaskError::InvalidFile(format!(
+            "task id must not contain '..': {raw:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_path_component(component: &str) -> TaskResult<()> {
+    validate_safe_task_id(component)?;
+    let mut components = Path::new(component).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) if name == OsStr::new(component) => Ok(()),
+        _ => Err(TaskError::InvalidFile(format!(
+            "task id is not a single safe path component: {component:?}"
+        ))),
+    }
+}
+
+fn safe_child_path(dir: &Path, file_name: &str) -> TaskResult<PathBuf> {
+    validate_safe_path_component(file_name)?;
+    let path = dir.join(file_name);
+    if path.parent() != Some(dir) {
+        return Err(TaskError::InvalidFile(format!(
+            "task path escaped parent directory: {file_name:?}"
+        )));
+    }
+    Ok(path)
+}
+
+/// Validate a task ID as safe for single-component path use and canonicalize
+/// tracker references (for example `local:T-1` -> `local:T-001`, `LOCAL:t-01` -> `local:T-001`).
+fn canonicalize_task_id(raw: &str) -> TaskResult<String> {
+    validate_safe_task_id(raw)?;
+    let canonical = if let Some((provider, _)) = raw.split_once(':') {
+        if provider.eq_ignore_ascii_case("local") {
+            TaskRef::parse(raw)
+                .map_err(|error| TaskError::InvalidFile(error.to_string()))?
+                .canonical
+        } else if let Ok(parsed) = TaskRef::parse(raw) {
+            parsed.canonical
+        } else {
+            raw.to_string()
+        }
+    } else if parse_local_number(raw).is_some() {
+        TaskRef::from_parts("local", raw)
+            .map_err(|error| TaskError::InvalidFile(error.to_string()))?
+            .canonical
+    } else {
+        raw.to_string()
+    };
+
+    validate_safe_task_id(&canonical)?;
+    validate_safe_path_component(task_file_stem(&canonical))?;
+    Ok(canonical)
+}
+
 fn reservation_file_name(id: &str) -> String {
     id.replace([':', '/', '\\'], "-")
 }
@@ -332,9 +414,21 @@ impl FilesTaskStore {
         self.tasks_dir().join(status.directory())
     }
 
-    fn task_path(&self, status: TaskStatus, id: &str) -> PathBuf {
-        self.status_dir(status)
-            .join(format!("{}.md", task_file_stem(id)))
+    fn task_path(&self, status: TaskStatus, id: &str) -> TaskResult<PathBuf> {
+        let canonical = canonicalize_task_id(id)?;
+        let stem = task_file_stem(&canonical);
+        validate_safe_path_component(stem)?;
+        safe_child_path(&self.status_dir(status), &format!("{stem}.md"))
+    }
+
+    fn reservation_path(&self, id: &str) -> TaskResult<PathBuf> {
+        let canonical = canonicalize_task_id(id)?;
+        safe_child_path(&self.reservations_dir(), &reservation_file_name(&canonical))
+    }
+
+    fn pending_sync_path(&self, id: &str) -> TaskResult<PathBuf> {
+        let canonical = canonicalize_task_id(id)?;
+        safe_child_path(&self.pending_sync_dir(), &reservation_file_name(&canonical))
     }
 
     fn ensure_dirs(&self) -> TaskResult<()> {
@@ -362,23 +456,24 @@ impl FilesTaskStore {
     /// Atomically create a permanent reservation marker `.reservations/<id>` using
     /// `O_CREAT | O_EXCL` (`create_new(true)`). Reservation markers are never deleted,
     /// guaranteeing monotonic non-reusable IDs across slug renames and deletions.
-    fn reserve_id(&self, id: &str) -> TaskResult<()> {
+    fn reserve_id(&self, id: &str) -> TaskResult<String> {
+        let canonical = canonicalize_task_id(id)?;
         let dir = self.reservations_dir();
         std::fs::create_dir_all(&dir)?;
-        let marker = dir.join(reservation_file_name(id));
+        let marker = self.reservation_path(&canonical)?;
         match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&marker)
         {
             Ok(mut file) => {
-                writeln!(file, "{id}")?;
+                writeln!(file, "{canonical}")?;
                 file.sync_all()?;
                 sync_dir(&dir)?;
-                Ok(())
+                Ok(canonical)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
-                TaskError::InvalidFile(format!("task id already reserved: {id}")),
+                TaskError::InvalidFile(format!("task id already reserved: {canonical}")),
             ),
             Err(error) => Err(TaskError::Io(error)),
         }
@@ -470,19 +565,20 @@ impl FilesTaskStore {
 
     /// Record a durable crash-recovery journal entry prior to Qdrant upsert.
     pub fn record_pending_sync(&self, task: &Task) -> TaskResult<()> {
+        let canonical = canonicalize_task_id(&task.id)?;
         let dir = self.pending_sync_dir();
         std::fs::create_dir_all(&dir)?;
         let entry = PendingSyncEntry {
-            id: task.id.clone(),
+            id: canonical.clone(),
             updated_at: task.updated_at,
         };
-        let dest = dir.join(reservation_file_name(&task.id));
+        let dest = self.pending_sync_path(&canonical)?;
         replace_file_atomic(&dest, &serde_json::to_vec(&entry)?)
     }
 
     /// Clear a crash-recovery journal entry after Qdrant confirms upsert.
     pub fn clear_pending_sync(&self, id: &str) -> TaskResult<()> {
-        let dest = self.pending_sync_dir().join(reservation_file_name(id));
+        let dest = self.pending_sync_path(id)?;
         match std::fs::remove_file(&dest) {
             Ok(()) => {
                 sync_dir(&self.pending_sync_dir())?;
@@ -533,14 +629,15 @@ impl FilesTaskStore {
     ///
     /// Front matter `id` is authoritative; the file name is not.
     fn find_path(&self, id: &str) -> TaskResult<Option<(TaskStatus, PathBuf)>> {
+        let canonical = canonicalize_task_id(id)?;
         // Fast path: the canonical name this store writes for itself.
         for status in Self::STATUSES {
-            let path = self.task_path(status, id);
+            let path = self.task_path(status, &canonical)?;
             if path.exists() {
                 return Ok(Some((status, path)));
             }
         }
-        // Otherwise ask the files themselves.
+        // Otherwise ask the files themselves, comparing canonicalized identities.
         for status in Self::STATUSES {
             let Ok(entries) = std::fs::read_dir(self.status_dir(status)) else {
                 continue;
@@ -550,7 +647,10 @@ impl FilesTaskStore {
                 if path.extension().is_none_or(|extension| extension != "md") {
                     continue;
                 }
-                if Self::read_task_at(&path).is_ok_and(|task| task.id == id) {
+                if Self::read_task_at(&path).is_ok_and(|task| {
+                    canonicalize_task_id(&task.id).is_ok_and(|tid| tid == canonical)
+                        || task.id == canonical
+                }) {
                     return Ok(Some((status, path)));
                 }
             }
@@ -559,12 +659,15 @@ impl FilesTaskStore {
     }
 
     /// Where a task file lands when its status changes, keeping its current name.
-    fn moved_path(&self, status: TaskStatus, current: &Path, id: &str) -> PathBuf {
-        let name = current
-            .file_name()
-            .map(std::ffi::OsString::from)
-            .unwrap_or_else(|| std::ffi::OsString::from(format!("{}.md", task_file_stem(id))));
-        self.status_dir(status).join(name)
+    fn moved_path(&self, status: TaskStatus, current: &Path, id: &str) -> TaskResult<PathBuf> {
+        let name = match current.file_name().and_then(|n| n.to_str()) {
+            Some(existing) => existing.to_string(),
+            None => {
+                let canonical = canonicalize_task_id(id)?;
+                format!("{}.md", task_file_stem(&canonical))
+            }
+        };
+        safe_child_path(&self.status_dir(status), &name)
     }
 
     pub fn is_task_like_path(path: &Path) -> bool {
@@ -584,13 +687,17 @@ impl FilesTaskStore {
     }
 
     pub fn parse_task_like_markdown(path: &Path, text: &str) -> TaskResult<Task> {
-        if let Ok(task) = parse_task(text) {
+        if let Ok(mut task) = parse_task(text) {
+            task.id = canonicalize_task_id(&task.id)?;
             return Ok(task);
         }
-        inferred_task_from_markdown(path, text)
+        let mut task = inferred_task_from_markdown(path, text)?;
+        task.id = canonicalize_task_id(&task.id)?;
+        Ok(task)
     }
 
-    pub async fn import_task(&self, task: Task) -> TaskResult<TaskImportOutcome> {
+    pub async fn import_task(&self, mut task: Task) -> TaskResult<TaskImportOutcome> {
+        task.id = canonicalize_task_id(&task.id)?;
         let _thread_guard = self
             .mutation_lock
             .lock()
@@ -600,7 +707,7 @@ impl FilesTaskStore {
             return Self::read_task_at(&path).map(TaskImportOutcome::SkippedDuplicate);
         }
         self.reserve_id(&task.id)?;
-        let path = self.task_path(task.status, &task.id);
+        let path = self.task_path(task.status, &task.id)?;
         publish_file_no_clobber(&path, render_task(&task)?.as_bytes())?;
         Ok(TaskImportOutcome::Imported(task))
     }
@@ -617,13 +724,13 @@ impl TaskStore for FilesTaskStore {
             let now = Utc::now();
             let id = match task.id {
                 Some(explicit) => {
-                    if self.find_path(&explicit)?.is_some() {
+                    let canonical = canonicalize_task_id(&explicit)?;
+                    if self.find_path(&canonical)?.is_some() {
                         return Err(TaskError::InvalidFile(format!(
-                            "task already exists: {explicit}"
+                            "task already exists: {canonical}"
                         )));
                     }
-                    self.reserve_id(&explicit)?;
-                    explicit
+                    self.reserve_id(&canonical)?
                 }
                 None => self.mint_next_local_id_locked()?,
             };
@@ -642,7 +749,7 @@ impl TaskStore for FilesTaskStore {
                 updated_at: now,
                 extra: BTreeMap::new(),
             };
-            let path = self.task_path(TaskStatus::Todo, &task.id);
+            let path = self.task_path(TaskStatus::Todo, &task.id)?;
             publish_file_no_clobber(&path, render_task(&task)?.as_bytes())?;
             Ok(task)
         }
@@ -656,14 +763,19 @@ impl TaskStore for FilesTaskStore {
                 .lock()
                 .map_err(|error| TaskError::InvalidFile(error.to_string()))?;
             let _file_guard = self.acquire_cross_process_lock()?;
+            let requested_id = request
+                .task_id
+                .as_deref()
+                .map(canonicalize_task_id)
+                .transpose()?;
             let tasks = self.list_blocking()?;
             let candidate = tasks
                 .iter()
                 .filter(|task| {
-                    request
-                        .task_id
-                        .as_ref()
-                        .is_none_or(|id| task.id.as_str() == id)
+                    requested_id.as_deref().is_none_or(|id| {
+                        canonicalize_task_id(&task.id).is_ok_and(|tid| tid == id)
+                            || task.id.as_str() == id
+                    })
                 })
                 .find(|task| task.is_dispatch_eligible(&tasks))
                 .cloned();
@@ -673,7 +785,7 @@ impl TaskStore for FilesTaskStore {
             let Some((_, old_path)) = self.find_path(&task.id)? else {
                 return Ok(None);
             };
-            let new_path = self.moved_path(TaskStatus::Doing, &old_path, &task.id);
+            let new_path = self.moved_path(TaskStatus::Doing, &old_path, &task.id)?;
             task.status = TaskStatus::Doing;
             task.claimed_by = Some(request.claimant);
             task.updated_at = Utc::now();
@@ -712,7 +824,7 @@ impl TaskStore for FilesTaskStore {
             let mut task = Self::read_task_at(&old_path)?;
             task.status = transition.status;
             task.updated_at = Utc::now();
-            let new_path = self.moved_path(task.status, &old_path, &task.id);
+            let new_path = self.moved_path(task.status, &old_path, &task.id)?;
             let payload = render_task(&task)?;
 
             if old_status == task.status {

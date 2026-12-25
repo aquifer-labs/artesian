@@ -540,10 +540,11 @@ impl QdrantVectorStore {
         let layout = self.vector_layout(collection).await?;
         let qdrant_points = points
             .into_iter()
-            .map(|point| {
+            .map(|mut point| {
+                strip_internal_payload_fields(&mut point.payload);
                 hybrid::point(
                     layout,
-                    qdrant_point_id(&point.id),
+                    resolve_lookup_point_id(&point.id),
                     point.vector,
                     point.payload,
                 )
@@ -666,7 +667,10 @@ impl QdrantVectorStore {
     ) -> MemoryResult<usize> {
         let total = ids.len();
         for chunk in ids.chunks(batch.max(1) as usize) {
-            let point_ids: Vec<PointId> = chunk.iter().map(|id| id.clone().into()).collect();
+            let point_ids: Vec<PointId> = chunk
+                .iter()
+                .map(|id| parse_physical_point_id(id).unwrap_or_else(|| id.clone().into()))
+                .collect();
             self.client
                 .delete_points(
                     DeletePointsBuilder::new(collection)
@@ -1006,7 +1010,8 @@ impl VectorStore for QdrantVectorStore {
                 } else {
                     Condition::matches("useful_count", i64::from(current))
                 };
-                let selector = Filter::must([Condition::has_id([qdrant_point_id(&id)]), expected]);
+                let selector =
+                    Filter::must([Condition::has_id([resolve_lookup_point_id(&id)]), expected]);
                 let payload = Payload::try_from(serde_json::json!({"useful_count": next}))
                     .map_err(|error| MemoryError::InvalidFile(error.to_string()))?;
                 self.client
@@ -1043,10 +1048,11 @@ impl VectorStore for QdrantVectorStore {
         id: &str,
         expected: crate::MemoryState,
         staged: bool,
-        replacement: JsonValue,
+        mut replacement: JsonValue,
     ) -> BoxFuture<'_, MemoryResult<()>> {
         let collection = collection.to_owned();
-        let point = qdrant_point_id(id);
+        let point = resolve_lookup_point_id(id);
+        strip_internal_payload_fields(&mut replacement);
         async move {
             let phase_field = format!("metadata.{}", crate::revision::PHASE);
             let phase = Condition::matches(phase_field.clone(), crate::revision::STAGED.to_owned());
@@ -1246,8 +1252,17 @@ impl VectorStore for QdrantVectorStore {
         let ids: Vec<String> = ids
             .iter()
             .filter(|id| id.as_str() != crate::COMPAT_POINT_ID)
-            .map(|id| qdrant_point_id(id))
-            .filter(|pid| *pid != compat_point)
+            .map(|id| {
+                if parse_physical_point_id(id).is_some() {
+                    id.clone()
+                } else {
+                    qdrant_point_id(id)
+                }
+            })
+            .filter(|pid| {
+                *pid != compat_point
+                    && pid.as_str() != format!("uuid:{compat_point}")
+            })
             .collect();
         async move {
             if ids.is_empty() {
@@ -1364,7 +1379,7 @@ impl VectorStore for QdrantVectorStore {
         async move {
             let is_compat_lookup = point_id == crate::COMPAT_POINT_ID;
             let builder =
-                GetPointsBuilder::new(collection, vec![qdrant_point_id(&point_id).into()])
+                GetPointsBuilder::new(collection, vec![resolve_lookup_point_id(&point_id)])
                     .with_payload(true)
                     .with_vectors(true);
             let response = self
@@ -2214,27 +2229,80 @@ fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<Option<VectorPoint>
         return Ok(None);
     }
     verify_scoped_point(point.id.as_ref(), &payload)?;
+    let logical_id = effective_point_id(point.id.as_ref(), &payload);
+    attach_physical_point_id(&mut payload, point.id.as_ref(), &logical_id);
     if let JsonValue::Object(map) = &mut payload {
         map.insert("_score".to_string(), JsonValue::from(point.score));
     }
     Ok(Some(VectorPoint {
-        id: payload_id(&payload),
+        id: logical_id,
         vector: Vec::new(),
         payload,
     }))
 }
 
 fn retrieved_memory_point(point: RetrievedPoint) -> MemoryResult<Option<VectorPoint>> {
-    let payload = json_from_payload(point.payload)?;
+    let mut payload = json_from_payload(point.payload)?;
     if is_control_point(point.id.as_ref(), &payload) || !is_recall_payload(&payload) {
         return Ok(None);
     }
     verify_scoped_point(point.id.as_ref(), &payload)?;
+    let logical_id = effective_point_id(point.id.as_ref(), &payload);
+    attach_physical_point_id(&mut payload, point.id.as_ref(), &logical_id);
     Ok(Some(VectorPoint {
-        id: payload_id(&payload),
+        id: logical_id,
         vector: Vec::new(),
         payload,
     }))
+}
+
+pub(crate) const PHYSICAL_ID_FIELD: &str = "_artesian_qdrant_point_id";
+
+fn effective_point_id(id: Option<&PointId>, payload: &JsonValue) -> String {
+    let from_payload = payload_id(payload);
+    if !from_payload.is_empty() {
+        from_payload
+    } else {
+        id.map(point_id_to_string).unwrap_or_default()
+    }
+}
+
+fn parse_physical_point_id(raw: &str) -> Option<PointId> {
+    if let Some(num) = raw.strip_prefix("num:") {
+        return num.parse::<u64>().ok().map(PointId::from);
+    }
+    if let Some(uuid) = raw.strip_prefix("uuid:") {
+        if !uuid.is_empty() {
+            return Some(PointId::from(uuid.to_owned()));
+        }
+    }
+    None
+}
+
+fn resolve_lookup_point_id(raw: &str) -> PointId {
+    parse_physical_point_id(raw).unwrap_or_else(|| PointId::from(qdrant_point_id(raw)))
+}
+
+fn attach_physical_point_id(payload: &mut JsonValue, id: Option<&PointId>, logical_id: &str) {
+    let Some(id) = id else {
+        return;
+    };
+    let encoded = match &id.point_id_options {
+        Some(PointIdOptions::Num(n)) => Some(format!("num:{n}")),
+        Some(PointIdOptions::Uuid(uuid)) if uuid != &qdrant_point_id(logical_id) => {
+            Some(format!("uuid:{uuid}"))
+        }
+        _ => None,
+    };
+    if let (Some(encoded), Some(map)) = (encoded, payload.as_object_mut()) {
+        map.insert(PHYSICAL_ID_FIELD.to_string(), JsonValue::String(encoded));
+    }
+}
+
+fn strip_internal_payload_fields(payload: &mut JsonValue) {
+    if let Some(map) = payload.as_object_mut() {
+        map.remove(PHYSICAL_ID_FIELD);
+    }
 }
 
 pub(crate) fn is_compat_payload(payload: &JsonValue) -> bool {
@@ -3180,6 +3248,7 @@ mod tests {
             "state_key",
             "supersedes_id",
             "entity_refs",
+            "task_refs",
             "project",
             "namespace_path",
             "tenant_partition",
@@ -3230,5 +3299,70 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(shared.load(Ordering::Relaxed), 32);
+    }
+
+    #[test]
+    fn physical_point_id_preserves_numeric_and_non_derived_uuid_points() {
+        use super::{
+            PHYSICAL_ID_FIELD, Payload, PointId, RetrievedPoint, resolve_lookup_point_id,
+            retrieved_memory_point, strip_internal_payload_fields,
+        };
+        let numeric_point = RetrievedPoint {
+            id: Some(PointId::from(42_u64)),
+            payload: Payload::try_from(serde_json::json!({
+                "id": "legacy-logical-42",
+                "node_id": "note-42",
+                "content": "imported numeric point",
+                "tags": [],
+                "metadata": {},
+                "tier": "l1-atom",
+                "created_at": "2025-01-01T00:00:00Z",
+            }))
+            .unwrap()
+            .into(),
+            ..Default::default()
+        };
+        let decoded = retrieved_memory_point(numeric_point)
+            .expect("decode")
+            .expect("memory point");
+        assert_eq!(decoded.id, "legacy-logical-42");
+        assert_eq!(
+            decoded.payload[PHYSICAL_ID_FIELD].as_str(),
+            Some("num:42"),
+            "numeric point ID must be preserved instead of hashed"
+        );
+        assert_eq!(resolve_lookup_point_id("num:42"), PointId::from(42_u64));
+
+        let mut payload = decoded.payload.clone();
+        strip_internal_payload_fields(&mut payload);
+        assert!(payload.get(PHYSICAL_ID_FIELD).is_none());
+
+        let uuid_str = "11111111-2222-3333-4444-555555555555";
+        let uuid_point = RetrievedPoint {
+            id: Some(PointId::from(uuid_str.to_string())),
+            payload: Payload::try_from(serde_json::json!({
+                "id": "imported-uuid-logical",
+                "node_id": "note-uuid",
+                "content": "imported uuid point",
+                "tags": [],
+                "metadata": {},
+                "tier": "l1-atom",
+                "created_at": "2025-01-01T00:00:00Z",
+            }))
+            .unwrap()
+            .into(),
+            ..Default::default()
+        };
+        let decoded_uuid = retrieved_memory_point(uuid_point)
+            .expect("decode")
+            .expect("memory point");
+        assert_eq!(
+            decoded_uuid.payload[PHYSICAL_ID_FIELD].as_str(),
+            Some("uuid:11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            resolve_lookup_point_id("uuid:11111111-2222-3333-4444-555555555555"),
+            PointId::from(uuid_str.to_string())
+        );
     }
 }

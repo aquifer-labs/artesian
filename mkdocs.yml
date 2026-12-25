@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Artesian documentation site.
-# Build: pip install mkdocs-material && mkdocs build
+# Build: pip install mkdocs-material && mkdocs build --strict
 # Serve locally: mkdocs serve
 
 site_name: Artesian
 site_description: >-
   An open, portable, governed memory control plane for AI agents.
-  OCF is the open format.
+  Headgate Spillway identity · OKF v0.3 & OCF v0.2.1.
 site_url: https://aquifer-labs.github.io/artesian/
 repo_url: https://github.com/aquifer-labs/artesian
 repo_name: aquifer-labs/artesian
 edit_uri: edit/main/docs/
 docs_dir: docs
+exclude_docs: |
+  /README.md
 
 theme:
   name: material
@@ -90,14 +92,15 @@ extra:
 nav:
   - Home: index.md
   - Get Started:
-      - Quickstart: onboarding.md
-      - Codex and Claude Code plugins: plugins.md
+      - Onboarding & Repo Map: onboarding.md
+      - Antigravity, Codex & Claude Code plugins: plugins.md
       - Pi extension: pi.md
       - Why Artesian: positioning.md
       - Why Rust: why-rust.md
       - Roadmap: roadmap.md
   - Concepts:
       - Architecture: architecture.md
+      - Memory Constitution (7 Laws): memory-constitution.md
       - Modes: modes.md
       - Composability: composability.md
       - Context tree: context-tree.md
@@ -105,15 +108,18 @@ nav:
       - Governance: governance.md
   - Memory:
       - Memory model: memory.md
+      - Lifecycle & Dreaming: lifecycle-and-dreaming.md
+      - Qdrant Schema & Benchmarks: qdrant-schema.md
       - Backends: backends.md
-      - Open Knowledge Format: okf.md
+      - Open Knowledge Format (v0.3): okf.md
       - Loop engineering: loop-engineering.md
       - Kit format: kit-format.md
       - ACC benchmark: acc-bench.md
   - Orchestration:
       - Orchestration: orchestration.md
-      - Teams: teams.md
+      - Task Spine (task_ref): task-spine.md
       - Task tracking: task-tracking.md
+      - Teams: teams.md
       - Concurrency: concurrency.md
   - Operations:
       - Sizing & deployment: sizing-and-deployment.md
@@ -121,4 +127,7 @@ nav:
       - Upgrades: upgrades.md
       - MCP troubleshooting: mcp-troubleshooting.md
       - Development: development.md
+  - Brand & Diagrams:
+      - Design System (Headgate Spillway): brand/DESIGN.md
+      - Diagram Sources: diagrams/README.md
   - OCF: ocf.md

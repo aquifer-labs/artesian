@@ -107,6 +107,150 @@ export function computeCandidateScopeHash(scope: CandidateQueueScope): string {
     .slice(0, 16);
 }
 
+function stripTomlComment(line: string): string {
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseTomlStringValue(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return undefined;
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return typeof parsed === "string" && parsed.trim() ? parsed.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    const inner = trimmed.slice(1, -1).trim();
+    return inner || undefined;
+  }
+  return undefined;
+}
+
+export function parseArtesianConfigScope(tomlText: string): {
+  collection?: string;
+  project?: string;
+  boundaryId?: string;
+} {
+  let section = "";
+  const out: { collection?: string; project?: string; boundaryId?: string } = {};
+  for (const rawLine of (tomlText ?? "").split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    const secMatch = line.match(/^\[([^\]]+)\]$/);
+    if (secMatch) {
+      section = secMatch[1].trim();
+      continue;
+    }
+    if (section !== "memory") continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    const val = parseTomlStringValue(line.slice(eq + 1));
+    if (!val) continue;
+    if (key === "collection") out.collection = val;
+    else if (key === "project") out.project = val;
+    else if (key === "boundary_id") out.boundaryId = val;
+  }
+  return out;
+}
+
+export function resolveActiveConfigPath(
+  env: Record<string, string | undefined> = process.env,
+  cwd: string = process.cwd(),
+): string | undefined {
+  const explicit = env.ARTESIAN_CONFIG?.trim();
+  if (explicit) return explicit;
+  let dir = path.resolve(cwd);
+  while (true) {
+    const candidate = path.join(dir, "artesian.toml");
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  if (xdg) {
+    const xdgCfg = path.join(xdg, "artesian", "artesian.toml");
+    if (fs.existsSync(xdgCfg)) return xdgCfg;
+  }
+  const home = env.HOME?.trim() || os.homedir();
+  const homeCfg = path.join(home, ".config", "artesian", "artesian.toml");
+  if (fs.existsSync(homeCfg)) return homeCfg;
+  return undefined;
+}
+
+function deriveNamespaceBoundary(project: string | undefined): string | undefined {
+  if (!project || !project.includes("/")) return undefined;
+  const parts = project.split("/");
+  if (parts[1] && parts[2] === "work" && parts[3]) return `${parts[1]}:work:${parts[3]}`;
+  if (parts[1] && (!parts[2] || parts[2] === "general" || parts[2] === "personal")) {
+    return `${parts[1]}:personal`;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve the effective candidate queue scope from env overrides and active `artesian.toml`.
+ * Returns `undefined` when scope is unresolved so distinct unconfigured projects never collapse
+ * into a shared `default/shared/legacy` queue.
+ */
+export function resolveCandidateQueueScope(opts: {
+  env?: Record<string, string | undefined>;
+  cwd?: string;
+} = {}): CandidateQueueScope | undefined {
+  const env = opts.env ?? process.env;
+  const cwd = opts.cwd ?? process.cwd();
+  const activeConfig = resolveActiveConfigPath(env, cwd);
+  let cfgScope: { collection?: string; project?: string; boundaryId?: string } = {};
+  let configDigest = "";
+  if (activeConfig) {
+    try {
+      const buf = fs.readFileSync(activeConfig);
+      configDigest = createHash("sha256").update(buf).digest("hex");
+      cfgScope = parseArtesianConfigScope(buf.toString("utf8"));
+    } catch {
+      // Missing or unreadable config leaves file-derived scope unresolved.
+    }
+  }
+  const collection = env.ARTESIAN_COLLECTION?.trim() || cfgScope.collection;
+  const project = env.ARTESIAN_PROJECT?.trim() || cfgScope.project;
+  if (!collection || !project) return undefined;
+  const boundaryId =
+    env.ARTESIAN_BOUNDARY_ID?.trim()
+    || deriveNamespaceBoundary(project)
+    || cfgScope.boundaryId
+    || (activeConfig && configDigest ? JSON.stringify([activeConfig, configDigest, project]) : undefined);
+  if (!boundaryId || boundaryId === "legacy") return undefined;
+  return { collection, project, boundaryId };
+}
+
 export function resolveCandidateQueuePath(
   scope: CandidateQueueScope,
   env: Record<string, string | undefined> = process.env,
@@ -129,7 +273,7 @@ export function isSecretOrUncertain(text: string): boolean {
   const lower = (text ?? "").toLowerCase();
   if (lower.includes("-----begin ") && lower.includes("private key-----")) return true;
   if (lower.includes("bearer ") || lower.includes("authorization: basic ")) return true;
-  if (/[a-z][a-z0-9+.-]*:\/\/[^/\s?#]*:[^/\s?#@]*@/i.test(text ?? "")) return true;
+  if (/[a-z][a-z0-9+.-]*:\/\/[^/\s?#"']+@/i.test(text ?? "")) return true;
   for (const line of (text ?? "").split(/\r?\n/)) {
     const ll = line.toLowerCase();
     const hasKey = /(?:password|passwd|api_key|apikey|api key|client_secret|access_key|secret_key|private_key|auth_token|access_token|refresh_token|x-api-key|secret|credential|token)/.test(ll);
@@ -1334,11 +1478,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
   }
 
   if (typeof pi.on === "function" && !isSubagent && process.env.ARTESIAN_PI_LIFECYCLE !== "0") {
-    const queueScope: CandidateQueueScope = {
-      collection: process.env.ARTESIAN_COLLECTION?.trim() || "default",
-      project: explicitProject || "shared",
-      boundaryId,
-    };
+    const queueScope = resolveCandidateQueueScope({ env: process.env, cwd: process.cwd() });
 
     pi.on("before_agent_start" as any, async (event: unknown, ctx?: SessionContext) => {
       if (process.env.ARTESIAN_PI_PRIMARY_MEMORY === "1") {
@@ -1361,15 +1501,17 @@ export default function registerArtesian(pi: ExtensionAPI) {
       );
       const cleanedPrompt = stripHostPromptWrappers(rawPrompt);
       if (!cleanedPrompt || isTrivialAck(cleanedPrompt) || isNonAnchorPrompt(cleanedPrompt)) return;
-      try {
-        appendScopedCandidate({
-          scope: queueScope,
-          event: "before_agent_start",
-          content: cleanedPrompt,
-          sessionId: ctx?.sessionManager?.getSessionId?.(),
-        });
-      } catch {
-        // Fail-open when candidate queue cannot be written.
+      if (queueScope) {
+        try {
+          appendScopedCandidate({
+            scope: queueScope,
+            event: "before_agent_start",
+            content: cleanedPrompt,
+            sessionId: ctx?.sessionManager?.getSessionId?.(),
+          });
+        } catch {
+          // Fail-open when candidate queue cannot be written.
+        }
       }
       const timeoutMs = parsePositiveInt(
         process.env.ARTESIAN_PI_RECALL_TIMEOUT_MS,
@@ -1480,15 +1622,17 @@ export default function registerArtesian(pi: ExtensionAPI) {
       pi.on("agent_end" as any, async (event: unknown, ctx?: { sessionManager?: { getSessionId?: () => string } }) => {
         const summary = summarizeAgentEndMessages((event as { messages?: unknown })?.messages);
         if (!summary) return;
-        try {
-          appendScopedCandidate({
-            scope: queueScope,
-            event: "agent_end",
-            content: `${summary.currentTask}\n${summary.nextStep}`,
-            sessionId: ctx?.sessionManager?.getSessionId?.(),
-          });
-        } catch {
-          // Fail-open when candidate queue cannot be written.
+        if (queueScope) {
+          try {
+            appendScopedCandidate({
+              scope: queueScope,
+              event: "agent_end",
+              content: `${summary.currentTask}\n${summary.nextStep}`,
+              sessionId: ctx?.sessionManager?.getSessionId?.(),
+            });
+          } catch {
+            // Fail-open when candidate queue cannot be written.
+          }
         }
         if (store) {
           store.upsertAnchor({
@@ -1588,7 +1732,7 @@ export default function registerArtesian(pi: ExtensionAPI) {
       const compactSummaryText = compactEntry?.summary;
       const distilled = summarizeCompactionEntry(compactSummaryText);
       const sessionId = ctx?.sessionManager?.getSessionId?.() || "pi-session";
-      if (distilled) {
+      if (distilled && queueScope) {
         try {
           appendScopedCandidate({
             scope: queueScope,

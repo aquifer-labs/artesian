@@ -2,12 +2,18 @@
 
 # ARTESIAN
 
-Artesian is a **memory controller for AI agents**: a control plane that layers bounded committed
-context, a qualify gate, and pluggable retrieval over any storage backend — so agents accumulate
-knowledge they actually own, without flooding the prompt or silently drifting.
+Artesian is a **memory controller for AI agents** built by **Aquifer Labs** (`Headgate Spillway`
+brand identity): a control plane that layers bounded committed context, a qualify gate,
+bitemporal OKF v0.3 governance, and pluggable retrieval over any storage backend — so agents
+accumulate knowledge they actually own, without flooding the prompt or silently drifting.
 
-It is designed to be useful in the smallest mode first: `memory.find` / `memory.store` over MCP,
-zero workflow change, zero infrastructure.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artesian-hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand/artesian-hero-light.svg">
+    <img alt="Artesian — Headgate Spillway identity" src="docs/brand/artesian-hero-light.svg" width="100%">
+  </picture>
+</p>
 
 ## Concept names (hydro family)
 
@@ -15,56 +21,61 @@ The naming family draws from hydrology — the physics of water moving through r
 
 | Name | Role |
 |---|---|
-| **Artesian** | the product; named for artesian wells, where confined aquifer pressure drives water to the surface without pumping — the right context surfaces automatically |
-| **Aquifer** | the memory store crate — the saturated layer that holds and yields knowledge |
-| **headgate** | the ACC control plane (Step 4): qualify-gate + bounded Committed Context State (CCS) |
-| **headrace** | the task queue crate — a headrace is the channel that delivers water to a mill |
-| **Basin** | the orchestration crate — a basin collects and routes flow |
-| **Flume** | agent teams — a flume is a cluster of wells drawing from one aquifer |
-| **gauge** | the metrics/TUI crate — a gauge reads flow and pressure |
-| **sandbox** | the Docker isolation crate — kept verbatim for clarity |
-| **recharge** | consolidation: writing new knowledge back into the aquifer |
-| **saturation** | the bounded-budget concept: a saturated layer cannot absorb more without overflow |
-| **tap / spout** | auto-surfacing of relevant context — what flows out at the surface |
-| **well / draw** | recall: drawing from the aquifer |
+| **Artesian** | the product; **Headgate Spillway** mark — regulated pressurized reservoir releasing only the right context through a sluice gate into a calm tailrace basin |
+| **Arisoo (아리수)** | sibling lakehouse & read-only Memory Observatory (`v0.5.0`; Han River S-estuary mark) |
+| **Aquifer (`aquifer`)** | the memory store crate — saturated layer holding knowledge, `okf/`, `v2_ext`, `task_ref`, `decay`, `dream` |
+| **Headgate (`headgate`)** | the ACC control plane: qualify-gate + bounded Committed Context State (CCS) + token savings / `telemetry_v2` |
+| **Headrace (`headrace`)** | the task DAG & single-host POSIX local work-item store (`tasks/{todo,doing,done,blocked}/`) |
+| **Basin (`basin`)** | the orchestration crate — collects and routes multi-agent flow |
+| **Flume (`flume`)** | agent teams — a cluster of workers drawing from one aquifer |
+| **Gauge (`gauge`)** | the evaluation & benchmark harness crate |
+| **Sandbox (`sandbox`)** | optional Docker isolation crate |
+| **Recharge** | consolidation: proposal-first dreaming that promotes durable knowledge upward |
+| **Saturation** | bounded-budget enforcement: a saturated layer cannot absorb more without eviction |
 
-Canonical role strings: `master` / `worker` / `judge`.
+Canonical orchestration role strings: `master` / `worker` / `judge`.
+
+## Ecosystem & Target Versions
+
+| Component | Target Release | Notes |
+|---|---|---|
+| `artesian` | `v1.0.0` *(workspace `Cargo.toml` currently `0.7.0`)* | Core Rust workspace (`14` member crates) |
+| `arisoo` | `v0.5.0` | Lakehouse & read-only Memory Observatory |
+| `ocf` | `v0.2.1` | Open Committed-state Format specification |
+| `piaduct` | `v0.0.7` | Pi integration bridge |
+| `artesian-langchain` | `v0.2.0` | LangChain / LangGraph adapter |
+
+Upstream pins (`crates/aquifer/okf-upstream.lock.toml`):
+- `open-knowledge-format v0.3` @ `527e81aff55992be21507e97004286789126f88c`
+  (`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`)
+- `GoogleCloudPlatform/knowledge-compiler v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`
 
 ## Origin
 
 An *artesian well* taps a confined aquifer — a saturated rock layer sealed above and below by
-impermeable rock. The hydraulic pressure of the surrounding rock, rather than pumping, drives
-the water to the surface. The well only needs to reach the layer; pressure does the rest.
+impermeable rock. Hydraulic pressure drives water to the surface without pumping. Similarly, an
+agent should not pump an entire corpus into its prompt to find what it needs; a **headgate
+spillway** meters a bounded, pressurized knowledge layer so the right facts surface cleanly.
 
-The same principle governs agent memory: the agent should not have to pump — flood the context
-with everything — to reach what it needs. A bounded, pressurised knowledge layer should surface
-the right information automatically, at low cost, in any session.
-
-**Daniel Bernoulli** (1700–1782) gave fluid mechanics the equation that describes this pressure
-(Bernoulli's principle, *Hydrodynamica*, 1738). He was the son of **Johann Bernoulli** and the
-nephew of **Jacob Bernoulli** — the Jacob who discovered the *Bernoulli numbers*, the sequence
-of rational constants that recur in analytic number theory. **Ada Lovelace's** Note G (1843),
-appended to her translation of Menabrea's paper on Babbage's Analytical Engine, contains the
-first published algorithm — and is widely regarded as the first computer program — whose purpose
-was to compute Bernoulli numbers. That lineage — Bernoulli fluid dynamics → artesian well →
-Bernoulli numbers → Lovelace's first algorithm → modern AI agents reading from a pressurised
-knowledge layer — is the origin story of this project.
-
-*Sources: MacTutor History of Mathematics (St Andrews), "The Bernoulli Family";
-Lovelace, A. (1843). "Sketch of the Analytical Engine invented by Charles Babbage…
-with Notes by the Translator", Note G.*
+**Daniel Bernoulli** (1700–1782) formulated the fluid mechanics equation behind this pressure
+(*Hydrodynamica*, 1738). His uncle **Jacob Bernoulli** discovered the *Bernoulli numbers*, and
+**Ada Lovelace's** Note G (1843) presented the first published algorithm to compute them.
 
 ## Principles
 
-- **Memory control first.** The ACC qualify-gate (arXiv:2601.11653) governs what enters the
-  committed context state; retrieval alone is not enough.
-- **MCP-first integration.** One universal surface for every agent tool.
-- **Non-intrusive by default.** `memory` mode adds only `memory.find` / `memory.store`; the
-  agent workflow is unchanged.
-- **Pluggable at every seam.** Agent adapters, memory backends, vector stores, verifiers — all
-  are traits, not hard-coded choices.
-- **Files-first bootstrap, vector-ready architecture.** headwater markdown is the source of truth;
-  vector indexes are rebuildable from it.
-- **Deterministic drill-down via `node_id`.** Any record reachable by a stable, portable id.
-- **No private infrastructure assumptions.** Runs fully local; no cloud dependency.
-- **Open (Apache-2.0).** You own your data and your stack.
+1. **Memory control first.** The ACC qualify-gate (arXiv:2601.11653) and the **7 Fundamental Laws**
+   ([docs/memory-constitution.md](docs/memory-constitution.md)) govern every write and promotion.
+2. **4 orthogonal data planes.** Raw evidence (`evidence_chunk`), compiled OKF v0.3 knowledge
+   (`okf_concept`), experiential memory (`memory`), and inline per-collection control state
+   (`control` / `__artesian_compat` — **no** shared `_artesian_control` collection).
+3. **MCP-first, lean eager core.** `Minimal = 2`, `Memory = 41` (`4` Core Eager: `memory.context`,
+   `memory.store`, `memory.revise`, `memory.find` + `37` Secondary Lazy), `Full = 61`.
+4. **Honest CLI defaults.** `artesian init` defaults to `Files`; `artesian onboard` defaults to
+   `Qdrant`.
+5. **Pluggable at every seam.** Storage (`Files`, `Qdrant Edge`, `Qdrant`, `sqlite-vec`, `pgvector`,
+   `OKF`), judges, compressors, trackers (`9` built-in providers), and agent harnesses.
+6. **Lossless concept metadata (not entire-bundle bijectivity).** Native OKF v0.3 preserves concept
+   frontmatter, extensions, and lineage without claiming arbitrary asset/navigation bijectivity.
+7. **Benchmark-gated changes.** Retrieval and embedding changes ship only against measured gates
+   (`ART-22`: `ACTIVATE task_refs INDEX`; `ART-23`: `DEFERRED`).
+8. **Open (Apache-2.0).** Zero private cloud dependency; you own your data and your stack.

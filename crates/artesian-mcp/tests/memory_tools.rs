@@ -567,7 +567,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
             node_id: Some("node:anchor".to_string()),
             relations: Some(vec![RelationRequest {
                 subject: "AnchorMemory".to_string(),
-                predicate: "links".to_string(),
+                predicate: "complements".to_string(),
                 object: "SharedEntity".to_string(),
                 source_node_id: None,
             }]),
@@ -596,7 +596,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
             node_id: Some("node:neighbor".to_string()),
             relations: Some(vec![RelationRequest {
                 subject: "SharedEntity".to_string(),
-                predicate: "explains".to_string(),
+                predicate: "extends".to_string(),
                 object: "NeighborFact".to_string(),
                 source_node_id: None,
             }]),
@@ -3685,7 +3685,7 @@ async fn v06_lifecycle_link_guards_timeline_and_provenance_work() {
         .memory_link(Parameters(
             serde_json::from_value(serde_json::json!({
                 "from_node_id": "ops-note",
-                "predicate": "follows",
+                "predicate": "extends",
                 "to_node_id": "inv-qdrant"
             }))
             .unwrap(),
@@ -3942,7 +3942,7 @@ async fn v06_mcp_tenant_isolation_and_timeline_bounds() {
             .memory_link(Parameters(
                 serde_json::from_value(serde_json::json!({
                     "from_node_id": "alice-note",
-                    "predicate": "rel",
+                    "predicate": "corroborates",
                     "to_node_id": "bob-note"
                 }))
                 .unwrap()
@@ -3971,7 +3971,7 @@ async fn v06_mcp_tenant_isolation_and_timeline_bounds() {
             .memory_link(Parameters(
                 serde_json::from_value(serde_json::json!({
                     "from_node_id": "alice-note",
-                    "predicate": "cross",
+                    "predicate": "corroborates",
                     "to_node_id": "bob-note",
                     "user_id": "alice"
                 }))

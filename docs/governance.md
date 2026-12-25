@@ -138,6 +138,23 @@ any tool — not just Artesian — can read, parse, and audit the qualify trail.
 
 See [OCF specification](ocf.md) and [kit format](kit-format.md).
 
+## See Also: 7 Laws, Tri-State Corrections & Untrusted Fencing
+
+Artesian enforces the **[7 Fundamental Laws](memory-constitution.md)** across writes, promotions,
+and recalls:
+
+- **Write-Correctness Tri-State:** Every correction is classified as `AUTHORITATIVE` (new revision
+  of the single source of truth), `RESTATEMENT` (replace stale prose with a link), or `HISTORICAL`
+  (raw sources, incident postmortems, `log.md` — preserved byte-for-byte).
+- **Untrusted Annotations & Feedback:** `memory.annotate` and `memory.feedback` store local
+  annotations and quality labels (`accurate`, `outdated`, `inaccurate`, `incomplete`,
+  `wrong-version`). Annotations are fenced as untrusted data on read (`--with-annotations` opt-in)
+  and can never mutate `verified` or `ResolvedScope`.
+- **Inline Per-Collection Control Isolation:** `artesian.control.v1` journal heads, revision
+  generations, pending ops, and `__artesian_compat` sentinels live **inline per collection** (no
+  shared `_artesian_control` collection), carry **zero TTL**, and are filtered out of every memory
+  list, graph, facet, count, and SSE API.
+
 ## Summary
 
 | Event | Logged? | Record preserved in durable store? |

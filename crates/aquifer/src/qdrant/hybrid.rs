@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use qdrant_client::qdrant::{
-    CollectionParams, CreateCollectionBuilder, IdfParams, Modifier, SearchParams,
+    CollectionParams, CreateCollectionBuilder, IdfParams, Modifier, NamedVectors, SearchParams,
     SparseVectorParams, SparseVectorsConfigBuilder, Vector, Vectors, VectorsConfigBuilder,
     vectors_config,
 };
@@ -117,7 +117,7 @@ pub(super) fn replica_point(layout: Layout, point: RetrievedPoint) -> MemoryResu
             payload: Payload::try_from(payload)
                 .map_err(|error| MemoryError::Backend(error.to_string()))?
                 .into(),
-            vectors: None,
+            vectors: Some(NamedVectors::default().into()),
         });
     };
     if layout.lexical
@@ -505,5 +505,39 @@ mod tests {
         let mut wrong_catalog = pointer;
         wrong_catalog.catalog = Some("homelab".into());
         assert!(evidence_payload_for_scope("personal", &scope, &wrong_catalog, text).is_err());
+    }
+
+    #[test]
+    fn replica_point_preserves_empty_named_vectors_for_control_points() {
+        use qdrant_client::qdrant::vectors::VectorsOptions;
+
+        let layout = Layout {
+            dimensions: Some(384),
+            named: true,
+            lexical: true,
+        };
+        let control = RetrievedPoint {
+            id: Some(PointId::from("00000000-0000-0000-0000-000000000001".to_string())),
+            payload: Payload::try_from(serde_json::json!({
+                "kind": crate::control::CONTROL_KIND,
+                "id": "ctrl:test",
+                "node_id": "ctrl:test",
+            }))
+            .unwrap()
+            .into(),
+            vectors: None,
+            ..Default::default()
+        };
+        let replicated = replica_point(layout, control).expect("control point replication");
+        let vectors = replicated
+            .vectors
+            .expect("control point must preserve explicit empty NamedVectors");
+        match vectors.vectors_options {
+            Some(VectorsOptions::Vectors(named)) => assert!(
+                named.vectors.is_empty(),
+                "inline control point should replicate with empty NamedVectors"
+            ),
+            other => panic!("expected explicit empty NamedVectors, got {other:?}"),
+        }
     }
 }

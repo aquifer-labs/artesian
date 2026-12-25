@@ -2,7 +2,7 @@
 
 # ACC control-quality benchmark
 
-Retrieval benchmarks (see [../benchmarks/README.md](../benchmarks/README.md)) measure *finding*
+Retrieval benchmarks (see [benchmarks/README.md](https://github.com/aquifer-labs/artesian/blob/main/benchmarks/README.md)) measure *finding*
 the right records. This benchmark measures what a **memory controller** must additionally get
 right: keeping the committed context **small**, **on-topic**, and **free of drift and
 hallucination**. It lives in the `gauge` crate (`crates/gauge/src/bench.rs`) and runs over a

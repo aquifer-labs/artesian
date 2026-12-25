@@ -5,6 +5,27 @@
 Artesian reads and writes [Open Knowledge Format 0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md).
 Use an OKF directory as the live memory backend for a person or agent, or transfer concepts between a directory and Qdrant.
 
+## Upstream Lockfile & Drift Check
+
+Pins live in [`crates/aquifer/okf-upstream.lock.toml`](https://github.com/aquifer-labs/artesian/blob/main/crates/aquifer/okf-upstream.lock.toml):
+
+- **Specification:** `open-knowledge-format v0.3` @ `527e81aff55992be21507e97004286789126f88c`
+  (`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`)
+- **Reference compiler:** `GoogleCloudPlatform/knowledge-compiler v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`
+
+Check for upstream version or content-digest drift without mutating local parsers or live Qdrant:
+
+```sh
+artesian memory check-okf-upstream
+```
+
+> **Note:** Pre-1.0 OKF revisions may contain breaking changes; there is no automatic
+> `compatible_patch` class. Use `artesian memory check-okf-upstream` (not the deprecated Headwater
+> alias `artesian okf`).
+
+MCP tools exposed in `Memory` (`41` tools) and `Full` (`61` tools) modes (secondary lazy):
+`okf.validate`, `okf.export`, `okf.import`, and `okf.verify`.
+
 ## What counts as an atom
 
 An atom is one independently citable and maintainable piece of knowledge. A decision and its rationale can be one atom. A runbook can be one concept if its steps must be followed together. Split claims when their source, validity or replacement can change independently. Give each concept its own Markdown file and stable path. Keep supporting text, evidence and links with the claim.
@@ -119,7 +140,7 @@ artesian memory import-okf ./review --config scratch-target.toml --project examp
 
 Export defaults to active, shareable concepts. It skips L0 raw entries, records explicitly scoped to an agent, session or task, and fragments marked with `chunk_index` and a `chunk_count` greater than one, including chunks previously stored at L1. It reports skipped counts by reason. This selection is a review aid; review the resulting Markdown before sharing it. Use `--include-history` on export to include all tiers, lifecycle states, fragments and scopes within the selected project. The Qdrant compatibility point is service data.
 
-Import assigns previously unassigned, hand-authored concepts to the selected project. When the document has no usable generation date, Artesian uses the Unix epoch for its required internal creation timestamp. The original OKF generation date stays unspecified. Records already bound to another project are skipped. A new target uses the configured Artesian embedding model; existing targets are checked for compatibility. Importing new points requires Qdrant 1.17 or later for atomic insert-only writes. Vectors are rebuilt from text. The transfer preserves record identities, provenance, scope, lifecycle and typed relations. Unknown OKF frontmatter travels with the record. One-way transport of arbitrary bundle assets, navigation prose and Git history is outside the memory-record exchange; keep these files in the original repository.
+Import assigns previously unassigned, hand-authored concepts to the selected project. When the document has no usable generation date, Artesian uses the Unix epoch for its required internal creation timestamp. The original OKF generation date stays unspecified. Records already bound to another project are skipped. A new target uses the configured Artesian embedding model; existing targets are checked for compatibility. Importing new points requires Qdrant 1.17 or later for atomic insert-only writes. Vectors are rebuilt from text. The transfer provides **lossless concept-metadata preservation** (not entire-bundle round-trip equivalence): record identities, provenance, scope, lifecycle, typed relations, and unknown OKF frontmatter (including nested `x-*` extensions) travel with the record inside `metadata["artesian.v2.ext"]`. Arbitrary non-Markdown bundle assets, navigation prose (`index.md`, `log.md`), and Git history are deliberately outside memory-record exchange and remain in the original repository.
 
 Commands emit JSON with writes, unchanged records, conflicts and skipped counts. A dry run performs no writes. Repeating an unchanged transfer does not create duplicates. Divergent content at the same identity produces a conflict and a nonzero exit. Existing target content is preserved. To accept a particular edited concept, pass its conflicting storage ID to `--new-revision`. Artesian creates a new record linked to the prior node. The original remains available. Replaying the same edit yields the same revision ID. Review the report before applying:
 
@@ -200,9 +221,9 @@ cargo test -p aquifer --features qdrant --lib \
 ## Compile reviewed Knowledge Compiler concepts
 
 Use an explicit allowlist to compile reviewed concepts into a temporary OKF 0.3
-bundle. The compiler checkout must contain commit
-`434e5a23054319286d79ead45ee32e511c7749ba` (Knowledge Compiler v1.3.0).
-Artesian runs that revision's vault linter in strict JSON mode and requires a
+bundle. The compiler reference pinned in `crates/aquifer/okf-upstream.lock.toml` is
+**Knowledge Compiler v1.4.6** (`a7b246202aee57cfbda1174646aff7ea5ee2b3ca`).
+Artesian runs the vault linter in strict JSON mode and requires a
 current human review for every selected concept. Raw-source links become evidence
 references. The import preview runs before any writes.
 

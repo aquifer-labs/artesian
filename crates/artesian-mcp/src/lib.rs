@@ -2610,6 +2610,102 @@ fn validate_confidence(confidence: Option<f32>) -> Result<Option<f32>, ErrorData
     Ok(confidence)
 }
 
+fn unwrap_node_endpoint(endpoint: &str) -> &str {
+    let mut current = endpoint.trim();
+    while let Some(stripped) = aquifer::graph::direct_target_node_id(current) {
+        current = stripped.trim();
+    }
+    current
+}
+
+fn validate_evidence_ref_target(evidence_ref: Option<&str>) -> Result<(), ErrorData> {
+    if let Some(raw) = evidence_ref {
+        let trimmed = raw.trim();
+        let unwrapped = unwrap_node_endpoint(trimmed);
+        if aquifer::task_ref::is_work_item_or_task_target(unwrapped) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "evidence_ref {trimmed:?} is forbidden: evidence references must be external evidence (doc:<id>, immutable commit/PR URL, SHA-256 digest), never logical work_item: or task: nodes"
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mcp_two_layer_relation(
+    entity_kind: Option<&str>,
+    asserting_node_id: &str,
+    relation: &Relation,
+    target_is_work_item: bool,
+) -> Result<(), ErrorData> {
+    let unwrapped = Relation::new(
+        unwrap_node_endpoint(&relation.subject),
+        relation.predicate.trim(),
+        unwrap_node_endpoint(&relation.object),
+        relation.source_node_id.trim(),
+    );
+    let asserting = unwrap_node_endpoint(asserting_node_id);
+    if unwrapped.predicate == "evidenced_by" && target_is_work_item {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "evidenced_by target {:?} is forbidden: evidenced_by is reserved for validated external evidence references, never logical work_item records",
+                relation.object
+            ),
+            None,
+        ));
+    }
+    aquifer::graph::validate_two_layer_relation(entity_kind, asserting, &unwrapped)
+        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+}
+
+fn validate_mcp_import_relation(
+    entity_kind: Option<&str>,
+    asserting_node_id: &str,
+    relation: &Relation,
+) -> Result<(), ErrorData> {
+    let unwrapped = Relation::new(
+        unwrap_node_endpoint(&relation.subject),
+        relation.predicate.trim(),
+        unwrap_node_endpoint(&relation.object),
+        relation.source_node_id.trim(),
+    );
+    if unwrapped.predicate == "evidenced_by"
+        && aquifer::task_ref::is_work_item_or_task_target(&unwrapped.object)
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "evidenced_by target {:?} is forbidden: evidenced_by is reserved for validated external evidence references (doc:<id>, immutable commit/PR URL, SHA-256 digest), never logical work_item: or task: nodes",
+                relation.object
+            ),
+            None,
+        ));
+    }
+    let is_work_item = entity_kind.map(str::trim) == Some("work_item");
+    if is_work_item {
+        let asserting = unwrap_node_endpoint(asserting_node_id);
+        return aquifer::graph::validate_two_layer_relation(entity_kind, asserting, &unwrapped)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None));
+    }
+    if aquifer::graph::is_work_item_predicate(&unwrapped.predicate) {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "Layer 2 predicate {:?} is forbidden on non-work_item nodes; use `part_of` targeting `work_item:<task_ref>` for containment or task_id/secondary_refs[] for ordinary association",
+                unwrapped.predicate
+            ),
+            None,
+        ));
+    }
+    if unwrapped.predicate == "part_of"
+        && aquifer::task_ref::is_work_item_or_task_target(&unwrapped.object)
+    {
+        aquifer::task_ref::validate_work_item_node_id(&unwrapped.object)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+    }
+    Ok(())
+}
+
 fn effective_project(requested: Option<String>, configured: Option<&str>) -> String {
     requested
         .and_then(normalize_project)
@@ -4633,6 +4729,7 @@ impl MemoryServer {
         let slot = self
             .resolve_collection(request.collection.as_deref(), true)
             .await?;
+        validate_evidence_ref_target(request.evidence_ref.as_deref())?;
         let confidence = validate_confidence(request.confidence)?;
         let project = effective_project(request.project, slot.default_project.as_deref());
         let (tags, mut warnings) = self.apply_effective_tag_schema(
@@ -4678,9 +4775,15 @@ impl MemoryServer {
             "memory.store",
             true,
         )?;
+        validate_evidence_ref_target(memory.evidence_ref.as_deref())?;
         memory
             .validate_record_semantics()
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let entity_kind = memory.metadata.get("entity_kind").map(String::as_str);
+        let asserting_node_id = memory.node_id.as_deref().unwrap_or("");
+        for relation in &memory.relations {
+            validate_mcp_two_layer_relation(entity_kind, asserting_node_id, relation, false)?;
+        }
         let memory = qualify_session_store(memory)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let record = aquifer::revision::store_canonical(slot.backend.as_ref(), memory)
@@ -4763,6 +4866,7 @@ impl MemoryServer {
                 ));
             }
         }
+        validate_evidence_ref_target(request.evidence_ref.as_deref())?;
         let confidence = validate_confidence(request.confidence)?;
         let (content, preserve_content) = match request.content {
             Some(content) => {
@@ -7109,15 +7213,16 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         std::fs::create_dir_all(&out_path)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
 
-        // Read all records (up to 10 000) from the source backend without mutating them.
-        let query = MemoryQuery::new("").with_limit(10_000);
-        let hits = slot
+        // Read all scoped records via paginated scan with track_access = false (no silent cap).
+        let mut query = MemoryQuery::new("");
+        query.project = slot.default_project.clone();
+        query.track_access = Some(false);
+        let records = slot
             .backend
-            .find(query)
+            .scan_scoped_records(query, 256)
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let records_read = hits.len();
-        let records: Vec<_> = hits.into_iter().map(|h| h.record).collect();
+        let records_read = records.len();
 
         let opts = aquifer::DreamOptions {
             admit_threshold: request.admit_threshold.unwrap_or(0.3),
@@ -7396,6 +7501,18 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             })?;
         enforce_record_tenancy(&slot, &from_record, req_project, req_user, "memory.link")?;
         enforce_record_tenancy(&slot, &to_record, req_project, req_user, "memory.link")?;
+        let candidate = Relation::new(
+            from_record.node_id.clone(),
+            request.predicate.clone(),
+            to_record.node_id.clone(),
+            from_record.node_id.clone(),
+        );
+        validate_mcp_two_layer_relation(
+            from_record.metadata.get("entity_kind").map(String::as_str),
+            &from_record.node_id,
+            &candidate,
+            aquifer::graph::is_work_item_record(&to_record),
+        )?;
         let record = slot
             .backend
             .link(
@@ -7842,6 +7959,11 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     "okf.import",
                     true,
                 )?;
+                validate_evidence_ref_target(record.evidence_ref.as_deref())?;
+                let entity_kind = record.metadata.get("entity_kind").map(String::as_str);
+                for relation in &record.relations {
+                    validate_mcp_import_relation(entity_kind, &record.node_id, relation)?;
+                }
                 let store_mem = StoreMemory {
                     content: record.content,
                     tags: record.tags,
@@ -7945,14 +8067,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
 
         let mut records = slot
             .backend
-            .scan_scoped_records(scope_query.clone(), 256)
+            .scan_scoped_records(scope_query, 256)
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         if !records.iter().any(|r| r.node_id == seed.node_id) {
             records.push(seed.clone());
         }
         let neighbor_ids = aquifer::graph::neighbor_node_ids(&records, &seed.node_id, hops);
-        let mut neighbors_out: Vec<NeighborRecord> =
+        let neighbors_out: Vec<NeighborRecord> =
             aquifer::graph::records_by_node_ids(&records, neighbor_ids)
                 .into_iter()
                 .map(|r| NeighborRecord {
@@ -7965,26 +8087,6 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     state: format!("{:?}", r.state).to_ascii_lowercase(),
                 })
                 .collect();
-        if neighbors_out.is_empty() {
-            let fallback = slot
-                .backend
-                .neighbors_scoped(&seed, hops, &scope_query)
-                .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-            neighbors_out = fallback
-                .into_iter()
-                .filter(|r| r.node_id != seed.node_id)
-                .map(|r| NeighborRecord {
-                    id: r.id.to_string(),
-                    node_id: r.node_id,
-                    content: r.content,
-                    tags: r.tags,
-                    relations: r.relations.into_iter().map(NeighborRelation::from).collect(),
-                    created_at: r.created_at.to_rfc3339(),
-                    state: format!("{:?}", r.state).to_ascii_lowercase(),
-                })
-                .collect();
-        }
         Ok(Json(NeighborsResponse {
             node_id: seed.node_id,
             hops,
@@ -11089,7 +11191,7 @@ mod tests {
                 "anchorquery primary fact",
                 vec![RelationRequest {
                     subject: "node:seed".to_string(),
-                    predicate: "related_to".to_string(),
+                    predicate: "complements".to_string(),
                     object: "topic:shared".to_string(),
                     source_node_id: None,
                 }],
@@ -11099,7 +11201,7 @@ mod tests {
                 "secondary linked detail one",
                 vec![RelationRequest {
                     subject: "node:nbr1".to_string(),
-                    predicate: "related_to".to_string(),
+                    predicate: "complements".to_string(),
                     object: "topic:shared".to_string(),
                     source_node_id: None,
                 }],
@@ -11109,7 +11211,7 @@ mod tests {
                 "secondary linked detail two",
                 vec![RelationRequest {
                     subject: "node:nbr2".to_string(),
-                    predicate: "related_to".to_string(),
+                    predicate: "complements".to_string(),
                     object: "topic:shared".to_string(),
                     source_node_id: None,
                 }],
@@ -11119,7 +11221,7 @@ mod tests {
                 "secondary linked detail three",
                 vec![RelationRequest {
                     subject: "node:nbr3".to_string(),
-                    predicate: "related_to".to_string(),
+                    predicate: "complements".to_string(),
                     object: "topic:shared".to_string(),
                     source_node_id: None,
                 }],
@@ -11129,7 +11231,7 @@ mod tests {
                 "retracted tombstone detail",
                 vec![RelationRequest {
                     subject: "retract:node:old".to_string(),
-                    predicate: "related_to".to_string(),
+                    predicate: "complements".to_string(),
                     object: "topic:shared".to_string(),
                     source_node_id: None,
                 }],
@@ -11526,5 +11628,410 @@ mod tests {
             .unwrap();
         assert!(archived.archived);
         assert_eq!(archived.status, "archived");
+    }
+
+    struct SpyNeighborDreamBackend {
+        inner: FilesBackend,
+        find_calls: std::sync::atomic::AtomicUsize,
+        scan_calls: std::sync::atomic::AtomicUsize,
+        neighbor_fallback_calls: std::sync::atomic::AtomicUsize,
+        last_scan_track_access: std::sync::Mutex<Option<Option<bool>>>,
+        last_scan_project: std::sync::Mutex<Option<Option<String>>>,
+    }
+
+    impl SpyNeighborDreamBackend {
+        fn new(dir: &std::path::Path) -> Self {
+            Self {
+                inner: FilesBackend::new(dir),
+                find_calls: std::sync::atomic::AtomicUsize::new(0),
+                scan_calls: std::sync::atomic::AtomicUsize::new(0),
+                neighbor_fallback_calls: std::sync::atomic::AtomicUsize::new(0),
+                last_scan_track_access: std::sync::Mutex::new(None),
+                last_scan_project: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl MemoryBackend for SpyNeighborDreamBackend {
+        fn find(
+            &self,
+            query: MemoryQuery,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = aquifer::MemoryResult<Vec<aquifer::SearchHit>>> + Send + '_>,
+        > {
+            self.find_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.find(query)
+        }
+
+        fn scan_scoped_records(
+            &self,
+            query: MemoryQuery,
+            page_size: usize,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = aquifer::MemoryResult<Vec<aquifer::MemoryRecord>>> + Send + '_>,
+        > {
+            self.scan_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.last_scan_track_access.lock().unwrap() = Some(query.track_access);
+            *self.last_scan_project.lock().unwrap() = Some(query.project.clone());
+            self.inner.scan_scoped_records(query, page_size)
+        }
+
+        fn store(
+            &self,
+            memory: StoreMemory,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = aquifer::MemoryResult<aquifer::MemoryRecord>> + Send + '_>,
+        > {
+            self.inner.store(memory)
+        }
+
+        fn get_node(
+            &self,
+            node_id: &str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = aquifer::MemoryResult<Option<aquifer::MemoryRecord>>> + Send + '_>,
+        > {
+            self.inner.get_node(node_id)
+        }
+
+        fn neighbors(
+            &self,
+            node_id: &str,
+            hops: usize,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = aquifer::MemoryResult<Vec<aquifer::MemoryRecord>>> + Send + '_>,
+        > {
+            self.neighbor_fallback_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.neighbors(node_id, hops)
+        }
+
+        fn neighbors_for_record(
+            &self,
+            record: &aquifer::MemoryRecord,
+            hops: usize,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = aquifer::MemoryResult<Vec<aquifer::MemoryRecord>>> + Send + '_>,
+        > {
+            self.neighbor_fallback_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.neighbors_for_record(record, hops)
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_2_memory_neighbors_never_falls_back_to_unscoped_foreign_neighbors() {
+        let dir = artesian_test_support::TempDir::new("mcp-p0-2-neighbors");
+        let spy = Arc::new(SpyNeighborDreamBackend::new(dir.path()));
+        let backend: Arc<dyn MemoryBackend> = spy.clone();
+        let server = MemoryServer::with_backend(backend.clone());
+
+        let mut seed = StoreMemory::atom("scoped seed in proj-a");
+        seed.node_id = Some("node:seed-a".into());
+        seed.project = Some("proj-a".into());
+        seed.relations = vec![aquifer::Relation::new(
+            "node:seed-a",
+            "complements",
+            "node:foreign-b",
+            "node:seed-a",
+        )];
+        backend.store(seed).await.unwrap();
+
+        let mut foreign = StoreMemory::atom("secret neighbor in proj-b");
+        foreign.node_id = Some("node:foreign-b".into());
+        foreign.project = Some("proj-b".into());
+        foreign.relations = vec![aquifer::Relation::new(
+            "node:foreign-b",
+            "complements",
+            "node:seed-a",
+            "node:foreign-b",
+        )];
+        backend.store(foreign).await.unwrap();
+
+        let Json(resp) = server
+            .memory_neighbors(Parameters(NeighborsRequest {
+                collection: None,
+                project: Some("proj-a".into()),
+                user_id: None,
+                node_id: "node:seed-a".into(),
+                hops: Some(2),
+                include_archived: None,
+                include_retracted: None,
+            }))
+            .await
+            .unwrap();
+
+        assert!(
+            resp.neighbors.is_empty(),
+            "empty scoped result must stay empty, got {:?}",
+            resp.neighbors
+        );
+        assert_eq!(
+            spy.neighbor_fallback_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "memory.neighbors must never invoke unscoped neighbors fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_8_mcp_writes_enforce_two_layer_graph_validator_before_persistence() {
+        let dir = artesian_test_support::TempDir::new("mcp-p1-8-two-layer");
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let server = MemoryServer::with_backend(backend.clone());
+
+        // Seed nodes for memory.link tests.
+        let mut fact = StoreMemory::atom("primary semantic fact");
+        fact.node_id = Some("fact-a".into());
+        fact.project = Some("shared".into());
+        let fact_rec = backend.store(fact).await.unwrap();
+
+        let mut wi = StoreMemory::atom("tracked task");
+        wi.node_id = Some("work_item:local:T-001".into());
+        wi.project = Some("shared".into());
+        wi.metadata.insert("entity_kind".into(), "work_item".into());
+        backend.store(wi).await.unwrap();
+
+        let mut custom_wi = StoreMemory::atom("custom id work item");
+        custom_wi.node_id = Some("custom-wi".into());
+        custom_wi.project = Some("shared".into());
+        custom_wi
+            .metadata
+            .insert("entity_kind".into(), "work_item".into());
+        backend.store(custom_wi).await.unwrap();
+
+        let mut legacy_task = StoreMemory::atom("legacy task node");
+        legacy_task.node_id = Some("task:42".into());
+        legacy_task.project = Some("shared".into());
+        backend.store(legacy_task).await.unwrap();
+
+        let mut doc = StoreMemory::atom("external rfc evidence");
+        doc.node_id = Some("doc:rfc-42".into());
+        doc.project = Some("shared".into());
+        backend.store(doc).await.unwrap();
+
+        // memory.store rejects evidenced_by against work_item:/task: (with or without node: prefix),
+        // Layer 2 predicates on non-work_item nodes, non-curated predicates, and logical evidence_ref.
+        for (idx, bad_rel) in [
+            ("evidenced_by", "work_item:local:T-001"),
+            ("evidenced_by", "node:work_item:local:T-001"),
+            ("evidenced_by", "task:42"),
+            ("evidenced_by", "node:task:42"),
+            ("blocks", "work_item:local:T-001"),
+            ("follows", "doc:rfc-42"),
+            ("part_of", "task:42"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let node_id = format!("bad-store-{idx}");
+            let err = server
+                .memory_store(Parameters(serde_json::from_value(serde_json::json!({
+                    "node_id": node_id,
+                    "content": "should not persist",
+                    "relations": [{
+                        "subject": node_id,
+                        "predicate": bad_rel.0,
+                        "object": bad_rel.1
+                    }]
+                })).unwrap()))
+                .await
+                .err()
+                .expect("invalid two-layer relation must be rejected");
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(
+                backend.get_node(&node_id).await.unwrap().is_none(),
+                "rejected store {node_id} must not persist"
+            );
+        }
+
+        let err = server
+            .memory_store(Parameters(serde_json::from_value(serde_json::json!({
+                "node_id": "bad-evidence-ref",
+                "content": "record claiming task as evidence",
+                "record_kind": "record",
+                "evidence_ref": "work_item:local:T-001"
+            })).unwrap()))
+            .await
+            .err()
+            .expect("logical work_item evidence_ref must be rejected");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(backend.get_node("bad-evidence-ref").await.unwrap().is_none());
+
+        // Valid memory.store relations succeed.
+        server
+            .memory_store(Parameters(serde_json::from_value(serde_json::json!({
+                "node_id": "good-store",
+                "content": "valid semantic links",
+                "relations": [
+                    { "subject": "good-store", "predicate": "evidenced_by", "object": "doc:rfc-42" },
+                    { "subject": "good-store", "predicate": "part_of", "object": "work_item:local:T-001" }
+                ]
+            })).unwrap()))
+            .await
+            .expect("valid two-layer store relations should succeed");
+
+        // memory.link rejects evidenced_by against work_item:/task:/entity_kind=work_item,
+        // Layer 2 predicates on semantic nodes, and non-curated predicates.
+        for (pred, target) in [
+            ("evidenced_by", "work_item:local:T-001"),
+            ("evidenced_by", "custom-wi"),
+            ("evidenced_by", "task:42"),
+            ("blocks", "work_item:local:T-001"),
+            ("follows", "doc:rfc-42"),
+        ] {
+            let err = server
+                .memory_link(Parameters(serde_json::from_value(serde_json::json!({
+                    "from_node_id": "fact-a",
+                    "predicate": pred,
+                    "to_node_id": target
+                })).unwrap()))
+                .await
+                .err()
+                .expect("invalid two-layer link must be rejected");
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        }
+        assert!(
+            backend.get_node("fact-a").await.unwrap().unwrap().relations.is_empty(),
+            "rejected links must not mutate fact-a"
+        );
+
+        // Valid memory.link succeeds.
+        server
+            .memory_link(Parameters(serde_json::from_value(serde_json::json!({
+                "from_node_id": "fact-a",
+                "predicate": "evidenced_by",
+                "to_node_id": "doc:rfc-42"
+            })).unwrap()))
+            .await
+            .expect("external evidenced_by link should succeed");
+        server
+            .memory_link(Parameters(serde_json::from_value(serde_json::json!({
+                "from_node_id": "fact-a",
+                "predicate": "part_of",
+                "to_node_id": "work_item:local:T-001"
+            })).unwrap()))
+            .await
+            .expect("part_of link to canonical work_item should succeed");
+
+        // memory.revise rejects logical work_item:/task: evidence_ref.
+        let err = server
+            .memory_revise(Parameters(serde_json::from_value(serde_json::json!({
+                "node_id": "fact-a",
+                "expected_generation_id": fact_rec.id.to_string(),
+                "request_id": "bad-rev-1",
+                "content": "revised",
+                "evidence_ref": "task:42"
+            })).unwrap()))
+            .await
+            .err()
+            .expect("revise with logical task: evidence_ref must be rejected");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+        // okf.import validator blocks evidenced_by -> work_item:/task: and Layer 2 predicates on
+        // semantic nodes while preserving legacy OKF revision_of edges.
+        assert!(
+            validate_mcp_import_relation(
+                None,
+                "doc-1",
+                &Relation::new("doc-1", "evidenced_by", "node:work_item:local:T-001", "doc-1")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_import_relation(
+                None,
+                "doc-1",
+                &Relation::new("doc-1", "blocks", "work_item:local:T-001", "doc-1")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_import_relation(
+                None,
+                "doc-1",
+                &Relation::new("doc-1", "revision_of", "doc-0", "doc-1")
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_13_memory_dream_uses_untracked_full_scoped_scan_without_mutating_access() {
+        let dir = artesian_test_support::TempDir::new("mcp-p1-13-dream");
+        let out_dir = dir.join("dream-out");
+        let spy = Arc::new(SpyNeighborDreamBackend::new(dir.path()));
+        let backend: Arc<dyn MemoryBackend> = spy.clone();
+        let server = MemoryServer::with_backend(backend.clone());
+
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(14);
+        let mut a = StoreMemory::atom("service uses postgres 16");
+        a.node_id = Some("fact-pg-16".into());
+        a.project = Some("shared".into());
+        a.created_at = Some(old_ts);
+        backend.store(a).await.unwrap();
+
+        let mut b = StoreMemory::atom("service uses postgres 17");
+        b.node_id = Some("fact-pg-17".into());
+        b.project = Some("shared".into());
+        b.created_at = Some(old_ts);
+        b.relations = vec![aquifer::Relation::new(
+            "fact-pg-17",
+            "contradicts",
+            "fact-pg-16",
+            "fact-pg-17",
+        )];
+        backend.store(b).await.unwrap();
+
+        let Json(resp) = server
+            .memory_dream(Parameters(DreamRequest {
+                collection: None,
+                out: out_dir.display().to_string(),
+                diary: false,
+                admit_threshold: Some(0.0),
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.records_read, 2);
+        assert_eq!(
+            spy.find_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "memory.dream must not call capped/access-tracking find()"
+        );
+        assert_eq!(
+            spy.scan_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "memory.dream must use scan_scoped_records()"
+        );
+        assert_eq!(
+            *spy.last_scan_track_access.lock().unwrap(),
+            Some(Some(false)),
+            "memory.dream scan must set track_access = Some(false)"
+        );
+        assert_eq!(
+            backend
+                .get_node("fact-pg-16")
+                .await
+                .unwrap()
+                .unwrap()
+                .access_count,
+            0
+        );
+        assert_eq!(
+            backend
+                .get_node("fact-pg-17")
+                .await
+                .unwrap()
+                .unwrap()
+                .access_count,
+            0
+        );
+        assert_eq!(
+            resp.admitted, 0,
+            "contradiction blocker must prevent admission even at admit_threshold = 0.0"
+        );
     }
 }

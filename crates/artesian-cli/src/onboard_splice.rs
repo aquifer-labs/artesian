@@ -23,8 +23,6 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 
-pub(crate) const MARKER_BEGIN_PREFIX: &str = "<!-- artesian:memory:begin";
-pub(crate) const MARKER_END_PREFIX: &str = "<!-- artesian:memory:end";
 pub(crate) const MARKER_END_EXACT: &str = "<!-- artesian:memory:end -->";
 
 pub(crate) const SUPPORTED_SPLICE_FILES: &[&str] = &[
@@ -134,10 +132,38 @@ Query `memory.context` / `memory.find` with `project=\"{project}\"`; persist ato
     format!("{begin}\n{body}\n{MARKER_END_EXACT}")
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Find the byte offset of the next HTML comment matching `(?i)<!--\s*artesian\s*:\s*memory`.
+fn find_next_marker_like_comment(content: &str, start: usize) -> Option<usize> {
+    let mut pos = start;
+    while let Some(rel) = content[pos..].find("<!--") {
+        let open = pos + rel;
+        let after_open = &content[open + 4..];
+        let s = after_open.trim_start_matches(char::is_whitespace);
+        if let Some(s) = strip_prefix_ascii_ci(s, "artesian")
+            && let Some(s) = strip_prefix_ascii_ci(s.trim_start_matches(char::is_whitespace), ":")
+            && strip_prefix_ascii_ci(s.trim_start_matches(char::is_whitespace), "memory").is_some()
+        {
+            return Some(open);
+        }
+        pos = open + 4;
+    }
+    None
+}
+
 /// Parse and strictly validate Artesian markers in `content`.
 ///
 /// Returns `Ok(None)` when no markers exist, `Ok(Some(span))` for a single clean
-/// non-nested matched pair, or `Err` on any duplicate/unmatched/nested/malformed marker.
+/// non-nested matched pair, or `Err` on any duplicate/unmatched/nested/malformed or
+/// noncanonical marker-like HTML comment matching `(?i)<!--\s*artesian\s*:\s*memory`.
 fn find_validated_marker_span(content: &str, path: &Path) -> Result<Option<MarkerSpan>> {
     #[derive(Debug)]
     enum Token {
@@ -148,47 +174,26 @@ fn find_validated_marker_span(content: &str, path: &Path) -> Result<Option<Marke
     let mut tokens = Vec::new();
     let mut cursor = 0;
 
-    while cursor < content.len() {
-        let next_begin = content[cursor..].find(MARKER_BEGIN_PREFIX).map(|o| cursor + o);
-        let next_end = content[cursor..].find(MARKER_END_PREFIX).map(|o| cursor + o);
-        let next_is_begin = match (next_begin, next_end) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some(b), Some(e)) => b < e,
+    while let Some(open) = find_next_marker_like_comment(content, cursor) {
+        let Some(close_rel) = content[open + 4..].find("-->") else {
+            bail!(
+                "malformed unclosed artesian memory marker in {}",
+                path.display()
+            );
         };
-        if next_is_begin {
-            let b = next_begin.expect("begin present");
-            let Some(close_rel) = content[b..].find("-->") else {
-                bail!(
-                    "malformed unclosed artesian begin marker in {}",
-                    path.display()
-                );
-            };
-            let full_end = b + close_rel + 3;
-            let tag = &content[b..full_end];
-            validate_begin_tag(tag, path)?;
-            tokens.push(Token::Begin(b));
-            cursor = full_end;
-        } else {
-            let e = next_end.expect("end present");
-            let Some(close_rel) = content[e..].find("-->") else {
-                bail!(
-                    "malformed unclosed artesian end marker in {}",
-                    path.display()
-                );
-            };
-            let full_end = e + close_rel + 3;
-            let tag = &content[e..full_end];
-            if tag != MARKER_END_EXACT {
-                bail!(
-                    "malformed artesian end marker {tag:?} in {}; expected {MARKER_END_EXACT:?}",
-                    path.display()
-                );
-            }
+        let full_end = open + 4 + close_rel + 3;
+        let tag = &content[open..full_end];
+        if tag == MARKER_END_EXACT {
             tokens.push(Token::End { end: full_end });
-            cursor = full_end;
+        } else if is_canonical_begin_tag(tag) {
+            tokens.push(Token::Begin(open));
+        } else {
+            bail!(
+                "malformed or noncanonical artesian memory marker {tag:?} in {}; expected '<!-- artesian:memory:begin v1 profile=<advisory|assisted|autonomous> -->' or {MARKER_END_EXACT:?}",
+                path.display()
+            );
         }
+        cursor = full_end;
     }
 
     if tokens.is_empty() {
@@ -243,32 +248,14 @@ fn find_validated_marker_span(content: &str, path: &Path) -> Result<Option<Marke
     }))
 }
 
-fn validate_begin_tag(tag: &str, path: &Path) -> Result<()> {
-    let inner = tag
-        .strip_prefix("<!--")
-        .and_then(|s| s.strip_suffix("-->"))
-        .map(str::trim)
-        .with_context(|| format!("malformed artesian begin marker {tag:?} in {}", path.display()))?;
-    let parts: Vec<&str> = inner.split_whitespace().collect();
-    if parts.len() != 3 || parts[0] != "artesian:memory:begin" || parts[1] != "v1" {
-        bail!(
-            "malformed artesian begin marker {tag:?} in {}; expected '<!-- artesian:memory:begin v1 profile=<advisory|assisted|autonomous> -->'",
-            path.display()
-        );
-    }
-    let Some(profile_raw) = parts[2].strip_prefix("profile=") else {
-        bail!(
-            "missing profile= attribute in artesian begin marker {tag:?} in {}",
-            path.display()
-        );
-    };
-    if AutonomyProfile::parse_profile(profile_raw).is_none() {
-        bail!(
-            "unknown profile {profile_raw:?} in artesian begin marker in {}",
-            path.display()
-        );
-    }
-    Ok(())
+fn is_canonical_begin_tag(tag: &str) -> bool {
+    [
+        AutonomyProfile::Advisory,
+        AutonomyProfile::Assisted,
+        AutonomyProfile::Autonomous,
+    ]
+    .iter()
+    .any(|p| tag == format!("<!-- artesian:memory:begin v1 profile={} -->", p.as_str()))
 }
 
 /// If `content` starts with valid YAML frontmatter (`---\n...\n---\n`), return the byte
@@ -591,6 +578,42 @@ mod tests {
             (
                 "reversed",
                 "<!-- artesian:memory:end -->\n<!-- artesian:memory:begin v1 profile=advisory -->\n",
+            ),
+            (
+                "no_leading_space_end_before_later_end",
+                "<!-- artesian:memory:begin v1 profile=advisory -->\nold\n<!--artesian:memory:end -->\n# IMPORTANT USER CONTENT\n<!-- artesian:memory:end -->\n",
+            ),
+            (
+                "no_leading_space_begin",
+                "<!--artesian:memory:begin v1 profile=advisory -->\n<!-- artesian:memory:end -->\n",
+            ),
+            (
+                "uppercase_marker",
+                "<!-- ARTESIAN:MEMORY:END -->\n",
+            ),
+            (
+                "spaces_around_colon",
+                "<!-- artesian : memory : end -->\n",
+            ),
+            (
+                "no_trailing_space_end",
+                "<!-- artesian:memory:begin v1 profile=advisory -->\n<!-- artesian:memory:end-->\n",
+            ),
+            (
+                "extra_inner_space_begin",
+                "<!-- artesian:memory:begin  v1 profile=advisory -->\n<!-- artesian:memory:end -->\n",
+            ),
+            (
+                "unknown_submarker",
+                "<!-- artesian:memory:custom -->\n",
+            ),
+            (
+                "unclosed_bare_memory",
+                "<!-- artesian:memory\n",
+            ),
+            (
+                "newline_after_comment_open",
+                "<!--\nartesian:memory:end -->\n",
             ),
         ];
 

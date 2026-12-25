@@ -130,9 +130,9 @@ Storage:
 - `quantization: "int8"` is applied at the collection level as Qdrant scalar quantization
   (`quantile=0.99`, `always_ram=true`): 4×-smaller vectors stay in RAM for fast scoring while the
   full-precision originals on disk back rescoring. Float32 stays the default.
-- Payload indexes are typed per field: full-text on `content`, **datetime on `created_at`** (so
-  recency/time-range filters use an index instead of a full scan), integer on token counts, and
-  keyword on `node_id` and the tenancy fields.
+- Payload indexes: `ensure_ready()` provisions **27 unconditional payload indexes** (`REQUIRED_PAYLOAD_INDEXES` in `crates/aquifer/src/vector_memory.rs`), including `tenant_partition` (`is_tenant: true`), `state`, `record_kind`, `tags`, `okf_type`, `trust_tier`, `lifecycle_state`, `state_key`, `supersedes_id`, `entity_refs`, `metadata.parent_node`, `relations.subject`, `relations.object`, and explicit **`datetime`** types for `created_at`, `event_start`, `stale_after`, and `expires_at`. Rich v2 metadata rides in `metadata["artesian.v2.ext"]`. See [qdrant-schema.md](qdrant-schema.md).
+- Inline control isolation: `artesian.control.v1` and `__artesian_compat` stay inline per collection (**no** `_artesian_control` collection) and are excluded from all memory reads, facets, counts, and graphs.
+- Benchmark verdicts (`v1.19.2`, `58,907` points): **`ART-22` = `ACTIVATE task_refs INDEX`** (heuristic multi-ref `16.50%`, unindexed `personal` scans `p95 = 160.81 ms`–`850.35 ms`); **`ART-23` = `DEFERRED`** (embedding stays pinned to `intfloat/multilingual-e5-small` 384d).
 - The first shared embedding default is pinned to `intfloat/multilingual-e5-small` with 384
   dimensions.
 

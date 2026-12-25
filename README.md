@@ -4,7 +4,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artesian-hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/brand/artesian-hero-light.svg">
-    <img alt="Artesian v0.7.0 — context governor & boundary-isolated memory engine for agent loops" src="docs/brand/artesian-hero-light.svg" width="100%">
+    <img alt="Artesian — Headgate Spillway context governor & boundary-isolated memory engine for agent loops" src="docs/brand/artesian-hero-light.svg" width="100%">
   </picture>
 </p>
 
@@ -12,21 +12,26 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artesian-badges-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/brand/artesian-badges.svg">
-    <img alt="v0.7.0, Rust 2024, OKF 0.3, Qdrant Edge, ResolvedScope, MCP + Plugins, Apache-2.0" src="docs/brand/artesian-badges.svg">
+    <img alt="Rust 2024, OKF v0.3, Qdrant Edge, ResolvedScope, MCP + Plugins, Apache-2.0" src="docs/brand/artesian-badges.svg">
   </picture>
 </p>
 
 <p align="center">
   <a href="https://github.com/aquifer-labs/artesian/actions/workflows/ci.yml">CI</a> ·
   <a href="https://aquifer-labs.github.io/artesian/">Documentation</a> ·
-  <a href="docs/okf.md">OKF 0.3 &amp; Namespaces</a> ·
+  <a href="docs/memory-constitution.md">7 Laws</a> ·
+  <a href="docs/okf.md">OKF v0.3</a> ·
+  <a href="docs/task-spine.md">Task Spine</a> ·
   <a href="benchmarks/README.md">Benchmarks</a> ·
   <a href="LICENSE">Apache-2.0</a>
 </p>
 
-**The Context Governor for agent loops.**
+**The Context Governor for agent loops — built by Aquifer Labs (`Headgate Spillway` identity).**
 
 Artesian governs what one agent loop holds in force: what enters the context (a qualify-gate), what it costs (a token budget), what survives compaction and disconnects (scoped anchors + committed state), and **why** — every admit/reject decision in an append-only audit log. Memory stays small, boundary-isolated, and survivable — the agent **acts on what it knows** instead of re-reading everything it has ever stored.
+
+> **Release line:** **`v1.0.0`**. Sibling ecosystem: **`arisoo v0.5.0`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
+> **Upstream standard pins** ([`crates/aquifer/okf-upstream.lock.toml`](crates/aquifer/okf-upstream.lock.toml)): Open Knowledge Format `v0.3` @ `527e81aff55992be21507e97004286789126f88c` (`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`), Google Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
 
 ---
 
@@ -36,30 +41,43 @@ Artesian governs what one agent loop holds in force: what enters the context (a 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artesian-architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/brand/artesian-architecture.svg">
-    <img alt="Artesian v0.7.0 ACC context governor and boundary-isolated memory architecture" src="docs/brand/artesian-architecture.svg" width="100%">
+    <img alt="Artesian Headgate Spillway ACC context governor and boundary-isolated memory architecture" src="docs/brand/artesian-architecture.svg" width="100%">
   </picture>
 </p>
 
----
+Artesian separates **four orthogonal data planes** so runtime control state and raw transcripts never pollute compiled knowledge or experiential memory:
 
-## What's New in v0.7.0
-
-- **3-Collection `/work/` Boundary Isolation (`ResolvedScope`):** Separates `homelab`, `personal`, and `bots` collections with canonical hierarchical namespaces such as `personal/<owner>/work/<org>/<project>`. Reads union only the project and its employer's `general` namespace; bare `work` requires an explicit organization. Qdrant stores the boundary in the indexed `tenant_partition` payload.
-- **Scoped Anchors & Boundary Env:** `artesian memory anchor set|get|recover` accepts `--project`, `--session`, `--branch`, and `--agent-id`. Pi uses the exact same dimensions when `ARTESIAN_STATE_DB` is set, with `ARTESIAN_BOUNDARY_ID` isolating each protected deployment.
-- **OKF 0.3 & Reviewed Compilation (`compile-okf`):** Allowlisted, lint-checked compilation of reviewed Markdown concepts under `wiki/` into temporary OKF 0.3 bundles with `--dry-run` preview before writes and SHA-256 `evidence_ref` line-range digests.
-- **Hybrid `dense` + `lexical_v1` Vectors:** New 384-dimensional cosine collections use named `dense` and `lexical_v1` vectors with a filtered IDF corpus on Qdrant 1.19+. Unnamed collections remain compatible via dense + payload keyword search.
-- **Compaction Livelock Governor:** Persisted governor inside the Pi package (`plugins/artesian/pi/index.ts`) isolates employers and branches and emits terminal `compaction_livelock` or `working_set_infeasible` codes instead of looping indefinitely.
-- **Lineage Invalidation:** `derived_from` relations link downstream records to source storage IDs; corrections flag descendants for revalidation and hide stale entries from recall.
+1. **Plane A — Immutable Raw Evidence** (`evidence_chunk`, pointer-only in Qdrant; source bytes in DuckLake / local files)
+2. **Plane B — Compiled Knowledge (`OKF v0.3`)** (`okf_concept`; lossless concept-metadata preservation, trust-tiered, `stale_after` + `superseded_by`)
+3. **Plane C — Experiential Memory** (`memory`; ADD-only hot path, T1→T4 lifecycle, bitemporal + bounded soft decay + proposal-first dreaming)
+4. **Plane D — Inline Runtime Control & Recovery** (`control` / `__artesian_compat`; stored **inline per collection** — there is **no** shared `_artesian_control` collection — and strictly filtered out of every memory list, graph, facet, count, and SSE API)
 
 ---
 
-## What It Does
+## The 7 Fundamental Laws of Artesian Memory
 
-- **Bounded committed context (ACC)** — a qualify-gate (drift / novelty / relevance) decides what enters; the controller evicts under saturation and compresses to fit without silently dropping critical state.
-- **Survives compaction** — deterministic scoped anchor + targeted recall resumes cleanly after any context reset, auto-compaction, or disconnect.
-- **Token-efficient retrieval** — ~1,000 tokens per query regardless of memory size (99.9% saving vs. full-context replay at 1M tokens; see [Proof](#proof)).
-- **Private, zero-cost writes** — no per-write LLM call; local by default; LLM judge, consolidation, and compression are opt-in.
-- **Composable** — ACC over Qdrant Edge, Qdrant, pgvector, sqlite-vec, plain files, or mem0; bring your own judge, compressor, and MCP agent.
+Full specification and copy-paste agent rules: [docs/memory-constitution.md](docs/memory-constitution.md).
+
+1. **Atomic Single-Claim & Explicit `infer_mode`** — One claim per record (`extract` or `verbatim` for exact numbers, IDs, waivers, SQL, and configs).
+2. **Mandatory 4-Tuple Scope & Honest OKF Actor Provenance** — Resolve writes through `ResolvedScope` with `memory_class`, `record_kind` (`state` | `history` | `record` requiring non-blank `evidence_ref`), original-case `okf_type`, and honest `generated.by`. Never fabricate `verified: human:<id>`.
+3. **Bitemporal Resolution at Write Time** — Dual clocks (`created_at` write clock vs `event_start`/`event_end` + `event_precision`), canonical `state_key`, hard `expires_at`, and OKF `stale_after`.
+4. **Distinct Reference Kinds & Curated 8-Predicate Vocabulary** — Separate `entity_refs[]`, revision lineage (`revision_of`/`supersedes_id`), external `evidence_ref`/`sources[]`, and semantic edges (`supersedes`, `contradicts`, `corroborates`, `extends`, `complements`, `derived_from`, `evidenced_by`, `part_of`).
+5. **Honest Link-on-Write** — Emit deterministic edges when genuinely known; never fabricate filler edges. Edge cap is `64` relations per record.
+6. **ADD-Only Hot Path & Proposal-First Async Dreaming** — Non-destructive writes; heavy dedup/synthesis/promotion runs offline as proposals with `track_access = false`. Human approval is required for `T3`.
+7. **Write-Correctness Tri-State & Untrusted Data Fencing** — Classify corrections as `AUTHORITATIVE`, `RESTATEMENT`, or `HISTORICAL`. External documents and local annotations (`memory.annotate` / `memory.feedback`) are untrusted data fenced on read.
+
+---
+
+## Key Capabilities
+
+- **Bounded Committed Context (ACC)** — Qualify-gate (drift / novelty / relevance) decides what enters; controller evicts under saturation and logs every decision to `qualify.jsonl`.
+- **Boundary-Isolated Multi-Collection Scope (`ResolvedScope`)** — Isolates `homelab`, `personal`, and `bots` with hierarchical namespaces (`personal/<owner>/work/<org>/<project>`) indexed via `tenant_partition` (`is_tenant: true`).
+- **Fingerprint-Safe `v2` Schema** — Rich extension data rides in `metadata["artesian.v2.ext"]` with minimal `skip_serializing_if` indexed top-level projections (`27` unconditional payload indexes, explicit `datetime` types on `created_at`, `event_start`, `stale_after`, `expires_at`). See [docs/qdrant-schema.md](docs/qdrant-schema.md).
+- **Universal Work-Item / Task-Key Spine (`task_ref`)** — 9 built-in providers (`jira`, `asana`, `notion`, `linear`, `trello`, `gh`, `gh-pr`, `obs`, `local`), qualified `WorkItemKey`, final-parsed-URL validation, Two-Layer Graph (`part_of` vs external `evidenced_by`, Layer 2 edges on `work_item` nodes only), and single-host POSIX `headrace` mode. See [docs/task-spine.md](docs/task-spine.md).
+- **Native OKF v0.3 & Upstream Lockfile** — Lossless concept-metadata exchange (`okf.validate`, `okf.export`, `okf.import`, `okf.verify`), `artesian memory check-okf-upstream`, and curated `deliver-okf` / `publish-okf` workflows. See [docs/okf.md](docs/okf.md).
+- **Hybrid `dense` + `lexical_v1` Vectors** — 384-dimensional cosine `intfloat/multilingual-e5-small` plus scoped sparse IDF (`lexical_v1`) on Qdrant `1.19+`, fused via RRF (`k = 60`).
+- **Survives Compaction & Multi-Harness Parity** — Deterministic scoped anchors, 4-hook parity (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop` redacted `0600` scoped candidate queue), and 5-branch guided onboarding (`--guided` + CI flags). See [docs/onboarding.md](docs/onboarding.md).
+- **Token-Efficient Retrieval** — ~1,000 tokens per query regardless of memory size (99.9% saving vs. full-context replay at 1M tokens; see [Proof](#proof)).
 
 ---
 
@@ -70,34 +88,43 @@ Artesian governs what one agent loop holds in force: what enters the context (a 
 brew install aquifer-labs/tap/artesian
 # (or build from source: cargo install --git https://github.com/aquifer-labs/artesian artesian-cli)
 
+# True CLI defaults:
+artesian init                             # default backend = Files (headwater markdown)
 artesian init --backend qdrant            # embedded Qdrant Edge; no QDRANT_URL
-artesian memory store "chose Rust+tokio" --tag decision
+artesian onboard --guided                 # default backend = Qdrant; 5-branch wizard
+
+artesian memory store "chose Rust+tokio" --tag decision --record-kind state
 artesian memory find "which language"
-artesian tokens                           # how many tokens recall has saved so far
+artesian memory check-okf-upstream        # verify OKF v0.3 lockfile digest
+artesian tokens                           # measure recall token savings
 ```
 
-Compile reviewed Knowledge Compiler concepts into OKF 0.3:
-
-```shell
-artesian memory compile-okf ./vault --compiler ./knowledge-compiler \
-  --concept wiki/runbooks/release-check.md --project release-team \
-  --config ./qdrant.toml --dry-run
-```
-
-MCP drop-in (Claude Code, Codex, opencode — any MCP client):
+MCP drop-in (Antigravity, Claude Code, Codex, Pi, opencode — any MCP client):
 
 ```jsonc
-// claude_desktop_config.json or mcp settings
 { "artesian-memory": { "command": "artesian-mcp", "args": ["--config", "artesian.toml"] } }
 ```
 
-`artesian init` writes the config. `artesian perf` prints live proof that memory is working.
+### MCP Tool Registry (Shipped `crates/artesian-mcp/src/lib.rs`)
 
-Install Artesian as a [plugin for Antigravity, Codex, or Claude Code](docs/plugins.md) or a [Pi package](docs/pi.md). The verified local runtime exposes 25 local memory tools by default. Add `plugin_toolset = "minimal"` to `artesian.toml` for 2 tools, or choose `memory` (25) or `full` (45). See [plugin toolset settings](docs/plugins.md#choose-the-plugin-toolset). One server can expose an allowlist of collections through `[memory.collections.<name>]` and optional Qdrant auto-discovery through `[memory.collections_discovery]`. Use `memory.collections` to discover them and set `access` to `"read-only"` or `"read-write"` per entry.
+Install Artesian as a [plugin for Antigravity, Codex, or Claude Code](docs/plugins.md) or a [Pi package](docs/pi.md). Tool counts come directly from the shipped `MemoryServer` registry:
+
+| Toolset (`plugin_toolset`) | Total Tools | Exposure Split |
+| --- | ---: | --- |
+| `minimal` | **2** | `memory.find`, `memory.store` |
+| `memory` *(default)* | **41** | **4 Core Eager** (`memory.context`, `memory.store`, `memory.revise`, `memory.find`) + **37 Secondary Lazy** |
+| `full` | **61** | All `41` memory/OKF tools + `20` orchestration & team tools |
+
+One server can expose an allowlist of collections through `[memory.collections.<name>]` and optional Qdrant auto-discovery through `[memory.collections_discovery]`. Set `access = "read-only"` or `"read-write"` per entry.
 
 ---
 
-## Proof
+## Benchmark & Retrieval Status (`ART-22` / `ART-23`)
+
+### Live Qdrant `v1.19.2` OR-Gate Verdicts (58,907 points)
+
+- **`ART-22` — `ACTIVATE task_refs INDEX`:** In the `personal` collection (`52,203` points), unindexed secondary-ref scans exceeded the `150 ms` gate (`p95 = 160.81 ms` largest project / `317.45 ms` largest tenant / `750.83 ms` full collection / `850.35 ms` paginated client fallback), and conservative multi-ref detection hit **`16.50%`** (`1,890 / 11,456` linked, above the `10%` threshold). Full numbers: [docs/task-spine.md](docs/task-spine.md#art-22-benchmark-verdict-activate-task_refs-index) and [docs/qdrant-schema.md](docs/qdrant-schema.md#4-benchmark-verdicts).
+- **`ART-23` — `DEFERRED` (embedding switch):** Remains pinned to `intfloat/multilingual-e5-small` (384d). Switching to `Nemotron-3-Embed-1B` or `Qwen3-Embedding-0.6B` is deferred pending separate routing aliases, shadow rebuild, and a golden RU/EN/code Qdrant QA fixture within the 32 GB Mac Studio RAM envelope (measured `6.15 / 7.17 GiB` swap used, `9,837 MiB` available; neither candidate model is cached locally).
 
 ### Context efficiency
 
@@ -114,7 +141,7 @@ Artesian's per-query cost stays flat at ~1,000 tokens while full-context replay 
 just bench-check   # reproduce all tiers; fails if committed results differ
 ```
 
-Full methodology, charts, and large-source retrieval: [benchmarks/README.md](benchmarks/README.md).
+Full methodology and charts: [benchmarks/README.md](benchmarks/README.md).
 
 ### Retrieval quality
 
@@ -123,69 +150,45 @@ Full methodology, charts, and large-source retrieval: [benchmarks/README.md](ben
 | LoCoMo | 0.475 | vector + BGE reranking (vector-only baseline: 0.37) |
 | LongMemEval (oracle) | 0.70 | vector retrieval |
 
-### Agentic "use" (memory-guides-action)
-
-The `gauge` agentic eval harness ships in this repo: multi-session tasks where success means the correct next action given accumulated memory, not just recall of a fact (MemoryArena framing, arXiv:2602.16313). Run `just bench-agentic` to measure on your own setup.
-
-Methodology: [benchmarks/comparison/README.md](benchmarks/comparison/README.md).
-
 ---
 
-## Composability
+## Brand & Sibling Family
 
-Artesian is modular — take only the pieces you need and bring your own for the rest. See [docs/composability.md](docs/composability.md).
+<p align="center">
+  <img alt="Aquifer Labs sibling family: Artesian (Headgate Spillway) and Arisoo (Han River S-estuary)" src="docs/brand/aquifer-labs-family.svg" width="100%">
+</p>
 
-| Store / layer | Role | How to use |
-| --- | --- | --- |
-| **Qdrant Edge** | Default embedded vector engine — no server | `backend = "qdrant"` with no Qdrant URL |
-| **sqlite-vec** | Legacy local vector store (optional `sqlite-vec` build feature) | `backend = "sqlite-vec"` |
-| **Qdrant** | Shared vector store — multi-agent / multi-operator | `backend = "qdrant"` + `QDRANT_URL` |
-| **pgvector** | PostgreSQL-native vectors | `features = ["pgvector"]` |
-| **Plain files** | Human-readable headwater files (aligned with OKF 0.3 where useful) — no DB needed | `backend = "files"` |
-| **mem0** | Existing mem0 store | Implement `headgate::RecallStore` |
-| **headroom** | Data-plane compression — shrinks artifact bytes | `headroom` feature + `HeadroomCompressor` |
-| **Ollama / LM Studio / mlx** | Local LLM for judge or compressor | `provider: "ollama"` / `"lm-studio"` / `"mlx"` |
-| **Any OpenAI-compatible endpoint** | Cloud or self-hosted LLM | `provider: "openai-compatible"` + `base_url` |
-| **Any agent CLI** | Codex / Claude Code / Gemini / opencode | `provider: "command"` — shelled out via stdin/stdout |
-
-## Compared To
-
-Qualitative only — architectures differ enough that cross-system benchmark numbers mislead.
-
-| Dimension | Artesian | mem0 | LangMem | plain markdown |
-| --- | --- | --- | --- | --- |
-| **What it is** | ACC control plane + memory | Managed memory API | LangGraph memory layer | Files + prompting |
-| **Self-hosted, zero infra** | Yes (`Qdrant Edge` or files) | Cloud-first | Requires LangGraph runtime | Yes |
-| **No per-write LLM call** | Yes | No | No | Yes |
-| **ACC qualify-gate** | Yes (drift / novelty / relevance) | No | No | No |
-| **Compaction survival** | Yes (scoped anchor + governor) | No | No | No |
-| **Multi-writer, isolated** | Yes (optimistic CAS + `tenant_partition`) | Partial | Partial | No |
-| **Agentic eval harness** | Yes (`gauge` ships in repo) | No | No | No |
+See [docs/brand/DESIGN.md](docs/brand/DESIGN.md) for the **Headgate Spillway** visual identity, Liquid Glass dual-tier asset strategy, WCAG 2.2 AA/AAA contrast matrix, and semantic tier/status tokens (`docs/brand/tokens.css`).
 
 ---
 
 ## Documentation
 
-Full documentation site: <https://aquifer-labs.github.io/artesian/> (rendered from `docs/`).
+Full documentation site: <https://aquifer-labs.github.io/artesian/> (built with `mkdocs build --strict` from `docs/`).
 
 | Topic | Guide |
 | --- | --- |
+| Memory Constitution (4 planes, 7 Laws, copy-paste rules) | [docs/memory-constitution.md](docs/memory-constitution.md) |
+| 5-Tier Lifecycle, Decay Math & Dreaming | [docs/lifecycle-and-dreaming.md](docs/lifecycle-and-dreaming.md) |
+| Qdrant Schema, Indexes & Migration | [docs/qdrant-schema.md](docs/qdrant-schema.md) |
+| Task Spine (`task_ref`, `WorkItemKey`, Two-Layer Graph) | [docs/task-spine.md](docs/task-spine.md) |
+| Guided Onboarding & Repo Map | [docs/onboarding.md](docs/onboarding.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
 | Memory internals | [docs/memory.md](docs/memory.md) |
-| Native OKF 0.3, `compile-okf`, and namespaces | [docs/okf.md](docs/okf.md) |
+| Native OKF v0.3 & lockfile | [docs/okf.md](docs/okf.md) |
+| OCF (`v0.2.1`) | [docs/ocf.md](docs/ocf.md) |
+| Governance & qualify trail | [docs/governance.md](docs/governance.md) |
 | Backends + quantization | [docs/backends.md](docs/backends.md) |
+| Plugins (Antigravity, Codex, Claude Code) | [docs/plugins.md](docs/plugins.md) |
+| Pi extension | [docs/pi.md](docs/pi.md) |
 | Self-repair after compaction | [docs/self-repair.md](docs/self-repair.md) |
-| Concurrency + multi-writer | [docs/concurrency.md](docs/concurrency.md) |
-| Composability | [docs/composability.md](docs/composability.md) |
-| Why Rust | [docs/why-rust.md](docs/why-rust.md) |
-| Positioning / prior art | [docs/positioning.md](docs/positioning.md) |
-| Onboarding | [docs/onboarding.md](docs/onboarding.md) |
-| MCP troubleshooting | [docs/mcp-troubleshooting.md](docs/mcp-troubleshooting.md) |
+| Brand & Design System (`Headgate Spillway`) | [docs/brand/DESIGN.md](docs/brand/DESIGN.md) |
+| Roadmap | [docs/roadmap.md](docs/roadmap.md) |
 | Benchmarks | [benchmarks/README.md](benchmarks/README.md) |
 
 ## Contributing
 
-All commits require a DCO `Signed-off-by:` line. All code in English. Apache-2.0 SPDX headers on new files. See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [docs/development.md](docs/development.md).
+All commits require a DCO `Signed-off-by:` line. All code and docs in English. Apache-2.0 SPDX headers on new files. See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [docs/development.md](docs/development.md).
 
 ```shell
 just ci
@@ -194,21 +197,3 @@ just ci
 ## Community & License
 
 Issues and discussions: [GitHub Issues](https://github.com/aquifer-labs/artesian/issues). Licensed under **Apache-2.0** — see [LICENSE](LICENSE).
-
----
-
-## Acknowledgments
-
-Artesian builds on public research ideas and APIs, not third-party source code.
-
-- **Andrej Karpathy — the "LLM wiki" pattern** — the LLM-maintained markdown knowledge base (`index.md` + `log.md` + entity pages; ingest/query/lint) informing Artesian's Files/headwater backend and consolidation roadmap.
-- **TencentDB Agent Memory** — L0–L3 tiering, hybrid BM25+vector RRF, `node_id` drill-down, sqlite-vec local-first; informs `SqliteVecBackend`.
-- **Qdrant** — vector store; `QdrantBackend` via `QdrantVectorStore`.
-- **Google Open Knowledge Format (OKF)** — Google Cloud [`knowledge-catalog`](https://github.com/GoogleCloudPlatform/knowledge-catalog) (Apache-2.0) — adjacent organizational-knowledge markdown+YAML format.
-- **ACC model** — Bousetouane, *AI Agents Need Memory Control Over More Context*, arXiv:2601.11653 — the model `headgate` implements.
-- **MemoryArena** — arXiv:2602.16313 — the "recall ≠ use" framing and agentic eval methodology.
-- **OpenAI / Anthropic** — Codex Memories, Claude Code Agent Memory, and agent loop documentation.
-- **ApX Machine Learning — Agentic LLM Systems & Memory Architectures** — educational reference; underlying techniques grounded in primary sources cited in `docs/`.
-- **h5i** — AI-aware Git sidecar; its typed agent-handoff messaging informs Artesian's orchestration handoff protocol.
-
-Prior art also includes Cursor scaling-agents, OpenAI Symphony, and self-correcting long-running agent patterns. All acknowledgments reference public ideas/APIs; no third-party content is reproduced.

@@ -2,10 +2,12 @@
 
 # Artesian memory plugins
 
-The Artesian plugin gives Antigravity, Codex, Claude Code, and Pi 25 local MCP tools
-for project memory by default. It runs on Apple silicon macOS and x86-64 Linux
-(glibc 2.39 or later) and needs Python 3.9 or later for its shared release launcher.
-[Pi installation](pi.md).
+The Artesian plugin gives Antigravity, Codex, Claude Code, and Pi **41 local MCP tools**
+by default (**4 Core Eager**: `memory.context`, `memory.store`, `memory.revise`, `memory.find` +
+**37 Secondary Lazy** discovered via `tools.find`), plus the bundled `/artesian-setup` skill and
+4-hook parity (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop` writing a redacted `0600`
+scope-bound candidate queue). It runs on Apple silicon macOS and x86-64 Linux (glibc 2.39 or later)
+and needs Python 3.9 or later for its shared release launcher. [Pi installation](pi.md).
 
 ## Install
 
@@ -62,9 +64,9 @@ location. [Backend configuration](onboarding.md).
 
 | Toolset | Tools |
 | --- | --- |
-| `minimal` | `memory.find` and `memory.store` (2 tools) |
-| `memory` (default) | All 25 local memory tools, including context, revision, history, and session tools |
-| `full` | All 45 tools, including agent discovery, orchestration, and team tools |
+| `minimal` | `memory.find` and `memory.store` (**2** tools) |
+| `memory` (default) | All **41** local memory/OKF tools — **4 Core Eager** (`memory.context`, `memory.store`, `memory.revise`, `memory.find`) + **37 Secondary Lazy** |
+| `full` | All **61** tools (`41` memory/OKF + `20` orchestration & team tools) |
 
 The native server uses the first setting it finds in this order.
 
@@ -86,7 +88,7 @@ or opt into Qdrant dynamic collection discovery via `[memory.collections_discove
 Set `access = "read-only"` to prevent mutations, or use the default `"read-write"`.
 The `memory` and `full` toolsets expose `memory.collections`. The two tools in
 `minimal` also accept the optional `collection` argument. See the
-[configuration example](onboarding.md#a-human-path-quickstart).
+[configuration example](onboarding.md#6-multi-collection-allowlist-qdrant-discovery).
 
 Cached runtimes that predate toolset selection continue to serve find and store
 until updated to a release with this feature.

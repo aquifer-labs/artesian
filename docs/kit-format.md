@@ -109,7 +109,7 @@ importer trusts the right thing:
 ## Reference implementation
 
 Artesian implements this layer in the `headgate` crate
-([`WorkingContextBundle`](../crates/headgate/src/bundle.rs)) and exposes it on the CLI:
+([`WorkingContextBundle`](https://github.com/aquifer-labs/artesian/blob/main/crates/headgate/src/bundle.rs)) and exposes it on the CLI:
 
 ```bash
 artesian kit export --format bundle --output ./wc        # write a bundle from the loop kit

@@ -2,8 +2,31 @@
 
 # Artesian Roadmap — Memory Control for Agent Loops
 
-> Status: planning anchor for the next implementation phase. This document is the **single source
-> of truth** for *where we are going and why*. Verify every change against it. Keep it current.
+> Status: updated for the **`v1.0.0`** release line (workspace `Cargo.toml` currently `0.7.0`).
+> Sibling targets: **`arisoo v0.5.0`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**,
+> **`artesian-langchain v0.2.0`**.
+> Upstream pins (`crates/aquifer/okf-upstream.lock.toml`): `open-knowledge-format v0.3` @
+> `527e81aff55992be21507e97004286789126f88c`,
+> `spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`,
+> Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
+
+## `v1.0.0` Architecture & Benchmark Decisions
+
+- **4 orthogonal data planes & 7 Laws:** Enforced across writes, links, and recall — see
+  [memory-constitution.md](memory-constitution.md).
+- **Cancelled:** `ART-08` (shared `_artesian_control` collection) is **permanently cancelled**.
+  Control/compat points remain inline per collection and are excluded from all memory APIs.
+- **Qdrant `v1.19.2` OR-gate verdicts (`58,907` live points):**
+  - **`ART-22`: `ACTIVATE task_refs INDEX`** (`personal` unindexed `p95 = 160.81 ms` largest
+    project / `317.45 ms` tenant / `750.83 ms` full / `850.35 ms` paginated; heuristic multi-ref
+    `16.50%` > `10%`). See [task-spine.md](task-spine.md).
+  - **`ART-23`: `DEFERRED`** (swap `6.15 / 7.17 GiB`, `9,837 MiB` available; candidate models not
+    cached; stays pinned to `intfloat/multilingual-e5-small` 384d). See
+    [qdrant-schema.md](qdrant-schema.md).
+- **MCP registry (`crates/artesian-mcp/src/lib.rs`):** `Minimal = 2`, `Memory = 41` (`4` Core
+  Eager + `37` Secondary Lazy), `Full = 61`.
+- **CLI defaults:** `artesian init` = `Files`, `artesian onboard` = `Qdrant`.
+- **Brand identity:** **Headgate Spillway** ([brand/DESIGN.md](brand/DESIGN.md)).
 
 ## Vision (one paragraph)
 

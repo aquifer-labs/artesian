@@ -1,20 +1,21 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 ---
 title: Artesian — Memory Control Plane
-description: An open, portable, governed memory control plane for AI agents. OCF is the open format.
+description: An open, portable, governed memory control plane for AI agents. Headgate Spillway identity · OKF v0.3 & OCF v0.2.1.
 hide:
   - navigation
   - toc
 ---
 
 <div class="art-hero">
-  <img src="brand/artesian-mark.svg" class="art-logo" alt="Artesian">
+  <img src="brand/artesian-headgate-mark.svg" class="art-logo" alt="Artesian — Headgate Spillway">
   <p class="art-tagline">
     An open, portable, governed memory control plane for AI agents.
   </p>
-  <p class="art-sub">OCF is the open format. Nothing is lost.</p>
+  <p class="art-sub">Headgate Spillway · 7 Laws · OKF v0.3 &amp; OCF v0.2.1 · Target release v1.0.0</p>
   <div class="art-actions">
     <a href="onboarding/" class="md-button md-button--primary">Get started</a>
+    <a href="memory-constitution/" class="md-button">7 Laws</a>
     <a href="https://github.com/aquifer-labs/artesian" class="md-button">GitHub</a>
   </div>
 </div>
@@ -31,7 +32,9 @@ hide:
 
     ```shell
     cargo install --git https://github.com/aquifer-labs/artesian artesian-cli
-    artesian init --backend sqlite-vec   # zero infrastructure
+    artesian init                  # default backend = Files (headwater markdown)
+    artesian init --backend qdrant # embedded Qdrant Edge (no server)
+    artesian onboard --guided      # default backend = Qdrant; 5-branch wizard
     ```
 
 === "MCP drop-in"
@@ -47,7 +50,9 @@ hide:
     }
     ```
 
-    `artesian init` writes the config. Works with Claude Code, Codex, opencode, and any MCP client.
+    Shipped `crates/artesian-mcp/src/lib.rs` registry: **`minimal` = 2**, **`memory` = 41**
+    (**4 Core Eager**: `memory.context`, `memory.store`, `memory.revise`, `memory.find` +
+    **37 Secondary Lazy**), **`full` = 61**.
 
 ---
 
@@ -61,144 +66,80 @@ hide:
   <div class="art-token-desc">
     <strong>Token savings — measured on every recall.</strong>
     Artesian records baseline vs returned tokens on every <code>loop.recall</code> and
-    <code>memory.context</code> call. The example above is a single session; your live
-    total updates in real time.
-    Run <code>artesian tokens</code> to see your own numbers, or query
-    <code>memory.savings</code> from MCP.
+    <code>memory.context</code> call. Run <code>artesian tokens</code> to see your own numbers,
+    or query <code>memory.savings</code> from MCP.
     <a href="token-savings/">Full details →</a>
   </div>
 </div>
 
 ---
 
-## Three differentiators
+## Core architecture pillars
 
 <div class="grid cards" markdown>
 
--   :material-check-decagram:{ .lg .middle } **OCF governed committed-state**
+-   :material-scale-balance:{ .lg .middle } **4 Orthogonal Planes & 7 Laws**
 
     ---
 
-    Every memory write passes through a **qualify-gate** — drift, novelty, and relevance checks
-    before it enters the Committed Context State (CCS). Evictions and compactions are recorded
-    in the OCF qualify trail; forgetting is as auditable as remembering.
+    Raw evidence (`evidence_chunk`), compiled OKF v0.3 knowledge (`okf_concept`), experiential
+    memory (`memory`), and inline per-collection control state (`control` / `__artesian_compat` —
+    no shared `_artesian_control`).
 
-    [:octicons-arrow-right-24: Governance & qualify trail](governance.md)
+    [:octicons-arrow-right-24: Memory Constitution](memory-constitution.md)
 
--   :material-transit-connection-variant:{ .lg .middle } **Multi-writer + cross-agent handoff**
-
-    ---
-
-    Transactional multi-writer with per-scope isolation and optimistic CAS — no silent
-    corruption under concurrent writes. A portable working-context kit lets any agent
-    (Claude Code, Codex, Gemini, opencode) pick up exactly where another left off.
-
-    [:octicons-arrow-right-24: Concurrency model](concurrency.md)
-
--   :material-language-rust:{ .lg .middle } **Tiny binary · zero cloud · local embeddings**
+-   :material-layers-triple:{ .lg .middle } **T0–T4 Lifecycle & Proposal-First Dreaming**
 
     ---
 
-    A single static Rust binary (~29 MB, stripped). E5-small embeddings run entirely
-    in-process — no GPU, no network, no token cost to embed. Backends: sqlite-vec
-    (zero infra), Qdrant, pgvector, or plain files.
+    Bounded soft decay (`[0.3×..1.5×]`, `1.0×` exempt T3 & cold start), hard `expires_at`,
+    `track_access = false` maintenance scans, and human-gated T3 promotion.
 
-    [:octicons-arrow-right-24: Why Rust](why-rust.md)
+    [:octicons-arrow-right-24: Lifecycle & Dreaming](lifecycle-and-dreaming.md)
+
+-   :material-transit-connection-variant:{ .lg .middle } **Two-Layer Task Spine (`task_ref`)**
+
+    ---
+
+    9 built-in tracker providers, qualified `WorkItemKey`, final-parsed-URL validation, `part_of`
+    vs external `evidenced_by`, and single-host POSIX `headrace`. `ART-22`: **`ACTIVATE task_refs INDEX`**.
+
+    [:octicons-arrow-right-24: Task Spine](task-spine.md)
+
+-   :material-database-check:{ .lg .middle } **Fingerprint-Safe Qdrant Schema**
+
+    ---
+
+    `metadata["artesian.v2.ext"]` + 27 unconditional payload indexes (explicit `datetime` clocks)
+    with inline control filtering and restore-rehearsed migrations.
+
+    [:octicons-arrow-right-24: Qdrant Schema](qdrant-schema.md)
 
 </div>
 
 ---
 
-## How it works
+## Ecosystem & upstream pins
 
-```
-recall candidates (from durable memory)
-        │
-        ▼  qualify-gate: drift / novelty / relevance
-┌───────────────────────────────────────┐
-│   Committed Context State (bounded)   │  ← what the agent sees
-│   ┌───────────────────────────────┐   │
-│   │ decision:  chose Rust+tokio   │   │
-│   │ plan:      shard the embedder │   │
-│   │ blocker:   GPU quota at limit │   │
-│   └───────────────────────────────┘   │
-└───────────────────────────────────────┘
-        │ evict / compress under saturation
-        ▼
-durable memory (sqlite-vec / Qdrant / pgvector / files)
-        ↑ anchor + targeted recall on any compaction
-```
+| Component | Target Version | Role |
+| --- | --- | --- |
+| `artesian` | **`v1.0.0`** | Context governor & memory engine (`14` crates) |
+| `arisoo` | **`v0.5.0`** | Lakehouse & read-only Memory Observatory |
+| `ocf` | **`v0.2.1`** | Open Committed-state Format specification |
+| `piaduct` | **`v0.0.7`** | Pi integration bridge |
+| `artesian-langchain` | **`v0.2.0`** | LangChain / LangGraph adapter |
 
-Artesian implements the **ACC model** (Bousetouane, arXiv:2601.11653): a control loop that
-separates the *recall* channel (read from any retrieval store) from the *commit* channel
-(what enters the bounded, schema-governed CCS). The qualify-gate sits between them.
-
-[:octicons-arrow-right-24: Full architecture](architecture.md) ·
-[:octicons-arrow-right-24: Why Artesian?](positioning.md)
-
----
-
-## Governance — nothing is lost
-
-<div class="art-highlight-grid">
-<div class="art-highlight-box">
-<h3>:material-shield-check: Qualify trail</h3>
-<p>
-Every commit, eviction, drift decision, and dream-on-compact run writes a signed entry
-to the OCF qualify trail (<code>qualify.jsonl</code>). The agent's memory history is a
-complete audit log — you can replay or verify any past state.
-</p>
-<a href="governance/">Read the governance page →</a>
-</div>
-<div class="art-highlight-box">
-<h3>:material-open-source-initiative: Open format: OCF</h3>
-<p>
-The Open Committed-state Format (OCF) is the portable, schema-governed exchange format
-underlying Artesian's kit export, session handoff, and qualify trail. It is defined as
-an open spec so any tool can read, write, and verify Artesian memory.
-</p>
-<a href="https://github.com/aquifer-labs/ocf">OCF spec on GitHub →</a>
-</div>
-</div>
-
----
-
-## Comparison
-
-| | **Artesian** | mem0 | LangMem | plain markdown |
-|---|---|---|---|---|
-| **What it is** | ACC control plane + memory | Managed memory API | LangGraph memory layer | Files + prompting |
-| **Self-hosted, zero infra** | ✓ sqlite-vec or files | Cloud-first | Requires LangGraph | ✓ |
-| **No per-write LLM call** | ✓ | ✗ | ✗ | ✓ |
-| **ACC qualify-gate** | ✓ drift/novelty/relevance | ✗ | ✗ | ✗ |
-| **Compaction survival** | ✓ anchor + recall | ✗ | ✗ | ✗ |
-| **Multi-writer, isolated** | ✓ optimistic CAS | partial | partial | ✗ |
-| **Agentic eval harness** | ✓ ships in repo | ✗ | ✗ | ✗ |
-| **Open format (OCF)** | ✓ | ✗ | ✗ | ✗ |
-
----
-
-## Composable by design
-
-Artesian is built like LEGO — use only the pieces you need:
-
-| Layer | Crate | When to use |
-|---|---|---|
-| Memory + qualify-gate | `aquifer` + `headgate` | You want ACC control over any vector store |
-| Task tracking | `headrace` | DAG-based task board, no orchestration needed |
-| Agent teams | `flume` | Multi-agent with shared memory and handoff |
-| Eval harness | `gauge` | Measure recall quality and memory-guides-action |
-| MCP server | `artesian-mcp` | Drop-in for Claude Code, Codex, opencode |
-| Full stack | `artesian-cli` | `artesian init`, `loop`, `kit`, `tokens`, `task` |
-
-[:octicons-arrow-right-24: Full composability guide](composability.md)
+Upstream pins (`crates/aquifer/okf-upstream.lock.toml`): `open-knowledge-format v0.3` @
+`527e81aff55992be21507e97004286789126f88c`
+(`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`) and
+`GoogleCloudPlatform/knowledge-compiler v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
 
 ---
 
 ## Benchmarks
 
 | Memory / history | Full-context replay | Artesian | Saving | Retrieved |
-|---|---:|---:|---:|---:|
+| --- | ---: | ---: | ---: | ---: |
 | ~13k tokens (180 docs) | 12,902 | 876 tokens | 93% | 100% |
 | ~119k tokens (1,600 docs) | 118,566 | 974 tokens | 99.2% | 100% |
 | ~478k tokens (6,400 docs) | 477,740 | 992 tokens | 99.8% | 100% |
@@ -206,11 +147,12 @@ Artesian is built like LEGO — use only the pieces you need:
 
 Reproduce: `just bench-check` — fails if committed results differ.
 
-| Benchmark | Score | Method |
-|---|---:|---|
-| LoCoMo | 0.475 | vector + BGE reranking |
-| LongMemEval (oracle) | 0.70 | vector retrieval |
+Live Qdrant `v1.19.2` (`58,907` points): **`ART-22` = `ACTIVATE task_refs INDEX`**
+(`personal` unindexed `p95 = 160.81 ms` project / `317.45 ms` tenant / `750.83 ms` full /
+`850.35 ms` paginated; heuristic multi-ref `16.50%`); **`ART-23` = `DEFERRED`** (swap `6.15 / 7.17 GiB`,
+`9,837 MiB` available, candidate models not cached).
 
+[:octicons-arrow-right-24: Brand & Design System (Headgate Spillway)](brand/DESIGN.md) ·
 [:octicons-arrow-right-24: Full benchmark methodology](positioning.md#how-it-compares)
 
 ---
