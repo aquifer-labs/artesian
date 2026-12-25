@@ -487,7 +487,7 @@ pass (never on the agent's critical path; not active in plain memory mode unless
 Default stance stays non-intrusive: with consolidation off, memory is an append-and-retrieve
 store; turning it on adds curation without changing how the agent is driven.
 
-> **Target `v0.8.0` note:** For the 4 orthogonal data planes, 7 Fundamental Laws, curated
+> **Target `v0.8.1` note:** For the 4 orthogonal data planes, 7 Fundamental Laws, curated
 > 8-predicate vocabulary (`entity_refs[]` vs `relations[]`, external `evidenced_by` vs `part_of`),
 > and copy-paste rules, see [memory-constitution.md](memory-constitution.md). For the bounded soft
 > decay formula (`[0.3×..1.5×]`, `1.0×` exempt T3 & cold start), `S_dream`, and proposal-first

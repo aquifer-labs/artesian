@@ -1,29 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" width="1080" height="390" role="img" aria-label="Artesian v0.8.0 boundary-isolated memory architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" width="1080" height="390" role="img" aria-label="Artesian v0.8.1 boundary-isolated memory architecture">
   <title>Artesian Boundary-Isolated Memory Architecture</title>
   <defs>
     <marker id="at-arr-d" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="#38BDF8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
     <marker id="at-arr-td" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="#2DD4BF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M1 1.5L6.5 4L1 6.5" fill="none" stroke="#67E8F9" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <clipPath id="at-hg-arch-d"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath>
+    <linearGradient id="at-arch-wL-d" x1="12" y1="45" x2="34" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="52%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#67E8F9"/>
+    </linearGradient>
+    <linearGradient id="at-arch-wR-d" x1="52" y1="45" x2="30" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="52%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#67E8F9"/>
+    </linearGradient>
   </defs>
 
   <rect width="1080" height="390" rx="16" fill="#0B1117"/>
   <rect x="0.75" y="0.75" width="1078.5" height="388.5" rx="15.25" fill="none" stroke="rgba(232,240,246,0.10)" stroke-width="1.5"/>
 
-  <!-- Header with mini Headgate mark -->
-  <g transform="translate(28,16) scale(0.42)" clip-path="url(#at-hg-arch-d)">
-    <path d="M9 9 H34 V22 C34 24.4 32 26 29.5 26 H9 Z" fill="#38BDF8"/>
-    <path d="M40.5 9 H55 V26 H43.5 C41.8 26 40.5 24.7 40.5 23 Z" fill="#64748B"/>
-    <path d="M9 29.5 H26 C32 29.5 35.8 32.8 39 38.8 H9 Z" fill="#94A3B8"/>
-    <path d="M31.2 27.2 H34.2 C37.4 27.2 39.8 29.6 43.2 29.6 H55 V35.2 H41.5 C38 35.2 35.5 33.6 33.2 31.2 C31.8 29.7 30.8 28.8 30 28.4 C30.4 27.6 30.8 27.2 31.2 27.2 Z" fill="#2DD4BF"/>
-    <rect x="41.5" y="36.8" width="13.5" height="3.2" rx="1" fill="#0D9488"/>
-    <path d="M9 42.4 H55 V55 H9 Z" fill="#0D9488"/>
+  <!-- Header with mini Rising Spring mark -->
+  <g transform="translate(26,14) scale(0.45)">
+    <path d="M11.6 42.2 C13.5 27.4 20.4 15.0 29.0 11.2 C30.3 10.6 31.6 11.5 31.3 12.9 C29.0 23.0 24.3 33.4 19.0 42.2 C16.6 46.1 11.1 45.8 11.6 42.2 Z" fill="url(#at-arch-wL-d)"/>
+    <path d="M52.4 42.2 C50.5 27.4 43.6 15.0 35.0 11.2 C33.7 10.6 32.4 11.5 32.7 12.9 C35.0 23.0 39.7 33.4 45.0 42.2 C47.4 46.1 52.9 45.8 52.4 42.2 Z" fill="url(#at-arch-wR-d)"/>
+    <path d="M23.5 42.3 C26.3 35.0 28.9 28.8 30.8 25.8 C31.4 24.8 32.6 24.8 33.2 25.8 C35.1 28.8 37.7 35.0 40.5 42.3 C41.2 44.1 39.5 45.7 37.7 45.0 C35.8 44.2 33.9 43.8 32.0 43.8 C30.1 43.8 28.2 44.2 26.3 45.0 C24.5 45.7 22.8 44.1 23.5 42.3 Z" fill="#67E8F9"/>
+    <path d="M11.2 49.4 C17.8 46.8 24.8 45.8 32.0 45.8 C39.2 45.8 46.2 46.8 52.8 49.4 C54.1 49.9 54.0 51.9 52.7 52.4 C52.2 52.6 51.7 52.6 51.2 52.4 C45.0 50.6 38.6 49.8 32.0 49.8 C25.4 49.8 19.0 50.6 12.8 52.4 C12.3 52.6 11.8 52.6 11.3 52.4 C10.0 51.9 9.9 49.9 11.2 49.4 Z" fill="#CBD5E1"/>
   </g>
   <text x="64" y="35" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="16" font-weight="650" letter-spacing="-0.2" fill="#E8F0F6">ACC context governor &amp; boundary-isolated memory</text>
-  <text x="1046" y="35" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#7E93A6" style="font-variant-numeric: tabular-nums;">v0.8.0  ·  Rust 2024  ·  OKF 0.3  ·  Apache-2.0</text>
+  <text x="1046" y="35" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#7E93A6" style="font-variant-numeric: tabular-nums;">v0.8.1  ·  Rust 2024  ·  OKF 0.3  ·  Apache-2.0</text>
   <line x1="34" y1="54" x2="1046" y2="54" stroke="rgba(232,240,246,0.10)" stroke-width="1"/>
 
   <!-- Column 1: Agent Loops -->
@@ -69,21 +76,21 @@
   <text x="758" y="237" text-anchor="end" font-family="-apple-system, system-ui, sans-serif" font-size="11" fill="#9CB0C0">agent routines</text>
 
   <!-- Column 4: 4 Data Planes / Storage & OKF -->
-  <rect x="824" y="76" width="222" height="92" rx="10" fill="#131C26" stroke="#0D9488" stroke-width="1.1"/>
+  <rect x="824" y="76" width="222" height="92" rx="10" fill="#131C26" stroke="#0891B2" stroke-width="1.1"/>
   <text x="840" y="102" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#E8F0F6">Hybrid Vector Store</text>
-  <text x="840" y="124" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#2DD4BF">dense + lexical_v1</text>
+  <text x="840" y="124" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#67E8F9">dense + lexical_v1</text>
   <text x="840" y="146" font-family="-apple-system, system-ui, sans-serif" font-size="11.5" fill="#9CB0C0">Qdrant Edge · pgvector · files</text>
 
-  <rect x="824" y="182" width="222" height="92" rx="10" fill="#131C26" stroke="#0D9488" stroke-width="1.1"/>
+  <rect x="824" y="182" width="222" height="92" rx="10" fill="#131C26" stroke="#0891B2" stroke-width="1.1"/>
   <text x="840" y="208" font-family="-apple-system, system-ui, sans-serif" font-size="12.5" font-weight="650" fill="#E8F0F6">OKF 0.3 Compiler</text>
-  <text x="840" y="230" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#2DD4BF">compile-okf --dry-run</text>
+  <text x="840" y="230" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#67E8F9">compile-okf --dry-run</text>
   <text x="840" y="252" font-family="-apple-system, system-ui, sans-serif" font-size="11.5" fill="#9CB0C0">Allowlist · SHA-256 evidence</text>
 
   <!-- Connectors -->
   <path d="M238 175 H272" fill="none" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#at-arr-d)"/>
   <path d="M498 175 H532" fill="none" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#at-arr-d)"/>
-  <path d="M786 152 C805 152 805 122 820 122" fill="none" stroke="#2DD4BF" stroke-width="1.5" marker-end="url(#at-arr-td)"/>
-  <path d="M786 198 C805 198 805 228 820 228" fill="none" stroke="#2DD4BF" stroke-width="1.5" marker-end="url(#at-arr-td)"/>
+  <path d="M786 152 C805 152 805 122 820 122" fill="none" stroke="#67E8F9" stroke-width="1.5" marker-end="url(#at-arr-td)"/>
+  <path d="M786 198 C805 198 805 228 820 228" fill="none" stroke="#67E8F9" stroke-width="1.5" marker-end="url(#at-arr-td)"/>
 
   <!-- Bottom Spine: Control Isolation & Provenance -->
   <rect x="34" y="298" width="1012" height="62" rx="10" fill="#131C26" stroke="#334155"/>

@@ -2,7 +2,7 @@
 
 # Artesian Roadmap — Memory Control for Agent Loops
 
-> Status: updated for the **`v0.8.0`** release line.
+> Status: updated for the **`v0.8.1`** release line.
 > Sibling targets: **`arisoo v0.5.0`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**,
 > **`artesian-langchain v0.2.0`**.
 > Upstream pins (`crates/aquifer/okf-upstream.lock.toml`): `open-knowledge-format v0.3` @
@@ -10,7 +10,7 @@
 > `spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`,
 > Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
 
-## `v0.8.0` Architecture & Benchmark Decisions
+## `v0.8.1` Architecture & Benchmark Decisions
 
 - **4 orthogonal data planes & 7 Laws:** Enforced across writes, links, and recall — see
   [memory-constitution.md](memory-constitution.md).

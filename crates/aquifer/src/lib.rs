@@ -10,6 +10,7 @@ mod chunking;
 mod compat;
 pub mod control;
 pub mod decay;
+pub mod enrichment;
 pub mod entity;
 pub mod episode;
 pub mod event;
@@ -82,6 +83,12 @@ pub use chunking::{Chunk, ChunkConfig, chunk_text};
 #[cfg(feature = "vector")]
 pub use compat::{COMPAT_POINT_ID, CollectionCompat};
 pub use decay::{DecayConfig, retrieval_strength};
+pub use enrichment::{
+    COMPLEMENTS_STRONG_THRESHOLD, DEFAULT_MIN_LINK_SCORE, EXTENDS_LINK_THRESHOLD,
+    EnrichmentSummary, LinkCandidate, OKF_TYPES, TITLE_MAX_CHARS, auto_link_candidates, dedup_key,
+    derive_clean_title, enrich_record_metadata, extract_clean_entity_refs, extract_event_start,
+    infer_memory_class, infer_okf_type, infer_record_kind, parse_chunk_parent,
+};
 pub use entity::{EntityIndex, extract_entities};
 pub use episode::EpisodeIndex;
 pub use event::{Event, assemble_events};
@@ -147,7 +154,8 @@ pub use temporal::{
     apply_knowledge_supersession, apply_recency_decay, entity_timeline, sort_hits_by_event_time,
 };
 pub use text_quality::{
-    DegradedTextPolicy, TextQualityFinding, enforce_text_quality, inspect_text_quality,
+    DegradedTextPolicy, HygieneFinding, HygieneKind, TextQualityFinding, enforce_memory_hygiene,
+    enforce_text_quality, inspect_memory_hygiene, inspect_text_quality,
 };
 #[allow(deprecated)]
 pub use txn::sync_okf_directory;

@@ -100,6 +100,7 @@ Use the `artesian-memory` MCP server and its `memory.find`, `memory.store`, `mem
 
 mod artesiand;
 mod candidate_queue;
+mod compile_corpus;
 mod compile_okf;
 mod hook_filters;
 mod import;
@@ -416,6 +417,9 @@ enum Command {
         root: PathBuf,
         #[arg(long)]
         allow_llm: bool,
+        /// Apply safe exact-duplicate consolidation by retracting redundant copies.
+        #[arg(long)]
+        apply: bool,
     },
     /// Bundle-to-bundle OCF memory consolidation: read committed records, score by access signals,
     /// write a new OCF bundle with every admit/reject/merge decision logged in qualify.jsonl.
@@ -1184,6 +1188,11 @@ enum MemoryCommand {
     CompileOkf {
         #[command(flatten)]
         args: compile_okf::Args,
+    },
+    /// Compile a Qdrant corpus into OKF v0.3 metadata, deduplicated active state, and curated links.
+    CompileCorpus {
+        #[command(flatten)]
+        args: compile_corpus::Args,
     },
     /// Verify the pinned OKF upstream lockfile against a local candidate specification.
     CheckOkfUpstream {
@@ -2254,7 +2263,8 @@ async fn main() -> Result<()> {
             config,
             root,
             allow_llm,
-        } => consolidate(config, root, allow_llm).await,
+            apply,
+        } => consolidate(config, root, allow_llm, apply).await,
         Command::Dream {
             config,
             root,
@@ -4632,6 +4642,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             new_revisions,
         } => okf::exchange(args, okf::Direction::Import { new_revisions }).await?,
         MemoryCommand::CompileOkf { args } => compile_okf::run(args).await?,
+        MemoryCommand::CompileCorpus { args } => compile_corpus::run(args).await?,
         MemoryCommand::CheckOkfUpstream { args } => okf_upstream::run(args)?,
         MemoryCommand::MigrateV2 { args } => migrate_v2::run(args).await?,
         MemoryCommand::Store {
@@ -4679,6 +4690,11 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             for warning in text_warnings {
                 eprintln!("warning: {warning}");
             }
+            aquifer::enforce_memory_hygiene(
+                &content,
+                matches!(infer_mode, Some(InferModeArg::Verbatim)),
+                evidence_ref.as_deref(),
+            )?;
             let mut metadata = std::collections::BTreeMap::new();
             aquifer::stamp_provenance(
                 &mut metadata,
@@ -8015,7 +8031,12 @@ fn headwater(command: HeadwaterCommand) -> Result<()> {
     Ok(())
 }
 
-async fn consolidate(config_path: PathBuf, root: PathBuf, allow_llm: bool) -> Result<()> {
+async fn consolidate(
+    config_path: PathBuf,
+    root: PathBuf,
+    allow_llm: bool,
+    apply: bool,
+) -> Result<()> {
     let memory_config = memory_config_for_command(&config_path, root, None)?;
     let memory_root = PathBuf::from(&memory_config.root);
     let log_path = memory_root.join("memory").join("log.md");
@@ -8034,6 +8055,55 @@ async fn consolidate(config_path: PathBuf, root: PathBuf, allow_llm: bool) -> Re
     let options = ConsolidationOptions::default();
     let report = consolidation_pass(&records, &options);
 
+    let mut applied_retracted = 0usize;
+    let mut skipped_same_node = 0usize;
+    let mut apply_errors = 0usize;
+
+    if apply && report.dedup_removed > 0 {
+        let by_id: std::collections::HashMap<String, &MemoryRecord> = records
+            .iter()
+            .map(|r| (r.id.to_string(), r))
+            .collect();
+        for claim in &report.claims {
+            if claim.source_ids.len() <= 1 {
+                continue;
+            }
+            let Some(canonical) = by_id.get(&claim.canonical_id) else {
+                continue;
+            };
+            for src_id in &claim.source_ids {
+                if src_id == &claim.canonical_id {
+                    continue;
+                }
+                let Some(dup) = by_id.get(src_id) else {
+                    continue;
+                };
+                if dup.node_id == canonical.node_id {
+                    skipped_same_node += 1;
+                    continue;
+                }
+                let reason = format!(
+                    "exact duplicate consolidated into {} ({})",
+                    canonical.node_id, canonical.id
+                );
+                match backend
+                    .retract_with_details(&dup.node_id, Some(&reason), Some(&canonical.node_id))
+                    .await
+                {
+                    Ok(Some(_)) => applied_retracted += 1,
+                    Ok(None) => {}
+                    Err(err) => {
+                        apply_errors += 1;
+                        eprintln!(
+                            "warning: failed to retract duplicate {} ({}): {err}",
+                            dup.node_id, dup.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     println!("# artesian consolidate");
     println!();
     println!("  Input records (sampled): {}", report.input_records);
@@ -8044,16 +8114,19 @@ async fn consolidate(config_path: PathBuf, root: PathBuf, allow_llm: bool) -> Re
         report.footprint_tokens_before, report.footprint_tokens_after
     );
     println!();
-    if report.dedup_removed > 0 {
+    if apply {
         println!(
-            "  {} near-duplicate records can be consolidated. \
-             To apply, use `artesian consolidate --apply` when the flag ships.",
+            "  Applied exact deduplication: retracted={applied_retracted}, skipped_same_node={skipped_same_node}, errors={apply_errors}."
+        );
+    } else if report.dedup_removed > 0 {
+        println!(
+            "  {} exact duplicate records can be consolidated. Run `artesian consolidate --apply` to retract redundant copies.",
             report.dedup_removed
         );
     } else if report.input_records == 0 {
         println!("  No memories found. Run `artesian memory store` to populate.");
     } else {
-        println!("  No near-duplicates found at the default similarity threshold (0.6).");
+        println!("  No exact duplicates found.");
     }
 
     if allow_llm {
@@ -8065,13 +8138,14 @@ async fn consolidate(config_path: PathBuf, root: PathBuf, allow_llm: bool) -> Re
     }
 
     // Append a consolidation log entry for audit.
-    let mode = if allow_llm {
-        "llm-semantic-requested"
-    } else {
-        "structural"
+    let mode = match (apply, allow_llm) {
+        (true, true) => "apply+llm-semantic-requested",
+        (true, false) => "apply",
+        (false, true) => "llm-semantic-requested",
+        (false, false) => "structural",
     };
     let entry = format!(
-        "\n- {} consolidate mode={mode} input={} claims={} dedup={}\n",
+        "\n- {} consolidate mode={mode} input={} claims={} dedup={} applied={applied_retracted}\n",
         chrono_like_timestamp(),
         report.input_records,
         report.output_claims,
@@ -8196,7 +8270,7 @@ async fn consolidate_after_import(config_path: &Path, artesian_root: PathBuf) {
     }
 
     // Run the same structural pass as `artesian consolidate --allow-llm`.
-    if let Err(error) = consolidate(config_path.to_path_buf(), artesian_root, true).await {
+    if let Err(error) = consolidate(config_path.to_path_buf(), artesian_root, true, false).await {
         println!("note: --consolidate pass encountered an error (import succeeded): {error}");
     }
 }

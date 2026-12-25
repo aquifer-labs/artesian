@@ -1453,6 +1453,14 @@ pub struct StoreRequest {
     pub evidence_ref: Option<String>,
     /// ID of a previous record this write supersedes; does not change its lifecycle.
     pub supersedes_id: Option<String>,
+    /// Optional text production mode (`extract` or `verbatim`). Pass `verbatim` with a
+    /// non-empty `evidence_ref` to store raw excerpts past the write-time hygiene guard.
+    #[serde(default)]
+    pub infer_mode: Option<aquifer::InferMode>,
+    /// Opt-in deterministic zero-LLM enrichment for missing metadata fields (`okf_type`,
+    /// `title`, `record_kind`, `memory_class`, `event_start`, `trust_tier`, `entity_refs`).
+    #[serde(default)]
+    pub auto_enrich: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4738,8 +4746,48 @@ impl MemoryServer {
             &request.tags.unwrap_or_default(),
         )?;
         warnings.extend(self.check_text_quality(&request.content)?);
+        // Preserve session qualification's `empty_session_entry` error contract on blank session writes.
+        if !(matches!(request.scope, Some(ScopeRequest::Session))
+            && request.content.trim().is_empty())
+        {
+            aquifer::enforce_memory_hygiene(
+                &request.content,
+                request.infer_mode == Some(aquifer::InferMode::Verbatim),
+                request.evidence_ref.as_deref(),
+            )
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        }
         let mut metadata = std::collections::BTreeMap::new();
         self.stamp_server_provenance("mcp:memory.store", &mut metadata);
+        if let Some(mode) = request.infer_mode {
+            let mut ext = aquifer::V2Ext::from_metadata(&metadata)
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?
+                .unwrap_or_default();
+            ext.infer_mode = Some(mode);
+            ext.apply_to_metadata(&mut metadata)
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        }
+        let mut record_kind = request.record_kind;
+        if request.auto_enrich == Some(true) {
+            if let Some(ref ct) = request.concept_type {
+                if !ct.trim().is_empty() {
+                    metadata.insert("okf_type".into(), ct.clone());
+                }
+            }
+            if let Some(ref t) = request.title {
+                if !t.trim().is_empty() {
+                    metadata.insert("heading".into(), t.clone());
+                }
+            }
+            aquifer::enrich_record_metadata(
+                &request.content,
+                &tags,
+                request.evidence_ref.as_deref(),
+                &mut record_kind,
+                &mut metadata,
+            )
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        }
         let memory = StoreMemory {
             content: request.content,
             tags,
@@ -4762,7 +4810,7 @@ impl MemoryServer {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
-            record_kind: request.record_kind,
+            record_kind,
             evidence_ref: request.evidence_ref,
             supersedes_id: request.supersedes_id,
         }
@@ -10948,6 +10996,8 @@ mod tests {
                 record_kind: None,
                 evidence_ref: None,
                 supersedes_id: None,
+                infer_mode: None,
+                auto_enrich: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -10989,6 +11039,8 @@ mod tests {
                 record_kind: None,
                 evidence_ref: None,
                 supersedes_id: None,
+                infer_mode: None,
+                auto_enrich: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -11142,6 +11194,8 @@ mod tests {
                 record_kind: None,
                 evidence_ref: None,
                 supersedes_id: None,
+                infer_mode: None,
+                auto_enrich: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -11170,6 +11224,8 @@ mod tests {
                 record_kind: None,
                 evidence_ref: None,
                 supersedes_id: None,
+                infer_mode: None,
+                auto_enrich: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -11252,6 +11308,8 @@ mod tests {
                     record_kind: None,
                     evidence_ref: None,
                     supersedes_id: None,
+                    infer_mode: None,
+                    auto_enrich: None,
                     scope: None,
                     agent_id: None,
                     session_id: None,
@@ -11355,6 +11413,8 @@ mod tests {
                 record_kind: None,
                 evidence_ref: None,
                 supersedes_id: None,
+                infer_mode: None,
+                auto_enrich: None,
                 concept_type: None,
                 title: None,
             }))

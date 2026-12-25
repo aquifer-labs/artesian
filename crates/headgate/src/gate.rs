@@ -309,6 +309,21 @@ impl DefaultQualifyGate {
         let overlap = ccs.max_overlap(&item.content);
         let signals = self.audit_signals(item, already_committed, overlap);
 
+        let hygiene_findings = aquifer::inspect_memory_hygiene(&item.content);
+        if !hygiene_findings.is_empty() {
+            let kinds = hygiene_findings
+                .iter()
+                .map(|f| f.kind.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return QualifyDecision::reject(
+                format!("rejected by memory hygiene guard ({kinds})"),
+                item.score,
+            )
+            .with_reason_code(ReasonCode::Other(format!("hygiene:{kinds}")))
+            .with_audit(QualifyAudit::from_signals(false, signals));
+        }
+
         if item.score < self.min_score {
             return QualifyDecision::reject(
                 format!(

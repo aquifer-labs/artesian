@@ -4,7 +4,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artesian-hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/brand/artesian-hero-light.svg">
-    <img alt="Artesian — Headgate Spillway context governor & boundary-isolated memory engine for agent loops" src="docs/brand/artesian-hero-light.svg" width="100%">
+    <img alt="Artesian — Rising Spring context governor & boundary-isolated memory engine for agent loops" src="docs/brand/artesian-hero-light.svg" width="100%">
   </picture>
 </p>
 
@@ -30,7 +30,7 @@
 
 Artesian governs what one agent loop holds in force: what enters the context (a qualify-gate), what it costs (a token budget), what survives compaction and disconnects (scoped anchors + committed state), and **why** — every admit/reject decision in an append-only audit log. Memory stays small, boundary-isolated, and survivable — the agent **acts on what it knows** instead of re-reading everything it has ever stored.
 
-> **Release line:** **`v0.8.0`**. Sibling ecosystem: **`arisoo v0.5.0`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
+> **Release line:** **`v0.8.1`**. Sibling ecosystem: **`arisoo v0.5.1`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
 > **Upstream standard pins** ([`crates/aquifer/okf-upstream.lock.toml`](crates/aquifer/okf-upstream.lock.toml)): Open Knowledge Format `v0.3` @ `527e81aff55992be21507e97004286789126f88c` (`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`), Google Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
 
 ---
@@ -41,7 +41,7 @@ Artesian governs what one agent loop holds in force: what enters the context (a 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artesian-architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/brand/artesian-architecture.svg">
-    <img alt="Artesian Headgate Spillway ACC context governor and boundary-isolated memory architecture" src="docs/brand/artesian-architecture.svg" width="100%">
+    <img alt="Artesian Rising Spring ACC context governor and boundary-isolated memory architecture" src="docs/brand/artesian-architecture.svg" width="100%">
   </picture>
 </p>
 
@@ -155,7 +155,7 @@ Full methodology and charts: [benchmarks/README.md](benchmarks/README.md).
 ## Brand & Sibling Family
 
 <p align="center">
-  <img alt="Aquifer Labs sibling family: Artesian (Headgate Spillway) and Arisoo (Han River S-estuary)" src="docs/brand/aquifer-labs-family.svg" width="100%">
+  <img alt="Aquifer Labs sibling family: Artesian (Rising Spring) and Arisoo (Han River S-estuary)" src="docs/brand/aquifer-labs-family.svg" width="100%">
 </p>
 
 See [docs/brand/DESIGN.md](docs/brand/DESIGN.md) for the **Headgate Spillway** visual identity, Liquid Glass dual-tier asset strategy, WCAG 2.2 AA/AAA contrast matrix, and semantic tier/status tokens (`docs/brand/tokens.css`).

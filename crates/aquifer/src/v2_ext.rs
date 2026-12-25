@@ -377,6 +377,8 @@ pub struct V2Ext {
     pub feedback_reasons: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entity_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_class: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<LocalAnnotation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,6 +399,7 @@ impl Default for V2Ext {
             feedback_down: None,
             feedback_reasons: BTreeMap::new(),
             entity_refs: Vec::new(),
+            memory_class: None,
             annotations: Vec::new(),
             work_item: None,
         }
@@ -415,6 +418,7 @@ impl V2Ext {
             && self.feedback_down.is_none()
             && self.feedback_reasons.is_empty()
             && self.entity_refs.is_empty()
+            && self.memory_class.is_none()
             && self.annotations.is_empty()
             && self.work_item.is_none()
     }
@@ -728,6 +732,13 @@ pub fn validate_write_hygiene(
         .as_ref()
         .and_then(|e| e.infer_mode)
         .unwrap_or(InferMode::Extract);
+
+    // Law 2b: deterministic write-time pollution/stub guard unless verbatim with evidence_ref.
+    crate::text_quality::enforce_memory_hygiene(
+        &memory.content,
+        infer_mode == InferMode::Verbatim,
+        memory.evidence_ref.as_deref(),
+    )?;
 
     // Law 3: honest generated.by.
     let generated_by = memory

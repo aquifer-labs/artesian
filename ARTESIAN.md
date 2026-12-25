@@ -39,7 +39,7 @@ Canonical orchestration role strings: `master` / `worker` / `judge`.
 
 | Component | Target Release | Notes |
 |---|---|---|
-| `artesian` | `v0.8.0` | Core Rust workspace (`14` member crates) |
+| `artesian` | `v0.8.1` | Core Rust workspace (`14` member crates) |
 | `arisoo` | `v0.5.0` | Lakehouse & read-only Memory Observatory |
 | `ocf` | `v0.2.1` | Open Committed-state Format specification |
 | `piaduct` | `v0.0.7` | Pi integration bridge |

@@ -1,51 +1,51 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Artesian">
   <title>Artesian</title>
   <style>
-    .at-r0 { stop-color: #0284C7; }
-    .at-r1 { stop-color: #0369A1; }
-    .at-t0 { stop-color: #0D9488; }
-    .at-t1 { stop-color: #0F766E; }
-    .at-s0 { stop-color: #64748B; }
-    .at-s1 { stop-color: #475569; }
-    .at-rib { fill: #0D9488; }
-    .at-step { fill: #0F766E; }
+    .rs-w0 { stop-color: #0369A1; }
+    .rs-w1 { stop-color: #0284C7; }
+    .rs-w2 { stop-color: #0891B2; }
+    .rs-c0 { stop-color: #0284C7; }
+    .rs-c1 { stop-color: #0891B2; }
+    .rs-s0 { stop-color: #64748B; }
+    .rs-s1 { stop-color: #475569; }
     @media (prefers-color-scheme: dark) {
-      .at-r0 { stop-color: #38BDF8; }
-      .at-r1 { stop-color: #0284C7; }
-      .at-t0 { stop-color: #2DD4BF; }
-      .at-t1 { stop-color: #0D9488; }
-      .at-s0 { stop-color: #94A3B8; }
-      .at-s1 { stop-color: #64748B; }
-      .at-rib { fill: #2DD4BF; }
-      .at-step { fill: #0D9488; }
+      .rs-w0 { stop-color: #0284C7; }
+      .rs-w1 { stop-color: #38BDF8; }
+      .rs-w2 { stop-color: #67E8F9; }
+      .rs-c0 { stop-color: #0EA5E9; }
+      .rs-c1 { stop-color: #67E8F9; }
+      .rs-s0 { stop-color: #94A3B8; }
+      .rs-s1 { stop-color: #CBD5E1; }
     }
   </style>
   <defs>
-    <linearGradient id="at-res" x1="0" y1="0" x2="0.85" y2="1">
-      <stop offset="0" class="at-r0" stop-color="#0284C7"/>
-      <stop offset="1" class="at-r1" stop-color="#0369A1"/>
+    <linearGradient id="at-rs-wL" x1="12" y1="45" x2="34" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" class="rs-w0" stop-color="#0369A1"/>
+      <stop offset="52%" class="rs-w1" stop-color="#0284C7"/>
+      <stop offset="100%" class="rs-w2" stop-color="#0891B2"/>
     </linearGradient>
-    <linearGradient id="at-teal" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" class="at-t0" stop-color="#0D9488"/>
-      <stop offset="1" class="at-t1" stop-color="#0F766E"/>
+    <linearGradient id="at-rs-wR" x1="52" y1="45" x2="30" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" class="rs-w0" stop-color="#0369A1"/>
+      <stop offset="52%" class="rs-w1" stop-color="#0284C7"/>
+      <stop offset="100%" class="rs-w2" stop-color="#0891B2"/>
     </linearGradient>
-    <linearGradient id="at-slate" x1="0" y1="0" x2="0.5" y2="1">
-      <stop offset="0" class="at-s0" stop-color="#64748B"/>
-      <stop offset="1" class="at-s1" stop-color="#475569"/>
+    <linearGradient id="at-rs-core" x1="32" y1="45" x2="32" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" class="rs-c0" stop-color="#0284C7"/>
+      <stop offset="100%" class="rs-c1" stop-color="#0891B2"/>
     </linearGradient>
-    <clipPath id="at-hg-clip"><rect x="10" y="10" width="44" height="44" rx="12.5"/></clipPath>
+    <linearGradient id="at-rs-strata" x1="10" y1="50" x2="54" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" class="rs-s0" stop-color="#64748B"/>
+      <stop offset="50%" class="rs-s1" stop-color="#475569"/>
+      <stop offset="100%" class="rs-s0" stop-color="#64748B"/>
+    </linearGradient>
   </defs>
-  <g clip-path="url(#at-hg-clip)">
-    <!-- 1. Calm upper reservoir (Pressurized Cerulean) -->
-    <path d="M9 9 H34 V22 C34 24.4 32 26 29.5 26 H9 Z" fill="url(#at-res)"/>
-    <!-- 2. Right headgate pier monolith (framing open rectangular sluice bay) -->
-    <path d="M40.5 9 H55 V26 H43.5 C41.8 26 40.5 24.7 40.5 23 Z" fill="url(#at-slate)"/>
-    <!-- 3. Lower-left curved arch dam buttress -->
-    <path d="M9 29.5 H26 C32 29.5 35.8 32.8 39 38.8 H9 Z" fill="url(#at-slate)"/>
-    <!-- 4. Laminar stepped spillway ribbon across two horizontal lock terraces -->
-    <path class="at-rib" d="M31.2 27.2 H34.2 C37.4 27.2 39.8 29.6 43.2 29.6 H55 V35.2 H41.5 C38 35.2 35.5 33.6 33.2 31.2 C31.8 29.7 30.8 28.8 30 28.4 C30.4 27.6 30.8 27.2 31.2 27.2 Z" fill="#0D9488"/>
-    <rect class="at-step" x="41.5" y="36.8" width="13.5" height="3.2" rx="1" fill="#0F766E"/>
-    <!-- 5. Tranquil full-width tailrace basin -->
-    <path d="M9 42.4 H55 V55 H9 Z" fill="url(#at-teal)"/>
-  </g>
+  <!-- Artesian Rising Spring (4 flowing bezier shapes, safe zone 10..54) -->
+  <!-- 1. Left rising artesian wing -->
+  <path d="M11.6 42.2 C13.5 27.4 20.4 15.0 29.0 11.2 C30.3 10.6 31.6 11.5 31.3 12.9 C29.0 23.0 24.3 33.4 19.0 42.2 C16.6 46.1 11.1 45.8 11.6 42.2 Z" fill="url(#at-rs-wL)"/>
+  <!-- 2. Right rising artesian wing -->
+  <path d="M52.4 42.2 C50.5 27.4 43.6 15.0 35.0 11.2 C33.7 10.6 32.4 11.5 32.7 12.9 C35.0 23.0 39.7 33.4 45.0 42.2 C47.4 46.1 52.9 45.8 52.4 42.2 Z" fill="url(#at-rs-wR)"/>
+  <!-- 3. Central rising pressurized spring core (subtle organic A interior) -->
+  <path d="M23.5 42.3 C26.3 35.0 28.9 28.8 30.8 25.8 C31.4 24.8 32.6 24.8 33.2 25.8 C35.1 28.8 37.7 35.0 40.5 42.3 C41.2 44.1 39.5 45.7 37.7 45.0 C35.8 44.2 33.9 43.8 32.0 43.8 C30.1 43.8 28.2 44.2 26.3 45.0 C24.5 45.7 22.8 44.1 23.5 42.3 Z" fill="url(#at-rs-core)"/>
+  <!-- 4. Grounding curved geological stratum arc -->
+  <path d="M11.2 49.4 C17.8 46.8 24.8 45.8 32.0 45.8 C39.2 45.8 46.2 46.8 52.8 49.4 C54.1 49.9 54.0 51.9 52.7 52.4 C52.2 52.6 51.7 52.6 51.2 52.4 C45.0 50.6 38.6 49.8 32.0 49.8 C25.4 49.8 19.0 50.6 12.8 52.4 C12.3 52.6 11.8 52.6 11.3 52.4 C10.0 51.9 9.9 49.9 11.2 49.4 Z" fill="url(#at-rs-strata)"/>
 </svg>
