@@ -1111,11 +1111,20 @@ enum MemoryCommand {
     Store {
         content: String,
         /// OKF concept type, such as Decision or Runbook.
-        #[arg(long)]
+        #[arg(long = "okf-type", alias = "concept-type")]
         concept_type: Option<String>,
         /// Display title for the concept.
         #[arg(long)]
         title: Option<String>,
+        /// Knowledge layer: state, history, or record.
+        #[arg(long, value_parser = parse_record_kind)]
+        record_kind: Option<aquifer::RecordKind>,
+        /// Non-blank evidence reference (required when --record-kind record).
+        #[arg(long)]
+        evidence_ref: Option<String>,
+        /// Record or node ID that this memory supersedes.
+        #[arg(long)]
+        supersedes_id: Option<String>,
         /// Typed edge as JSON with subject, predicate and object. Repeat for multiple edges.
         #[arg(long = "relation", value_parser = parse_relation)]
         relations: Vec<aquifer::Relation>,
@@ -1213,6 +1222,18 @@ enum MemoryCommand {
         user_id: Option<String>,
         #[arg(long)]
         project: Option<String>,
+        /// Filter to this exact knowledge layer: state, history, or record.
+        #[arg(long, value_parser = parse_record_kind)]
+        record_kind: Option<aquifer::RecordKind>,
+        /// Filter to records with this exact evidence reference.
+        #[arg(long)]
+        evidence_ref: Option<String>,
+        /// Filter to records superseding this ID.
+        #[arg(long)]
+        supersedes_id: Option<String>,
+        /// Filter to records with this OKF concept type (case-insensitive).
+        #[arg(long = "okf-type", alias = "concept-type")]
+        okf_type: Option<String>,
         /// Expand results one hop through explicit entity-relation links.
         #[arg(long)]
         expand: bool,
@@ -3737,39 +3758,154 @@ fn install_codex_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Result<bo
     Ok(changed)
 }
 
+fn resolve_hook_binary_path() -> String {
+    let resolved = env::current_exe()
+        .ok()
+        .filter(|p| p.is_absolute())
+        .map(|exe| {
+            const CELLAR_MARKER: &str = "/Cellar/artesian/";
+            const CELLAR_STABLE_BIN: &str = "/opt/homebrew/opt/artesian/bin/artesian";
+            if exe.display().to_string().contains(CELLAR_MARKER)
+                && Path::new(CELLAR_STABLE_BIN).is_file()
+            {
+                PathBuf::from(CELLAR_STABLE_BIN)
+            } else {
+                exe
+            }
+        });
+    match resolved {
+        Some(path) => {
+            let s = path.display().to_string();
+            if s.contains(' ') {
+                format!("\"{s}\"")
+            } else {
+                s
+            }
+        }
+        None => "artesian".to_string(),
+    }
+}
+
+fn build_antigravity_hook_command(event: &str, config: Option<&Path>) -> String {
+    let bin = resolve_hook_binary_path();
+    match config {
+        Some(path) => {
+            let cfg = path.display().to_string();
+            let cfg = if cfg.contains(' ') {
+                format!("\"{cfg}\"")
+            } else {
+                cfg
+            };
+            format!("{bin} hooks antigravity {event} --config {cfg}")
+        }
+        None => format!("{bin} hooks antigravity {event}"),
+    }
+}
+
+fn ensure_hook_command_with_timeout(
+    root: &mut Value,
+    event: &str,
+    subcommand: &str,
+    command: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    if !root.is_object() {
+        *root = json!({});
+    }
+    let hooks = ensure_object(root, "hooks")?;
+    let event_groups = hooks
+        .entry(event.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .with_context(|| format!("hooks.{event} must be a JSON array"))?;
+
+    let is_our_hook = |cmd: &str| {
+        cmd == command
+            || (cmd.contains("hooks antigravity")
+                && cmd.split_whitespace().any(|tok| tok == subcommand))
+    };
+
+    for group in event_groups.iter_mut() {
+        let matcher_is_none = group
+            .as_object()
+            .and_then(|object| object.get("matcher"))
+            .is_none();
+        if !matcher_is_none {
+            continue;
+        }
+        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+            for handler in handlers.iter_mut() {
+                let is_command = handler
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "command");
+                if !is_command {
+                    continue;
+                }
+                let existing = handler
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if is_our_hook(existing)
+                    && let Some(obj) = handler.as_object_mut()
+                {
+                    obj.insert("command".to_string(), json!(command));
+                    obj.insert("timeout".to_string(), json!(timeout_secs));
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    event_groups.push(json!({
+        "hooks": [
+            {
+                "type": "command",
+                "command": command,
+                "timeout": timeout_secs
+            }
+        ]
+    }));
+    Ok(())
+}
+
+fn is_legacy_artesian_antigravity_hooks(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.values().any(|events| {
+        events.as_array().is_some_and(|arr| {
+            arr.iter().any(|entry| {
+                entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| cmd.contains("hooks antigravity"))
+            })
+        })
+    })
+}
+
 fn install_antigravity_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Result<bool> {
     if let Some(parent) = hooks_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut root = read_json_object(hooks_path)?;
     let original = root.clone();
-    let start_cmd = build_hook_command("antigravity", "session-start", config);
-    let stop_cmd = build_hook_command("antigravity", "stop", config);
     if !root.is_object() {
         root = json!({});
     }
-    let map = root
-        .as_object_mut()
-        .context("antigravity hooks.json must be a JSON object")?;
-    map.insert(
-        "artesian-memory".to_string(),
-        json!({
-            "SessionStart": [
-                {
-                    "type": "command",
-                    "command": start_cmd,
-                    "timeout": 10
-                }
-            ],
-            "Stop": [
-                {
-                    "type": "command",
-                    "command": stop_cmd,
-                    "timeout": 10
-                }
-            ]
-        }),
-    );
+    // Remove legacy broken top-level "artesian-memory" entry emitted by older releases.
+    if let Some(map) = root.as_object_mut()
+        && map
+            .get("artesian-memory")
+            .is_some_and(is_legacy_artesian_antigravity_hooks)
+    {
+        map.remove("artesian-memory");
+    }
+    let start_cmd = build_antigravity_hook_command("session-start", config);
+    let stop_cmd = build_antigravity_hook_command("stop", config);
+    ensure_hook_command_with_timeout(&mut root, "SessionStart", "session-start", &start_cmd, 10)?;
+    ensure_hook_command_with_timeout(&mut root, "Stop", "stop", &stop_cmd, 10)?;
     let changed = root != original;
     if changed {
         write_json(hooks_path, &root)?;
@@ -4125,6 +4261,14 @@ fn print_qualify_response(response: &QualifyResponse) {
     }
 }
 
+fn parse_record_kind(value: &str) -> std::result::Result<aquifer::RecordKind, String> {
+    value
+        .trim()
+        .to_ascii_lowercase()
+        .parse::<aquifer::RecordKind>()
+        .map_err(|e| e.to_string())
+}
+
 fn parse_relation(json: &str) -> Result<aquifer::Relation, String> {
     let edge: artesian_mcp::RelationRequest =
         serde_json::from_str(json).map_err(|e| format!("invalid relation: {e}"))?;
@@ -4164,6 +4308,9 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             content,
             concept_type,
             title,
+            record_kind,
+            evidence_ref,
+            supersedes_id,
             relations,
             tags,
             node_id,
@@ -4221,12 +4368,13 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                     author_id,
                     confidence,
                     relations,
-                    record_kind: None,
-                    evidence_ref: None,
-                    supersedes_id: None,
+                    record_kind,
+                    evidence_ref,
+                    supersedes_id,
                 }
                 .with_concept_fields(concept_type, title),
             )?;
+            memory.validate_record_semantics()?;
             let record = aquifer::revision::store_canonical(backend.as_ref(), memory).await?;
             println!("stored memory id={} node_id={}", record.id, record.node_id);
         }
@@ -4322,6 +4470,10 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             task_id,
             user_id,
             project,
+            record_kind,
+            evidence_ref,
+            supersedes_id,
+            okf_type,
             expand,
             mmr,
             mmr_lambda,
@@ -4338,8 +4490,12 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let backend = open_memory_backend(&memory_config)?;
             let diversify = mmr || mmr_lambda.is_some();
-            // For MMR, fetch a larger pool so the re-rank has duplicates to shed.
-            let fetch_limit = if diversify {
+            let has_post_filter =
+                evidence_ref.is_some() || supersedes_id.is_some() || okf_type.is_some();
+            // For MMR or post-filters, fetch a larger pool so re-ranking/filtering retains hits.
+            let fetch_limit = if has_post_filter {
+                limit.saturating_mul(8).max(256).max(limit)
+            } else if diversify {
                 limit.saturating_mul(3).max(mmr_min_candidates).max(limit)
             } else {
                 limit
@@ -4352,6 +4508,11 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             memory_query.agent_id = agent_id;
             memory_query.session_id = session_id;
             memory_query.task_id = task_id;
+            memory_query.record_kind = record_kind;
+            if has_post_filter && memory_query.text.trim().is_empty() && memory_query.sort_by.is_none()
+            {
+                memory_query.sort_by = Some(aquifer::MemorySort::CreatedDesc);
+            }
             let user_id_for_scope = user_id.clone();
             memory_query.user_id = user_id;
             let project = effective_project(project, &memory_config);
@@ -4363,6 +4524,23 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             memory_query.include_retracted = include_retracted;
             let expansion_filter = expand.then(|| memory_query.clone());
             let mut hits = backend.find(memory_query).await?;
+            if let Some(ref expected) = evidence_ref {
+                hits.retain(|hit| hit.record.evidence_ref.as_deref() == Some(expected.as_str()));
+            }
+            if let Some(ref expected) = supersedes_id {
+                hits.retain(|hit| hit.record.supersedes_id.as_deref() == Some(expected.as_str()));
+            }
+            if let Some(ref expected) = okf_type {
+                hits.retain(|hit| {
+                    hit.record
+                        .metadata
+                        .get("okf_type")
+                        .is_some_and(|v| v.eq_ignore_ascii_case(expected))
+                });
+            }
+            if has_post_filter && !diversify {
+                hits.truncate(limit);
+            }
             if diversify {
                 hits = aquifer::mmr_diversify_when_large(
                     hits,
@@ -5221,6 +5399,115 @@ struct EvictArgs {
     backend: Option<BackendArg>,
 }
 
+async fn collect_records_for_eviction(
+    backend: &dyn MemoryBackend,
+    default_project: Option<&str>,
+) -> Result<Vec<MemoryRecord>> {
+    let mut projects = BTreeSet::new();
+    projects.insert(SHARED_PROJECT.to_string());
+    if let Some(proj) = default_project.and_then(normalize_project) {
+        projects.insert(proj);
+    }
+    if let Ok(discovered) = backend.projects().await {
+        for proj in discovered {
+            if let Some(norm) = normalize_project(proj) {
+                projects.insert(norm);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut records = Vec::new();
+    for project in projects {
+        let mut q = MemoryQuery::new("").with_limit(usize::MAX);
+        q.project = Some(project);
+        q.include_archived = true;
+        q.include_retracted = false;
+        q.track_access = Some(false);
+        q.sort_by = Some(aquifer::MemorySort::CreatedDesc);
+        for hit in backend.find(q).await? {
+            if seen.insert(hit.record.id.to_string()) {
+                records.push(hit.record);
+            }
+        }
+    }
+    Ok(records)
+}
+
+async fn run_evict_on_backend(
+    backend: &dyn MemoryBackend,
+    policy: &EvictionPolicy,
+    default_project: Option<&str>,
+    dry_run: bool,
+) -> Result<(aquifer::EvictionReport, usize, usize, Vec<aquifer::EvictionLogEntry>)> {
+    let all_records = collect_records_for_eviction(backend, default_project).await?;
+    let report = evict(&all_records, policy);
+    if dry_run {
+        return Ok((report, 0, 0, Vec::new()));
+    }
+    let records_by_id: BTreeMap<String, &MemoryRecord> = all_records
+        .iter()
+        .map(|rec| (rec.id.to_string(), rec))
+        .collect();
+    let mut archived_count = 0usize;
+    let mut deleted_count = 0usize;
+    let mut deleted_nodes = BTreeSet::new();
+    let mut pending_log = Vec::new();
+
+    for entry in &report.log_entries {
+        match entry.action {
+            aquifer::EvictionAction::Archive => {
+                let Some(record) = records_by_id.get(&entry.record_id) else {
+                    continue;
+                };
+                let node = aquifer::revision::QualifiedNode::from_record(record);
+                match backend
+                    .transition_revision(
+                        node,
+                        vec![record.id.clone()],
+                        aquifer::revision::ProjectionChange::Retire,
+                    )
+                    .await
+                {
+                    Ok(updated) => {
+                        if updated.iter().any(|r| r.state == MemoryState::Archived) {
+                            archived_count += 1;
+                            pending_log.push(entry.clone());
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "warning: failed to archive id={} node={}: {error}",
+                            entry.record_id, entry.node_id
+                        );
+                    }
+                }
+            }
+            aquifer::EvictionAction::Delete => {
+                if !deleted_nodes.insert(entry.node_id.clone()) {
+                    continue;
+                }
+                match backend.forget(&entry.node_id, &entry.reason).await {
+                    Ok(forget_report) => {
+                        if forget_report.deleted_points > 0 {
+                            deleted_count += forget_report.deleted_points;
+                            if !forget_report.audit_recorded {
+                                pending_log.push(entry.clone());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "warning: failed to delete node={}: {error}",
+                            entry.node_id
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok((report, archived_count, deleted_count, pending_log))
+}
+
 async fn memory_evict(args: EvictArgs) -> Result<()> {
     let EvictArgs {
         ttl_days,
@@ -5233,20 +5520,8 @@ async fn memory_evict(args: EvictArgs) -> Result<()> {
         root,
         backend,
     } = args;
-    // Load all records via the files backend (both active and archived so --hard can delete).
-    let memory_config = memory_config_for_command(&config, root.clone(), backend)?;
-    let files_root = memory_config.root.clone();
-    let files_backend = aquifer::FilesBackend::new(&files_root).with_track_access(false);
-
-    // Collect all records (including archived) for the eviction pass.
-    let all_hits = files_backend
-        .find({
-            let mut q = MemoryQuery::new("").with_limit(usize::MAX);
-            q.include_archived = true;
-            q
-        })
-        .await?;
-    let all_records: Vec<aquifer::MemoryRecord> = all_hits.into_iter().map(|h| h.record).collect();
+    let memory_config = memory_config_for_command(&config, root, backend)?;
+    let backend_handle = open_memory_backend(&memory_config)?;
 
     let policy = EvictionPolicy {
         ttl_days,
@@ -5257,7 +5532,13 @@ async fn memory_evict(args: EvictArgs) -> Result<()> {
         decay_config: DecayConfig::default(),
     };
 
-    let report = evict(&all_records, &policy);
+    let (report, archived_count, deleted_count, pending_log) = run_evict_on_backend(
+        backend_handle.as_ref(),
+        &policy,
+        memory_config.project.as_deref(),
+        dry_run,
+    )
+    .await?;
 
     if dry_run {
         println!(
@@ -5277,94 +5558,15 @@ async fn memory_evict(args: EvictArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Apply decisions: update the on-disk records.
-    // Build a quick lookup from id → decision action.
-    let archive_ids: std::collections::BTreeSet<String> = report
-        .log_entries
-        .iter()
-        .filter(|e| e.action == aquifer::EvictionAction::Archive)
-        .map(|e| e.record_id.clone())
-        .collect();
-    let delete_ids: std::collections::BTreeSet<String> = report
-        .log_entries
-        .iter()
-        .filter(|e| e.action == aquifer::EvictionAction::Delete)
-        .map(|e| e.record_id.clone())
-        .collect();
-
-    // Walk the memory directory and apply mutations.
-    let memory_dir = std::path::PathBuf::from(&files_root).join("memory");
-    let mut archived_count = 0usize;
-    let mut deleted_count = 0usize;
-
-    if memory_dir.exists() {
-        apply_eviction_to_dir(
-            &memory_dir,
-            &archive_ids,
-            &delete_ids,
-            &mut archived_count,
-            &mut deleted_count,
-        )?;
-    }
-
-    // Append to the eviction audit log.
-    if let Err(error) = append_eviction_log(&report.log_entries) {
-        eprintln!("warning: failed to write eviction log: {error}");
+    if !pending_log.is_empty() {
+        if let Err(error) = append_eviction_log(&pending_log) {
+            eprintln!("warning: failed to write eviction log: {error}");
+        }
     }
 
     println!(
         "eviction complete: archived={archived_count} deleted={deleted_count} (log: ~/.artesian/eviction.jsonl)"
     );
-    Ok(())
-}
-
-/// Walk a directory tree and apply archive / delete decisions to `.md` files by their record ID.
-fn apply_eviction_to_dir(
-    dir: &std::path::Path,
-    archive_ids: &std::collections::BTreeSet<String>,
-    delete_ids: &std::collections::BTreeSet<String>,
-    archived: &mut usize,
-    deleted: &mut usize,
-) -> Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            apply_eviction_to_dir(&path, archive_ids, delete_ids, archived, deleted)?;
-            continue;
-        }
-        let Some(ext) = path.extension() else {
-            continue;
-        };
-        if ext != "md" {
-            continue;
-        }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        // Skip reserved headwater files (index.md, log.md).
-        if matches!(
-            path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-            "index.md" | "log.md"
-        ) {
-            continue;
-        }
-        if delete_ids.contains(stem) {
-            std::fs::remove_file(&path)?;
-            *deleted += 1;
-        } else if archive_ids.contains(stem) {
-            // Re-read, set state = Archived, write back.
-            let text = std::fs::read_to_string(&path)?;
-            if let Ok(mut record) = aquifer::files_parse_record(&text) {
-                record.state = MemoryState::Archived;
-                if let Ok(rendered) = aquifer::files_render_record(&record) {
-                    std::fs::write(&path, rendered)?;
-                    *archived += 1;
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -5660,7 +5862,8 @@ async fn harness_session_start(
         return Ok(());
     }
     enter_hook_cwd(&input)?;
-    let memory = memory_config_for_command(&resolve_hook_config_path(config), root, backend)?;
+    let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
+    let memory = memory_config_for_command(&hook_cfg, root, backend)?;
     let anchor_store = open_anchor_store(&memory);
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let backend_handle = open_memory_backend(&memory).ok();
@@ -5693,7 +5896,7 @@ async fn harness_pre_compact(
 ) -> Result<()> {
     let input = read_hook_input()?;
     enter_hook_cwd(&input)?;
-    let config = resolve_hook_config_path(config);
+    let config = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
     let memory = memory_config_for_command(&config, root.clone(), backend)?;
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let anchor_store = open_anchor_store(&memory);
@@ -5771,7 +5974,8 @@ async fn antigravity_session_start(
         return Ok(());
     }
     enter_hook_cwd(&input)?;
-    let memory = memory_config_for_command(&resolve_hook_config_path(config), root, backend)?;
+    let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
+    let memory = memory_config_for_command(&hook_cfg, root, backend)?;
     let anchor_store = open_anchor_store(&memory);
     let key = SessionKey::new(None, input.session_id.clone(), None);
     let Some(anchor) = resolve_hook_recovery_anchor(&anchor_store, None, &key, false).await else {
@@ -5806,7 +6010,8 @@ async fn antigravity_stop(
         return Ok(());
     }
     let _ = enter_hook_cwd(&input);
-    if let Ok(memory) = memory_config_for_command(&resolve_hook_config_path(config), root, backend)
+    let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
+    if let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend)
     {
         let anchor_store = open_anchor_store(&memory);
         let key = SessionKey::new(None, input.session_id.clone(), None);
@@ -7264,27 +7469,65 @@ fn open_backend_for_command(
     open_memory_backend(&config)
 }
 
-fn resolve_hook_config_path(config: PathBuf) -> PathBuf {
-    if config.exists() || config != Path::new(DEFAULT_CONFIG) {
+fn resolve_hook_config_path_with(
+    config: PathBuf,
+    cwd: Option<&Path>,
+    env_config: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    // 1. Explicit --config always wins.
+    if config != Path::new(DEFAULT_CONFIG) {
         return config;
     }
-    if let Some(explicit) = env::var_os("ARTESIAN_CONFIG").filter(|p| !p.is_empty()) {
-        let path = PathBuf::from(explicit);
-        if path.exists() {
-            return path;
+    // 2. $ARTESIAN_CONFIG takes precedence over project-local files so hooks never shadow Qdrant.
+    if let Some(explicit) = env_config {
+        if explicit.exists() {
+            return explicit.to_path_buf();
         }
     }
-    let config_home = env::var_os("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().ok().map(|home| home.join(".config")));
-    if let Some(home) = config_home {
-        let candidate = home.join("artesian").join(DEFAULT_CONFIG);
-        if candidate.exists() {
+    // 3. Nearest ancestor artesian.toml walking up from payload cwd.
+    if let Some(start) = cwd {
+        for ancestor in start.ancestors() {
+            let candidate = ancestor.join(DEFAULT_CONFIG);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    // 4. $XDG_CONFIG_HOME/artesian/artesian.toml or ~/.config/artesian/artesian.toml.
+    let config_home = xdg_config_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".config")));
+    if let Some(base) = config_home {
+        let candidate = base.join("artesian").join(DEFAULT_CONFIG);
+        if candidate.is_file() {
             return candidate;
         }
     }
+    // 5. Fallback to default path (only then does the caller fall back to local .artesian/).
     config
+}
+
+fn resolve_hook_config_path_for_cwd(config: PathBuf, payload_cwd: Option<&Path>) -> PathBuf {
+    let current = env::current_dir().ok();
+    let cwd = payload_cwd
+        .filter(|p| !p.as_os_str().is_empty())
+        .or(current.as_deref());
+    let env_config = env::var_os("ARTESIAN_CONFIG")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let home = home_dir().ok();
+    resolve_hook_config_path_with(
+        config,
+        cwd,
+        env_config.as_deref(),
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+    )
 }
 
 fn memory_config_for_command(
@@ -8621,10 +8864,59 @@ mod tests {
         let agy_val: Value =
             serde_json::from_str(&fs::read_to_string(&agy_hooks).unwrap()).unwrap();
         assert!(agy_val.get("orca-status").is_some());
-        assert!(agy_val.get("artesian-memory").is_some());
+        assert!(agy_val.get("artesian-memory").is_none());
+        mcp_doctor::validate_hooks_json_schema(&agy_val)
+            .expect("installed antigravity hooks.json must match standard schema");
+        let start_cmd = agy_val["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("SessionStart command string");
+        let stop_cmd = agy_val["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("Stop command string");
+        assert!(
+            start_cmd.starts_with('/') || start_cmd.starts_with("\"/"),
+            "expected absolute binary path: {start_cmd}"
+        );
+        assert!(start_cmd.contains("hooks antigravity session-start --config /tmp/test-artesian.toml"));
+        assert!(!start_cmd.contains("--root .artesian"));
+        assert!(stop_cmd.contains("hooks antigravity stop --config /tmp/test-artesian.toml"));
+        assert!(!stop_cmd.contains("--root .artesian"));
+        assert_eq!(agy_val["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 10);
+        assert_eq!(agy_val["hooks"]["Stop"][0]["hooks"][0]["timeout"], 10);
+
+        // Legacy broken top-level artesian-memory entry is migrated away without losing orca-status
+        // or unrelated handlers inside hooks.Stop.
+        fs::write(
+            &agy_hooks,
+            serde_json::to_string_pretty(&json!({
+                "orca-status": {"Stop": [{"type": "command", "command": "orca-hook"}]},
+                "artesian-memory": {
+                    "SessionStart": [{"type": "command", "command": "artesian hooks antigravity session-start --root .artesian"}]
+                },
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": "echo keep-me"}]}]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(install_antigravity_hooks_at(&agy_hooks, None).unwrap());
+        let migrated: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_hooks).unwrap()).unwrap();
+        assert!(migrated.get("orca-status").is_some());
+        assert!(migrated.get("artesian-memory").is_none());
+        assert_eq!(count_hook_command(&migrated, "Stop", "echo keep-me"), 1);
+        let migrated_start = migrated["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(migrated_start.ends_with("hooks antigravity session-start"));
+        assert!(!migrated_start.contains("--root .artesian"));
         assert_eq!(
-            agy_val["artesian-memory"]["SessionStart"][0]["command"],
-            "artesian hooks antigravity session-start --config /tmp/test-artesian.toml --root .artesian"
+            migrated["hooks"]["Stop"][1]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("hooks antigravity stop"),
+            true
         );
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -8912,5 +9204,372 @@ agent = "claude-code"
         assert_eq!(entry["env"]["CUSTOM_VAR"], "123");
         assert_eq!(entry["env"]["ARTESIAN_MCP_TOOL_HINT"], MCP_TOOL_HINT);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn plugins_artesian_hooks_json_uses_valid_hooks_schema() {
+        let plugin_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/artesian");
+        let hooks_path = plugin_root.join("hooks.json");
+        let text = fs::read_to_string(&hooks_path).expect("read plugins/artesian/hooks.json");
+        let val: Value = serde_json::from_str(&text).expect("parse hooks.json");
+        mcp_doctor::validate_hooks_json_schema(&val).expect("valid hooks.json schema");
+        assert!(val.get("artesian-memory").is_none());
+        for (event, expected_subcmd) in [("SessionStart", "session-start"), ("Stop", "stop")] {
+            let cmd = val["hooks"][event][0]["hooks"][0]["command"]
+                .as_str()
+                .expect("command string");
+            assert_eq!(
+                cmd,
+                format!("\"${{PLUGIN_ROOT}}/bin/artesian\" hooks antigravity {expected_subcmd}")
+            );
+            assert!(!cmd.contains("--root .artesian"));
+        }
+    }
+
+    #[test]
+    fn plugins_artesian_version_parity() {
+        let plugin_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/artesian");
+        let read_ver = |rel: &str| {
+            let val: Value =
+                serde_json::from_str(&fs::read_to_string(plugin_root.join(rel)).unwrap()).unwrap();
+            val["version"].as_str().unwrap().to_string()
+        };
+        let manifest_ver = read_ver("plugin.json");
+        let claude_ver = read_ver(".claude-plugin/plugin.json");
+        let launcher = fs::read_to_string(plugin_root.join("bin/artesian-mcp")).unwrap();
+        let launcher_ver =
+            mcp_doctor::extract_launcher_version(&launcher).expect("VERSION in bin/artesian-mcp");
+        assert_eq!(manifest_ver, claude_ver);
+        assert_eq!(manifest_ver, launcher_ver);
+    }
+
+    #[test]
+    fn resolve_hook_config_path_precedence_and_no_shadowing() {
+        let tmp = temp_path("hook-cfg-resolve");
+        let nested_cwd = tmp.join("repo/packages/app");
+        let repo_cfg = tmp.join("repo/artesian.toml");
+        let explicit_cfg = tmp.join("explicit.toml");
+        let env_cfg = tmp.join("env.toml");
+        let xdg_dir = tmp.join("xdg");
+        let xdg_cfg = xdg_dir.join("artesian/artesian.toml");
+        let home_dir = tmp.join("home");
+        let home_cfg = home_dir.join(".config/artesian/artesian.toml");
+        let unconfigured_cwd = Path::new("/tmp");
+
+        fs::create_dir_all(&nested_cwd).unwrap();
+        fs::create_dir_all(xdg_cfg.parent().unwrap()).unwrap();
+        fs::create_dir_all(home_cfg.parent().unwrap()).unwrap();
+        fs::write(&repo_cfg, "mode = \"memory\"\n").unwrap();
+        fs::write(&explicit_cfg, "mode = \"memory\"\n").unwrap();
+        fs::write(&env_cfg, "mode = \"memory\"\n").unwrap();
+        fs::write(&xdg_cfg, "mode = \"memory\"\n").unwrap();
+        fs::write(&home_cfg, "mode = \"memory\"\n").unwrap();
+
+        // 1. Explicit --config wins over everything.
+        assert_eq!(
+            resolve_hook_config_path_with(
+                explicit_cfg.clone(),
+                Some(&nested_cwd),
+                Some(&env_cfg),
+                Some(&xdg_dir),
+                Some(&home_dir),
+            ),
+            explicit_cfg
+        );
+        // 2. $ARTESIAN_CONFIG wins even from /tmp or when ancestor artesian.toml exists.
+        assert_eq!(
+            resolve_hook_config_path_with(
+                PathBuf::from(DEFAULT_CONFIG),
+                Some(unconfigured_cwd),
+                Some(&env_cfg),
+                Some(&xdg_dir),
+                Some(&home_dir),
+            ),
+            env_cfg
+        );
+        assert_eq!(
+            resolve_hook_config_path_with(
+                PathBuf::from(DEFAULT_CONFIG),
+                Some(&nested_cwd),
+                Some(&env_cfg),
+                Some(&xdg_dir),
+                Some(&home_dir),
+            ),
+            env_cfg
+        );
+        // 3. Nearest ancestor artesian.toml from payload cwd wins over XDG/home.
+        assert_eq!(
+            resolve_hook_config_path_with(
+                PathBuf::from(DEFAULT_CONFIG),
+                Some(&nested_cwd),
+                None,
+                Some(&xdg_dir),
+                Some(&home_dir),
+            ),
+            repo_cfg
+        );
+        // 4. From /tmp (no ancestor artesian.toml), resolves XDG then ~/.config.
+        assert_eq!(
+            resolve_hook_config_path_with(
+                PathBuf::from(DEFAULT_CONFIG),
+                Some(unconfigured_cwd),
+                None,
+                Some(&xdg_dir),
+                Some(&home_dir),
+            ),
+            xdg_cfg
+        );
+        assert_eq!(
+            resolve_hook_config_path_with(
+                PathBuf::from(DEFAULT_CONFIG),
+                Some(unconfigured_cwd),
+                None,
+                None,
+                Some(&home_dir),
+            ),
+            home_cfg
+        );
+        // 5. Only falls back to default (local .artesian/) when no config exists anywhere.
+        assert_eq!(
+            resolve_hook_config_path_with(
+                PathBuf::from(DEFAULT_CONFIG),
+                Some(unconfigured_cwd),
+                None,
+                None,
+                Some(&tmp.join("empty-home")),
+            ),
+            PathBuf::from(DEFAULT_CONFIG)
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_memory_store_and_find_parse_record_semantics_flags() {
+        // Large clap Command trees exceed the default 2MB debug test-thread stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let store_cli = Cli::try_parse_from([
+                    "artesian",
+                    "memory",
+                    "store",
+                    "hello world",
+                    "--record-kind",
+                    "record",
+                    "--evidence-ref",
+                    "commit:abc123",
+                    "--supersedes-id",
+                    "node-old",
+                    "--okf-type",
+                    "Decision",
+                ])
+                .expect("parse store flags");
+                match store_cli.command {
+                    Command::Memory {
+                        command:
+                            MemoryCommand::Store {
+                                record_kind,
+                                evidence_ref,
+                                supersedes_id,
+                                concept_type,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(record_kind, Some(aquifer::RecordKind::Record));
+                        assert_eq!(evidence_ref.as_deref(), Some("commit:abc123"));
+                        assert_eq!(supersedes_id.as_deref(), Some("node-old"));
+                        assert_eq!(concept_type.as_deref(), Some("Decision"));
+                    }
+                    _ => panic!("expected MemoryCommand::Store"),
+                }
+
+                let find_cli = Cli::try_parse_from([
+                    "artesian",
+                    "memory",
+                    "find",
+                    "decision",
+                    "--record-kind",
+                    "state",
+                    "--evidence-ref",
+                    "file:README.md",
+                    "--supersedes-id",
+                    "node-prev",
+                    "--okf-type",
+                    "Runbook",
+                ])
+                .expect("parse find flags");
+                match find_cli.command {
+                    Command::Memory {
+                        command:
+                            MemoryCommand::Find {
+                                record_kind,
+                                evidence_ref,
+                                supersedes_id,
+                                okf_type,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(record_kind, Some(aquifer::RecordKind::State));
+                        assert_eq!(evidence_ref.as_deref(), Some("file:README.md"));
+                        assert_eq!(supersedes_id.as_deref(), Some("node-prev"));
+                        assert_eq!(okf_type.as_deref(), Some("Runbook"));
+                    }
+                    _ => panic!("expected MemoryCommand::Find"),
+                }
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+
+    #[tokio::test]
+    async fn memory_evict_dispatches_via_configured_backend() {
+        use std::{future::Future, pin::Pin, sync::Mutex};
+
+        type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct MockEvictBackend {
+            records: Mutex<Vec<MemoryRecord>>,
+            archived_ids: Mutex<Vec<String>>,
+            forgotten_nodes: Mutex<Vec<String>>,
+        }
+
+        impl MemoryBackend for MockEvictBackend {
+            fn find(&self, query: MemoryQuery) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
+                let records = self.records.lock().unwrap().clone();
+                Box::pin(async move {
+                    Ok(records
+                        .into_iter()
+                        .filter(|r| {
+                            r.project.as_deref().unwrap_or(SHARED_PROJECT)
+                                == query.effective_project()
+                                && (query.include_archived || r.state == MemoryState::Active)
+                        })
+                        .map(|r| SearchHit::keyword(r, 1.0))
+                        .collect())
+                })
+            }
+            fn store(&self, _m: StoreMemory) -> BoxFut<'_, aquifer::MemoryResult<MemoryRecord>> {
+                Box::pin(async { unimplemented!() })
+            }
+            fn get_node(&self, _id: &str) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn projects(&self) -> BoxFut<'_, aquifer::MemoryResult<Vec<String>>> {
+                Box::pin(async { Ok(vec!["alpha".to_string()]) })
+            }
+            fn transition_revision(
+                &self,
+                _node: aquifer::revision::QualifiedNode,
+                ids: Vec<aquifer::MemoryId>,
+                change: aquifer::revision::ProjectionChange,
+            ) -> BoxFut<'_, aquifer::MemoryResult<Vec<MemoryRecord>>> {
+                let mut records = self.records.lock().unwrap();
+                let mut archived = self.archived_ids.lock().unwrap();
+                let mut out = Vec::new();
+                for id in ids {
+                    if let Some(rec) = records.iter_mut().find(|r| r.id == id) {
+                        if matches!(change, aquifer::revision::ProjectionChange::Retire) {
+                            rec.state = MemoryState::Archived;
+                            archived.push(rec.id.to_string());
+                        }
+                        out.push(rec.clone());
+                    }
+                }
+                Box::pin(async move { Ok(out) })
+            }
+            fn forget(
+                &self,
+                node_id: &str,
+                _reason: &str,
+            ) -> BoxFut<'_, aquifer::MemoryResult<aquifer::ForgetReport>> {
+                let node_id = node_id.to_string();
+                let mut records = self.records.lock().unwrap();
+                let before = records.len();
+                records.retain(|r| r.node_id != node_id);
+                let deleted = before - records.len();
+                if deleted > 0 {
+                    self.forgotten_nodes.lock().unwrap().push(node_id.clone());
+                }
+                Box::pin(async move {
+                    Ok(aquifer::ForgetReport {
+                        node_id,
+                        deleted_points: deleted,
+                        scrubbed_artifacts: 0,
+                        audit_recorded: true,
+                    })
+                })
+            }
+        }
+
+        let old_ts = chrono::Utc::now() - chrono::Duration::days(120);
+        let mut stale = MemoryRecord::new(
+            aquifer::MemoryId::new("id-stale"),
+            "node-stale",
+            "old alpha note",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        stale.project = Some("alpha".to_string());
+        stale.created_at = old_ts;
+        let mut archived = MemoryRecord::new(
+            aquifer::MemoryId::new("id-arch"),
+            "node-arch",
+            "already archived",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        archived.project = Some("shared".to_string());
+        archived.state = MemoryState::Archived;
+        archived.created_at = old_ts;
+
+        let mock = MockEvictBackend {
+            records: Mutex::new(vec![stale, archived]),
+            archived_ids: Mutex::new(Vec::new()),
+            forgotten_nodes: Mutex::new(Vec::new()),
+        };
+
+        // Soft-archive pass dispatches via transition_revision across all discovered projects.
+        let soft_policy = EvictionPolicy {
+            ttl_days: Some(30.0),
+            lru: false,
+            min_strength: None,
+            max_keep: None,
+            hard: false,
+            decay_config: DecayConfig::default(),
+        };
+        let (_report, archived_count, deleted_count, pending_log) =
+            run_evict_on_backend(&mock, &soft_policy, None, false)
+                .await
+                .unwrap();
+        assert_eq!(archived_count, 1);
+        assert_eq!(deleted_count, 0);
+        assert_eq!(pending_log.len(), 1);
+        assert_eq!(
+            *mock.archived_ids.lock().unwrap(),
+            vec!["id-stale".to_string()]
+        );
+
+        // Hard-delete pass dispatches via forget (and skips re-logging audit_recorded=true).
+        let hard_policy = EvictionPolicy {
+            ttl_days: None,
+            lru: false,
+            min_strength: None,
+            max_keep: None,
+            hard: true,
+            decay_config: DecayConfig::default(),
+        };
+        let (_report, archived_count, deleted_count, pending_log) =
+            run_evict_on_backend(&mock, &hard_policy, None, false)
+                .await
+                .unwrap();
+        assert_eq!(archived_count, 0);
+        assert_eq!(deleted_count, 2);
+        assert!(pending_log.is_empty());
+        let forgotten = mock.forgotten_nodes.lock().unwrap().clone();
+        assert!(forgotten.contains(&"node-stale".to_string()));
+        assert!(forgotten.contains(&"node-arch".to_string()));
     }
 }

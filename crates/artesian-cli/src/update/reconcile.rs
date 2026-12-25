@@ -81,6 +81,23 @@ const EMBEDDED_PLUGIN_FILES: &[(&str, &str, bool)] = &[
         include_str!("../../../../plugins/artesian/plugin.json"),
         false,
     ),
+    (
+        "rules/artesian-memory.md",
+        include_str!("../../../../plugins/artesian/rules/artesian-memory.md"),
+        false,
+    ),
+    (
+        "skills/artesian-setup/SKILL.md",
+        include_str!("../../../../plugins/artesian/skills/artesian-setup/SKILL.md"),
+        false,
+    ),
+];
+
+const PLUGIN_SYNC_ASSET_PATHS: &[&str] = &[
+    "rules/artesian-memory.md",
+    "skills/artesian-setup/SKILL.md",
+    "hooks.json",
+    "bin/artesian-mcp",
 ];
 
 fn unique_tmp_path(path: &Path) -> PathBuf {
@@ -218,19 +235,38 @@ pub(super) fn reconcile_shadowed_binaries_in(
 }
 
 fn sync_embedded_plugin(dir: &Path, report_only: bool) -> Vec<String> {
+    sync_plugin_files("Antigravity", dir, EMBEDDED_PLUGIN_FILES, true, report_only)
+}
+
+fn sync_plugin_assets(label: &str, dir: &Path, report_only: bool) -> Vec<String> {
+    let assets: Vec<(&str, &str, bool)> = EMBEDDED_PLUGIN_FILES
+        .iter()
+        .copied()
+        .filter(|(rel, _, _)| PLUGIN_SYNC_ASSET_PATHS.contains(rel))
+        .collect();
+    sync_plugin_files(label, dir, &assets, false, report_only)
+}
+
+fn sync_plugin_files(
+    label: &str,
+    dir: &Path,
+    files: &[(&str, &str, bool)],
+    verify_launcher: bool,
+    report_only: bool,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return lines;
     };
     if meta.file_type().is_symlink() || dir.join(".git").exists() {
         lines.push(format!(
-            "  Antigravity: skipped {} (symlink or git checkout)",
+            "  {label}: skipped {} (symlink or git checkout)",
             dir.display()
         ));
         return lines;
     }
     let mut updated = 0usize;
-    for &(rel, body, executable) in EMBEDDED_PLUGIN_FILES {
+    for &(rel, body, executable) in files {
         let dest = dir.join(rel);
         let unchanged = fs::read(&dest).ok().as_deref() == Some(body.as_bytes());
         if unchanged {
@@ -241,7 +277,7 @@ fn sync_embedded_plugin(dir: &Path, report_only: bool) -> Vec<String> {
             let mode = if executable { 0o755 } else { 0o644 };
             if let Err(err) = atomic_write_file(&dest, body.as_bytes(), mode) {
                 lines.push(format!(
-                    "  Antigravity: failed to update {} ({err})",
+                    "  {label}: failed to update {} ({err})",
                     dest.display()
                 ));
                 return lines;
@@ -263,7 +299,7 @@ fn sync_embedded_plugin(dir: &Path, report_only: bool) -> Vec<String> {
     if stray_empty {
         if report_only {
             lines.push(format!(
-                "  Antigravity: stray empty directory {} (would remove)",
+                "  {label}: stray empty directory {} (would remove)",
                 stray_root.display()
             ));
         } else {
@@ -274,20 +310,22 @@ fn sync_embedded_plugin(dir: &Path, report_only: bool) -> Vec<String> {
     if report_only {
         if updated > 0 {
             lines.push(format!(
-                "  Antigravity: {updated} plugin file(s) out of date in {}",
+                "  {label}: {updated} plugin file(s) out of date in {}",
                 dir.display()
             ));
         } else {
-            lines.push(format!("  Antigravity: up to date ({})", dir.display()));
+            lines.push(format!("  {label}: up to date ({})", dir.display()));
         }
     } else {
         lines.push(format!(
-            "  Antigravity: synced ({updated} file(s) updated) in {}",
+            "  {label}: synced ({updated} file(s) updated) in {}",
             dir.display()
         ));
-        let launcher = dir.join("bin/artesian-mcp");
-        if launcher.is_file() {
-            lines.push(verify_plugin_launcher("Antigravity", &launcher));
+        if verify_launcher {
+            let launcher = dir.join("bin/artesian-mcp");
+            if launcher.is_file() {
+                lines.push(verify_plugin_launcher(label, &launcher));
+            }
         }
     }
     lines
@@ -445,6 +483,9 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
         } else {
             lines.push("  Claude Code: `claude` CLI not found; skipped plugin update".to_string());
         }
+        if let Some(claude_dir) = crate::mcp_doctor::claude_plugin_install_dir(home) {
+            lines.extend(sync_plugin_assets("Claude Code", &claude_dir, report_only));
+        }
     }
 
     // Codex
@@ -510,6 +551,9 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
                 }
             };
             if let Some(launcher) = launcher {
+                if let Some(plugin_dir) = launcher.parent().and_then(Path::parent) {
+                    lines.extend(sync_plugin_assets("Codex", plugin_dir, report_only));
+                }
                 lines.push(verify_plugin_launcher("Codex", &launcher));
             }
         } else {
@@ -518,6 +562,9 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
                 lines.push(pull_git_ff_only("Codex marketplace", &marketplace));
             }
             if let Some(launcher) = latest_codex_launcher(&codex_cache) {
+                if let Some(plugin_dir) = launcher.parent().and_then(Path::parent) {
+                    lines.extend(sync_plugin_assets("Codex", plugin_dir, report_only));
+                }
                 lines.push(verify_plugin_launcher("Codex", &launcher));
             }
         }
@@ -929,6 +976,56 @@ mod tests {
             .permissions()
             .mode();
         assert_ne!(launcher_mode & 0o111, 0);
+        assert!(plugin.join("rules/artesian-memory.md").is_file());
+        assert!(plugin.join("skills/artesian-setup/SKILL.md").is_file());
+        let hooks: Value =
+            serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap()).unwrap();
+        assert!(hooks.get("hooks").is_some());
+        assert!(hooks.get("artesian-memory").is_none());
+    }
+
+    #[test]
+    fn sync_plugin_assets_updates_claude_and_codex_plugin_dirs() {
+        let dir = TempDir::new("update-assets-sync");
+        for label in ["Claude Code", "Codex"] {
+            let plugin = dir.path().join(label.replace(' ', "-"));
+            fs::create_dir_all(&plugin).unwrap();
+            fs::write(plugin.join("hooks.json"), r#"{"artesian-memory":{}}"#).unwrap();
+
+            let report = sync_plugin_assets(label, &plugin, true);
+            assert!(
+                report.iter().any(|l| l.contains("out of date")),
+                "{label}: {report:?}"
+            );
+            assert!(!plugin.join("rules/artesian-memory.md").exists());
+
+            let out = sync_plugin_assets(label, &plugin, false);
+            assert!(
+                out.iter().any(|l| l.contains("synced (4 file(s) updated)")),
+                "{label}: {out:?}"
+            );
+            assert!(plugin.join("rules/artesian-memory.md").is_file());
+            assert!(plugin.join("skills/artesian-setup/SKILL.md").is_file());
+            let hooks: Value =
+                serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap())
+                    .unwrap();
+            assert!(hooks.get("hooks").is_some());
+            assert!(hooks.get("artesian-memory").is_none());
+            let mode = fs::metadata(plugin.join("bin/artesian-mcp"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0);
+
+            // Second sync is idempotent.
+            let second = sync_plugin_assets(label, &plugin, false);
+            assert!(
+                second
+                    .iter()
+                    .any(|l| l.contains("synced (0 file(s) updated)")),
+                "{label}: {second:?}"
+            );
+        }
     }
 
     #[test]

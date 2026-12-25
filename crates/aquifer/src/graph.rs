@@ -235,12 +235,48 @@ pub fn records_by_node_ids(records: &[MemoryRecord], node_ids: Vec<String>) -> V
         .collect()
 }
 
+pub fn is_retraction_tombstone(record: &MemoryRecord) -> bool {
+    record.node_id.starts_with("retract:")
+        || record.source.as_deref() == Some("artesian.retract")
+}
+
+/// Qualified identity + revision generation key for graph traversal deduplication.
+pub(crate) type GraphNodeKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+);
+
+pub(crate) fn graph_node_key(record: &MemoryRecord) -> GraphNodeKey {
+    (
+        record.project.clone(),
+        record.scope.map(|scope| scope.as_str().to_string()),
+        record.agent_id.clone(),
+        record.session_id.clone(),
+        record.task_id.clone(),
+        record.user_id.clone(),
+        record.node_id.clone(),
+        record
+            .metadata
+            .get(crate::revision::GROUP)
+            .cloned()
+            .unwrap_or_else(|| record.id.to_string()),
+    )
+}
+
 pub fn expand_hits_with_neighbors<'a, B: MemoryBackend + ?Sized>(
     backend: &'a B,
     hits: Vec<SearchHit>,
     hops: usize,
 ) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
-    expand_matching_neighbors(backend, hits, hops, |_| true)
+    expand_matching_neighbors(backend, hits, hops, None, |record| {
+        record.is_memory_entity() && !is_retraction_tombstone(record)
+    })
 }
 
 /// Expand seeded search hits while retaining the recall query's project, owner and lifecycle filters.
@@ -250,16 +286,20 @@ pub fn expand_scoped_neighbors<'a, B: MemoryBackend + ?Sized>(
     hops: usize,
     query: &'a crate::MemoryQuery,
 ) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
-    expand_matching_neighbors(backend, hits, hops, |record| {
+    let allow_retracted = query.include_archived || query.include_retracted;
+    expand_matching_neighbors(backend, hits, hops, Some(query), move |record| {
         let state_ok = match record.state {
             crate::MemoryState::Active => true,
             crate::MemoryState::Archived => query.include_archived,
-            crate::MemoryState::Retracted => query.include_archived || query.include_retracted,
+            crate::MemoryState::Retracted => allow_retracted,
         };
         let session_ok =
             crate::query_requests_session_records(query) || !crate::is_session_record(record);
+        let tombstone_ok = allow_retracted || !is_retraction_tombstone(record);
         state_ok
             && session_ok
+            && tombstone_ok
+            && record.is_memory_entity()
             && crate::files::matches_tenancy(record, query)
             && query.matches_tags(&record.tags)
             && query.matches_record_kind(record)
@@ -270,23 +310,60 @@ fn expand_matching_neighbors<'a, B: MemoryBackend + ?Sized>(
     backend: &'a B,
     hits: Vec<SearchHit>,
     hops: usize,
+    scope_query: Option<&'a crate::MemoryQuery>,
     eligible: impl Fn(&MemoryRecord) -> bool + Send + 'a,
 ) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
     async move {
-        let mut seen: BTreeSet<String> =
-            hits.iter().map(|hit| hit.record.node_id.clone()).collect();
+        let mut seen: BTreeSet<GraphNodeKey> = hits
+            .iter()
+            .map(|hit| graph_node_key(&hit.record))
+            .collect();
+        let min_direct = hits
+            .iter()
+            .map(|hit| hit.score)
+            .filter(|score| score.is_finite() && *score > 0.0)
+            .fold(f32::INFINITY, f32::min);
+        let min_direct = if min_direct.is_finite() {
+            min_direct
+        } else {
+            1.0
+        };
+        let max_direct = hits
+            .iter()
+            .map(|hit| hit.score)
+            .filter(|score| score.is_finite() && *score > 0.0)
+            .fold(0.0_f32, f32::max);
         let seed_count = hits.len();
         let mut expanded = hits;
         let mut appended = 0usize;
         for i in 0..seed_count {
-            let neighbors = backend
-                .neighbors_for_record(&expanded[i].record, hops)
-                .await?;
+            let seed_score = expanded[i].score;
+            let neighbors = match scope_query {
+                Some(query) => {
+                    backend
+                        .neighbors_scoped(&expanded[i].record, hops, query)
+                        .await?
+                }
+                None => {
+                    backend
+                        .neighbors_for_record(&expanded[i].record, hops)
+                        .await?
+                }
+            };
             for record in neighbors {
-                if eligible(&record) && seen.insert(record.node_id.clone()) {
+                if eligible(&record) && seen.insert(graph_node_key(&record)) {
+                    let seed_ratio = if max_direct > 0.0 && seed_score.is_finite() && seed_score > 0.0
+                    {
+                        (seed_score / max_direct).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    // Bounded secondary rank strictly in (0.0, min_direct): below direct hits, above dropped.
+                    let decay = 1.0 / (1.0 + appended as f32 * 0.05);
+                    let score = (min_direct * 0.5) * (0.5 + 0.5 * seed_ratio) * decay;
                     expanded.push(SearchHit {
                         record,
-                        score: 0.0,
+                        score,
                         source: SearchSource::Keyword,
                         telemetry: Default::default(),
                     });
@@ -334,5 +411,78 @@ fn relation_entities(relation: &Relation) -> [String; 2] {
 fn push_unique(values: &mut Vec<String>, value: String) {
     if !values.contains(&value) {
         values.push(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MemoryId, MemoryTier, StoreMemory};
+
+    struct StubBackend(Vec<MemoryRecord>);
+
+    impl MemoryBackend for StubBackend {
+        fn find(&self, _query: crate::MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+            async { Ok(Vec::new()) }.boxed()
+        }
+        fn store(&self, _memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+            async { Err(crate::MemoryError::BackendUnavailable("stub".into())) }.boxed()
+        }
+        fn get_node(&self, _node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+            async { Ok(None) }.boxed()
+        }
+        fn neighbors_for_record(
+            &self,
+            _record: &MemoryRecord,
+            _hops: usize,
+        ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+            let records = self.0.clone();
+            async move { Ok(records) }.boxed()
+        }
+    }
+
+    fn make_record(id: &str, node_id: &str, project: &str, generation: Option<&str>) -> MemoryRecord {
+        let mut record = MemoryRecord::new(
+            MemoryId::new(id),
+            node_id,
+            format!("body {id}"),
+            vec![],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        record.project = Some(project.into());
+        if let Some(generation) = generation {
+            record
+                .metadata
+                .insert(crate::revision::GROUP.into(), generation.into());
+        }
+        record
+    }
+
+    #[tokio::test]
+    async fn expand_scoped_neighbors_excludes_tombstones_assigns_secondary_score_and_dedups_by_qualified_gen() {
+        let seed = make_record("seed-id", "node:seed", "proj-a", Some("g1"));
+        let tombstone = make_record("tomb-id", "retract:node:old", "proj-a", Some("g1"));
+        let neighbor_g1 = make_record("n-g1", "node:same", "proj-a", Some("g1"));
+        let neighbor_g2 = make_record("n-g2", "node:same", "proj-a", Some("g2"));
+        let neighbor_dup = make_record("n-g1-dup", "node:same", "proj-a", Some("g1"));
+        let backend = StubBackend(vec![tombstone, neighbor_g1, neighbor_g2, neighbor_dup]);
+
+        let query = crate::MemoryQuery::new("test").with_project("proj-a");
+        let expanded = expand_scoped_neighbors(
+            &backend,
+            vec![SearchHit::keyword(seed, 0.8)],
+            1,
+            &query,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(expanded.len(), 3, "tombstone & dup excluded, g1 & g2 kept");
+        assert_eq!(expanded[0].record.id.as_str(), "seed-id");
+        assert_eq!(expanded[1].record.id.as_str(), "n-g1");
+        assert_eq!(expanded[2].record.id.as_str(), "n-g2");
+        assert!(expanded[1].score > 0.0 && expanded[1].score < expanded[0].score);
+        assert!(expanded[2].score > 0.0 && expanded[2].score < expanded[1].score);
     }
 }

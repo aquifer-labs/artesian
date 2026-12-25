@@ -48,6 +48,8 @@ pub enum FilterCondition {
     Exists {
         field: String,
     },
+    /// Nested boolean group evaluated as a single condition (e.g. an OR group ANDed in `must`).
+    Nested(Filter),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -111,19 +113,21 @@ impl Filter {
         } else {
             project
         };
-        self.should.push(FilterCondition::Eq {
+        let mut union = Self::default();
+        union.should.push(FilterCondition::Eq {
             field: "project".to_string(),
             value: FilterValue::String(project.to_string()),
         });
         if project != SHARED_PROJECT {
-            self.should.push(FilterCondition::Eq {
+            union.should.push(FilterCondition::Eq {
                 field: "project".to_string(),
                 value: FilterValue::String(SHARED_PROJECT.to_string()),
             });
         }
-        self.should.push(FilterCondition::Exists {
+        union.should.push(FilterCondition::Exists {
             field: "project".to_string(),
         });
+        self.must.push(FilterCondition::Nested(union));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -887,6 +891,7 @@ fn payload_matches_condition(payload: &Value, condition: &FilterCondition) -> bo
             let values = field_values(payload, field);
             values.is_empty() || values.into_iter().all(Value::is_null)
         }
+        FilterCondition::Nested(nested) => payload_matches_filter(payload, nested),
     }
 }
 

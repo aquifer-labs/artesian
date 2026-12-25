@@ -642,7 +642,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
     assert_eq!(default_find.hits.len(), 1);
     assert_eq!(default_find.hits[0].node_id, "node:anchor");
 
-    let expanded_find = server
+    let capped_find = server
         .memory_find(Parameters(FindRequest {
             record_kind: None,
             collection: None,
@@ -665,6 +665,34 @@ async fn memory_find_expand_includes_relation_neighbor() {
             project: None,
         }))
         .await
+        .expect("capped expanded find should succeed")
+        .0;
+    assert_eq!(capped_find.hits.len(), 1);
+    assert_eq!(capped_find.hits[0].node_id, "node:anchor");
+
+    let expanded_find = server
+        .memory_find(Parameters(FindRequest {
+            record_kind: None,
+            collection: None,
+            tags_all: Vec::new(),
+            tags_any: Vec::new(),
+            query: Some("needle".to_string()),
+            limit: Some(2),
+            node_id: None,
+            node_ids: None,
+            sort_by: None,
+            include_archived: None,
+            include_retracted: None,
+            track_access: None,
+            expand: Some(true),
+            scope: None,
+            agent_id: None,
+            session_id: None,
+            task_id: None,
+            user_id: None,
+            project: None,
+        }))
+        .await
         .expect("expanded find should succeed")
         .0;
     let nodes = expanded_find
@@ -672,8 +700,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
         .iter()
         .map(|hit| hit.node_id.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(nodes[0], "node:anchor");
-    assert!(nodes.contains(&"node:neighbor"), "{nodes:?}");
+    assert_eq!(nodes, vec!["node:anchor", "node:neighbor"]);
+    assert!(expanded_find.hits[1].score > 0.0);
+    assert!(expanded_find.hits[1].score < expanded_find.hits[0].score);
 }
 
 #[tokio::test]

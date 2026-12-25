@@ -3823,12 +3823,14 @@ impl MemoryServer {
                 None,
             ));
         }
+        let requested_limit = query.limit;
         let expansion_filter = expand.then(|| query.clone());
         let mut hits = slot
             .backend
             .find(query)
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let expanded = expansion_filter.is_some();
         if let Some(filter) = expansion_filter {
             hits = aquifer::expand_scoped_neighbors(
                 slot.backend.as_ref(),
@@ -3839,14 +3841,17 @@ impl MemoryServer {
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         }
+        hits.retain(|hit| {
+            aquifer::evidence_is_current(
+                slot.headwater_root.as_deref(),
+                hit.record.evidence_ref.as_deref(),
+            )
+        });
+        if expanded {
+            sort_and_cap_expanded_hits(&mut hits, requested_limit);
+        }
         let hits: Vec<FindHit> = hits
             .into_iter()
-            .filter(|hit| {
-                aquifer::evidence_is_current(
-                    slot.headwater_root.as_deref(),
-                    hit.record.evidence_ref.as_deref(),
-                )
-            })
             .map(|hit| find_hit(hit, slot.native_okf))
             .collect();
         if request.track_access != Some(false) {
@@ -4052,6 +4057,7 @@ impl MemoryServer {
             .find(query)
             .await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let expanded = expansion_filter.is_some();
         if let Some(filter) = expansion_filter {
             hits = aquifer::expand_scoped_neighbors(
                 slot.backend.as_ref(),
@@ -4068,6 +4074,9 @@ impl MemoryServer {
                 hit.record.evidence_ref.as_deref(),
             )
         });
+        if expanded {
+            sort_and_cap_expanded_hits(&mut hits, hit_limit);
+        }
         let mut index = String::new();
         let mut seen = std::collections::BTreeSet::new();
         let mut remaining = index_budget;
@@ -8859,6 +8868,17 @@ fn first_line_or_default(input: &str) -> String {
         .to_string()
 }
 
+fn sort_and_cap_expanded_hits(hits: &mut Vec<aquifer::SearchHit>, limit: usize) {
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| right.record.created_at.cmp(&left.record.created_at))
+            .then_with(|| left.record.node_id.cmp(&right.record.node_id))
+    });
+    hits.truncate(limit);
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -9837,5 +9857,155 @@ mod tests {
             }))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn expand_true_ranks_neighbors_below_direct_hits_and_caps_to_limit() {
+        let tempdir = artesian_test_support::TempDir::new("mcp-expand-rank-cap");
+        let server = MemoryServer::new(tempdir.path());
+        for (id, body, relations) in [
+            (
+                "node:seed",
+                "anchorquery primary fact",
+                vec![RelationRequest {
+                    subject: "node:seed".to_string(),
+                    predicate: "related_to".to_string(),
+                    object: "topic:shared".to_string(),
+                    source_node_id: None,
+                }],
+            ),
+            (
+                "node:nbr1",
+                "secondary linked detail one",
+                vec![RelationRequest {
+                    subject: "node:nbr1".to_string(),
+                    predicate: "related_to".to_string(),
+                    object: "topic:shared".to_string(),
+                    source_node_id: None,
+                }],
+            ),
+            (
+                "node:nbr2",
+                "secondary linked detail two",
+                vec![RelationRequest {
+                    subject: "node:nbr2".to_string(),
+                    predicate: "related_to".to_string(),
+                    object: "topic:shared".to_string(),
+                    source_node_id: None,
+                }],
+            ),
+            (
+                "node:nbr3",
+                "secondary linked detail three",
+                vec![RelationRequest {
+                    subject: "node:nbr3".to_string(),
+                    predicate: "related_to".to_string(),
+                    object: "topic:shared".to_string(),
+                    source_node_id: None,
+                }],
+            ),
+            (
+                "retract:node:old",
+                "retracted tombstone detail",
+                vec![RelationRequest {
+                    subject: "retract:node:old".to_string(),
+                    predicate: "related_to".to_string(),
+                    object: "topic:shared".to_string(),
+                    source_node_id: None,
+                }],
+            ),
+        ] {
+            server
+                .memory_store(Parameters(StoreRequest {
+                    collection: None,
+                    concept_type: None,
+                    title: None,
+                    content: body.to_string(),
+                    tags: None,
+                    node_id: Some(id.to_string()),
+                    relations: Some(relations),
+                    source: None,
+                    author_id: None,
+                    confidence: None,
+                    record_kind: None,
+                    evidence_ref: None,
+                    supersedes_id: None,
+                    scope: None,
+                    agent_id: None,
+                    session_id: None,
+                    task_id: None,
+                    user_id: None,
+                    project: None,
+                }))
+                .await
+                .unwrap();
+        }
+
+        let find_res = server
+            .memory_find(Parameters(FindRequest {
+                collection: None,
+                query: Some("anchorquery".to_string()),
+                limit: Some(3),
+                node_id: None,
+                node_ids: None,
+                sort_by: None,
+                record_kind: None,
+                tags_all: Vec::new(),
+                tags_any: Vec::new(),
+                include_archived: None,
+                include_retracted: None,
+                track_access: Some(false),
+                expand: Some(true),
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                project: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(find_res.hits.len(), 3, "{:?}", find_res.hits);
+        assert_eq!(find_res.hits[0].node_id, "node:seed");
+        assert!(find_res.hits[1].score > 0.0 && find_res.hits[1].score < find_res.hits[0].score);
+        assert!(find_res.hits[2].score > 0.0 && find_res.hits[2].score <= find_res.hits[1].score);
+        assert!(
+            find_res
+                .hits
+                .iter()
+                .all(|hit| !hit.node_id.starts_with("retract:"))
+        );
+
+        let ctx_res = server
+            .memory_context(Parameters(ContextRequest {
+                collection: None,
+                query: "anchorquery".to_string(),
+                limit: Some(3),
+                index_chars: Some(2000),
+                goal: None,
+                tags_all: Vec::new(),
+                tags_any: Vec::new(),
+                track_access: Some(false),
+                expand: Some(true),
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                project: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(ctx_res.hits.len(), 3, "{:?}", ctx_res.hits);
+        assert_eq!(ctx_res.hits[0].node_id, "node:seed");
+        assert!(ctx_res.hits[1].score > 0.0 && ctx_res.hits[1].score < ctx_res.hits[0].score);
+        assert!(
+            ctx_res
+                .hits
+                .iter()
+                .all(|hit| !hit.node_id.starts_with("retract:"))
+        );
     }
 }

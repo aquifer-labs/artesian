@@ -1197,6 +1197,259 @@ fn parse_semver_triple(value: &str) -> Option<(u32, u32, u32)> {
     parts.next().is_none().then_some(triple)
 }
 
+fn parse_claude_plugin_install_path(text: &str) -> Option<PathBuf> {
+    let json = serde_json::from_str::<Value>(text).ok()?;
+    let entry = json
+        .get("plugins")
+        .and_then(|p| p.get("artesian@aquifer-labs"))
+        .or_else(|| json.get("artesian@aquifer-labs"))?;
+    let install_path = entry
+        .as_array()
+        .and_then(|arr| arr.first())
+        .or(Some(entry))
+        .and_then(|item| item.get("installPath"))
+        .and_then(Value::as_str)?;
+    let trimmed = install_path.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+pub(crate) fn claude_plugin_install_dir(home: &Path) -> Option<PathBuf> {
+    let claude_path = home.join(".claude/plugins/installed_plugins.json");
+    if let Ok(text) = fs::read_to_string(&claude_path)
+        && let Some(path) = parse_claude_plugin_install_path(&text)
+        && path.is_dir()
+    {
+        return Some(path);
+    }
+    let fallback = home.join(".claude/plugins/artesian");
+    fallback.join("plugin.json").is_file().then_some(fallback)
+}
+
+pub(crate) fn codex_plugin_install_dir(codex_dir: &Path) -> Option<PathBuf> {
+    let cache = codex_dir.join("plugins/cache/aquifer-labs/artesian");
+    fs::read_dir(&cache)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            let ver = parse_semver_triple(&name)?;
+            Some((ver, path))
+        })
+        .max_by_key(|(ver, _)| *ver)
+        .map(|(_, path)| path)
+}
+
+pub(crate) fn extract_launcher_version(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("VERSION") {
+            let rest = rest.trim_start();
+            if let Some(rhs) = rest.strip_prefix('=') {
+                let value = rhs.trim().trim_matches('"').trim_matches('\'');
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn validate_hooks_json_schema(val: &Value) -> std::result::Result<(), String> {
+    let Some(obj) = val.as_object() else {
+        return Err("hooks.json must be a JSON object".to_string());
+    };
+    if obj.contains_key("artesian-memory") {
+        return Err(
+            "hooks.json uses legacy top-level \"artesian-memory\" key instead of {\"hooks\": {...}}"
+                .to_string(),
+        );
+    }
+    let Some(hooks) = obj.get("hooks").and_then(Value::as_object) else {
+        return Err("hooks.json must contain a top-level \"hooks\" object".to_string());
+    };
+    if hooks.is_empty() {
+        return Err("hooks.json \"hooks\" object must define at least one event".to_string());
+    }
+    for (event, groups) in hooks {
+        let Some(groups_arr) = groups.as_array() else {
+            return Err(format!("hooks.{event} must be an array"));
+        };
+        if groups_arr.is_empty() {
+            return Err(format!("hooks.{event} must not be empty"));
+        }
+        for group in groups_arr {
+            let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+                return Err(format!(
+                    "hooks.{event} entries must wrap handlers in a \"hooks\" array"
+                ));
+            };
+            if handlers.is_empty() {
+                return Err(format!("hooks.{event} handler array must not be empty"));
+            }
+            for handler in handlers {
+                let valid = handler
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "command")
+                    && handler
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| !c.trim().is_empty());
+                if !valid {
+                    return Err(format!(
+                        "hooks.{event} handlers must have type=\"command\" and non-empty command"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_plugin_bundle(plugin_dir: &Path) -> Vec<String> {
+    let mut issues = Vec::new();
+    let plugin_json_path = plugin_dir.join("plugin.json");
+    let plugin_version = match fs::read_to_string(&plugin_json_path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(val) => match val
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                Some(v) => Some(v.to_string()),
+                None => {
+                    issues.push("plugin.json is missing a non-empty \"version\"".to_string());
+                    None
+                }
+            },
+            Err(err) => {
+                issues.push(format!("plugin.json is invalid JSON: {err}"));
+                None
+            }
+        },
+        Err(_) => {
+            issues.push("missing plugin.json".to_string());
+            None
+        }
+    };
+
+    let rules_dir = plugin_dir.join("rules");
+    let has_rules = rules_dir.is_dir()
+        && fs::read_dir(&rules_dir).ok().is_some_and(|mut it| {
+            it.any(|e| {
+                e.ok().is_some_and(|entry| {
+                    let p = entry.path();
+                    p.is_file() && p.metadata().is_ok_and(|m| m.len() > 0)
+                })
+            })
+        });
+    if !has_rules {
+        issues.push("missing or empty rules/ directory".to_string());
+    }
+
+    let skill_path = plugin_dir.join("skills/artesian-setup/SKILL.md");
+    let has_skills = skill_path.is_file()
+        && fs::read_to_string(&skill_path).is_ok_and(|s| !s.trim().is_empty());
+    if !has_skills {
+        issues.push("missing or empty skills/artesian-setup/SKILL.md".to_string());
+    }
+
+    let hooks_path = plugin_dir.join("hooks.json");
+    match fs::read_to_string(&hooks_path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(val) => {
+                if let Err(err) = validate_hooks_json_schema(&val) {
+                    issues.push(err);
+                }
+            }
+            Err(err) => issues.push(format!("hooks.json is invalid JSON: {err}")),
+        },
+        Err(_) => issues.push("missing hooks.json".to_string()),
+    }
+
+    let launcher_path = plugin_dir.join("bin/artesian-mcp");
+    match fs::read_to_string(&launcher_path) {
+        Ok(content) => match extract_launcher_version(&content) {
+            Some(launcher_ver) => {
+                if let Some(ref expected) = plugin_version
+                    && launcher_ver != *expected
+                {
+                    issues.push(format!(
+                        "bin/artesian-mcp VERSION ({launcher_ver}) does not match plugin.json ({expected})"
+                    ));
+                }
+            }
+            None => issues.push("bin/artesian-mcp is missing VERSION constant".to_string()),
+        },
+        Err(_) => issues.push("missing bin/artesian-mcp launcher".to_string()),
+    }
+
+    let claude_manifest = plugin_dir.join(".claude-plugin/plugin.json");
+    if claude_manifest.is_file()
+        && let Some(ref expected) = plugin_version
+    {
+        match fs::read_to_string(&claude_manifest)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+        {
+            Some(claude_ver) if claude_ver == *expected => {}
+            Some(claude_ver) => issues.push(format!(
+                ".claude-plugin/plugin.json version ({claude_ver}) does not match plugin.json ({expected})"
+            )),
+            None => issues.push(
+                ".claude-plugin/plugin.json is missing a valid \"version\"".to_string(),
+            ),
+        }
+    }
+
+    issues
+}
+
+fn check_plugin_bundle_integrity(label: &str, plugin_dir: &Path, problems: &mut usize) {
+    let issues = validate_plugin_bundle(plugin_dir);
+    if issues.is_empty() {
+        report(
+            Level::Ok,
+            &format!("plugin bundle ({label}): ok ({})", plugin_dir.display()),
+            None,
+            problems,
+        );
+    } else {
+        for issue in issues {
+            report(
+                Level::Fail,
+                &format!("plugin bundle ({label}): {issue}"),
+                Some("run `artesian update` to sync native plugins"),
+                problems,
+            );
+        }
+    }
+}
+
+fn check_installed_plugin_bundles(home: &Path, codex_dir: &Path, problems: &mut usize) {
+    let agy_dir = home.join(".gemini/config/plugins/artesian");
+    if agy_dir.is_dir() {
+        check_plugin_bundle_integrity("Antigravity", &agy_dir, problems);
+    }
+    if let Some(claude_dir) = claude_plugin_install_dir(home) {
+        check_plugin_bundle_integrity("Claude Code", &claude_dir, problems);
+    }
+    if codex_plugin_enabled(codex_dir)
+        && let Some(codex_plugin_dir) = codex_plugin_install_dir(codex_dir)
+    {
+        check_plugin_bundle_integrity("Codex", &codex_plugin_dir, problems);
+    }
+}
+
 pub(crate) fn detect_native_plugins(home: &Path) -> NativePlugins {
     detect_native_plugins_in(home, &codex_home(home))
 }
@@ -1420,6 +1673,9 @@ pub(crate) async fn run(cwd: &Path) -> Result<()> {
     }
 
     check_native_plugins_and_duplicates(&registrations, &native, &mut problems);
+    if let Ok(home) = home_dir() {
+        check_installed_plugin_bundles(&home, &codex_home(&home), &mut problems);
+    }
     check_stale_resume(cwd, &mut problems);
 
     println!();
@@ -1964,5 +2220,56 @@ mod tests {
         assert_eq!(level, Level::Ok);
         assert!(msg.contains("managed by native plugin(s)"));
         assert_eq!(fix, None);
+    }
+
+    #[test]
+    fn validate_plugin_bundle_checks_rules_skills_hooks_and_version_parity() {
+        let dir = tempdir();
+        let plugin = dir.join("artesian");
+        fs::create_dir_all(plugin.join("rules")).unwrap();
+        fs::create_dir_all(plugin.join("skills/artesian-setup")).unwrap();
+        fs::create_dir_all(plugin.join("bin")).unwrap();
+        fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+
+        fs::write(plugin.join("plugin.json"), r#"{"name":"artesian","version":"0.7.0"}"#).unwrap();
+        fs::write(
+            plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"artesian","version":"0.7.0"}"#,
+        )
+        .unwrap();
+        fs::write(plugin.join("rules/artesian-memory.md"), "# Rules\n").unwrap();
+        fs::write(plugin.join("skills/artesian-setup/SKILL.md"), "# Setup\n").unwrap();
+        fs::write(
+            plugin.join("hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"\"${PLUGIN_ROOT}/bin/artesian\" hooks antigravity session-start"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(plugin.join("bin/artesian-mcp"), "VERSION = \"0.7.0\"\n").unwrap();
+
+        assert!(validate_plugin_bundle(&plugin).is_empty());
+
+        // Break hooks schema, version parity, rules, and skills.
+        fs::write(
+            plugin.join("hooks.json"),
+            r#"{"artesian-memory":{"SessionStart":[]}}"#,
+        )
+        .unwrap();
+        fs::write(plugin.join("bin/artesian-mcp"), "VERSION = \"0.6.0\"\n").unwrap();
+        fs::remove_file(plugin.join("rules/artesian-memory.md")).unwrap();
+        fs::remove_file(plugin.join("skills/artesian-setup/SKILL.md")).unwrap();
+
+        let issues = validate_plugin_bundle(&plugin);
+        assert!(issues.iter().any(|i| i.contains("rules/")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("skills/")), "{issues:?}");
+        assert!(
+            issues.iter().any(|i| i.contains("legacy top-level")),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.contains("does not match plugin.json")),
+            "{issues:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

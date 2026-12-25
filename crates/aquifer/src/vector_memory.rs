@@ -27,7 +27,7 @@ use crate::{
     goal::GoalEvidence,
     graph::{
         GRAPH_EXPANSION_LIMIT, MAX_GRAPH_HOPS, direct_target_candidates, extract_entity_relations,
-        node_link_endpoint, normalize_relations,
+        graph_node_key, is_retraction_tombstone, node_link_endpoint, normalize_relations,
     },
     identity::{stable_memory_id, stable_memory_id_for},
     revision::{
@@ -884,7 +884,10 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         let mut decode_error: Option<MemoryError> = None;
         self.store
             .visit_payloads(&self.config.collection, filter, &mut |point| {
-                if decode_error.is_some() || point.id == COMPAT_POINT_ID {
+                if decode_error.is_some()
+                    || point.id == COMPAT_POINT_ID
+                    || is_internal_point_payload(&point.payload)
+                {
                     return Ok(());
                 }
                 if hits.len() >= scan_cap {
@@ -1003,17 +1006,26 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         &self,
         node_id: &str,
         active_only: bool,
+        scope_query: Option<&MemoryQuery>,
     ) -> MemoryResult<Option<MemoryRecord>> {
-        let mut filter = Filter::node_id(node_id);
+        let mut filter = base_graph_filter(scope_query);
+        filter.must_eq("node_id", node_id);
         if active_only {
-            exclude_inactive(&MemoryQuery::new(""), &mut filter);
+            exclude_inactive(scope_query.unwrap_or(&MemoryQuery::new("")), &mut filter);
         }
+        let allow_retracted = scope_query.is_some_and(|q| q.include_archived || q.include_retracted);
         let mut record = None;
         self.store
             .visit_payloads(&self.config.collection, filter, &mut |point| {
+                if point.id == COMPAT_POINT_ID || is_internal_point_payload(&point.payload) {
+                    return Ok(());
+                }
                 let candidate = point_to_record(point)?;
                 if is_staged(&candidate)
+                    || !candidate.is_memory_entity()
                     || (active_only && candidate.state != MemoryState::Active)
+                    || (!allow_retracted && is_retraction_tombstone(&candidate))
+                    || scope_query.is_some_and(|q| !filtered_hit_is_eligible(q, &candidate))
                     || candidate
                         .metadata
                         .get("parent_node")
@@ -1035,29 +1047,52 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
     async fn graph_records_for_entities(
         &self,
         entities: &[String],
+        scope_query: Option<&MemoryQuery>,
     ) -> MemoryResult<Vec<MemoryRecord>> {
         if entities.is_empty() || !self.prepare_existing_read().await? {
             return Ok(Vec::new());
         }
         let max_records = GRAPH_EXPANSION_LIMIT.saturating_mul(4);
+        let allow_retracted = scope_query.is_some_and(|q| q.include_archived || q.include_retracted);
+        let base_filter = base_graph_filter(scope_query);
         let mut records = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for chunk in entities.chunks(64) {
             if records.len() >= max_records {
                 break;
             }
-            let filter = entity_filter(chunk);
+            // Keep tenant/project disjunction and relations[] edge disjunction in separate ANDed `must` groups.
+            let mut filter = base_filter.clone();
+            if let Some(edge_group) = entity_filter_condition(chunk) {
+                filter.must.push(edge_group);
+            }
             self.store
                 .visit_payloads(&self.config.collection, filter, &mut |point| {
-                    if records.len() >= max_records {
+                    if records.len() >= max_records
+                        || point.id == COMPAT_POINT_ID
+                        || is_internal_point_payload(&point.payload)
+                    {
                         return Ok(());
                     }
                     let record = point_to_record(point)?;
+                    let state_ok = match scope_query {
+                        Some(query) => state_visible(record.state, query),
+                        None => record.state == MemoryState::Active,
+                    };
+                    let session_ok = scope_query
+                        .is_some_and(query_requests_session_records)
+                        || !is_session_record(&record);
+                    let tombstone_ok = allow_retracted || !is_retraction_tombstone(&record);
+                    let scope_ok =
+                        scope_query.is_none_or(|query| filtered_hit_is_eligible(query, &record));
                     if !is_staged(&record)
-                        && !is_session_record(&record)
-                        && record.state == MemoryState::Active
+                        && record.is_memory_entity()
+                        && session_ok
+                        && state_ok
+                        && tombstone_ok
+                        && scope_ok
                         && !record.relations.is_empty()
-                        && seen.insert(record.node_id.clone())
+                        && seen.insert(graph_node_key(&record))
                     {
                         records.push(record);
                     }
@@ -1068,10 +1103,21 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(records)
     }
 
-    async fn resolve_direct_node(&self, endpoint: &str) -> MemoryResult<Option<MemoryRecord>> {
+    async fn resolve_direct_node(
+        &self,
+        endpoint: &str,
+        scope_query: Option<&MemoryQuery>,
+    ) -> MemoryResult<Option<MemoryRecord>> {
+        let allow_retracted = scope_query.is_some_and(|q| q.include_archived || q.include_retracted);
         for candidate in direct_target_candidates(endpoint) {
-            if let Some(record) = self.get_node(&candidate).await?
-                && record.state == MemoryState::Active
+            if let Some(record) = self.get_node_scoped(&candidate, scope_query).await?
+                && record.is_memory_entity()
+                && match scope_query {
+                    Some(query) => state_visible(record.state, query),
+                    None => record.state == MemoryState::Active,
+                }
+                && (allow_retracted || !is_retraction_tombstone(&record))
+                && scope_query.is_none_or(|query| filtered_hit_is_eligible(query, &record))
             {
                 return Ok(Some(record));
             }
@@ -1079,16 +1125,70 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(None)
     }
 
+    async fn get_node_scoped(
+        &self,
+        node_id: &str,
+        scope_query: Option<&MemoryQuery>,
+    ) -> MemoryResult<Option<MemoryRecord>> {
+        if !self.prepare_read().await? {
+            return Ok(None);
+        }
+        let allow_retracted = scope_query.is_some_and(|q| q.include_archived || q.include_retracted);
+        if let Some(point) = self.store.get(&self.config.collection, node_id).await? {
+            if !is_internal_point_payload(&point.payload) {
+                let record = point_to_record(point)?;
+                if !is_staged(&record)
+                    && record.is_memory_entity()
+                    && (scope_query.is_none()
+                        || (filtered_hit_is_eligible(scope_query.expect("checked"), &record)
+                            && (allow_retracted || !is_retraction_tombstone(&record))))
+                {
+                    return Ok(Some(record));
+                }
+            }
+        }
+        if let Some(record) = self.stored_node(node_id, true, scope_query).await? {
+            return Ok(Some(record));
+        }
+        // Drill-down: a chunked document has no point at the bare parent node_id;
+        // reconstruct the full record from its chunk siblings in index order.
+        let mut active = base_graph_filter(scope_query);
+        exclude_inactive(scope_query.unwrap_or(&MemoryQuery::new("")), &mut active);
+        let siblings = self.fetch_siblings(node_id, 4_096, active).await?;
+        if !siblings.is_empty() {
+            let parent = reconstruct_visible_parent(node_id, siblings)?;
+            if parent.as_ref().is_some_and(|record| {
+                scope_query.is_none_or(|query| filtered_hit_is_eligible(query, record))
+            }) {
+                return Ok(parent);
+            }
+        }
+        if scope_query.is_some() && !allow_retracted {
+            return Ok(None);
+        }
+        if let Some(record) = self.stored_node(node_id, false, scope_query).await? {
+            return Ok(Some(record));
+        }
+        let siblings = self
+            .fetch_siblings(node_id, 4_096, base_graph_filter(scope_query))
+            .await?;
+        let parent = reconstruct_visible_parent(node_id, siblings)?;
+        Ok(parent.filter(|record| {
+            scope_query.is_none_or(|query| filtered_hit_is_eligible(query, record))
+        }))
+    }
+
     async fn neighbors_from_seed(
         &self,
         seed: MemoryRecord,
         hops: usize,
+        scope_query: Option<&MemoryQuery>,
     ) -> MemoryResult<Vec<MemoryRecord>> {
         let hops = hops.min(MAX_GRAPH_HOPS);
         if hops == 0 {
             return Ok(Vec::new());
         }
-        let mut visited = std::collections::BTreeSet::from([seed.node_id.clone()]);
+        let mut visited = std::collections::BTreeSet::from([graph_node_key(&seed)]);
         let mut frontier = vec![seed];
         let mut output = Vec::new();
         for _ in 0..hops {
@@ -1109,8 +1209,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                     push_entity(relation.subject.clone());
                     push_entity(relation.object.clone());
                     for endpoint in [&relation.subject, &relation.object] {
-                        if let Some(target) = self.resolve_direct_node(endpoint).await?
-                            && visited.insert(target.node_id.clone())
+                        if let Some(target) =
+                            self.resolve_direct_node(endpoint, scope_query).await?
+                            && visited.insert(graph_node_key(&target))
                         {
                             output.push(target.clone());
                             next.push(target);
@@ -1121,8 +1222,11 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                     }
                 }
             }
-            for candidate in self.graph_records_for_entities(&query_entities).await? {
-                if visited.insert(candidate.node_id.clone()) {
+            for candidate in self
+                .graph_records_for_entities(&query_entities, scope_query)
+                .await?
+            {
+                if visited.insert(graph_node_key(&candidate)) {
                     output.push(candidate.clone());
                     next.push(candidate);
                     if output.len() >= GRAPH_EXPANSION_LIMIT {
@@ -2117,36 +2221,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
 
     fn get_node(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         let node_id = node_id.to_string();
-        async move {
-            if !self.prepare_read().await? {
-                return Ok(None);
-            }
-            if let Some(point) = self.store.get(&self.config.collection, &node_id).await? {
-                let record = point_to_record(point)?;
-                if !is_staged(&record) {
-                    return Ok(Some(record));
-                }
-            }
-            if let Some(record) = self.stored_node(&node_id, true).await? {
-                return Ok(Some(record));
-            }
-            // Drill-down: a chunked document has no point at the bare parent node_id;
-            // reconstruct the full record from its chunk siblings in index order.
-            let mut active = Filter::default();
-            exclude_inactive(&MemoryQuery::new(""), &mut active);
-            let siblings = self.fetch_siblings(&node_id, 4_096, active).await?;
-            if !siblings.is_empty() {
-                return reconstruct_visible_parent(&node_id, siblings);
-            }
-            if let Some(record) = self.stored_node(&node_id, false).await? {
-                return Ok(Some(record));
-            }
-            let siblings = self
-                .fetch_siblings(&node_id, 4_096, Filter::default())
-                .await?;
-            reconstruct_visible_parent(&node_id, siblings)
-        }
-        .boxed()
+        async move { self.get_node_scoped(&node_id, None).await }.boxed()
     }
 
     fn visit_session_records<'a>(
@@ -2509,8 +2584,14 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             if node_id.is_empty() || hops == 0 {
                 return Ok(Vec::new());
             }
-            if let Some(seed) = self.get_node(node_id).await? {
-                return self.neighbors_from_seed(seed, hops).await;
+            if let Some(seed) = self.get_node_scoped(node_id, None).await? {
+                if is_retraction_tombstone(&seed) {
+                    return Ok(Vec::new());
+                }
+                let scope_query = record_scope_query(&seed);
+                return self
+                    .neighbors_from_seed(seed, hops, scope_query.as_ref())
+                    .await;
             }
             // Fall back to inbound relation lookup when the seed ID itself is virtual or absent.
             let mut entities = vec![node_id.to_string()];
@@ -2518,7 +2599,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
             if endpoint != node_id {
                 entities.push(endpoint);
             }
-            let mut records = self.graph_records_for_entities(&entities).await?;
+            let mut records = self.graph_records_for_entities(&entities, None).await?;
             records.truncate(GRAPH_EXPANSION_LIMIT);
             Ok(records)
         }
@@ -2531,7 +2612,22 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         hops: usize,
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         let seed = record.clone();
-        async move { self.neighbors_from_seed(seed, hops).await }.boxed()
+        async move {
+            let scope_query = record_scope_query(&seed);
+            self.neighbors_from_seed(seed, hops, scope_query.as_ref())
+                .await
+        }
+        .boxed()
+    }
+
+    fn neighbors_scoped<'a>(
+        &'a self,
+        record: &'a MemoryRecord,
+        hops: usize,
+        query: &'a MemoryQuery,
+    ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
+        let seed = record.clone();
+        async move { self.neighbors_from_seed(seed, hops, Some(query)).await }.boxed()
     }
 
     fn by_entity(&self, entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
@@ -2542,7 +2638,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 return Ok(Vec::new());
             }
             let mut records = self
-                .graph_records_for_entities(&[trimmed.to_string()])
+                .graph_records_for_entities(&[trimmed.to_string()], None)
                 .await?;
             records.truncate(GRAPH_EXPANSION_LIMIT);
             Ok(records)
@@ -2660,7 +2756,20 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     &self.config.collection,
                     scoped_recall_filter(&query),
                     &mut |point| {
-                        counts.add(point_to_record(point)?, &query);
+                        if point.id == COMPAT_POINT_ID
+                            || is_internal_point_payload(&point.payload)
+                        {
+                            return Ok(());
+                        }
+                        let record = point_to_record(point)?;
+                        if !is_staged(&record)
+                            && record.is_memory_entity()
+                            && (query.include_archived
+                                || query.include_retracted
+                                || !is_retraction_tombstone(&record))
+                        {
+                            counts.add(record, &query);
+                        }
                         Ok(())
                     },
                 )
@@ -3148,40 +3257,121 @@ impl From<MemoryPayload> for MemoryRecord {
     }
 }
 
+fn is_internal_point_payload(payload: &serde_json::Value) -> bool {
+    let kind = payload.get("kind").and_then(serde_json::Value::as_str);
+    let id = payload.get("id").and_then(serde_json::Value::as_str);
+    let node_id = payload.get("node_id").and_then(serde_json::Value::as_str);
+    if kind == Some("artesian.compat")
+        || id == Some(COMPAT_POINT_ID)
+        || node_id == Some(COMPAT_POINT_ID)
+    {
+        return true;
+    }
+    payload
+        .get("entity_kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|entity_kind| !crate::scope::is_memory_entity(entity_kind))
+}
+
+fn record_scope_query(record: &MemoryRecord) -> Option<MemoryQuery> {
+    let project = record.project.as_deref()?;
+    let mut query = MemoryQuery::new("");
+    query.project = Some(project.to_string());
+    if project.contains('/') {
+        query.user_id = record.user_id.clone();
+    }
+    Some(query)
+}
+
 fn filtered_hit_is_eligible(query: &MemoryQuery, record: &MemoryRecord) -> bool {
-    query.matches_tags(&record.tags)
+    let tombstone_ok =
+        query.include_archived || query.include_retracted || !is_retraction_tombstone(record);
+    record.is_memory_entity()
+        && tombstone_ok
+        && query.matches_tags(&record.tags)
         && query.matches_record_kind(record)
         && matches_tenancy(record, query)
         && state_visible(record.state, query)
 }
 
-fn entity_filter(entities: &[String]) -> Filter {
-    let mut filter = Filter::default();
+fn entity_filter_condition(entities: &[String]) -> Option<FilterCondition> {
     if entities.is_empty() {
-        return filter;
+        return None;
     }
+    let mut edge_group = Filter::default();
     if entities.len() == 1 {
         let value = FilterValue::String(entities[0].clone());
-        filter.should.push(FilterCondition::Eq {
+        edge_group.should.push(FilterCondition::Eq {
             field: "relations.subject".to_string(),
             value: value.clone(),
         });
-        filter.should.push(FilterCondition::Eq {
+        edge_group.should.push(FilterCondition::Eq {
             field: "relations.object".to_string(),
             value,
         });
     } else {
         let values: Vec<FilterValue> = entities.iter().cloned().map(FilterValue::String).collect();
-        filter.should.push(FilterCondition::In {
+        edge_group.should.push(FilterCondition::In {
             field: "relations.subject".to_string(),
             values: values.clone(),
         });
-        filter.should.push(FilterCondition::In {
+        edge_group.should.push(FilterCondition::In {
             field: "relations.object".to_string(),
             values,
         });
     }
-    filter
+    Some(FilterCondition::Nested(edge_group))
+}
+
+fn base_graph_filter(query: Option<&MemoryQuery>) -> Filter {
+    match query {
+        Some(query) => scoped_recall_filter(query),
+        None => {
+            let empty = MemoryQuery::new("");
+            let mut filter = Filter::default();
+            add_internal_exclusions(&mut filter);
+            add_session_exclusions(&empty, &mut filter);
+            filter.must.push(FilterCondition::Exists {
+                field: "metadata.needs_revalidation".into(),
+            });
+            exclude_inactive(&empty, &mut filter);
+            filter
+        }
+    }
+}
+
+fn add_internal_exclusions(filter: &mut Filter) {
+    filter.must_not.push(FilterCondition::Eq {
+        field: "id".to_string(),
+        value: FilterValue::String(COMPAT_POINT_ID.to_string()),
+    });
+    filter.must_not.push(FilterCondition::Eq {
+        field: "node_id".to_string(),
+        value: FilterValue::String(COMPAT_POINT_ID.to_string()),
+    });
+    filter.must_not.push(FilterCondition::Eq {
+        field: "kind".to_string(),
+        value: FilterValue::String(compat_payload_kind()),
+    });
+    for kind in ["control", "evidence_chunk"] {
+        filter.must_not.push(FilterCondition::Eq {
+            field: "entity_kind".into(),
+            value: FilterValue::String(kind.into()),
+        });
+    }
+}
+
+fn add_session_exclusions(query: &MemoryQuery, filter: &mut Filter) {
+    if !query_requests_session_records(query) {
+        filter.must_not.push(FilterCondition::Eq {
+            field: "tags".to_string(),
+            value: FilterValue::String(SESSION_RECORD_TAG.to_string()),
+        });
+        filter.must_not.push(FilterCondition::Eq {
+            field: "source".to_string(),
+            value: FilterValue::String(SESSION_RECORD_SOURCE.to_string()),
+        });
+    }
 }
 
 fn filter_from_query(query: &MemoryQuery) -> Filter {
@@ -3216,6 +3406,13 @@ fn exclude_inactive(query: &MemoryQuery, filter: &mut Filter) {
     }
     if !query.include_archived && !query.include_retracted {
         excluded.push(FilterValue::String("retracted".to_string()));
+        let retract_source = FilterCondition::Eq {
+            field: "source".to_string(),
+            value: FilterValue::String("artesian.retract".to_string()),
+        };
+        if !filter.must_not.contains(&retract_source) {
+            filter.must_not.push(retract_source);
+        }
     }
     if excluded.is_empty() {
         return;
@@ -3231,20 +3428,8 @@ fn exclude_inactive(query: &MemoryQuery, filter: &mut Filter) {
 
 fn recall_filter(query: &MemoryQuery) -> Filter {
     let mut filter = Filter::default();
-    filter.must_not.push(FilterCondition::Eq {
-        field: "node_id".to_string(),
-        value: FilterValue::String(COMPAT_POINT_ID.to_string()),
-    });
-    if !query_requests_session_records(query) {
-        filter.must_not.push(FilterCondition::Eq {
-            field: "tags".to_string(),
-            value: FilterValue::String(SESSION_RECORD_TAG.to_string()),
-        });
-        filter.must_not.push(FilterCondition::Eq {
-            field: "source".to_string(),
-            value: FilterValue::String(SESSION_RECORD_SOURCE.to_string()),
-        });
-    }
+    add_internal_exclusions(&mut filter);
+    add_session_exclusions(query, &mut filter);
     if let Some(scope) = query.scope {
         filter.must_eq("scope", scope.as_str());
     }
@@ -3283,12 +3468,6 @@ fn recall_filter(query: &MemoryQuery) -> Filter {
     filter.must.push(FilterCondition::Exists {
         field: "metadata.needs_revalidation".into(),
     });
-    for kind in ["control", "evidence_chunk"] {
-        filter.must_not.push(FilterCondition::Eq {
-            field: "entity_kind".into(),
-            value: FilterValue::String(kind.into()),
-        });
-    }
     filter
 }
 
@@ -3343,6 +3522,8 @@ fn vector_hits_to_memory_hits(
         .filter_map(|hit| match point_to_record(hit.point) {
             Ok(mut record)
                 if !is_staged(&record)
+                    && record.is_memory_entity()
+                    && (include_archived || include_retracted || !is_retraction_tombstone(&record))
                     && match record.state {
                         MemoryState::Active => true,
                         MemoryState::Archived => include_archived,
@@ -4074,5 +4255,274 @@ mod tests {
             .expect("forget");
         assert_eq!(forget_report.deleted_points, 1);
         assert!(backend.get_node("custom-c").await.expect("get").is_none());
+    }
+
+    #[tokio::test]
+    async fn scoped_graph_expansion_prevents_256_foreign_starvation_and_isolates_disjunctions() {
+        #[derive(Default)]
+        struct MemStore {
+            points: Mutex<std::collections::BTreeMap<String, VectorPoint>>,
+            order: Mutex<Vec<String>>,
+        }
+
+        impl VectorStore for MemStore {
+            fn ensure_collection(
+                &self,
+                _collection: VectorCollection,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_index(
+                &self,
+                _collection: &str,
+                _index: PayloadIndex,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn upsert(
+                &self,
+                _collection: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.points.lock().expect("lock");
+                let mut order = self.order.lock().expect("lock");
+                for point in points {
+                    if !map.contains_key(&point.id) {
+                        order.push(point.id.clone());
+                    }
+                    map.insert(point.id.clone(), point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn search(
+                &self,
+                _collection: &str,
+                search: VectorSearch,
+            ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+                let map = self.points.lock().expect("lock");
+                let order = self.order.lock().expect("lock");
+                let hits = order
+                    .iter()
+                    .filter_map(|id| map.get(id))
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &search.filter))
+                    .take(search.limit)
+                    .map(|p| VectorSearchHit {
+                        point: p.clone(),
+                        score: 1.0,
+                    })
+                    .collect();
+                async move { Ok(hits) }.boxed()
+            }
+            fn get(
+                &self,
+                _collection: &str,
+                point_id: &str,
+            ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+                let value = self.points.lock().expect("lock").get(point_id).cloned();
+                async move { Ok(value) }.boxed()
+            }
+            fn visit_payloads<'a>(
+                &'a self,
+                _collection: &str,
+                filter: Filter,
+                visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                let map = self.points.lock().expect("lock");
+                let order = self.order.lock().expect("lock");
+                let points: Vec<_> = order
+                    .iter()
+                    .filter_map(|id| map.get(id))
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &filter))
+                    .cloned()
+                    .collect();
+                drop(order);
+                drop(map);
+                async move {
+                    for point in points {
+                        visit(point)?;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                crate::VectorStoreCapabilities::default()
+            }
+        }
+
+        struct ZeroEmbedder;
+        impl TextEmbedder for ZeroEmbedder {
+            fn embed_query(&self, _text: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+            fn embed_passage(&self, _text: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        }
+
+        let store = Arc::new(MemStore::default());
+        let mut config = VectorMemoryConfig::new("scoped-graph-test");
+        config.dimensions = 4;
+        config.relation_extraction = false;
+        let backend = VectorMemoryBackend::with_embedder(store.clone(), config, Arc::new(ZeroEmbedder))
+            .expect("backend");
+
+        // Insert 280 foreign-tenant records mentioning the EXACT SAME entity BEFORE the authorized neighbor.
+        for i in 0..280 {
+            let mut foreign = StoreMemory::atom(format!("foreign record {i}"));
+            foreign.node_id = Some(format!("foreign-{i:04}"));
+            foreign.project = Some("proj-b".into());
+            foreign.relations = vec![Relation::new(
+                format!("foreign-{i:04}"),
+                "uses",
+                "service:auth",
+                format!("foreign-{i:04}"),
+            )];
+            backend.store(foreign).await.expect("store foreign");
+        }
+
+        // Insert an inline compat record, a control record, an evidence chunk, and a retraction tombstone.
+        store
+            .upsert(
+                "scoped-graph-test",
+                vec![
+                    VectorPoint {
+                        id: "compat-by-kind".into(),
+                        vector: vec![0.0; 4],
+                        payload: serde_json::json!({
+                            "id": "compat-by-kind",
+                            "node_id": "compat-by-kind",
+                            "kind": "artesian.compat",
+                            "project": "proj-a",
+                            "tags": ["leak-tag"],
+                            "relations": [{"subject": "compat-by-kind", "predicate": "uses", "object": "service:auth", "source_node_id": "compat-by-kind"}],
+                        }),
+                    },
+                    VectorPoint {
+                        id: "ctrl-pt".into(),
+                        vector: vec![0.0; 4],
+                        payload: serde_json::json!({
+                            "id": "ctrl-pt",
+                            "node_id": "ctrl-pt",
+                            "entity_kind": "control",
+                            "content": "control body",
+                            "project": "proj-a",
+                            "tags": ["leak-tag"],
+                            "metadata": {},
+                            "tier": "l1-atom",
+                            "created_at": Utc::now(),
+                        }),
+                    },
+                    VectorPoint {
+                        id: "ev-pt".into(),
+                        vector: vec![0.0; 4],
+                        payload: serde_json::json!({
+                            "id": "ev-pt",
+                            "node_id": "ev-pt",
+                            "entity_kind": "evidence_chunk",
+                            "content": "evidence body",
+                            "project": "proj-a",
+                            "tags": ["leak-tag"],
+                            "metadata": {},
+                            "tier": "l1-atom",
+                            "created_at": Utc::now(),
+                        }),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let mut tombstone = StoreMemory::atom("retracted tombstone");
+        tombstone.node_id = Some("retract:node-old".into());
+        tombstone.project = Some("proj-a".into());
+        tombstone.source = Some("artesian.retract".into());
+        tombstone.relations = vec![Relation::new(
+            "retract:node-old",
+            "superseded_by",
+            "service:auth",
+            "retract:node-old",
+        )];
+        backend.store(tombstone).await.expect("store tombstone");
+
+        let mut seed = StoreMemory::atom("authorized seed");
+        seed.node_id = Some("auth-seed".into());
+        seed.project = Some("proj-a".into());
+        seed.tags = vec!["auth-tag".into()];
+        seed.relations = vec![Relation::new(
+            "auth-seed",
+            "uses",
+            "service:auth",
+            "auth-seed",
+        )];
+        let seed_record = backend.store(seed).await.expect("store seed");
+
+        let mut authorized_neighbor = StoreMemory::atom("authorized neighbor after 280 foreign");
+        authorized_neighbor.node_id = Some("auth-neighbor".into());
+        authorized_neighbor.project = Some("proj-a".into());
+        authorized_neighbor.tags = vec!["auth-tag".into()];
+        authorized_neighbor.relations = vec![Relation::new(
+            "auth-neighbor",
+            "depends_on",
+            "service:auth",
+            "auth-neighbor",
+        )];
+        backend
+            .store(authorized_neighbor)
+            .await
+            .expect("store neighbor");
+
+        // Also add a direct link to a foreign node to verify resolve_direct_node enforces scope.
+        let mut cross_link_seed = seed_record.clone();
+        cross_link_seed.relations.push(Relation::new(
+            "auth-seed",
+            "mentions",
+            "node:foreign-0000",
+            "auth-seed",
+        ));
+
+        let query = MemoryQuery::new("auth").with_project("proj-a");
+        let expanded = crate::expand_scoped_neighbors(
+            &backend,
+            vec![SearchHit::keyword(cross_link_seed, 1.0)],
+            1,
+            &query,
+        )
+        .await
+        .expect("expand_scoped_neighbors");
+
+        let expanded_ids: Vec<_> = expanded.iter().map(|h| h.record.node_id.as_str()).collect();
+        assert_eq!(
+            expanded_ids,
+            vec!["auth-seed", "auth-neighbor"],
+            "280 foreign points must not starve authorized neighbor, and foreign/compat/control/evidence/tombstones must be excluded"
+        );
+        assert!(expanded[1].score > 0.0 && expanded[1].score < expanded[0].score);
+
+        // Verify tag_counts excludes compat/control/evidence_chunk/retraction tombstones.
+        let tags = backend
+            .tag_counts(MemoryQuery::new("").with_project("proj-a"))
+            .await
+            .expect("tag_counts");
+        assert!(
+            !tags.iter().any(|t| t.tag == "leak-tag"),
+            "internal points must not leak into tag_counts: {tags:?}"
+        );
+        assert!(
+            tags.iter().any(|t| t.tag == "auth-tag" && t.count == 2),
+            "expected auth-tag count 2: {tags:?}"
+        );
+
+        // Verify filter-only find excludes internal points and retraction tombstones.
+        let listed = backend
+            .find(MemoryQuery::new("").with_project("proj-a").with_limit(50))
+            .await
+            .expect("filter-only find");
+        let listed_ids: std::collections::BTreeSet<_> =
+            listed.iter().map(|h| h.record.node_id.as_str()).collect();
+        assert_eq!(
+            listed_ids,
+            std::collections::BTreeSet::from(["auth-seed", "auth-neighbor"])
+        );
     }
 }

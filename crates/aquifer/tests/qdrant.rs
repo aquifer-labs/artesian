@@ -1218,14 +1218,16 @@ async fn live_qdrant_scoped_hybrid_and_evidence_projection() {
         Arc::new(DenseFixture),
     )
     .unwrap();
-    let scope = aquifer::ResolvedScope::parse("personal/alice/work/acme/projA").unwrap();
+    let scope =
+        aquifer::ResolvedScope::parse("artesian_scoped_hybrid_fixture/alice/work/acme/projA")
+            .unwrap();
     let text = "Scoped fixture проверки";
     for project in [
         scope.namespace_path.as_str(),
-        "personal/alice/work/acme",
-        "personal/alice/work/acme/projB",
-        "personal/alice/work/contoso/general",
-        "personal/bob/work/acme/general",
+        "artesian_scoped_hybrid_fixture/alice/work/acme",
+        "artesian_scoped_hybrid_fixture/alice/work/acme/projB",
+        "artesian_scoped_hybrid_fixture/alice/work/contoso/general",
+        "artesian_scoped_hybrid_fixture/bob/work/acme/general",
         "shared",
     ] {
         let mut memory = StoreMemory::atom(text);
@@ -1236,6 +1238,9 @@ async fn live_qdrant_scoped_hybrid_and_evidence_projection() {
     let pointer = aquifer::EvidencePointer {
         boundary_id: scope.boundary_id.clone().unwrap(),
         namespace_path: scope.namespace_path.clone(),
+        tenant: Some("alice".into()),
+        domain: Some("work/acme".into()),
+        catalog: Some(collection.into()),
         doc_id: "doc".into(),
         chunk_id: "chunk".into(),
         sha256: format!("{:x}", Sha256::digest(b"document")),

@@ -353,6 +353,7 @@ impl QdrantVectorStore {
                 let point = result.result.into_iter().next()?;
                 let payload = json_from_payload(point.payload).ok()?;
                 if is_control_point(point.id.as_ref(), &payload)
+                    || !is_recall_payload(&payload)
                     || json_field_string(&payload, field) != Some(value.as_str())
                 {
                     return None;
@@ -567,8 +568,64 @@ impl QdrantVectorStore {
         Ok(())
     }
 
+    /// Scroll every point ID together with a canonical SHA-256 digest of its mutable payload.
+    pub(crate) async fn scroll_all_payload_digests(
+        &self,
+        collection: &str,
+        batch: u32,
+    ) -> MemoryResult<HashMap<PhysicalPointId, String>> {
+        let mut digests = HashMap::new();
+        let mut offset: Option<PointId> = None;
+        loop {
+            let mut builder = ScrollPointsBuilder::new(collection)
+                .limit(batch.max(1))
+                .with_payload(true)
+                .with_vectors(false);
+            if let Some(off) = offset.clone() {
+                builder = builder.offset(off);
+            }
+            let response = self.client.scroll(builder).await.map_err(qdrant_error)?;
+            let next = response.next_page_offset.clone();
+            for point in response.result {
+                if let Some(id) = point.id.as_ref().and_then(PhysicalPointId::from_point_id) {
+                    let payload = json_from_payload(point.payload)?;
+                    digests.insert(id, canonical_payload_digest(&payload));
+                }
+            }
+            match next {
+                Some(next_offset) => offset = Some(next_offset),
+                None => break,
+            }
+        }
+        Ok(digests)
+    }
+
+    /// Delete physical `PointId`s directly without rehashing UUID or numeric IDs.
+    async fn delete_physical_ids(
+        &self,
+        collection: &str,
+        ids: Vec<PhysicalPointId>,
+        batch: u32,
+    ) -> MemoryResult<usize> {
+        let total = ids.len();
+        for chunk in ids.chunks(batch.max(1) as usize) {
+            let point_ids: Vec<PointId> =
+                chunk.iter().map(PhysicalPointId::to_point_id).collect();
+            self.client
+                .delete_points(
+                    DeletePointsBuilder::new(collection)
+                        .points(PointsIdsList { ids: point_ids })
+                        .wait(true),
+                )
+                .await
+                .map_err(qdrant_error)?;
+        }
+        Ok(total)
+    }
+
     /// Scroll every point ID (as UUID strings) in `collection` into a `HashSet`. Used by
     /// incremental replication to compute the ID diff without fetching payloads/vectors.
+    #[allow(dead_code)]
     pub(crate) async fn scroll_all_ids(
         &self,
         collection: &str,
@@ -1213,6 +1270,7 @@ impl VectorStore for QdrantVectorStore {
         let collection = collection.to_string();
         let point_id = point_id.to_string();
         async move {
+            let is_compat_lookup = point_id == crate::COMPAT_POINT_ID;
             let builder =
                 GetPointsBuilder::new(collection, vec![qdrant_point_id(&point_id).into()])
                     .with_payload(true)
@@ -1222,6 +1280,14 @@ impl VectorStore for QdrantVectorStore {
                 .await
                 .map_err(qdrant_error)?;
             match response.result.into_iter().next() {
+                Some(point) if is_compat_lookup => {
+                    let payload = json_from_payload(point.payload)?;
+                    Ok(Some(VectorPoint {
+                        id: payload_id(&payload),
+                        vector: extract_vector(&point.vectors).unwrap_or_default(),
+                        payload,
+                    }))
+                }
                 Some(point) => retrieved_memory_point(point),
                 None => Ok(None),
             }
@@ -1452,10 +1518,98 @@ pub struct ReplicateReport {
     pub unchanged: usize,
 }
 
-/// Incremental replication: scroll IDs from both source and target, upsert only the points whose
-/// IDs are absent from the target (or whose payload/vector changed), and optionally delete from the
-/// target any IDs that are no longer in the source. A full-copy fallback is available via
-/// `replicate_collection`.
+/// Typed representation of a physical Qdrant `PointId` so incremental replication never
+/// rehashes already-physical UUID or numeric IDs via `qdrant_point_id()`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PhysicalPointId {
+    Uuid(String),
+    Num(u64),
+}
+
+impl PhysicalPointId {
+    fn from_point_id(id: &PointId) -> Option<Self> {
+        match &id.point_id_options {
+            Some(PointIdOptions::Uuid(uuid)) => Some(Self::Uuid(uuid.clone())),
+            Some(PointIdOptions::Num(num)) => Some(Self::Num(*num)),
+            None => None,
+        }
+    }
+
+    fn to_point_id(&self) -> PointId {
+        match self {
+            Self::Uuid(uuid) => PointId::from(uuid.clone()),
+            Self::Num(num) => PointId::from(*num),
+        }
+    }
+}
+
+fn canonicalize_json(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            JsonValue::Object(out)
+        }
+        JsonValue::Array(items) => JsonValue::Array(items.iter().map(canonicalize_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+fn canonical_payload_digest(payload: &JsonValue) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = canonicalize_json(payload);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReplicationDiff {
+    to_upsert: Vec<PhysicalPointId>,
+    to_delete: Vec<PhysicalPointId>,
+    unchanged: usize,
+}
+
+fn compute_replication_diff(
+    source: &HashMap<PhysicalPointId, String>,
+    target: &HashMap<PhysicalPointId, String>,
+    prune: bool,
+) -> ReplicationDiff {
+    let mut to_upsert = Vec::new();
+    let mut unchanged = 0usize;
+    for (id, src_digest) in source {
+        match target.get(id) {
+            Some(dst_digest) if dst_digest == src_digest => unchanged += 1,
+            _ => to_upsert.push(id.clone()),
+        }
+    }
+    to_upsert.sort();
+    let mut to_delete = if prune {
+        target
+            .keys()
+            .filter(|id| !source.contains_key(*id))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    to_delete.sort();
+    ReplicationDiff {
+        to_upsert,
+        to_delete,
+        unchanged,
+    }
+}
+
+/// Incremental replication: scroll IDs and payload digests from both source and target, upsert
+/// only the points whose IDs are absent from the target or whose mutable payload changed, and
+/// optionally delete from the target any IDs that are no longer in the source. A full-copy
+/// fallback is available via `replicate_collection`.
 ///
 /// - `prune`: if `true`, delete target points whose IDs are not in the source.
 /// - `batch`: number of points per scroll/upsert call.
@@ -1467,41 +1621,43 @@ pub async fn replicate_collection_incremental(
     prune: bool,
     batch: u32,
 ) -> MemoryResult<ReplicateReport> {
-    // Phase 1: collect the full ID sets from both endpoints.
-    let source_ids = source
-        .scroll_all_ids(source_collection, batch)
+    // Phase 1: collect physical IDs + canonical payload digests from both endpoints.
+    let source_digests = source
+        .scroll_all_payload_digests(source_collection, batch)
         .await
         .map_err(|error| {
             MemoryError::Backend(format!(
-                "failed to scroll source IDs from {source_collection}: {error}"
+                "failed to scroll source payloads from {source_collection}: {error}"
             ))
         })?;
-    let target_ids = target
-        .scroll_all_ids(target_collection, batch)
-        .await
-        .unwrap_or_default(); // target collection may not exist yet
-
-    // Phase 2: compute diff.
-    let to_upsert: Vec<&String> = source_ids.difference(&target_ids).collect();
-    let to_delete: Vec<String> = if prune {
-        target_ids.difference(&source_ids).cloned().collect()
+    let target_digests = if target.collection_present(target_collection).await? {
+        target
+            .scroll_all_payload_digests(target_collection, batch)
+            .await
+            .map_err(|error| {
+                MemoryError::Backend(format!(
+                    "failed to scroll target payloads from {target_collection}: {error}"
+                ))
+            })?
     } else {
-        Vec::new()
+        HashMap::new()
     };
-    let unchanged = source_ids.intersection(&target_ids).count();
+
+    // Phase 2: compute payload-aware diff on physical typed PointIds.
+    let diff = compute_replication_diff(&source_digests, &target_digests, prune);
 
     let mut report = ReplicateReport {
         upserted: 0,
         deleted: 0,
-        unchanged,
+        unchanged: diff.unchanged,
     };
 
-    if to_upsert.is_empty() && to_delete.is_empty() {
+    if diff.to_upsert.is_empty() && diff.to_delete.is_empty() {
         return Ok(report);
     }
 
-    // Ensure target collection exists (infer dimensions from first source point to upsert).
-    if !to_upsert.is_empty() {
+    // Ensure target collection exists (infer dimensions from source layout).
+    if !diff.to_upsert.is_empty() {
         let dimensions = source
             .vector_layout(source_collection)
             .await?
@@ -1519,52 +1675,83 @@ pub async fn replicate_collection_incremental(
             .await?;
         let layout = target.vector_layout(target_collection).await?;
 
-        // Fetch and upsert the missing points in batches.
-        for id_chunk in to_upsert.chunks(batch.max(1) as usize) {
-            let point_ids: Vec<PointId> = id_chunk
-                .iter()
-                .map(|id| qdrant_point_id(id).into())
-                .collect();
-            let response = source
-                .client
-                .get_points(
-                    GetPointsBuilder::new(source_collection, point_ids)
-                        .with_payload(true)
-                        .with_vectors(true),
-                )
-                .await
-                .map_err(qdrant_error)?;
-            let points = response
-                .result
-                .into_iter()
-                .map(|point| hybrid::replica_point(layout, point))
-                .collect::<MemoryResult<Vec<_>>>()?;
-            let n = points.len();
-            target
-                .client
-                .upsert_points(UpsertPointsBuilder::new(target_collection, points).wait(false))
-                .await
-                .map_err(qdrant_error)?;
-            report.upserted += n;
-        }
-        // Final wait: ensure all batches are indexed.
-        target
-            .client
-            .upsert_points(
-                UpsertPointsBuilder::new(target_collection, Vec::<PointStruct>::new()).wait(true),
-            )
-            .await
-            .map_err(qdrant_error)?;
+        // Pipeline batches with wait(false) and send the final non-empty batch with wait(true),
+        // never emitting an empty UpsertPointsBuilder barrier (rejected by Qdrant 1.19.2).
+        let chunks: Vec<Vec<PointId>> = diff
+            .to_upsert
+            .chunks(batch.max(1) as usize)
+            .map(|id_chunk| id_chunk.iter().map(PhysicalPointId::to_point_id).collect())
+            .collect();
+        report.upserted += send_replicated_batches(
+            chunks,
+            |point_ids| async move {
+                let response = source
+                    .client
+                    .get_points(
+                        GetPointsBuilder::new(source_collection, point_ids)
+                            .with_payload(true)
+                            .with_vectors(true),
+                    )
+                    .await
+                    .map_err(qdrant_error)?;
+                response
+                    .result
+                    .into_iter()
+                    .map(|point| hybrid::replica_point(layout, point))
+                    .collect::<MemoryResult<Vec<_>>>()
+            },
+            |points, wait| async move {
+                target
+                    .client
+                    .upsert_points(UpsertPointsBuilder::new(target_collection, points).wait(wait))
+                    .await
+                    .map_err(qdrant_error)?;
+                Ok(())
+            },
+        )
+        .await?;
     }
 
     // Phase 3: delete target-only points (prune mode).
-    if !to_delete.is_empty() {
+    if !diff.to_delete.is_empty() {
         report.deleted = target
-            .delete_ids(target_collection, to_delete, batch)
+            .delete_physical_ids(target_collection, diff.to_delete, batch)
             .await?;
     }
 
     Ok(report)
+}
+
+async fn send_replicated_batches<I, P, Fetch, FetchFut, Upsert, UpsertFut>(
+    chunks: Vec<I>,
+    mut fetch: Fetch,
+    mut upsert: Upsert,
+) -> MemoryResult<usize>
+where
+    Fetch: FnMut(I) -> FetchFut,
+    FetchFut: std::future::Future<Output = MemoryResult<Vec<P>>>,
+    Upsert: FnMut(Vec<P>, bool) -> UpsertFut,
+    UpsertFut: std::future::Future<Output = MemoryResult<()>>,
+{
+    let mut upserted = 0usize;
+    let mut pending: Option<Vec<P>> = None;
+    for chunk in chunks {
+        let points = fetch(chunk).await?;
+        if points.is_empty() {
+            continue;
+        }
+        if let Some(prev) = pending.replace(points) {
+            let n = prev.len();
+            upsert(prev, false).await?;
+            upserted += n;
+        }
+    }
+    if let Some(last) = pending {
+        let n = last.len();
+        upsert(last, true).await?;
+        upserted += n;
+    }
+    Ok(upserted)
 }
 
 /// Extract a point's single unnamed dense vector, if present (handles both the legacy `data`
@@ -1822,6 +2009,11 @@ fn qdrant_keyword_condition(condition: &FilterCondition) -> Option<Condition> {
         | FilterCondition::In { field, .. }
         | FilterCondition::Exists { field } => field,
         FilterCondition::Range(range) => &range.field,
+        FilterCondition::Nested(nested) => {
+            return qdrant_keyword_filter(nested)
+                .filter(|f| !f.must.is_empty() || !f.should.is_empty() || !f.must_not.is_empty())
+                .map(Condition::from);
+        }
     };
     if !is_safe_field_path(field) || field.split('.').any(str::is_empty) {
         return None;
@@ -1851,6 +2043,7 @@ fn qdrant_condition(condition: &FilterCondition) -> Option<Condition> {
         FilterCondition::Exists { field } => {
             Some(Condition::is_empty(ensure_qdrant_field_name(field)))
         }
+        FilterCondition::Nested(nested) => qdrant_filter(nested).map(Condition::from),
     }
 }
 
@@ -1941,10 +2134,17 @@ fn retrieved_memory_point(point: RetrievedPoint) -> MemoryResult<Option<VectorPo
     }))
 }
 
+pub(crate) fn is_compat_payload(payload: &JsonValue) -> bool {
+    payload.get("kind").and_then(JsonValue::as_str) == Some("artesian.compat")
+        || payload.get("id").and_then(JsonValue::as_str) == Some(crate::COMPAT_POINT_ID)
+        || payload.get("node_id").and_then(JsonValue::as_str) == Some(crate::COMPAT_POINT_ID)
+}
+
 pub(crate) fn is_recall_payload(payload: &JsonValue) -> bool {
-    payload
-        .get("entity_kind")
-        .is_none_or(|kind| kind.as_str().is_some_and(crate::scope::is_memory_entity))
+    !is_compat_payload(payload)
+        && payload
+            .get("entity_kind")
+            .is_none_or(|kind| kind.as_str().is_some_and(crate::scope::is_memory_entity))
 }
 
 fn verify_scoped_point(id: Option<&PointId>, payload: &JsonValue) -> MemoryResult<()> {
@@ -1980,7 +2180,12 @@ fn payload_id(payload: &JsonValue) -> String {
 
 fn distinct_payload_projection(field: &str) -> Option<PayloadIncludeSelector> {
     let first = field.split('.').next()?;
-    let mut fields = vec!["kind".to_owned(), "id".to_owned(), "node_id".to_owned()];
+    let mut fields = vec![
+        "kind".to_owned(),
+        "id".to_owned(),
+        "node_id".to_owned(),
+        "entity_kind".to_owned(),
+    ];
     if !fields.iter().any(|key| key == first) {
         let path = if !first.is_empty()
             && first
@@ -2360,8 +2565,11 @@ impl std::fmt::Display for QdrantEndpoints {
 mod tests {
     use super::QdrantVectorStore;
     use super::{
-        QdrantEndpoints, QdrantVectorStoreConfig, RetryFailure, build_rest_client,
-        is_transient_connect_error, retry_transient, should_bypass_proxy,
+        FilterCondition, FilterValue, HashMap, MemoryFilter, PhysicalPointId, QdrantEndpoints,
+        QdrantVectorStoreConfig, RetryFailure, build_rest_client, canonical_payload_digest,
+        compute_replication_diff, distinct_payload_projection, is_recall_payload,
+        is_transient_connect_error, qdrant_filter, qdrant_point_id, retry_transient,
+        send_replicated_batches, should_bypass_proxy,
     };
     use qdrant_client::{Qdrant, QdrantError};
     use std::sync::{
@@ -2392,9 +2600,15 @@ mod tests {
     #[test]
     fn distinct_scroll_projects_the_target_and_control_identity_only() {
         let selector = super::distinct_payload_projection("project").unwrap();
-        assert_eq!(selector.fields, ["kind", "id", "node_id", "project"]);
+        assert_eq!(
+            selector.fields,
+            ["kind", "id", "node_id", "entity_kind", "project"]
+        );
         let selector = super::distinct_payload_projection("metadata.parent").unwrap();
-        assert_eq!(selector.fields, ["kind", "id", "node_id", "metadata"]);
+        assert_eq!(
+            selector.fields,
+            ["kind", "id", "node_id", "entity_kind", "metadata"]
+        );
     }
 
     #[test]
@@ -2708,5 +2922,130 @@ mod tests {
         let resp = client.get(&url).send().await.expect("loopback response");
         assert!(resp.status().is_success());
         server.await.expect("server task");
+    }
+
+    #[test]
+    fn replication_diff_detects_changed_payloads_with_same_physical_id() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000".to_string();
+        let id_same = PhysicalPointId::Uuid(uuid.clone());
+        let id_changed = PhysicalPointId::Num(42);
+        let id_only_source =
+            PhysicalPointId::Uuid("660e8400-e29b-41d4-a716-446655440001".to_string());
+        let id_only_target = PhysicalPointId::Num(99);
+
+        let payload_a = serde_json::json!({"b": 1, "a": "unchanged"});
+        let payload_a_reordered = serde_json::json!({"a": "unchanged", "b": 1});
+        let payload_v1 = serde_json::json!({"content": "v1", "state": "active"});
+        let payload_v2 = serde_json::json!({"content": "v2", "state": "retracted"});
+
+        let mut source = HashMap::new();
+        source.insert(id_same.clone(), canonical_payload_digest(&payload_a));
+        source.insert(id_changed.clone(), canonical_payload_digest(&payload_v2));
+        source.insert(id_only_source.clone(), canonical_payload_digest(&payload_a));
+
+        let mut target = HashMap::new();
+        target.insert(
+            id_same.clone(),
+            canonical_payload_digest(&payload_a_reordered),
+        );
+        target.insert(id_changed.clone(), canonical_payload_digest(&payload_v1));
+        target.insert(id_only_target.clone(), canonical_payload_digest(&payload_a));
+
+        let diff = compute_replication_diff(&source, &target, true);
+        assert_eq!(diff.unchanged, 1);
+        assert_eq!(diff.to_upsert, vec![id_only_source, id_changed]);
+        assert_eq!(diff.to_delete, vec![id_only_target]);
+
+        // PhysicalPointId preserves already-physical UUID and numeric PointIds without rehashing.
+        assert_ne!(
+            qdrant_point_id(&uuid),
+            uuid,
+            "qdrant_point_id would rehash hyphenated UUIDs"
+        );
+        assert_eq!(
+            PhysicalPointId::from_point_id(&id_same.to_point_id()),
+            Some(id_same)
+        );
+        assert_eq!(
+            PhysicalPointId::from_point_id(&PhysicalPointId::Num(42).to_point_id()),
+            Some(PhysicalPointId::Num(42))
+        );
+    }
+
+    #[test]
+    fn recall_payload_excludes_compat_control_and_evidence_chunks() {
+        let compat_by_kind = serde_json::json!({"id": "other", "kind": "artesian.compat"});
+        let compat_by_id = serde_json::json!({"id": crate::COMPAT_POINT_ID});
+        let compat_by_node_id = serde_json::json!({"id": "x", "node_id": crate::COMPAT_POINT_ID});
+        let control_entity = serde_json::json!({"id": "c", "entity_kind": "control"});
+        let evidence_entity = serde_json::json!({"id": "e", "entity_kind": "evidence_chunk"});
+        let okf_entity = serde_json::json!({"id": "o", "entity_kind": "okf_concept"});
+        let memory_entity = serde_json::json!({"id": "m", "entity_kind": "memory"});
+        let legacy_entity = serde_json::json!({"id": "l", "content": "legacy"});
+
+        assert!(!is_recall_payload(&compat_by_kind));
+        assert!(!is_recall_payload(&compat_by_id));
+        assert!(!is_recall_payload(&compat_by_node_id));
+        assert!(!is_recall_payload(&control_entity));
+        assert!(!is_recall_payload(&evidence_entity));
+        assert!(is_recall_payload(&okf_entity));
+        assert!(is_recall_payload(&memory_entity));
+        assert!(is_recall_payload(&legacy_entity));
+
+        let projection = distinct_payload_projection("project").expect("projection");
+        assert!(projection.fields.iter().any(|f| f == "entity_kind"));
+    }
+
+    #[test]
+    fn qdrant_filter_keeps_project_union_and_edge_disjunction_in_separate_must_groups() {
+        let mut filter = MemoryFilter::project_union("proj-a");
+        let mut edge_group = MemoryFilter::default();
+        edge_group.should.push(FilterCondition::Eq {
+            field: "relations.subject".into(),
+            value: FilterValue::String("service:auth".into()),
+        });
+        edge_group.should.push(FilterCondition::Eq {
+            field: "relations.object".into(),
+            value: FilterValue::String("service:auth".into()),
+        });
+        filter.must.push(FilterCondition::Nested(edge_group));
+
+        let native = qdrant_filter(&filter).expect("qdrant filter");
+        assert!(
+            native.should.is_empty(),
+            "top-level should must stay empty so disjunctions never merge"
+        );
+        assert_eq!(native.must.len(), 2, "must contain 2 separate ANDed groups");
+    }
+
+    #[tokio::test]
+    async fn replication_batches_skip_empty_upsert_barriers_and_wait_on_last_non_empty() {
+        let mut calls = Vec::new();
+        let count = send_replicated_batches(
+            vec![vec![1, 2], vec![], vec![3], vec![]],
+            |chunk| async move { Ok(chunk) },
+            |points, wait| {
+                calls.push((points, wait));
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(calls, vec![(vec![1, 2], false), (vec![3], true)]);
+
+        let mut empty_calls = Vec::new();
+        let empty_count = send_replicated_batches(
+            vec![Vec::<i32>::new(), Vec::new()],
+            |chunk| async move { Ok(chunk) },
+            |points, wait| {
+                empty_calls.push((points, wait));
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_count, 0);
+        assert!(empty_calls.is_empty(), "empty batch must skip barrier");
     }
 }

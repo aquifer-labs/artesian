@@ -1,17 +1,25 @@
 {
-  "artesian-memory": {
+  "hooks": {
     "SessionStart": [
       {
-        "type": "command",
-        "command": "python3 ./bin/artesian hooks antigravity session-start --root .artesian",
-        "timeout": 10
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/artesian\" hooks antigravity session-start",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
       {
-        "type": "command",
-        "command": "python3 ./bin/artesian hooks antigravity stop --root .artesian",
-        "timeout": 10
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/artesian\" hooks antigravity stop",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

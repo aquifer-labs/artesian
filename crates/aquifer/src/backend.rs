@@ -231,6 +231,16 @@ pub trait MemoryBackend: Send + Sync {
         self.neighbors(&record.node_id, hops)
     }
 
+    /// Expand a specific search hit with the caller's authorized recall query scope pushed into storage lookups.
+    fn neighbors_scoped<'a>(
+        &'a self,
+        record: &'a MemoryRecord,
+        hops: usize,
+        _query: &'a MemoryQuery,
+    ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
+        self.neighbors_for_record(record, hops)
+    }
+
     fn by_entity(&self, _entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         async { Ok(Vec::new()) }.boxed()
     }

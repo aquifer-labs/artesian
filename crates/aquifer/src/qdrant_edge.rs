@@ -753,6 +753,7 @@ fn native_condition(condition: &FilterCondition) -> Option<edge::Condition> {
             },
         )),
         FilterCondition::Exists { field } => Condition::IsEmpty(path(field)?.into()),
+        FilterCondition::Nested(nested) => Condition::Filter(native_filter(nested)?),
         FilterCondition::In { .. } => return None,
     })
 }
