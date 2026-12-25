@@ -3897,9 +3897,13 @@ struct MemoryPayload {
     id: MemoryId,
     node_id: String,
     content: String,
+    #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
     metadata: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_memory_tier")]
     tier: MemoryTier,
+    #[serde(default = "Utc::now")]
     created_at: chrono::DateTime<Utc>,
     #[serde(default)]
     scope: Option<MemoryScope>,
@@ -3980,6 +3984,10 @@ fn compat_point_id() -> String {
 
 fn memory_entity_kind() -> String {
     "memory".into()
+}
+
+fn default_memory_tier() -> MemoryTier {
+    MemoryTier::L1Atom
 }
 
 impl From<&MemoryRecord> for MemoryPayload {
@@ -7099,5 +7107,30 @@ mod tests {
             .unwrap();
         assert_eq!(scanned.len(), 14);
         assert!(scanned.iter().all(|r| r.access_count == 0));
+    }
+
+    #[test]
+    fn memory_payload_defaults_missing_tier_and_created_at_for_community_report() {
+        let partial = serde_json::json!({
+            "entity_kind": "community_report",
+            "id": "cr-1",
+            "node_id": "community:homelab:l1:1",
+            "content": "GraphRAG L1 community summary"
+        });
+        let decoded: MemoryPayload = serde_json::from_value(partial).expect("decode partial");
+        assert_eq!(decoded.tier, MemoryTier::L1Atom);
+        assert_eq!(decoded.entity_kind, "community_report");
+        assert!(decoded.tags.is_empty());
+        assert!(decoded.metadata.is_empty());
+
+        let with_tier = serde_json::json!({
+            "entity_kind": "community_report",
+            "id": "cr-2",
+            "node_id": "community:homelab:l1:2",
+            "content": "GraphRAG L1 community summary 2",
+            "tier": "l3-project"
+        });
+        let decoded2: MemoryPayload = serde_json::from_value(with_tier).expect("decode l3-project");
+        assert_eq!(decoded2.tier, MemoryTier::L3Project);
     }
 }

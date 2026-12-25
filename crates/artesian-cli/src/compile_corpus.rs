@@ -2107,6 +2107,8 @@ async fn compile_collection(
             payload.insert(KEY_ENTITY_KIND.into(), Value::String(cr.entity_kind.clone()));
             payload.insert(OKF_TYPE_METADATA_KEY.into(), Value::String(cr.okf_type.clone()));
             payload.insert("state".into(), Value::String(STATE_ACTIVE.into()));
+            payload.insert("tier".into(), Value::String("l3-project".into()));
+            payload.insert("created_at".into(), Value::String(chrono::Utc::now().to_rfc3339()));
             payload.insert("content".into(), Value::String(cr.content.clone()));
             if let Some(ref tp) = cr.tenant_partition {
                 payload.insert("tenant_partition".into(), Value::String(tp.clone()));
@@ -2913,6 +2915,8 @@ mod tests {
             .collect();
         assert!(!report_pts.is_empty());
         assert_eq!(report_pts[0]["payload"]["okf_type"], COMMUNITY_REPORT_OKF_TYPE);
+        assert_eq!(report_pts[0]["payload"]["tier"], "l3-project");
+        assert!(report_pts[0]["payload"]["created_at"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(report_pts[0]["vector"]["dense"].is_array());
         assert!(report_pts[0]["vector"]["lexical_v1"]["indices"].is_array());
 
