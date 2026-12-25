@@ -178,7 +178,14 @@ async fn crash_pending_sync_recovery_and_work_item_vector_indexing() {
     let tempdir = TempDir::new("headrace-pending-sync");
     let source = FilesTaskStore::new(tempdir.join("source"));
     let memory = Arc::new(FilesBackend::new(tempdir.join("memory")));
-    let store = VectorTaskStore::new(source.clone(), memory.clone());
+    let store = VectorTaskStore::scoped(
+        source.clone(),
+        memory.clone(),
+        "personal",
+        "personal/alice/work/acme/projA",
+        "alice",
+    )
+    .unwrap();
 
     // Simulate crash: file committed on disk + pending-sync marker left behind, vector store empty.
     let mut t1 = NewTask::primitive("parent epic task");
@@ -505,6 +512,58 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
     };
     assert!(unscoped.import_task(bad_task).await.is_err());
     assert!(unscoped.source().list().await.unwrap().is_empty());
+
+    // P1 #9 R2: VectorTaskStore::scoped eagerly validates scope, unscoped writes/finds fail
+    // closed, and canonical work_item hits missing work_item_key are excluded.
+    assert!(
+        VectorTaskStore::scoped(
+            FilesTaskStore::new(tempdir.join("sc-bad-1")),
+            recording_memory.clone(),
+            "",
+            "personal/alice/work/acme/projA",
+            "alice",
+        )
+        .is_err()
+    );
+    assert!(
+        VectorTaskStore::scoped(
+            FilesTaskStore::new(tempdir.join("sc-bad-2")),
+            recording_memory.clone(),
+            "default",
+            "personal/alice/work",
+            "alice",
+        )
+        .is_err()
+    );
+    assert!(unscoped.create(NewTask::primitive("unscoped write")).await.is_err());
+    assert!(unscoped.find("unscoped search").await.is_err());
+
+    let missing_key_mem = Arc::new(RecordingWorkItemBackend::default());
+    let mut forged = StoreMemory::atom("forged missing key needle");
+    forged.node_id = Some("work_item:local:T-001".into());
+    forged.task_id = Some("local:T-001".into());
+    forged.project = Some("personal/alice/work/acme/projA".into());
+    forged.user_id = Some("alice".into());
+    forged.scope = Some(MemoryScope::Task);
+    forged.metadata.insert("entity_kind".into(), "work_item".into());
+    missing_key_mem.store(forged).await.unwrap();
+    let scoped_src = FilesTaskStore::new(tempdir.join("sc-missing-key"));
+    let scoped_store = VectorTaskStore::scoped(
+        scoped_src,
+        missing_key_mem,
+        "personal",
+        "personal/alice/work/acme/projA",
+        "alice",
+    )
+    .unwrap();
+    assert!(
+        scoped_store
+            .find("forged missing key needle")
+            .await
+            .unwrap()
+            .is_empty(),
+        "canonical work_item hit missing work_item_key must not match"
+    );
 }
 
 /// P1 #10 regression: unsafe task IDs are rejected before lookup, reservation, and publication.

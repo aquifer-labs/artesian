@@ -461,13 +461,15 @@ pub(crate) fn enqueue_candidate(
     force_kind: Option<SalienceKind>,
 ) -> Result<EnqueueOutcome> {
     let cleaned = strip_host_prompt_wrappers(raw_content);
-    let content: String = cleaned.trim().chars().take(MAX_CANDIDATE_CHARS).collect();
-    if content.is_empty() {
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         return Ok(EnqueueOutcome::DroppedNotSalient);
     }
-    if let Some(reason) = detect_secret_or_uncertain(&content) {
+    // Fail-closed secret check must inspect the full untruncated input before slicing.
+    if let Some(reason) = detect_secret_or_uncertain(trimmed) {
         return Ok(EnqueueOutcome::DroppedSecret(reason.to_string()));
     }
+    let content: String = trimmed.chars().take(MAX_CANDIDATE_CHARS).collect();
     let kind = match force_kind {
         Some(k) => k,
         None => match detect_salience(&content) {
@@ -613,6 +615,49 @@ mod tests {
                 "must fail-closed drop secret candidate: {bad}"
             );
         }
+        assert!(!queue_file_path(&qdir, &scope).exists());
+
+        // P1 #16: secret/userinfo detection must run on the full untruncated input
+        // so a URL userinfo `@` at char 1,501+ never bypasses detection and leaks the token.
+        let prefix = "Decision: clone https://";
+        let pad_len = MAX_CANDIDATE_CHARS - prefix.len();
+        let long_token = "a".repeat(pad_len);
+        let url_userinfo_past_cap = format!("{prefix}{long_token}@github.com/org/repo.git");
+        assert_eq!(url_userinfo_past_cap.chars().nth(MAX_CANDIDATE_CHARS), Some('@'));
+        let outcome = enqueue_candidate(
+            &qdir,
+            &scope,
+            "claude-code",
+            "stop",
+            &url_userinfo_past_cap,
+            Some("s1"),
+            now,
+            Some(SalienceKind::Decision),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, EnqueueOutcome::DroppedSecret(_)),
+            "must drop URL userinfo when @ falls past MAX_CANDIDATE_CHARS"
+        );
+        let late_token = format!(
+            "Decision: {} sk-1234567890abcdefghijklmnop",
+            "x".repeat(MAX_CANDIDATE_CHARS)
+        );
+        let late_outcome = enqueue_candidate(
+            &qdir,
+            &scope,
+            "claude-code",
+            "stop",
+            &late_token,
+            Some("s1"),
+            now,
+            Some(SalienceKind::Decision),
+        )
+        .unwrap();
+        assert!(
+            matches!(late_outcome, EnqueueOutcome::DroppedSecret(_)),
+            "must drop known secret prefix appearing past MAX_CANDIDATE_CHARS"
+        );
         assert!(!queue_file_path(&qdir, &scope).exists());
 
         // Plain URLs with `@` only in path/query or mailto addresses must not false-positive.

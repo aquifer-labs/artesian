@@ -3,7 +3,7 @@
 # Artesian Documentation
 
 Artesian is the **Headgate Spillway** context governor and boundary-isolated memory engine from
-**Aquifer Labs** (target release **`v1.0.0`**; sibling ecosystem: `arisoo v0.5.0`, `ocf v0.2.1`,
+**Aquifer Labs** (target release **`v0.8.0`**; sibling ecosystem: `arisoo v0.5.0`, `ocf v0.2.1`,
 `piaduct v0.0.7`, `artesian-langchain v0.2.0`).
 
 New here? Start with **[onboarding.md](onboarding.md)**, then
@@ -53,7 +53,7 @@ New here? Start with **[onboarding.md](onboarding.md)**, then
 | [pi.md](pi.md) | Pi extension and 7-hook lifecycle |
 | [mcp-troubleshooting.md](mcp-troubleshooting.md) | Diagnosing MCP connections, auth, and toolsets |
 | [development.md](development.md) | Build, test, and contribution workflow |
-| [roadmap.md](roadmap.md) | Target `v1.0.0` release roadmap and benchmark verdicts |
+| [roadmap.md](roadmap.md) | Target `v0.8.0` release roadmap and benchmark verdicts |
 
 ### Brand & Reference
 

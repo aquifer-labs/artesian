@@ -27,11 +27,11 @@ pub const STALE_AFTER_METADATA_KEY: &str = "stale_after";
 pub const EXPIRES_AT_METADATA_KEY: &str = "expires_at";
 pub const GENERATED_BY_METADATA_KEY: &str = "generated.by";
 
+/// Historical soft limit kept for compatibility; `entity_refs` is preserved losslessly.
 pub const MAX_ENTITY_REFS_PER_RECORD: usize = 64;
 pub const MAX_SECONDARY_REFS_PER_RECORD: usize = 256;
 pub const INDEXED_TASK_REFS_LIMIT: usize = 16;
 pub const MAX_WORK_ITEM_TITLE_CHARS: usize = 240;
-const MAX_ENTITY_REF_CHARS: usize = 128;
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -449,16 +449,17 @@ impl V2Ext {
         Ok(())
     }
 
-    /// Merge trimmed, deduplicated entity references into `self.entity_refs`.
+    /// Merge trimmed, deduplicated entity references into `self.entity_refs` losslessly
+    /// without silent truncation or capping.
     pub fn add_entity_refs(&mut self, refs: impl IntoIterator<Item = String>) {
         let mut set: BTreeSet<String> = self.entity_refs.iter().cloned().collect();
         for item in refs {
-            let trimmed: String = item.trim().chars().take(MAX_ENTITY_REF_CHARS).collect();
+            let trimmed = item.trim();
             if !trimmed.is_empty() {
-                set.insert(trimmed);
+                set.insert(trimmed.to_string());
             }
         }
-        self.entity_refs = set.into_iter().take(MAX_ENTITY_REFS_PER_RECORD).collect();
+        self.entity_refs = set.into_iter().collect();
     }
 
     /// Append an untrusted local annotation (`trusted` is always `false`).
@@ -513,38 +514,46 @@ impl V2Ext {
 }
 
 /// Extract deterministic entity references (tags, backtick terms, quoted terms, CamelCase,
-/// and ALL-CAPS acronyms) for storage in `entity_refs[]` — never as noisy `relations[]` edges.
+/// and ALL-CAPS acronyms) for lossless storage in `entity_refs[]` — never as noisy `relations[]`
+/// edges.
 pub fn extract_entity_refs(content: &str, tags: &[String]) -> Vec<String> {
     let mut set = BTreeSet::new();
     for item in tags.iter().cloned().chain(extract_entities(content)) {
-        let trimmed: String = item.trim().chars().take(MAX_ENTITY_REF_CHARS).collect();
+        let trimmed = item.trim();
         if !trimmed.is_empty() {
-            set.insert(trimmed);
+            set.insert(trimmed.to_string());
         }
     }
-    set.into_iter().take(MAX_ENTITY_REFS_PER_RECORD).collect()
+    set.into_iter().collect()
+}
+
+/// Read `entity_refs` from `metadata["artesian.v2.ext"]`, returning an error when the metadata
+/// payload is malformed or has an unsupported version.
+pub fn try_entity_refs_from_metadata(
+    metadata: &BTreeMap<String, String>,
+) -> MemoryResult<Vec<String>> {
+    Ok(V2Ext::from_metadata(metadata)?
+        .map(|ext| ext.entity_refs)
+        .unwrap_or_default())
 }
 
 /// Read `entity_refs` from `metadata["artesian.v2.ext"]` without failing on unrelated keys.
 pub fn entity_refs_from_metadata(metadata: &BTreeMap<String, String>) -> Vec<String> {
-    V2Ext::from_metadata(metadata)
-        .ok()
-        .flatten()
-        .map(|ext| ext.entity_refs)
-        .unwrap_or_default()
+    try_entity_refs_from_metadata(metadata).unwrap_or_default()
 }
 
 /// Derive the bounded `task_refs` keyword-index projection (`<= INDEXED_TASK_REFS_LIMIT`)
 /// from `metadata["artesian.v2.ext"].work_item` (primary ref first, then deduplicated
 /// secondary refs). Sets `work_item.has_overflow_refs = true` when total unique refs exceed
-/// [`INDEXED_TASK_REFS_LIMIT`]. Returns an empty `Vec` when no `work_item` is present so
-/// legacy payloads remain byte-identical.
-pub fn indexed_task_refs_from_metadata(metadata: &mut BTreeMap<String, String>) -> Vec<String> {
-    let Ok(Some(mut ext)) = V2Ext::from_metadata(metadata) else {
-        return Vec::new();
+/// [`INDEXED_TASK_REFS_LIMIT`]. Propagates errors when `artesian.v2.ext` is malformed.
+pub fn try_indexed_task_refs_from_metadata(
+    metadata: &mut BTreeMap<String, String>,
+) -> MemoryResult<Vec<String>> {
+    let Some(mut ext) = V2Ext::from_metadata(metadata)? else {
+        return Ok(Vec::new());
     };
     let Some(ref mut work_item) = ext.work_item else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut ordered = Vec::new();
     let mut seen = BTreeSet::new();
@@ -561,10 +570,19 @@ pub fn indexed_task_refs_from_metadata(metadata: &mut BTreeMap<String, String>) 
     let overflow = ordered.len() > INDEXED_TASK_REFS_LIMIT;
     if overflow && !work_item.has_overflow_refs {
         work_item.has_overflow_refs = true;
-        let _ = ext.apply_to_metadata(metadata);
+        ext.apply_to_metadata(metadata)?;
     }
     ordered.truncate(INDEXED_TASK_REFS_LIMIT);
-    ordered
+    Ok(ordered)
+}
+
+/// Derive the bounded `task_refs` keyword-index projection (`<= INDEXED_TASK_REFS_LIMIT`)
+/// from `metadata["artesian.v2.ext"].work_item` (primary ref first, then deduplicated
+/// secondary refs). Sets `work_item.has_overflow_refs = true` when total unique refs exceed
+/// [`INDEXED_TASK_REFS_LIMIT`]. Returns an empty `Vec` when no `work_item` is present so
+/// legacy payloads remain byte-identical.
+pub fn indexed_task_refs_from_metadata(metadata: &mut BTreeMap<String, String>) -> Vec<String> {
+    try_indexed_task_refs_from_metadata(metadata).unwrap_or_default()
 }
 
 /// Append an untrusted local annotation into `metadata["artesian.v2.ext"]`.
@@ -1000,5 +1018,47 @@ mod tests {
             !metadata.contains_key(V2_EXT_METADATA_KEY),
             "empty v2_ext after stripping annotations must be omitted"
         );
+    }
+
+    #[test]
+    fn m2_entity_refs_are_lossless_and_invalid_json_errors() {
+        let mut ext = V2Ext::default();
+        let long_ref = format!("ref-{}", "x".repeat(200));
+        let mut refs: Vec<String> = (0..80).map(|i| format!("entity-{i:03}")).collect();
+        refs.push(long_ref.clone());
+        ext.add_entity_refs(refs);
+        assert_eq!(ext.entity_refs.len(), 81, "must not cap entity_refs at 64");
+        assert!(
+            ext.entity_refs.contains(&long_ref),
+            "must not silently truncate long entity ref"
+        );
+
+        let content_tags: Vec<String> = (0..75).map(|i| format!("tag-{i:03}")).collect();
+        let extracted = extract_entity_refs("plain body", &content_tags);
+        assert_eq!(extracted.len(), 75, "extract_entity_refs must not cap at 64");
+
+        let mut bad_meta = BTreeMap::new();
+        bad_meta.insert(V2_EXT_METADATA_KEY.into(), "{broken-json".into());
+        assert!(try_entity_refs_from_metadata(&bad_meta).is_err());
+        assert!(try_indexed_task_refs_from_metadata(&mut bad_meta).is_err());
+
+        // task_refs keyword index stays capped at 16 primary-first with has_overflow_refs=true.
+        let primary = TaskRef::parse("local:T-001").unwrap();
+        let mut wi = WorkItemRef::new(&primary);
+        wi.set_secondary_refs(
+            (2..=20)
+                .map(|i| format!("local:T-{i:03}"))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut wi_ext = V2Ext::default();
+        wi_ext.work_item = Some(wi);
+        let mut wi_meta = BTreeMap::new();
+        wi_ext.apply_to_metadata(&mut wi_meta).unwrap();
+        let indexed = try_indexed_task_refs_from_metadata(&mut wi_meta).unwrap();
+        assert_eq!(indexed.len(), INDEXED_TASK_REFS_LIMIT);
+        assert_eq!(indexed[0], "local:T-001");
+        let parsed = V2Ext::from_metadata(&wi_meta).unwrap().unwrap();
+        assert!(parsed.work_item.unwrap().has_overflow_refs);
     }
 }

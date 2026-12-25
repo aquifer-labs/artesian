@@ -214,7 +214,14 @@ async fn vector_task_store_indexes_tasks_for_find() {
     let tempdir = TempDir::new("task-vector");
     let source = FilesTaskStore::new(tempdir.join("source"));
     let memory = Arc::new(FilesBackend::new(tempdir.join("memory")));
-    let store = VectorTaskStore::new(source, memory);
+    let store = VectorTaskStore::scoped(
+        source,
+        memory,
+        "personal",
+        "personal/alice/work/acme/projA",
+        "alice",
+    )
+    .expect("scoped store should validate");
     let mut new_task = NewTask::primitive("indexed task search");
     new_task.id = Some("task-indexed".to_string());
     new_task.description = "find this task through Aquifer".to_string();

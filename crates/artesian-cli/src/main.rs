@@ -1075,6 +1075,10 @@ enum TaskCommand {
         kind: TaskKindArg,
         #[arg(long, default_value = "worker")]
         role: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        user_id: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1102,6 +1106,10 @@ enum TaskCommand {
     },
     Find {
         query: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        user_id: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -3215,13 +3223,22 @@ async fn task(command: TaskCommand) -> Result<()> {
             blockers,
             kind,
             role,
+            project,
+            user_id,
             config,
             root,
             backend,
         } => {
+            let memory_config = memory_config_for_command(&config, root.clone(), backend)?;
             let source = FilesTaskStore::new(&root);
-            let memory = open_backend_for_command(&config, root, backend)?;
-            let store = VectorTaskStore::new(source, memory);
+            let memory = open_memory_backend(&memory_config)?;
+            let store = open_scoped_task_store(
+                source,
+                memory,
+                &memory_config,
+                project.as_deref(),
+                user_id.as_deref(),
+            )?;
             let mut task = NewTask::primitive(title);
             task.id = id;
             task.description = description;
@@ -3270,13 +3287,22 @@ async fn task(command: TaskCommand) -> Result<()> {
         }
         TaskCommand::Find {
             query,
+            project,
+            user_id,
             config,
             root,
             backend,
         } => {
+            let memory_config = memory_config_for_command(&config, root.clone(), backend)?;
             let source = FilesTaskStore::new(&root);
-            let memory = open_backend_for_command(&config, root, backend)?;
-            let store = VectorTaskStore::new(source, memory);
+            let memory = open_memory_backend(&memory_config)?;
+            let store = open_scoped_task_store(
+                source,
+                memory,
+                &memory_config,
+                project.as_deref(),
+                user_id.as_deref(),
+            )?;
             for task in store.find(&query).await? {
                 println!("{}\t{:?}\t{}", task.id, task.status, task.title);
             }
@@ -4690,6 +4716,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 .with_concept_fields(concept_type, title),
             )?;
             memory.validate_record_semantics()?;
+            validate_cli_store_two_layer(&memory)?;
             let record = aquifer::revision::store_canonical(backend.as_ref(), memory).await?;
             println!("stored memory id={} node_id={}", record.id, record.node_id);
         }
@@ -4973,7 +5000,8 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         } => {
             let memory_config = memory_config_for_command(&config, root, backend)?;
             let backend = open_memory_backend(&memory_config)?;
-            let record = backend.link(&from_node_id, &predicate, &to_node_id).await?;
+            let record =
+                cli_link_memory(backend.as_ref(), &from_node_id, &predicate, &to_node_id).await?;
             println!(
                 "linked node_id={} predicate={} target={}",
                 record.node_id, predicate, to_node_id
@@ -5792,6 +5820,86 @@ async fn collect_records_for_eviction(
     Ok(records)
 }
 
+fn unwrap_cli_node_endpoint(endpoint: &str) -> &str {
+    let mut current = endpoint.trim();
+    while let Some(stripped) = aquifer::graph::direct_target_node_id(current) {
+        current = stripped.trim();
+    }
+    current
+}
+
+fn validate_cli_evidence_ref(evidence_ref: Option<&str>) -> Result<()> {
+    if let Some(raw) = evidence_ref {
+        let trimmed = raw.trim();
+        let unwrapped = unwrap_cli_node_endpoint(trimmed);
+        if aquifer::task_ref::is_work_item_or_task_target(unwrapped) {
+            bail!(
+                "evidence_ref {trimmed:?} is forbidden: evidence references must be external evidence (doc:<id>, immutable commit/PR URL, SHA-256 digest), never logical work_item: or task: nodes"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_cli_two_layer_relation(
+    entity_kind: Option<&str>,
+    asserting_node_id: &str,
+    relation: &aquifer::Relation,
+    target_is_work_item: bool,
+) -> Result<()> {
+    let unwrapped = aquifer::Relation::new(
+        unwrap_cli_node_endpoint(&relation.subject),
+        relation.predicate.trim(),
+        unwrap_cli_node_endpoint(&relation.object),
+        relation.source_node_id.trim(),
+    );
+    let asserting = unwrap_cli_node_endpoint(asserting_node_id);
+    if unwrapped.predicate == "evidenced_by" && target_is_work_item {
+        bail!(
+            "evidenced_by target {:?} is forbidden: evidenced_by is reserved for validated external evidence references, never logical work_item records",
+            relation.object
+        );
+    }
+    aquifer::graph::validate_two_layer_relation(entity_kind, asserting, &unwrapped)?;
+    Ok(())
+}
+
+fn validate_cli_store_two_layer(memory: &StoreMemory) -> Result<()> {
+    validate_cli_evidence_ref(memory.evidence_ref.as_deref())?;
+    let entity_kind = memory.metadata.get("entity_kind").map(String::as_str);
+    let asserting = memory.node_id.as_deref().unwrap_or("");
+    for rel in &memory.relations {
+        validate_cli_two_layer_relation(entity_kind, asserting, rel, false)?;
+    }
+    Ok(())
+}
+
+async fn cli_link_memory(
+    backend: &dyn MemoryBackend,
+    from_node_id: &str,
+    predicate: &str,
+    to_node_id: &str,
+) -> Result<MemoryRecord> {
+    let raw_from = unwrap_cli_node_endpoint(from_node_id);
+    let raw_to = unwrap_cli_node_endpoint(to_node_id);
+    let source_record = backend.get_node(raw_from).await?;
+    let target_record = backend.get_node(raw_to).await?;
+    let entity_kind = source_record
+        .as_ref()
+        .and_then(|r| r.metadata.get("entity_kind"))
+        .map(String::as_str);
+    let asserting = source_record
+        .as_ref()
+        .map(|r| r.node_id.as_str())
+        .unwrap_or(raw_from);
+    let target_is_work_item = target_record
+        .as_ref()
+        .is_some_and(aquifer::graph::is_work_item_record);
+    let rel = aquifer::Relation::new(asserting, predicate, raw_to, asserting);
+    validate_cli_two_layer_relation(entity_kind, asserting, &rel, target_is_work_item)?;
+    Ok(backend.link(from_node_id, predicate, to_node_id).await?)
+}
+
 async fn run_evict_on_backend(
     backend: &dyn MemoryBackend,
     policy: &EvictionPolicy,
@@ -5809,7 +5917,7 @@ async fn run_evict_on_backend(
         .collect();
     let mut archived_count = 0usize;
     let mut deleted_count = 0usize;
-    let mut deleted_nodes = BTreeSet::new();
+    let mut deleted_ids = BTreeSet::new();
     let mut pending_log = Vec::new();
 
     for entry in &report.log_entries {
@@ -5856,77 +5964,27 @@ async fn run_evict_on_backend(
                     );
                     continue;
                 }
-                let node_siblings: Vec<&MemoryRecord> = all_records
-                    .iter()
-                    .filter(|r| {
-                        r.node_id == entry.node_id
-                            || r.metadata.get("parent_node").map(String::as_str)
-                                == Some(entry.node_id.as_str())
-                    })
-                    .collect();
-                if node_siblings.len() != 1 || node_siblings[0].id != record.id {
-                    eprintln!(
-                        "warning: refusing node-wide forget for id={} node={}: {} sibling/child records exist",
-                        entry.record_id,
-                        entry.node_id,
-                        node_siblings.len()
-                    );
+                if !deleted_ids.insert(record.id.to_string()) {
                     continue;
                 }
-                // Mirrors `pub(crate) const GROUP` in `crates/aquifer/src/revision.rs`.
-                if record.metadata.contains_key("artesian_revision_group") {
-                    eprintln!(
-                        "warning: refusing node-wide forget for revision-managed record id={} node={}",
-                        entry.record_id, entry.node_id
-                    );
-                    continue;
-                }
-                let node = aquifer::revision::QualifiedNode::from_record(record);
-                match backend.revision_records(node).await {
-                    Ok(live_rows) => {
-                        if live_rows.len() != 1
-                            || live_rows[0].id != record.id
-                            || live_rows[0].state != MemoryState::Archived
-                        {
-                            eprintln!(
-                                "warning: refusing node-wide forget for id={} node={}: live node does not hold solely this archived record (live_count={})",
-                                entry.record_id,
-                                entry.node_id,
-                                live_rows.len()
-                            );
-                            continue;
-                        }
+                // P0 #3: delegate verification and deletion to the backend's single-lock
+                // atomic `forget_archived_record` so colliding active/sibling records can
+                // never be deleted across separate check-then-delete lock windows.
+                match backend.forget_archived_record(&record.id).await {
+                    Ok(true) => {
+                        deleted_count += 1;
+                        pending_log.push(entry.clone());
                     }
-                    Err(aquifer::MemoryError::Backend(ref msg))
-                        if msg.contains("unavailable") =>
-                    {
-                        // Backend does not implement `revision_records`; rely on the
-                        // single-archived-sibling scan guard above.
-                    }
-                    Err(error) => {
+                    Ok(false) => {
                         eprintln!(
-                            "warning: refusing node-wide forget for id={} node={}: failed to verify live records: {error}",
+                            "warning: archived record id={} node={} was already absent",
                             entry.record_id, entry.node_id
                         );
-                        continue;
-                    }
-                }
-                if !deleted_nodes.insert(entry.node_id.clone()) {
-                    continue;
-                }
-                match backend.forget(&entry.node_id, &entry.reason).await {
-                    Ok(forget_report) => {
-                        if forget_report.deleted_points > 0 {
-                            deleted_count += forget_report.deleted_points;
-                            if !forget_report.audit_recorded {
-                                pending_log.push(entry.clone());
-                            }
-                        }
                     }
                     Err(error) => {
                         eprintln!(
-                            "warning: failed to delete node={}: {error}",
-                            entry.node_id
+                            "warning: refusing atomic hard-delete for id={} node={}: {error}",
+                            entry.record_id, entry.node_id
                         );
                     }
                 }
@@ -7548,6 +7606,122 @@ fn build_kit_bundle(
     Ok(WorkingContextBundle::new(snapshot, lifecycle))
 }
 
+fn resolve_cli_task_scope(
+    memory: &MemoryConfig,
+    requested_project: Option<&str>,
+    requested_owner: Option<&str>,
+) -> Result<(String, String, String)> {
+    let project = requested_project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            memory
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "task scope is unresolved: pass --project or configure memory.project"
+            )
+        })?;
+    let owner_from_flag_or_env = requested_owner
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("ARTESIAN_USER_ID")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
+    if let Some(ns) = aquifer::ResolvedScope::for_project(project)? {
+        if ns.boundary_id.is_none() {
+            bail!(
+                "task namespace {project:?} is ambiguous: missing organization boundary"
+            );
+        }
+        if let Some(explicit_owner) = owner_from_flag_or_env.as_deref() {
+            if explicit_owner != ns.owner {
+                bail!(
+                    "task owner {explicit_owner:?} does not match namespace owner {:?}",
+                    ns.owner
+                );
+            }
+        }
+        let configured_collection = memory.collection.trim();
+        if !configured_collection.is_empty() && configured_collection != ns.collection {
+            bail!(
+                "task collection {configured_collection:?} does not match namespace collection {:?}",
+                ns.collection
+            );
+        }
+        return Ok((ns.collection, ns.namespace_path, ns.owner));
+    }
+    let owner = owner_from_flag_or_env.ok_or_else(|| {
+        anyhow::anyhow!(
+            "task owner is unresolved for project {project:?}: pass --user-id, set ARTESIAN_USER_ID, or use a canonical namespace (<collection>/<owner>/...)"
+        )
+    })?;
+    let collection = memory.collection.trim();
+    if collection.is_empty() {
+        bail!("task collection must not be empty");
+    }
+    Ok((collection.to_string(), project.to_string(), owner))
+}
+
+fn open_scoped_task_store(
+    source: FilesTaskStore,
+    memory_backend: Arc<dyn MemoryBackend>,
+    memory_config: &MemoryConfig,
+    requested_project: Option<&str>,
+    requested_owner: Option<&str>,
+) -> Result<VectorTaskStore> {
+    let (collection, project, owner) =
+        resolve_cli_task_scope(memory_config, requested_project, requested_owner)?;
+    VectorTaskStore::scoped(source, memory_backend, collection, project, owner)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn open_import_task_store(
+    source: FilesTaskStore,
+    memory_backend: Arc<dyn MemoryBackend>,
+    memory_config: &MemoryConfig,
+    project: &str,
+    user_id: Option<&str>,
+) -> Result<VectorTaskStore> {
+    // Reject invalid/ambiguous canonical namespaces or conflicting owners/collections immediately.
+    if let Some(ns) = aquifer::ResolvedScope::for_project(project)? {
+        if ns.boundary_id.is_none() {
+            bail!(
+                "task namespace {project:?} is ambiguous: missing organization boundary"
+            );
+        }
+        return open_scoped_task_store(
+            source,
+            memory_backend,
+            memory_config,
+            Some(project),
+            user_id,
+        );
+    }
+    let has_owner = user_id.is_some_and(|u| !u.trim().is_empty())
+        || std::env::var("ARTESIAN_USER_ID").is_ok_and(|u| !u.trim().is_empty());
+    if has_owner {
+        return open_scoped_task_store(
+            source,
+            memory_backend,
+            memory_config,
+            Some(project),
+            user_id,
+        );
+    }
+    // For memory-only imports without an owner, leave the task store unbound;
+    // `headrace::VectorTaskStore::import_task` fails closed if any task is encountered.
+    Ok(VectorTaskStore::new(source, memory_backend))
+}
+
 struct BackfillRunOptions {
     user_id: Option<String>,
     project: Option<String>,
@@ -7575,7 +7749,13 @@ async fn backfill(
     } else {
         open_memory_backend_with_relations(&memory)?
     };
-    let task_store = VectorTaskStore::new(FilesTaskStore::new(&memory.root), backend.clone());
+    let task_store = open_import_task_store(
+        FilesTaskStore::new(&memory.root),
+        backend.clone(),
+        &memory,
+        &project,
+        options.user_id.as_deref(),
+    )?;
     let report = import_directory(
         ImportOptions {
             directory,
@@ -7694,13 +7874,20 @@ async fn onboard(
     } else {
         open_memory_backend_with_relations(&memory)?
     };
-    let task_store = VectorTaskStore::new(FilesTaskStore::new(&memory.root), backend.clone());
+    let effective_onboard_project = memory.project.clone().unwrap_or_else(|| project.clone());
+    let task_store = open_import_task_store(
+        FilesTaskStore::new(&memory.root),
+        backend.clone(),
+        &memory,
+        &effective_onboard_project,
+        user_id.as_deref(),
+    )?;
     let report = import_directory(
         ImportOptions {
             directory,
             headwater_root: PathBuf::from(&memory.root),
             user_id,
-            project: memory.project.clone().or_else(|| Some(project.clone())),
+            project: Some(effective_onboard_project),
             progress: true,
         },
         backend.clone(),
@@ -10535,22 +10722,29 @@ agent = "claude-code"
                 node_id: &str,
                 _reason: &str,
             ) -> BoxFut<'_, aquifer::MemoryResult<aquifer::ForgetReport>> {
-                let node_id = node_id.to_string();
+                panic!("hard eviction must use atomic forget_archived_record, never forget({node_id})");
+            }
+            fn forget_archived_record(
+                &self,
+                record_id: &aquifer::MemoryId,
+            ) -> BoxFut<'_, aquifer::MemoryResult<bool>> {
+                let record_id = record_id.clone();
                 let mut records = self.records.lock().unwrap();
-                let before = records.len();
-                records.retain(|r| r.node_id != node_id);
-                let deleted = before - records.len();
-                if deleted > 0 {
-                    self.forgotten_nodes.lock().unwrap().push(node_id.clone());
+                let Some(pos) = records.iter().position(|r| r.id == record_id) else {
+                    return Box::pin(async { Ok(false) });
+                };
+                if records[pos].state != MemoryState::Archived {
+                    return Box::pin(async {
+                        Err(aquifer::MemoryError::InvalidFile(
+                            "record is not archived".into(),
+                        ))
+                    });
                 }
-                Box::pin(async move {
-                    Ok(aquifer::ForgetReport {
-                        node_id,
-                        deleted_points: deleted,
-                        scrubbed_artifacts: 0,
-                        audit_recorded: true,
-                    })
-                })
+                let node_id = records[pos].node_id.clone();
+                let removed = records.remove(pos);
+                self.forgotten_nodes.lock().unwrap().push(node_id);
+                let _ = removed;
+                Box::pin(async { Ok(true) })
             }
         }
 
@@ -10604,7 +10798,7 @@ agent = "claude-code"
             vec!["id-stale".to_string()]
         );
 
-        // Hard-delete pass dispatches via forget (and skips re-logging audit_recorded=true).
+        // Hard-delete pass dispatches strictly via atomic forget_archived_record.
         let hard_policy = EvictionPolicy {
             ttl_days: None,
             lru: false,
@@ -10619,7 +10813,7 @@ agent = "claude-code"
                 .unwrap();
         assert_eq!(archived_count, 0);
         assert_eq!(deleted_count, 2);
-        assert!(pending_log.is_empty());
+        assert_eq!(pending_log.len(), 2);
         let forgotten = mock.forgotten_nodes.lock().unwrap().clone();
         assert!(forgotten.contains(&"node-stale".to_string()));
         assert!(forgotten.contains(&"node-arch".to_string()));
@@ -10633,8 +10827,8 @@ agent = "claude-code"
 
         struct SiblingMockBackend {
             records: Mutex<Vec<MemoryRecord>>,
-            live_override: Option<Vec<MemoryRecord>>,
-            forgotten_nodes: Mutex<Vec<String>>,
+            live_override_state: Option<MemoryState>,
+            deleted_ids: Mutex<Vec<String>>,
         }
 
         impl MemoryBackend for SiblingMockBackend {
@@ -10661,42 +10855,50 @@ agent = "claude-code"
             fn projects(&self) -> BoxFut<'_, aquifer::MemoryResult<Vec<String>>> {
                 Box::pin(async { Ok(vec!["alpha".to_string()]) })
             }
-            fn revision_records(
-                &self,
-                node: aquifer::revision::QualifiedNode,
-            ) -> BoxFut<'_, aquifer::MemoryResult<Vec<MemoryRecord>>> {
-                let out = match &self.live_override {
-                    Some(rows) => rows.clone(),
-                    None => self
-                        .records
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|r| r.node_id == node.node_id)
-                        .cloned()
-                        .collect(),
-                };
-                Box::pin(async move { Ok(out) })
-            }
             fn forget(
                 &self,
                 node_id: &str,
                 _reason: &str,
             ) -> BoxFut<'_, aquifer::MemoryResult<aquifer::ForgetReport>> {
-                let node_id = node_id.to_string();
+                panic!("P0 #3 regression: hard eviction must NEVER call forget({node_id})");
+            }
+            fn forget_archived_record(
+                &self,
+                record_id: &aquifer::MemoryId,
+            ) -> BoxFut<'_, aquifer::MemoryResult<bool>> {
+                let record_id = record_id.clone();
                 let mut records = self.records.lock().unwrap();
-                let before = records.len();
-                records.retain(|r| r.node_id != node_id);
-                let deleted = before - records.len();
-                self.forgotten_nodes.lock().unwrap().push(node_id.clone());
-                Box::pin(async move {
-                    Ok(aquifer::ForgetReport {
-                        node_id,
-                        deleted_points: deleted,
-                        scrubbed_artifacts: 0,
-                        audit_recorded: true,
-                    })
-                })
+                let Some(pos) = records.iter().position(|r| r.id == record_id) else {
+                    return Box::pin(async { Ok(false) });
+                };
+                let target_state = self
+                    .live_override_state
+                    .unwrap_or(records[pos].state);
+                if target_state != MemoryState::Archived {
+                    return Box::pin(async {
+                        Err(aquifer::MemoryError::InvalidFile(
+                            "refusing non-archived record".into(),
+                        ))
+                    });
+                }
+                let node_id = records[pos].node_id.clone();
+                let has_collision = records.iter().enumerate().any(|(i, other)| {
+                    i != pos
+                        && (other.node_id == node_id
+                            || other.id.as_str() == node_id
+                            || other.metadata.get("parent_node").map(String::as_str)
+                                == Some(node_id.as_str()))
+                });
+                if has_collision {
+                    return Box::pin(async {
+                        Err(aquifer::MemoryError::InvalidFile(
+                            "refusing colliding sibling or storage-id record".into(),
+                        ))
+                    });
+                }
+                records.remove(pos);
+                self.deleted_ids.lock().unwrap().push(record_id.to_string());
+                Box::pin(async { Ok(true) })
             }
         }
 
@@ -10727,8 +10929,8 @@ agent = "claude-code"
 
         let mock = SiblingMockBackend {
             records: Mutex::new(vec![archived_old.clone(), active_sibling.clone()]),
-            live_override: None,
-            forgotten_nodes: Mutex::new(Vec::new()),
+            live_override_state: None,
+            deleted_ids: Mutex::new(Vec::new()),
         };
 
         let hard_policy = EvictionPolicy {
@@ -10745,30 +10947,53 @@ agent = "claude-code"
                 .unwrap();
         assert_eq!(archived_count, 0);
         assert_eq!(deleted_count, 0);
-        assert!(mock.forgotten_nodes.lock().unwrap().is_empty());
+        assert!(mock.deleted_ids.lock().unwrap().is_empty());
         assert_eq!(mock.records.lock().unwrap().len(), 2);
 
-        // Even when scan only sees one archived record, live check flipping to Active must refuse.
-        let mut flipped_live = archived_old.clone();
-        flipped_live.state = MemoryState::Active;
+        // Archived record whose node_id collides with an active record's storage ID must be refused.
+        let mut colliding_active = MemoryRecord::new(
+            aquifer::MemoryId::new("node-shared"),
+            "node-other",
+            "active record whose storage id equals archived node_id",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        colliding_active.project = Some("alpha".to_string());
+        colliding_active.state = MemoryState::Active;
+        colliding_active.created_at = old_ts;
+        let mock_collision = SiblingMockBackend {
+            records: Mutex::new(vec![archived_old.clone(), colliding_active]),
+            live_override_state: None,
+            deleted_ids: Mutex::new(Vec::new()),
+        };
+        let (_report, _, deleted_collision, _) =
+            run_evict_on_backend(&mock_collision, &hard_policy, None, false)
+                .await
+                .unwrap();
+        assert_eq!(deleted_collision, 0);
+        assert!(mock_collision.deleted_ids.lock().unwrap().is_empty());
+        assert_eq!(mock_collision.records.lock().unwrap().len(), 2);
+
+        // Even when scan only sees one archived record, atomic backend check flipping to Active must refuse.
         let mock_flipped = SiblingMockBackend {
             records: Mutex::new(vec![archived_old.clone()]),
-            live_override: Some(vec![flipped_live]),
-            forgotten_nodes: Mutex::new(Vec::new()),
+            live_override_state: Some(MemoryState::Active),
+            deleted_ids: Mutex::new(Vec::new()),
         };
         let (_report, _, deleted_flipped, _) =
             run_evict_on_backend(&mock_flipped, &hard_policy, None, false)
                 .await
                 .unwrap();
         assert_eq!(deleted_flipped, 0);
-        assert!(mock_flipped.forgotten_nodes.lock().unwrap().is_empty());
+        assert!(mock_flipped.deleted_ids.lock().unwrap().is_empty());
         assert_eq!(mock_flipped.records.lock().unwrap().len(), 1);
 
-        // Sole still-archived record is deleted cleanly.
+        // Sole still-archived record is deleted cleanly by exact MemoryId.
         let mock_sole = SiblingMockBackend {
             records: Mutex::new(vec![archived_old]),
-            live_override: None,
-            forgotten_nodes: Mutex::new(Vec::new()),
+            live_override_state: None,
+            deleted_ids: Mutex::new(Vec::new()),
         };
         let (_report, _, deleted_sole, _) =
             run_evict_on_backend(&mock_sole, &hard_policy, None, false)
@@ -10776,10 +11001,190 @@ agent = "claude-code"
                 .unwrap();
         assert_eq!(deleted_sole, 1);
         assert_eq!(
-            *mock_sole.forgotten_nodes.lock().unwrap(),
-            vec!["node-shared".to_string()]
+            *mock_sole.deleted_ids.lock().unwrap(),
+            vec!["id-arch-old".to_string()]
         );
         assert!(mock_sole.records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn p1_9_cli_task_scope_resolution_binds_canonical_owner_and_fails_closed() {
+        let mut cfg = resolve_command_memory_config(None, PathBuf::from(".artesian"), None).unwrap();
+        cfg.collection = "personal".to_string();
+
+        // Org-scoped canonical namespace resolves cleanly without redundant --user-id.
+        let (col, proj, owner) =
+            resolve_cli_task_scope(&cfg, Some("personal/alice/work/acme"), None).unwrap();
+        assert_eq!(col, "personal");
+        assert_eq!(proj, "personal/alice/work/acme/general");
+        assert_eq!(owner, "alice");
+
+        // Bare work route lacking org boundary fails closed.
+        assert!(resolve_cli_task_scope(&cfg, Some("personal/alice/work"), None).is_err());
+
+        // Conflicting explicit owner fails closed.
+        assert!(
+            resolve_cli_task_scope(&cfg, Some("personal/alice/work/acme"), Some("bob")).is_err()
+        );
+
+        // Conflicting collection fails closed.
+        let mut wrong_col = cfg.clone();
+        wrong_col.collection = "other".to_string();
+        assert!(
+            resolve_cli_task_scope(&wrong_col, Some("personal/alice/work/acme"), None).is_err()
+        );
+
+        // Unresolved scope fails closed (missing project or missing owner on flat project).
+        assert!(resolve_cli_task_scope(&cfg, None, None).is_err());
+        let had_env = std::env::var_os("ARTESIAN_USER_ID");
+        if had_env.is_none() {
+            assert!(resolve_cli_task_scope(&cfg, Some("flatproj"), None).is_err());
+        }
+
+        // Valid flat project + explicit owner binds cleanly.
+        let (col, proj, owner) =
+            resolve_cli_task_scope(&cfg, Some("flatproj"), Some("alice")).unwrap();
+        assert_eq!((col.as_str(), proj.as_str(), owner.as_str()), ("personal", "flatproj", "alice"));
+    }
+
+    #[tokio::test]
+    async fn p1_8_cli_link_and_store_enforce_two_layer_graph_gate() {
+        use std::{future::Future, pin::Pin, sync::Mutex};
+
+        type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+        struct LinkGateMockBackend {
+            records: Mutex<Vec<MemoryRecord>>,
+            linked: Mutex<Vec<(String, String, String)>>,
+        }
+
+        impl MemoryBackend for LinkGateMockBackend {
+            fn find(&self, _query: MemoryQuery) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn store(&self, _m: StoreMemory) -> BoxFut<'_, aquifer::MemoryResult<MemoryRecord>> {
+                Box::pin(async { unimplemented!() })
+            }
+            fn get_node(&self, id: &str) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
+                let id = id.to_string();
+                let found = self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.node_id == id)
+                    .cloned();
+                Box::pin(async move { Ok(found) })
+            }
+            fn link(
+                &self,
+                from_node_id: &str,
+                predicate: &str,
+                to_node_id: &str,
+            ) -> BoxFut<'_, aquifer::MemoryResult<MemoryRecord>> {
+                self.linked.lock().unwrap().push((
+                    from_node_id.to_string(),
+                    predicate.to_string(),
+                    to_node_id.to_string(),
+                ));
+                let rec = MemoryRecord::new(
+                    aquifer::MemoryId::new("linked-id"),
+                    from_node_id,
+                    "linked",
+                    Vec::new(),
+                    BTreeMap::new(),
+                    MemoryTier::L1Atom,
+                );
+                Box::pin(async move { Ok(rec) })
+            }
+        }
+
+        let mem_node = MemoryRecord::new(
+            aquifer::MemoryId::new("id-mem"),
+            "mem:alpha",
+            "memory fact",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        let mut wi_meta = BTreeMap::new();
+        wi_meta.insert("entity_kind".to_string(), "work_item".to_string());
+        let wi_node = MemoryRecord::new(
+            aquifer::MemoryId::new("id-wi"),
+            "opaque-wi-node",
+            "work item record",
+            Vec::new(),
+            wi_meta,
+            MemoryTier::L1Atom,
+        );
+        let mock = LinkGateMockBackend {
+            records: Mutex::new(vec![mem_node, wi_node]),
+            linked: Mutex::new(Vec::new()),
+        };
+
+        // evidenced_by rejects work_item:, task:, node:-wrapped targets, and entity_kind=work_item records.
+        for bad_target in [
+            "work_item:local:T-001",
+            "task:local:T-001",
+            "node:work_item:local:T-001",
+            "node:node:task:local:T-001",
+            "opaque-wi-node",
+        ] {
+            let err = cli_link_memory(&mock, "mem:alpha", "evidenced_by", bad_target)
+                .await
+                .expect_err("must reject work_item/task target on evidenced_by");
+            assert!(
+                err.to_string().contains("evidenced_by"),
+                "unexpected error for {bad_target}: {err}"
+            );
+        }
+
+        // Layer 2 predicates are rejected on non-work_item nodes.
+        for pred in ["blocks", "parent_of", "relates_to", "duplicates", "implemented_by"] {
+            let err = cli_link_memory(&mock, "mem:alpha", pred, "work_item:local:T-002")
+                .await
+                .expect_err("must reject Layer 2 predicate on memory node");
+            assert!(
+                err.to_string().contains("non-work_item"),
+                "unexpected error for {pred}: {err}"
+            );
+        }
+
+        // Nothing rejected reached backend.link().
+        assert!(mock.linked.lock().unwrap().is_empty());
+
+        // Valid external evidenced_by and part_of bridge succeed.
+        cli_link_memory(&mock, "mem:alpha", "evidenced_by", "doc:spec-v2")
+            .await
+            .unwrap();
+        cli_link_memory(&mock, "mem:alpha", "part_of", "work_item:local:T-001")
+            .await
+            .unwrap();
+        assert_eq!(mock.linked.lock().unwrap().len(), 2);
+
+        // Store-time gate rejects work_item:/task: evidence_ref even when node:-wrapped.
+        let bad_store = StoreMemory {
+            content: "fact".into(),
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            tier: MemoryTier::L1Atom,
+            node_id: Some("mem:beta".into()),
+            created_at: None,
+            scope: None,
+            agent_id: None,
+            session_id: None,
+            task_id: None,
+            user_id: None,
+            project: None,
+            source: None,
+            author_id: None,
+            confidence: None,
+            record_kind: None,
+            evidence_ref: Some("node:work_item:local:T-001".into()),
+            supersedes_id: None,
+            relations: Vec::new(),
+        };
+        assert!(validate_cli_store_two_layer(&bad_store).is_err());
     }
 
     #[test]

@@ -186,6 +186,32 @@ pub(crate) async fn commit_link_journal(
     ))
 }
 
+#[cfg(feature = "vector")]
+pub(crate) struct CommittedHead {
+    pub id: MemoryId,
+    pub body: StoreMemory,
+}
+
+/// Read the current committed journal head if one exists and is not retracted.
+#[cfg(feature = "vector")]
+pub(crate) async fn read_committed_active_head(
+    journal: &ControlJournal,
+    node: &QualifiedNode,
+) -> MemoryResult<Option<CommittedHead>> {
+    let key = node.control_key();
+    let Some(head) = journal.head(&key).await? else {
+        return Ok(None);
+    };
+    let value = read_value(journal, &key, &head).await?;
+    if is_retracted_record_metadata(&value.body.metadata) {
+        return Ok(None);
+    }
+    Ok(Some(CommittedHead {
+        id: value.id,
+        body: value.body,
+    }))
+}
+
 /// Commit a retraction mutation through the durable `ControlJournal` using CAS.
 /// Returns the predecessor row IDs that must be transitioned to `MemoryState::Retracted`.
 #[cfg(feature = "vector")]
@@ -193,6 +219,7 @@ pub(crate) async fn commit_retract_journal(
     journal: &ControlJournal,
     node: &QualifiedNode,
     sources: &[MemoryRecord],
+    legacy_parent_body: Option<&MemoryRecord>,
     reason: Option<&str>,
     superseded_by: Option<&str>,
     supersede_relation: &crate::Relation,
@@ -219,8 +246,9 @@ pub(crate) async fn commit_retract_journal(
             (value.body, Predecessor::Managed(value.id), ids)
         } else {
             let ids: Vec<_> = sources.iter().map(|r| r.id.clone()).collect();
+            let full_legacy = legacy_parent_body.unwrap_or(first);
             (
-                body_from_record(first),
+                body_from_record(full_legacy),
                 Predecessor::Legacy {
                     chosen: first.id.clone(),
                     retired: ids.clone(),

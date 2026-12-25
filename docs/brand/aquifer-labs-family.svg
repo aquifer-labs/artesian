@@ -75,12 +75,12 @@
   </g>
   <text x="174" y="150" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="26" font-weight="700" letter-spacing="-0.6" fill="#0F1922">Artesian</text>
   <rect x="294" y="131" width="66" height="22" rx="6" fill="#E0F2FE" stroke="#7DD3FC"/>
-  <text x="327" y="146" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="600" fill="#0369A1" style="font-variant-numeric: tabular-nums;">v1.0.0</text>
+  <text x="327" y="146" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="600" fill="#0369A1" style="font-variant-numeric: tabular-nums;">v0.8.0</text>
   <text x="174" y="177" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="13.5" fill="#475569">Boundary-isolated memory &amp; context governor</text>
   <text x="174" y="202" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#0F766E">Headgate Spillway · Cerulean &amp; Mineral Teal</text>
   <text x="174" y="226" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#576574">Rust 2024 · OKF 0.3 · Qdrant Edge</text>
 
-  <!-- Card 2: Arisoo (Han River S-Estuary, v0.4.5+ shipped) -->
+  <!-- Card 2: Arisoo (Han River S-Estuary, v0.5.0) -->
   <rect x="574" y="100" width="510" height="164" rx="12" fill="#FFFFFF" stroke="rgba(15,25,34,0.10)" stroke-width="1.2"/>
   <g transform="translate(600,130)">
     <rect width="88" height="88" rx="22" fill="#F0F4F9" stroke="rgba(28,31,38,0.10)" stroke-width="1"/>
@@ -92,7 +92,7 @@
   </g>
   <text x="712" y="150" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="26" font-weight="700" letter-spacing="-0.6" fill="#0F1922">Arisoo</text>
   <rect x="808" y="131" width="76" height="22" rx="6" fill="#DBEAFE" stroke="#93C5FD"/>
-  <text x="846" y="146" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="600" fill="#1D4ED8" style="font-variant-numeric: tabular-nums;">v0.4.5+</text>
+  <text x="846" y="146" text-anchor="middle" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="600" fill="#1D4ED8" style="font-variant-numeric: tabular-nums;">v0.5.0</text>
   <text x="712" y="177" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="13.5" fill="#475569">Lakehouse engine, LLM Wiki &amp; Memory Observatory</text>
   <text x="712" y="202" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#1D4ED8">Han River S-Estuary · Royal Cobalt &amp; Crimson</text>
   <text x="712" y="226" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" fill="#576574">Swift · DuckDB / DuckLake · Read-Only UI</text>

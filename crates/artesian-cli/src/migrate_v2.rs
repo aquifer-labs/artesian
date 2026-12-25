@@ -86,6 +86,13 @@ pub struct AmbiguousTenantReport {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvalidV2ExtReport {
+    pub id: String,
+    pub node_id: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexMismatch {
     pub field: String,
     pub expected: String,
@@ -103,6 +110,7 @@ pub struct CollectionMigrationReport {
     pub skipped_compat: usize,
     pub skipped_quarantined: usize,
     pub skipped_evidence_chunk: usize,
+    pub skipped_invalid_v2_ext: Vec<InvalidV2ExtReport>,
     pub tenant_partition_repaired_boundary: usize,
     pub tenant_partition_repaired_canonical: usize,
     pub tenant_partition_ambiguous: Vec<AmbiguousTenantReport>,
@@ -115,6 +123,7 @@ pub struct CollectionMigrationReport {
     pub missing_indexes: Vec<String>,
     pub created_indexes: Vec<String>,
     pub mismatched_indexes: Vec<IndexMismatch>,
+    pub task_refs_index_note: String,
     pub resumed_from_offset: Option<Value>,
 }
 
@@ -136,11 +145,13 @@ pub enum SkipReason {
     Compat,
     Quarantined,
     EvidenceChunk,
+    InvalidV2Ext,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PointTransformOutcome {
     pub skipped: Option<SkipReason>,
+    pub invalid_v2_ext: Option<InvalidV2ExtReport>,
     pub patch: Map<String, Value>,
     pub tenant_repaired_boundary: bool,
     pub tenant_repaired_canonical: bool,
@@ -182,31 +193,65 @@ pub fn expected_schema_type(field: &str) -> &'static str {
     }
 }
 
-fn is_valid_segment(s: &str) -> bool {
-    !s.is_empty()
-        && !s.contains(char::is_whitespace)
-        && !s.contains(':')
-        && !s.contains('/')
+/// Derive the canonical `boundary_id` partition using `aquifer::ResolvedScope::parse`
+/// (e.g. `personal/alice/work/acme` -> `alice:work:acme`, `personal/alice/work` -> `None`).
+fn derive_partition_from_canonical_path(collection: &str, raw: &str) -> Option<String> {
+    let scope = aquifer::ResolvedScope::parse(raw.trim()).ok()?;
+    if scope.collection != collection {
+        return None;
+    }
+    scope.boundary_id
 }
 
-/// Derive a canonical `owner:class` partition strictly from a 4-segment
-/// `<collection>/<owner>/<class>/<slug>` identifier matching `collection`.
-fn derive_partition_from_canonical_path(collection: &str, raw: &str) -> Option<String> {
-    let mut parts = raw.trim().split('/');
-    let col = parts.next()?;
-    let owner = parts.next()?;
-    let class = parts.next()?;
-    let slug = parts.next()?;
-    if parts.next().is_some() {
-        return None;
+fn resolve_canonical_partition(
+    collection: &str,
+    payload: &Map<String, Value>,
+) -> Option<String> {
+    let from_ns = non_empty_str(payload.get("namespace_path"))
+        .and_then(|ns| derive_partition_from_canonical_path(collection, ns));
+    let from_project = non_empty_str(payload.get("project"))
+        .and_then(|p| derive_partition_from_canonical_path(collection, p));
+    match (from_ns, from_project) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(a), _) | (None, Some(a)) => Some(a),
+        (None, None) => None,
     }
-    if col != collection {
-        return None;
+}
+
+fn parse_existing_v2_ext_strict(meta_map: Option<&Map<String, Value>>) -> std::result::Result<V2Ext, String> {
+    let Some(val) = meta_map.and_then(|m| m.get(V2_EXT_METADATA_KEY)) else {
+        return Ok(V2Ext::default());
+    };
+    let ext: V2Ext = match val {
+        Value::String(raw) => serde_json::from_str::<V2Ext>(raw)
+            .map_err(|e| format!("invalid {V2_EXT_METADATA_KEY} JSON string: {e}"))?,
+        Value::Object(obj) => serde_json::from_value::<V2Ext>(Value::Object(obj.clone()))
+            .map_err(|e| format!("invalid {V2_EXT_METADATA_KEY} object schema: {e}"))?,
+        other => {
+            let kind = match other {
+                Value::Null => "null",
+                Value::Bool(_) => "bool",
+                Value::Number(_) => "number",
+                Value::Array(_) => "array",
+                Value::String(_) | Value::Object(_) => unreachable!(),
+            };
+            return Err(format!(
+                "invalid {V2_EXT_METADATA_KEY} type: expected JSON string or object, got {kind}"
+            ));
+        }
+    };
+    if ext.v != aquifer::v2_ext::V2_EXT_VERSION {
+        return Err(format!(
+            "unsupported {V2_EXT_METADATA_KEY} version {}; expected {}",
+            ext.v,
+            aquifer::v2_ext::V2_EXT_VERSION
+        ));
     }
-    if !is_valid_segment(owner) || !is_valid_segment(class) || !is_valid_segment(slug) {
-        return None;
+    if let Some(ref wi) = ext.work_item {
+        wi.validate(None)
+            .map_err(|e| format!("invalid {V2_EXT_METADATA_KEY}.work_item: {e}"))?;
     }
-    Some(format!("{owner}:{class}"))
+    Ok(ext)
 }
 
 fn is_entity_node_ref(obj: &str) -> bool {
@@ -289,6 +334,21 @@ pub fn plan_point_transform(
 
     let entity_kind = non_empty_str(payload.get("entity_kind"));
 
+    // 0. Strictly parse existing `artesian.v2.ext` before planning ANY mutation.
+    //    Never default invalid JSON/schema to empty; quarantine/skip untouched and report.
+    let existing_v2_ext = match parse_existing_v2_ext_strict(meta_map) {
+        Ok(ext) => ext,
+        Err(reason) => {
+            outcome.skipped = Some(SkipReason::InvalidV2Ext);
+            outcome.invalid_v2_ext = Some(InvalidV2ExtReport {
+                id: point_id.to_string(),
+                node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
+                reason,
+            });
+            return outcome;
+        }
+    };
+
     // 1. Schema-aware `tenant_partition` repair (never blanket-backfill ambiguous points).
     let has_tenant_partition = non_empty_str(payload.get("tenant_partition")).is_some();
     if !has_tenant_partition {
@@ -298,13 +358,7 @@ pub fn plan_point_transform(
                     .patch
                     .insert("tenant_partition".to_string(), Value::String(boundary.to_string()));
                 outcome.tenant_repaired_boundary = true;
-            } else if let Some(tp) = non_empty_str(payload.get("namespace_path"))
-                .and_then(|ns| derive_partition_from_canonical_path(collection, ns))
-                .or_else(|| {
-                    non_empty_str(payload.get("project"))
-                        .and_then(|p| derive_partition_from_canonical_path(collection, p))
-                })
-            {
+            } else if let Some(tp) = resolve_canonical_partition(collection, payload) {
                 outcome
                     .patch
                     .insert("tenant_partition".to_string(), Value::String(tp));
@@ -316,7 +370,7 @@ pub fn plan_point_transform(
                     project: non_empty_str(payload.get("project")).map(str::to_string),
                     scope: non_empty_str(payload.get("scope")).map(str::to_string),
                     agent_id: non_empty_str(payload.get("agent_id")).map(str::to_string),
-                    reason: "missing boundary_id and canonical <collection>/<owner>/<class>/<slug> path".to_string(),
+                    reason: "missing boundary_id and canonical scoped namespace path".to_string(),
                 });
             }
         } else {
@@ -339,6 +393,8 @@ pub fn plan_point_transform(
     if let Some(relations) = payload.get("relations").and_then(Value::as_array) {
         let mut kept_relations: Vec<Value> = Vec::with_capacity(relations.len());
         let mut moved_refs: Vec<String> = Vec::new();
+        let mut moved_count = 0usize;
+        let mut kept_node_refs = 0usize;
 
         for rel in relations {
             if let Some(obj) = rel.as_object() {
@@ -352,48 +408,116 @@ pub fn plan_point_transform(
                     let target = non_empty_str(obj.get("object")).unwrap_or("");
                     if !target.is_empty() && !is_entity_node_ref(target) {
                         moved_refs.push(target.to_string());
-                        outcome.mentions_edges_moved += 1;
+                        moved_count += 1;
                         continue;
                     }
-                    outcome.mentions_edges_kept_node_ref += 1;
+                    kept_node_refs += 1;
                 }
             }
             kept_relations.push(rel.clone());
         }
+        outcome.mentions_edges_kept_node_ref = kept_node_refs;
 
-        if outcome.mentions_edges_moved > 0 {
-            outcome
-                .patch
-                .insert("relations".to_string(), Value::Array(kept_relations));
-
-            // Rebuild full metadata map so existing metadata keys are preserved intact.
-            let mut new_meta: Map<String, Value> = meta_map.cloned().unwrap_or_default();
-
-            let mut ext: V2Ext = match new_meta.get(V2_EXT_METADATA_KEY) {
-                Some(Value::String(raw)) => {
-                    serde_json::from_str::<V2Ext>(raw).unwrap_or_default()
+        if moved_count > 0 {
+            // Build and validate the FULL merged V2Ext losslessly BEFORE removing legacy
+            // `mentions` edges from `outcome.patch["relations"]`.
+            let mut expected_refs: BTreeSet<String> = existing_v2_ext
+                .entity_refs
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            for r in &moved_refs {
+                let trimmed = r.trim();
+                if !trimmed.is_empty() {
+                    expected_refs.insert(trimmed.to_string());
                 }
-                Some(Value::Object(_)) => {
-                    let v = new_meta[V2_EXT_METADATA_KEY].clone();
-                    serde_json::from_value::<V2Ext>(v).unwrap_or_default()
-                }
-                _ => V2Ext::default(),
-            };
+            }
+
+            let mut ext = existing_v2_ext;
             ext.v = aquifer::v2_ext::V2_EXT_VERSION;
             ext.add_entity_refs(moved_refs);
 
-            let ext_json = serde_json::to_string(&ext)
-                .expect("V2Ext serialization cannot fail");
+            let actual_refs: BTreeSet<&str> = ext.entity_refs.iter().map(String::as_str).collect();
+            let missing_count = expected_refs
+                .iter()
+                .filter(|r| !actual_refs.contains(r.as_str()))
+                .count();
+            if missing_count > 0 {
+                // Refuse to remove `mentions` or mutate the point when V2Ext would drop/truncate refs.
+                outcome.patch.clear();
+                outcome.tenant_repaired_boundary = false;
+                outcome.tenant_repaired_canonical = false;
+                outcome.ambiguous_tenant = None;
+                outcome.mentions_edges_moved = 0;
+                outcome.skipped = Some(SkipReason::InvalidV2Ext);
+                outcome.invalid_v2_ext = Some(InvalidV2ExtReport {
+                    id: point_id.to_string(),
+                    node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
+                    reason: format!(
+                        "lossless {V2_EXT_METADATA_KEY} merge would drop or truncate {missing_count} of {} entity_refs; refusing to remove mentions",
+                        expected_refs.len()
+                    ),
+                });
+                return outcome;
+            }
+
+            let ext_json = match serde_json::to_string(&ext) {
+                Ok(s) => s,
+                Err(e) => {
+                    outcome.patch.clear();
+                    outcome.tenant_repaired_boundary = false;
+                    outcome.tenant_repaired_canonical = false;
+                    outcome.ambiguous_tenant = None;
+                    outcome.skipped = Some(SkipReason::InvalidV2Ext);
+                    outcome.invalid_v2_ext = Some(InvalidV2ExtReport {
+                        id: point_id.to_string(),
+                        node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
+                        reason: format!("failed to serialize merged {V2_EXT_METADATA_KEY}: {e}"),
+                    });
+                    return outcome;
+                }
+            };
+            // Round-trip validation before committing patch.
+            let roundtrip: V2Ext = match serde_json::from_str(&ext_json) {
+                Ok(v) if v == ext => v,
+                Ok(_) => {
+                    outcome.patch.clear();
+                    outcome.tenant_repaired_boundary = false;
+                    outcome.tenant_repaired_canonical = false;
+                    outcome.ambiguous_tenant = None;
+                    outcome.skipped = Some(SkipReason::InvalidV2Ext);
+                    outcome.invalid_v2_ext = Some(InvalidV2ExtReport {
+                        id: point_id.to_string(),
+                        node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
+                        reason: format!("merged {V2_EXT_METADATA_KEY} failed round-trip equality check"),
+                    });
+                    return outcome;
+                }
+                Err(e) => {
+                    outcome.patch.clear();
+                    outcome.tenant_repaired_boundary = false;
+                    outcome.tenant_repaired_canonical = false;
+                    outcome.ambiguous_tenant = None;
+                    outcome.skipped = Some(SkipReason::InvalidV2Ext);
+                    outcome.invalid_v2_ext = Some(InvalidV2ExtReport {
+                        id: point_id.to_string(),
+                        node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
+                        reason: format!("merged {V2_EXT_METADATA_KEY} failed round-trip parse: {e}"),
+                    });
+                    return outcome;
+                }
+            };
+            let _ = roundtrip;
+
+            // Rebuild full metadata map so existing metadata keys are preserved intact.
+            let mut new_meta: Map<String, Value> = meta_map.cloned().unwrap_or_default();
             new_meta.insert(V2_EXT_METADATA_KEY.to_string(), Value::String(ext_json));
 
             // Preserve original predicate label without clobbering an existing value.
             new_meta
                 .entry(LEGACY_PREDICATE_METADATA_KEY.to_string())
                 .or_insert_with(|| Value::String("mentions".to_string()));
-
-            outcome
-                .patch
-                .insert("metadata".to_string(), Value::Object(new_meta));
 
             // Project top-level `entity_refs[]` for Qdrant keyword index compatibility.
             let mut top_refs: BTreeSet<String> = payload
@@ -409,6 +533,14 @@ pub fn plan_point_transform(
             for r in &ext.entity_refs {
                 top_refs.insert(r.clone());
             }
+
+            outcome.mentions_edges_moved = moved_count;
+            outcome
+                .patch
+                .insert("relations".to_string(), Value::Array(kept_relations));
+            outcome
+                .patch
+                .insert("metadata".to_string(), Value::Object(new_meta));
             outcome.patch.insert(
                 "entity_refs".to_string(),
                 Value::Array(top_refs.into_iter().map(Value::String).collect()),
@@ -592,6 +724,7 @@ async fn migrate_collection(
     let mut report = CollectionMigrationReport {
         collection: collection.to_string(),
         mode,
+        task_refs_index_note: "task_refs keyword index is provisioned dynamically from REQUIRED_PAYLOAD_INDEXES; existing points stay intact and remain reachable via scoped fallback scans".to_string(),
         ..Default::default()
     };
 
@@ -706,6 +839,12 @@ async fn migrate_collection(
                     report.skipped_evidence_chunk += 1;
                     continue;
                 }
+                Some(SkipReason::InvalidV2Ext) => {
+                    if let Some(inv) = outcome.invalid_v2_ext {
+                        report.skipped_invalid_v2_ext.push(inv);
+                    }
+                    continue;
+                }
                 None => {}
             }
 
@@ -807,7 +946,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
     } else {
         for c in &run_report.collections {
             println!(
-                "migrate-v2 [{}] collection={} scanned={} pending={} updated={} skipped(ctrl={} compat={} quar={} evchunk={}) tp(boundary={} canonical={} ambiguous={}) mentions(pts={} moved={} kept_ref={}) revision_of_kept={} audit(filler_lt45={} chunks={}) indexes(missing={} created={} mismatched={})",
+                "migrate-v2 [{}] collection={} scanned={} pending={} updated={} skipped(ctrl={} compat={} quar={} evchunk={} invalid_v2_ext={}) tp(boundary={} canonical={} ambiguous={}) mentions(pts={} moved={} kept_ref={}) revision_of_kept={} audit(filler_lt45={} chunks={}) indexes(missing={} created={} mismatched={})",
                 c.mode,
                 c.collection,
                 c.points_scanned,
@@ -817,6 +956,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 c.skipped_compat,
                 c.skipped_quarantined,
                 c.skipped_evidence_chunk,
+                c.skipped_invalid_v2_ext.len(),
                 c.tenant_partition_repaired_boundary,
                 c.tenant_partition_repaired_canonical,
                 c.tenant_partition_ambiguous.len(),
@@ -830,6 +970,21 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 c.created_indexes.len(),
                 c.mismatched_indexes.len(),
             );
+            if !c.task_refs_index_note.is_empty() {
+                println!("  note: {}", c.task_refs_index_note);
+            }
+            if !c.skipped_invalid_v2_ext.is_empty() {
+                println!(
+                    "  skipped_invalid_v2_ext ({}): {}",
+                    c.skipped_invalid_v2_ext.len(),
+                    c.skipped_invalid_v2_ext
+                        .iter()
+                        .take(10)
+                        .map(|inv| format!("{}({})", inv.id, inv.reason))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             if !c.missing_indexes.is_empty() {
                 println!("  missing_indexes: {}", c.missing_indexes.join(", "));
             }
@@ -1041,6 +1196,158 @@ mod tests {
         let out_a = plan_point_transform("homelab", "a1", &ambiguous);
         assert!(!out_a.has_changes(), "ambiguous point must not be mutated");
         assert!(out_a.ambiguous_tenant.is_some());
+
+        // M1: org-scoped work namespaces must produce distinct org-qualified partitions.
+        let acme = map_from(json!({
+            "entity_kind": "memory",
+            "project": "personal/alice/work/acme",
+            "content": "Org-scoped memory belonging strictly to Acme workspace boundary."
+        }));
+        let out_acme = plan_point_transform("personal", "w1", &acme);
+        assert!(out_acme.tenant_repaired_canonical);
+        assert_eq!(out_acme.patch["tenant_partition"], "alice:work:acme");
+
+        let globex = map_from(json!({
+            "entity_kind": "memory",
+            "project": "personal/alice/work/globex",
+            "content": "Org-scoped memory belonging strictly to Globex workspace boundary."
+        }));
+        let out_globex = plan_point_transform("personal", "w2", &globex);
+        assert!(out_globex.tenant_repaired_canonical);
+        assert_eq!(out_globex.patch["tenant_partition"], "alice:work:globex");
+        assert_ne!(
+            out_acme.patch["tenant_partition"],
+            out_globex.patch["tenant_partition"]
+        );
+
+        let acme_proj = map_from(json!({
+            "entity_kind": "memory",
+            "namespace_path": "personal/alice/work/acme/projA",
+            "project": "projA",
+            "content": "Five-segment org-scoped work namespace resolves to org boundary."
+        }));
+        let out_acme_proj = plan_point_transform("personal", "w3", &acme_proj);
+        assert!(out_acme_proj.tenant_repaired_canonical);
+        assert_eq!(out_acme_proj.patch["tenant_partition"], "alice:work:acme");
+
+        // Bare work route lacking an org must be quarantined as ambiguous.
+        let bare_work = map_from(json!({
+            "entity_kind": "memory",
+            "project": "personal/alice/work",
+            "content": "Bare work route lacking organization boundary must be ambiguous."
+        }));
+        let out_bare = plan_point_transform("personal", "w4", &bare_work);
+        assert!(!out_bare.has_changes());
+        assert!(out_bare.ambiguous_tenant.is_some());
+
+        // Disagreeing namespace_path and project boundaries must be quarantined as ambiguous.
+        let conflict = map_from(json!({
+            "entity_kind": "memory",
+            "namespace_path": "personal/alice/work/acme/projA",
+            "project": "personal/alice/work/globex/projB",
+            "content": "Conflicting namespace_path and project org boundaries must not pick one silently."
+        }));
+        let out_conflict = plan_point_transform("personal", "w5", &conflict);
+        assert!(!out_conflict.has_changes());
+        assert!(out_conflict.ambiguous_tenant.is_some());
+    }
+
+    #[test]
+    fn invalid_v2_ext_is_quarantined_untouched_and_reported() {
+        let invalid_json = map_from(json!({
+            "entity_kind": "memory",
+            "tenant_partition": "alice:personal",
+            "content": "Record with corrupted v2.ext JSON must never be wiped or stripped of mentions.",
+            "metadata": { V2_EXT_METADATA_KEY: "{not valid json" },
+            "relations": [
+                { "subject": "node:a", "predicate": "mentions", "object": "Qdrant" }
+            ]
+        }));
+        let out1 = plan_point_transform("personal", "bad1", &invalid_json);
+        assert_eq!(out1.skipped, Some(SkipReason::InvalidV2Ext));
+        assert!(!out1.has_changes(), "invalid v2.ext point must remain untouched");
+        assert!(out1.invalid_v2_ext.is_some());
+        assert_eq!(out1.mentions_edges_moved, 0);
+
+        let wrong_version = map_from(json!({
+            "entity_kind": "memory",
+            "tenant_partition": "alice:personal",
+            "content": "Record with unsupported v2.ext version must never be overwritten.",
+            "metadata": { V2_EXT_METADATA_KEY: "{\"v\":99,\"sources\":[\"keep\"]}" },
+            "relations": [
+                { "subject": "node:a", "predicate": "mentions", "object": "OpenAI" }
+            ]
+        }));
+        let out2 = plan_point_transform("personal", "bad2", &wrong_version);
+        assert_eq!(out2.skipped, Some(SkipReason::InvalidV2Ext));
+        assert!(!out2.has_changes());
+        assert!(
+            out2.invalid_v2_ext
+                .as_ref()
+                .unwrap()
+                .reason
+                .contains("version 99")
+        );
+
+        let wrong_type = map_from(json!({
+            "entity_kind": "memory",
+            "tenant_partition": "alice:personal",
+            "content": "Record with non-object v2.ext type must remain untouched.",
+            "metadata": { V2_EXT_METADATA_KEY: [1, 2, 3] },
+            "relations": [
+                { "subject": "node:a", "predicate": "mentions", "object": "Rust" }
+            ]
+        }));
+        let out3 = plan_point_transform("personal", "bad3", &wrong_type);
+        assert_eq!(out3.skipped, Some(SkipReason::InvalidV2Ext));
+        assert!(!out3.has_changes());
+        assert!(out3.invalid_v2_ext.is_some());
+    }
+
+    #[test]
+    fn over_64_mentions_migrate_losslessly_and_dry_run_after_apply_has_zero_diffs() {
+        let relations: Vec<Value> = (0..75)
+            .map(|i| {
+                json!({
+                    "subject": "node:many",
+                    "predicate": "mentions",
+                    "object": format!("EntityRef{i:03}")
+                })
+            })
+            .collect();
+        let payload = map_from(json!({
+            "entity_kind": "memory",
+            "tenant_partition": "alice:personal",
+            "content": "Record with seventy-five bare-literal mentions edges that must migrate losslessly.",
+            "relations": relations
+        }));
+
+        let out1 = plan_point_transform("personal", "many1", &payload);
+        assert!(out1.skipped.is_none(), "unexpected skip: {:?}", out1.invalid_v2_ext);
+        assert_eq!(out1.mentions_edges_moved, 75);
+        assert!(out1.patch["relations"].as_array().unwrap().is_empty());
+
+        let new_meta = out1.patch["metadata"].as_object().unwrap();
+        let ext: V2Ext =
+            serde_json::from_str(new_meta[V2_EXT_METADATA_KEY].as_str().unwrap()).unwrap();
+        assert_eq!(ext.entity_refs.len(), 75);
+        for i in 0..75 {
+            let expected = format!("EntityRef{i:03}");
+            assert!(
+                ext.entity_refs.contains(&expected),
+                "missing migrated ref {expected}"
+            );
+        }
+        assert_eq!(out1.patch["entity_refs"].as_array().unwrap().len(), 75);
+
+        // Simulated dry-run after apply reports zero diffs.
+        let mut applied = payload.clone();
+        for (k, v) in out1.patch {
+            applied.insert(k, v);
+        }
+        let out2 = plan_point_transform("personal", "many1", &applied);
+        assert!(out2.skipped.is_none());
+        assert!(!out2.has_changes(), "dry-run after apply must report 0 diffs");
     }
 
     #[test]

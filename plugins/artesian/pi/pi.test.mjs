@@ -1264,6 +1264,25 @@ test("TRIG-04: scoped 0600 candidate queue parity, secret drop, caps, and dedup"
       const drop = appendScopedCandidate({ scope, event: "agent_end", content: secretText, env });
       assert.equal(drop.status, "dropped_secret");
     }
+    // P1 #16: secret/userinfo detection must inspect full untruncated input before slicing.
+    const urlPrefix = "Decision: clone https://";
+    const urlUserinfoPastCap = `${urlPrefix}${"a".repeat(1500 - urlPrefix.length)}@github.com/org/repo.git`;
+    assert.equal(urlUserinfoPastCap[1500], "@");
+    const dropPastCap = appendScopedCandidate({
+      scope,
+      event: "agent_end",
+      content: urlUserinfoPastCap,
+      env,
+    });
+    assert.equal(dropPastCap.status, "dropped_secret");
+    const dropLateSecret = appendScopedCandidate({
+      scope,
+      event: "agent_end",
+      content: `Decision: ${"x".repeat(1500)} sk-1234567890abcdefghijklmnop`,
+      env,
+    });
+    assert.equal(dropLateSecret.status, "dropped_secret");
+
     for (const cleanText of [
       "Decision: reference https://github.com/org/repo for details.",
       "Decision: view profile at https://example.com/@alice/notes.",

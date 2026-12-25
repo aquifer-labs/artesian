@@ -323,7 +323,7 @@ track_savings = false
             "--tag",
             "charts",
             "--relation",
-            r#"{"subject":"decision","predicate":"uses","object":"checklist"}"#,
+            r#"{"subject":"decision","predicate":"complements","object":"checklist"}"#,
         ],
     );
     cli(
@@ -349,7 +349,7 @@ track_savings = false
     );
     assert!(
         docs.iter()
-            .any(|d| d.contains("type: Decision") && d.contains("[uses](/concepts/"))
+            .any(|d| d.contains("type: Decision") && d.contains("[complements](/concepts/"))
     );
     let plain = cli(dir, &["memory", "find", "vermilion"]);
     assert!(!plain.contains("Verify charts with the checklist."));

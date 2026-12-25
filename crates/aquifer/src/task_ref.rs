@@ -262,10 +262,13 @@ pub fn validate_work_item_node_id(node_id: &str) -> MemoryResult<TaskRef> {
 }
 
 /// Returns `true` if `endpoint` refers to a logical `work_item:` or legacy `task:` node
-/// (case-insensitive prefix check).
+/// (case-insensitive prefix check, stripping any wrapping `node:` prefixes).
 pub fn is_work_item_or_task_target(endpoint: &str) -> bool {
-    let lower = endpoint.trim().to_ascii_lowercase();
-    lower.starts_with(WORK_ITEM_PREFIX) || lower.starts_with(LEGACY_TASK_PREFIX)
+    let mut normalized = endpoint.trim().to_ascii_lowercase();
+    while let Some(stripped) = normalized.strip_prefix("node:") {
+        normalized = stripped.trim_start().to_string();
+    }
+    normalized.starts_with(WORK_ITEM_PREFIX) || normalized.starts_with(LEGACY_TASK_PREFIX)
 }
 
 fn normalize_provider(raw: &str) -> MemoryResult<String> {
@@ -1295,5 +1298,16 @@ mod tests {
         )
         .unwrap();
         assert!(obs_url.starts_with("obsidian://open?vault=notes&file=projects%2Ffoo&heading=T-12"));
+    }
+
+    #[test]
+    fn is_work_item_or_task_target_strips_node_wrappers() {
+        assert!(is_work_item_or_task_target("work_item:jira:PROJ-1"));
+        assert!(is_work_item_or_task_target("task:T-1"));
+        assert!(is_work_item_or_task_target("node:work_item:jira:PROJ-1"));
+        assert!(is_work_item_or_task_target("NODE:task:T-1"));
+        assert!(is_work_item_or_task_target("node:node:work_item:local:T-002"));
+        assert!(!is_work_item_or_task_target("node:regular-memory"));
+        assert!(!is_work_item_or_task_target("commit:abc123"));
     }
 }

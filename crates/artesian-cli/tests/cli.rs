@@ -1105,7 +1105,12 @@ fn cli_backfill_reports_bad_markdown_and_imports_tasks() {
         .expect("broken markdown should be written");
 
     let backfill = Command::new(binary)
-        .args(["backfill", import_dir.to_str().expect("utf8 path")])
+        .args([
+            "backfill",
+            import_dir.to_str().expect("utf8 path"),
+            "--user-id",
+            "alice",
+        ])
         .current_dir(tempdir.path())
         .output()
         .expect("backfill should run");
@@ -1233,7 +1238,12 @@ fn cli_memory_find_expand_includes_relation_neighbor() {
     .expect("neighbor should be written");
 
     let backfill = Command::new(binary)
-        .args(["backfill", import_dir.to_str().expect("utf8 path")])
+        .args([
+            "backfill",
+            import_dir.to_str().expect("utf8 path"),
+            "--user-id",
+            "alice",
+        ])
         .current_dir(tempdir.path())
         .output()
         .expect("backfill should run");

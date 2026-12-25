@@ -739,6 +739,129 @@ impl MemoryBackend for FilesBackend {
         .boxed()
     }
 
+    fn forget_archived_record(&self, record_id: &MemoryId) -> BoxFuture<'_, MemoryResult<bool>> {
+        let record_id = record_id.clone();
+        async move {
+            if record_id.as_str().is_empty() {
+                return Err(MemoryError::InvalidFile(
+                    "forget_archived_record requires a non-empty record_id".into(),
+                ));
+            }
+            if record_id.as_str() == crate::COMPAT_POINT_ID
+                || record_id.as_str().starts_with("__artesian")
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget reserved internal record {record_id:?}"
+                )));
+            }
+            let memory_dir = self.memory_dir();
+            if !memory_dir.exists() {
+                return Ok(false);
+            }
+            let _guard = memory_write_lock(&memory_dir).await?;
+            let mut paths = Vec::new();
+            collect_paths(&memory_dir, &mut paths)?;
+            let mut loaded = Vec::with_capacity(paths.len());
+            for path in paths {
+                let text = std::fs::read_to_string(&path)?;
+                let record = parse_record(&text)?;
+                loaded.push((path, record));
+            }
+            let mut exact_matches: Vec<(PathBuf, MemoryRecord)> = loaded
+                .iter()
+                .filter(|(_, r)| r.id == record_id)
+                .cloned()
+                .collect();
+            if exact_matches.is_empty() {
+                return Ok(false);
+            }
+            if exact_matches.len() > 1 {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing exact archived delete for {record_id:?}: multiple files share storage ID"
+                )));
+            }
+            let (target_path, target) = exact_matches.pop().expect("len checked == 1");
+            if target.node_id.starts_with("__artesian")
+                || target.node_id == crate::COMPAT_POINT_ID
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget reserved internal node {:?}",
+                    target.node_id
+                )));
+            }
+            if is_staged(&target) {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget staged record {record_id:?}"
+                )));
+            }
+            if target.metadata.contains_key(crate::revision::GROUP) {
+                return Err(MemoryError::InvalidFile(
+                    "forget is not supported for revision-managed nodes yet because the revision journal retains historical bodies; use memory.retract instead".into(),
+                ));
+            }
+            if target.state != MemoryState::Archived {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to hard-delete non-archived record {record_id:?} (state={:?})",
+                    target.state
+                )));
+            }
+            let target_node = target.node_id.as_str();
+            for (other_path, other) in &loaded {
+                if other_path == &target_path {
+                    continue;
+                }
+                let collides = other.id == target.id
+                    || other.node_id == target_node
+                    || other.metadata.get("parent_node").map(String::as_str) == Some(target_node)
+                    || other.id.as_str() == target_node
+                    || other.node_id == record_id.as_str()
+                    || other.metadata.get("parent_node").map(String::as_str)
+                        == Some(record_id.as_str());
+                if collides {
+                    return Err(MemoryError::InvalidFile(format!(
+                        "refusing exact archived delete for {record_id:?} (node={target_node:?}): colliding record {:?} (node={:?}, state={:?})",
+                        other.id, other.node_id, other.state
+                    )));
+                }
+            }
+            let mut scrubbed = 0usize;
+            for name in ["index.md", "log.md"] {
+                let derived = memory_dir.join(name);
+                if derived.is_file() {
+                    let text = std::fs::read_to_string(&derived)?;
+                    let filtered: Vec<&str> = text
+                        .lines()
+                        .filter(|line| !line_references_exact_node(line, target_node))
+                        .collect();
+                    if filtered.len() != text.lines().count() {
+                        let next = filtered.join("\n");
+                        let out = if text.ends_with('\n') && !next.is_empty() {
+                            format!("{next}\n")
+                        } else {
+                            next
+                        };
+                        write_record_atomically(&derived, out).await?;
+                        scrubbed += 1;
+                    }
+                }
+            }
+            let _ = scrubbed;
+            self.mark_derivations(std::slice::from_ref(&target)).await?;
+            std::fs::remove_file(&target_path)?;
+            let entry = crate::eviction::EvictionLogEntry {
+                ts: Utc::now(),
+                record_id: target.id.to_string(),
+                node_id: target.node_id,
+                action: crate::eviction::EvictionAction::Delete,
+                reason: "exact archived eviction".to_string(),
+                retrieval_strength: 0.0,
+            };
+            crate::eviction::append_eviction_log(&[entry])?;
+            Ok(true)
+        }
+        .boxed()
+    }
+
     fn neighbors(
         &self,
         node_id: &str,
@@ -749,6 +872,51 @@ impl MemoryBackend for FilesBackend {
             let records = self.load_records()?;
             let node_ids = neighbor_node_ids(&records, &node_id, hops);
             Ok(records_by_node_ids(&records, node_ids))
+        }
+        .boxed()
+    }
+
+    fn neighbors_scoped<'a>(
+        &'a self,
+        record: &'a MemoryRecord,
+        hops: usize,
+        query: &'a MemoryQuery,
+    ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
+        let seed_node = record.node_id.clone();
+        async move {
+            if seed_node.trim().is_empty() || hops == 0 {
+                return Ok(Vec::new());
+            }
+            let include_sessions = crate::query_requests_session_records(query);
+            let allow_retracted = query.include_archived || query.include_retracted;
+            let eligible: Vec<MemoryRecord> = self
+                .load_records()?
+                .into_iter()
+                .filter(|candidate| {
+                    let state_ok = match candidate.state {
+                        MemoryState::Active => true,
+                        MemoryState::Archived => query.include_archived,
+                        MemoryState::Retracted => allow_retracted,
+                    };
+                    let session_ok = include_sessions || !crate::is_session_record(candidate);
+                    let tombstone_ok = allow_retracted
+                        || (!candidate.metadata.contains_key("retracted_at")
+                            && candidate.source.as_deref() != Some("artesian.retract"));
+                    !is_staged(candidate)
+                        && state_ok
+                        && session_ok
+                        && tombstone_ok
+                        && candidate.is_memory_entity()
+                        && matches_tenancy(candidate, query)
+                        && query.matches_tags(&candidate.tags)
+                        && query.matches_record_kind(candidate)
+                })
+                .collect();
+            if !eligible.iter().any(|candidate| candidate.node_id == seed_node) {
+                return Ok(Vec::new());
+            }
+            let node_ids = neighbor_node_ids(&eligible, &seed_node, hops);
+            Ok(records_by_node_ids(&eligible, node_ids))
         }
         .boxed()
     }
@@ -778,6 +946,13 @@ impl MemoryBackend for FilesBackend {
                     "link requires non-empty from_node_id, predicate, and to_node_id".into(),
                 ));
             }
+            if predicate == "evidenced_by"
+                && crate::task_ref::is_work_item_or_task_target(&to_node_id)
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "evidenced_by target {to_node_id:?} is forbidden: evidenced_by is reserved for validated external evidence references, never logical work_item: or task: nodes"
+                )));
+            }
             if !self.memory_dir().exists() {
                 return Err(MemoryError::InvalidFile(format!(
                     "source node {from_node_id:?} not found"
@@ -789,13 +964,56 @@ impl MemoryBackend for FilesBackend {
                     "source node {from_node_id:?} not found"
                 )));
             };
-            if self.load_record_with_path(&to_node_id)?.is_none() {
+            let entity_kind = record.metadata.get("entity_kind").map(String::as_str);
+            let is_work_item_source = entity_kind.map(str::trim) == Some("work_item");
+            let asserting_node_id = record.node_id.clone();
+
+            // Validate raw caller endpoints through the Two-Layer Graph gate BEFORE wrapping.
+            let raw_relation = Relation::new(
+                asserting_node_id.clone(),
+                predicate.clone(),
+                to_node_id.clone(),
+                asserting_node_id.clone(),
+            );
+            crate::graph::validate_two_layer_relation(
+                entity_kind,
+                &asserting_node_id,
+                &raw_relation,
+            )?;
+
+            let Some((_, target)) = self.load_record_with_path(&to_node_id)? else {
                 return Err(MemoryError::InvalidFile(format!(
                     "target node {to_node_id:?} not found"
                 )));
+            };
+            if predicate == "evidenced_by"
+                && (target
+                    .metadata
+                    .get("entity_kind")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    == Some("work_item")
+                    || crate::task_ref::is_work_item_or_task_target(&target.node_id))
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "evidenced_by target {:?} is forbidden: cannot cite a work_item/task as external evidence",
+                    target.node_id
+                )));
             }
-            let target_endpoint = crate::graph::node_link_endpoint(&to_node_id);
-            let source_endpoint = crate::graph::node_link_endpoint(&record.node_id);
+            let source_endpoint = if is_work_item_source {
+                record.node_id.clone()
+            } else {
+                crate::graph::node_link_endpoint(&record.node_id)
+            };
+            let target_endpoint = if is_work_item_source
+                || (predicate == "part_of"
+                    && target.node_id.starts_with(crate::task_ref::WORK_ITEM_PREFIX))
+                || crate::graph::is_work_item_predicate(&predicate)
+            {
+                target.node_id.clone()
+            } else {
+                crate::graph::node_link_endpoint(&target.node_id)
+            };
             if source_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
                 || target_endpoint.chars().count() > crate::graph::MAX_ENTITY_CHARS
                 || predicate.chars().count() > crate::graph::MAX_PREDICATE_CHARS
@@ -806,10 +1024,15 @@ impl MemoryBackend for FilesBackend {
             }
             let relation = Relation::new(
                 source_endpoint,
-                predicate,
+                predicate.clone(),
                 target_endpoint,
-                record.node_id.clone(),
+                asserting_node_id.clone(),
             );
+            crate::graph::validate_two_layer_relation(
+                entity_kind,
+                &asserting_node_id,
+                &relation,
+            )?;
             let already_present = record.relations.contains(&relation);
             if !already_present && record.relations.len() >= crate::graph::MAX_RELATIONS_PER_RECORD
             {
@@ -1447,5 +1670,185 @@ fn scalar_to_string(value: serde_yaml::Value) -> Option<String> {
         serde_yaml::Value::Number(value) => Some(value.to_string()),
         serde_yaml::Value::Bool(value) => Some(value.to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod r2_tests {
+    use super::*;
+    use artesian_test_support::TempDir;
+
+    #[tokio::test]
+    async fn p0_2_files_neighbors_scoped_excludes_foreign_bridge_nodes() {
+        let dir = TempDir::new("files-p0-2-bridge");
+        let backend = FilesBackend::new(dir.path()).with_track_access(false);
+
+        let mut local_a = StoreMemory::atom("local A");
+        local_a.node_id = Some("local-a".into());
+        local_a.project = Some("proj-a".into());
+        local_a.relations.push(Relation::new(
+            "node:local-a",
+            "extends",
+            "node:foreign-bridge",
+            "local-a",
+        ));
+        let rec_a = backend.store(local_a).await.unwrap();
+
+        let mut foreign = StoreMemory::atom("foreign bridge");
+        foreign.node_id = Some("foreign-bridge".into());
+        foreign.project = Some("proj-b".into());
+        foreign.relations.push(Relation::new(
+            "node:foreign-bridge",
+            "extends",
+            "node:local-b",
+            "foreign-bridge",
+        ));
+        backend.store(foreign).await.unwrap();
+
+        let mut local_b = StoreMemory::atom("local B");
+        local_b.node_id = Some("local-b".into());
+        local_b.project = Some("proj-a".into());
+        backend.store(local_b).await.unwrap();
+
+        let query = MemoryQuery::new("q").with_project("proj-a");
+        let neighbors = backend.neighbors_scoped(&rec_a, 2, &query).await.unwrap();
+        assert!(
+            neighbors.is_empty(),
+            "foreign bridge node must never influence 2-hop traversal: {neighbors:?}"
+        );
+
+        let expanded =
+            crate::graph::expand_scoped_neighbors(&backend, vec![SearchHit::keyword(rec_a, 1.0)], 2, &query)
+                .await
+                .unwrap();
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0].record.node_id, "local-a");
+    }
+
+    #[tokio::test]
+    async fn p0_3_files_forget_archived_record_rejects_collisions_and_active() {
+        let dir = TempDir::new("files-p0-3-archived");
+        let backend = FilesBackend::new(dir.path()).with_track_access(false);
+
+        let mut active = StoreMemory::atom("active target");
+        active.node_id = Some("active-node".into());
+        active.project = Some("proj".into());
+        let active_rec = backend.store(active).await.unwrap();
+        assert!(backend.forget_archived_record(&active_rec.id).await.is_err());
+
+        // Archived node whose node_id equals the active record's storage ID.
+        let mut archived = StoreMemory::atom("archived colliding");
+        archived.node_id = Some(active_rec.id.to_string());
+        archived.project = Some("proj".into());
+        let archived_rec = backend.store(archived).await.unwrap();
+        backend
+            .transition_revision(
+                QualifiedNode::from_record(&archived_rec),
+                vec![archived_rec.id.clone()],
+                ProjectionChange::Retire,
+            )
+            .await
+            .unwrap();
+        assert!(
+            backend.forget_archived_record(&archived_rec.id).await.is_err(),
+            "must refuse exact archived delete when node_id collides with active storage ID"
+        );
+        assert!(backend.get_node("active-node").await.unwrap().is_some());
+
+        // Sole archived record deletes cleanly and returns false on repeat.
+        let mut sole = StoreMemory::atom("sole archived");
+        sole.node_id = Some("sole-archived".into());
+        sole.project = Some("proj".into());
+        let sole_rec = backend.store(sole).await.unwrap();
+        backend
+            .transition_revision(
+                QualifiedNode::from_record(&sole_rec),
+                vec![sole_rec.id.clone()],
+                ProjectionChange::Retire,
+            )
+            .await
+            .unwrap();
+        assert!(backend.forget_archived_record(&sole_rec.id).await.unwrap());
+        assert!(!backend.forget_archived_record(&sole_rec.id).await.unwrap());
+        assert!(backend.get_node("active-node").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn p1_8_files_link_enforces_two_layer_graph_gate() {
+        let dir = TempDir::new("files-p1-8-gate");
+        let backend = FilesBackend::new(dir.path()).with_track_access(false);
+
+        let mut src = StoreMemory::atom("memory source");
+        src.node_id = Some("mem-src".into());
+        src.project = Some("proj".into());
+        backend.store(src).await.unwrap();
+
+        let mut target = StoreMemory::atom("memory target");
+        target.node_id = Some("mem-tgt".into());
+        target.project = Some("proj".into());
+        backend.store(target).await.unwrap();
+
+        let mut wi = StoreMemory::atom("work item");
+        wi.node_id = Some("work_item:jira:PROJ-1".into());
+        wi.project = Some("proj".into());
+        wi.metadata.insert("entity_kind".into(), "work_item".into());
+        backend.store(wi).await.unwrap();
+
+        assert!(
+            backend
+                .link("mem-src", "evidenced_by", "work_item:jira:PROJ-1")
+                .await
+                .is_err()
+        );
+        assert!(
+            backend
+                .link("mem-src", "evidenced_by", "node:work_item:jira:PROJ-1")
+                .await
+                .is_err()
+        );
+        assert!(
+            backend.link("mem-src", "blocks", "mem-tgt").await.is_err(),
+            "Layer 2 predicate on non-work_item source must be rejected"
+        );
+        let ok = backend.link("mem-src", "extends", "mem-tgt").await.unwrap();
+        assert!(
+            ok.relations
+                .iter()
+                .any(|r| r.predicate == "extends" && r.object == "node:mem-tgt")
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_13_files_wrappers_scan_scoped_records_without_limit_10_or_access_mutation() {
+        use crate::{CachingMemoryBackend, SemanticCache, TransactionalMemory};
+
+        struct FixedVec;
+        impl crate::QueryVectorizer for FixedVec {
+            fn vectorize(&self, _: &str) -> Vec<f32> {
+                vec![1.0, 0.0]
+            }
+        }
+
+        let dir = TempDir::new("files-p1-13-scan");
+        let files = FilesBackend::new(dir.path()).with_track_access(true);
+        for i in 0..15 {
+            let mut m = StoreMemory::atom(format!("scan record {i}"));
+            m.node_id = Some(format!("scan-{i:02}"));
+            m.project = Some("proj-scan".into());
+            files.store(m).await.unwrap();
+        }
+        let query = MemoryQuery::new("").with_project("proj-scan");
+        assert_eq!(files.scan_scoped_records(query.clone(), 4).await.unwrap().len(), 15);
+
+        let txn = TransactionalMemory::new(std::sync::Arc::new(files.clone()));
+        assert_eq!(txn.scan_scoped_records(query.clone(), 4).await.unwrap().len(), 15);
+
+        let cached = CachingMemoryBackend::new(files.clone(), FixedVec, SemanticCache::new(16, 0.99));
+        let scanned = cached.scan_scoped_records(query, 4).await.unwrap();
+        assert_eq!(scanned.len(), 15);
+        assert!(
+            scanned.iter().all(|r| r.access_count == 0),
+            "scan_scoped_records must not bump access_count"
+        );
     }
 }

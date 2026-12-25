@@ -248,6 +248,21 @@ impl<B: MemoryBackend> MemoryBackend for TransactionalMemory<B> {
         self.inner.visit_session_records(filter, visit)
     }
 
+    fn scan_scoped_records(
+        &self,
+        query: MemoryQuery,
+        page_size: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.inner.scan_scoped_records(query, page_size)
+    }
+
+    fn forget_archived_record(
+        &self,
+        record_id: &crate::MemoryId,
+    ) -> BoxFuture<'_, MemoryResult<bool>> {
+        self.inner.forget_archived_record(record_id)
+    }
+
     fn neighbors(
         &self,
         node_id: &str,

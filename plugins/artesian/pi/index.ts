@@ -338,9 +338,11 @@ export function appendScopedCandidate(opts: {
   forceKind?: string;
 }): { status: "enqueued" | "duplicate" | "dropped_secret" | "dropped_not_salient"; path: string; entry?: CandidateEntry } {
   const queuePath = resolveCandidateQueuePath(opts.scope, opts.env ?? process.env);
-  const cleaned = stripHostPromptWrappers(opts.content).trim().slice(0, CANDIDATE_MAX_CHARS);
-  if (!cleaned) return { status: "dropped_not_salient", path: queuePath };
-  if (isSecretOrUncertain(cleaned)) return { status: "dropped_secret", path: queuePath };
+  const fullCleaned = stripHostPromptWrappers(opts.content).trim();
+  if (!fullCleaned) return { status: "dropped_not_salient", path: queuePath };
+  // Fail-closed secret check must inspect the full untruncated input before slicing.
+  if (isSecretOrUncertain(fullCleaned)) return { status: "dropped_secret", path: queuePath };
+  const cleaned = fullCleaned.slice(0, CANDIDATE_MAX_CHARS);
   const kind = opts.forceKind ?? detectCandidateSalience(cleaned);
   if (!kind) return { status: "dropped_not_salient", path: queuePath };
 

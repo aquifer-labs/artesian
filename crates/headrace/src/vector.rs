@@ -48,6 +48,20 @@ impl VectorTaskStore {
         }
     }
 
+    /// Construct a scope-bound `VectorTaskStore` and eagerly validate its canonical
+    /// `collection`, `project`, and `owner` bindings.
+    pub fn scoped(
+        source: FilesTaskStore,
+        memory: Arc<dyn MemoryBackend>,
+        collection: impl Into<String>,
+        project: impl Into<String>,
+        owner: impl Into<String>,
+    ) -> TaskResult<Self> {
+        let store = Self::new(source, memory).with_scope(collection, project, owner);
+        let _ = store.resolve_store_scope()?;
+        Ok(store)
+    }
+
     pub fn with_scope(
         mut self,
         collection: impl Into<String>,
@@ -204,7 +218,14 @@ impl VectorTaskStore {
 
     async fn index_task(&self, task: &Task) -> TaskResult<()> {
         let canonical_ref = normalize_task_ref(&task.id);
-        let resolved_scope = self.resolve_task_scope(task, canonical_ref.as_ref())?;
+        let resolved_scope = self.resolve_task_scope(task, canonical_ref.as_ref())?.ok_or_else(
+            || {
+                TaskError::InvalidFile(format!(
+                    "ambiguous task scope: task {} requires canonical collection/project/owner scope",
+                    task.id
+                ))
+            },
+        )?;
 
         // Durable pending-sync journal marker written before modifying the vector backend.
         self.source.record_pending_sync(task)?;
@@ -288,24 +309,22 @@ impl VectorTaskStore {
             metadata.insert("claimed_by".to_string(), claimant.clone());
         }
 
-        let (scope, user_id, project) = if let Some(ref resolved) = resolved_scope {
-            metadata.insert("collection".to_string(), resolved.collection.clone());
+        let (scope, user_id, project) = {
+            metadata.insert("collection".to_string(), resolved_scope.collection.clone());
             metadata.insert(
                 "resolved_scope".to_string(),
-                resolved.resolved_scope.clone(),
+                resolved_scope.resolved_scope.clone(),
             );
-            metadata.insert("project".to_string(), resolved.project.clone());
-            metadata.insert("owner".to_string(), resolved.owner.clone());
-            if let Some(ref key) = resolved.work_item_key {
+            metadata.insert("project".to_string(), resolved_scope.project.clone());
+            metadata.insert("owner".to_string(), resolved_scope.owner.clone());
+            if let Some(ref key) = resolved_scope.work_item_key {
                 metadata.insert("work_item_key".to_string(), key.to_string());
             }
             (
-                Some(resolved.scope),
-                Some(resolved.owner.clone()),
-                Some(resolved.project.clone()),
+                Some(resolved_scope.scope),
+                Some(resolved_scope.owner.clone()),
+                Some(resolved_scope.project.clone()),
             )
-        } else {
-            (None, None, None)
         };
 
         self.memory
@@ -419,7 +438,9 @@ fn resolve_scope_fields(
         || owner_trimmed.is_some()
         || explicit_work_item_key.is_some();
     if !any_scope {
-        return Ok(None);
+        return Err(TaskError::InvalidFile(
+            "ambiguous task scope: collection, project, and owner are required".into(),
+        ));
     }
 
     let Some(raw_project) = project_trimmed else {
@@ -523,11 +544,25 @@ fn hit_matches_resolved_scope(
     if record.user_id.as_deref() != Some(expected.owner.as_str()) {
         return false;
     }
-    if let Some(actual_key) = record.metadata.get("work_item_key") {
-        let prefix = format!("{}::{}::", expected.collection, expected.resolved_scope);
-        if !actual_key.starts_with(&prefix) {
+    if let Some(actual_collection) = record.metadata.get("collection") {
+        if actual_collection != &expected.collection {
             return false;
         }
+    }
+    let has_canonical_ref = record
+        .task_id
+        .as_deref()
+        .or_else(|| record.node_id.strip_prefix(WORK_ITEM_PREFIX))
+        .is_some_and(|raw| normalize_task_ref(raw).is_some());
+    match record.metadata.get("work_item_key") {
+        Some(actual_key) => {
+            let prefix = format!("{}::{}::", expected.collection, expected.resolved_scope);
+            if !actual_key.starts_with(&prefix) {
+                return false;
+            }
+        }
+        None if has_canonical_ref => return false,
+        None => {}
     }
     true
 }
@@ -587,20 +622,20 @@ impl TaskStore for VectorTaskStore {
     fn find(&self, query: &str) -> BoxFuture<'_, TaskResult<Vec<Task>>> {
         let query = query.to_string();
         async move {
-            let store_scope = self.resolve_store_scope()?;
+            let resolved = self.resolve_store_scope()?.ok_or_else(|| {
+                TaskError::InvalidFile(
+                    "ambiguous task scope: VectorTaskStore find requires canonical scope".into(),
+                )
+            })?;
             let mut memory_query = MemoryQuery::new(query.clone()).with_limit(25);
-            if let Some(ref resolved) = store_scope {
-                memory_query.project = Some(resolved.project.clone());
-                memory_query.user_id = Some(resolved.owner.clone());
-                memory_query.scope = Some(resolved.scope);
-            }
+            memory_query.project = Some(resolved.project.clone());
+            memory_query.user_id = Some(resolved.owner.clone());
+            memory_query.scope = Some(resolved.scope);
             let hits = self.memory.find(memory_query).await?;
             let mut tasks = Vec::new();
             for hit in hits {
-                if let Some(ref resolved) = store_scope {
-                    if !hit_matches_resolved_scope(&hit.record, resolved) {
-                        continue;
-                    }
+                if !hit_matches_resolved_scope(&hit.record, &resolved) {
+                    continue;
                 }
                 // Accept canonical task_id, metadata["task_id"], work_item:<id>, and legacy task:<id>.
                 let candidate_id = hit
@@ -614,18 +649,16 @@ impl TaskStore for VectorTaskStore {
                     continue;
                 };
                 if let Some(task) = self.source.get(task_id).await? {
-                    if let Some(ref resolved) = store_scope {
-                        let Ok(Some(task_scope)) =
-                            self.resolve_task_scope(&task, normalize_task_ref(&task.id).as_ref())
-                        else {
-                            continue;
-                        };
-                        if task_scope.project != resolved.project
-                            || task_scope.owner != resolved.owner
-                            || task_scope.collection != resolved.collection
-                        {
-                            continue;
-                        }
+                    let Ok(Some(task_scope)) =
+                        self.resolve_task_scope(&task, normalize_task_ref(&task.id).as_ref())
+                    else {
+                        continue;
+                    };
+                    if task_scope.project != resolved.project
+                        || task_scope.owner != resolved.owner
+                        || task_scope.collection != resolved.collection
+                    {
+                        continue;
                     }
                     if !tasks.iter().any(|existing: &Task| existing.id == task.id) {
                         tasks.push(task);
@@ -634,22 +667,19 @@ impl TaskStore for VectorTaskStore {
             }
             if tasks.is_empty() {
                 let fallback = self.source.find(&query).await?;
-                if let Some(ref resolved) = store_scope {
-                    return Ok(fallback
-                        .into_iter()
-                        .filter(|task| {
-                            self.resolve_task_scope(task, normalize_task_ref(&task.id).as_ref())
-                                .ok()
-                                .flatten()
-                                .is_some_and(|ts| {
-                                    ts.project == resolved.project
-                                        && ts.owner == resolved.owner
-                                        && ts.collection == resolved.collection
-                                })
-                        })
-                        .collect());
-                }
-                return Ok(fallback);
+                return Ok(fallback
+                    .into_iter()
+                    .filter(|task| {
+                        self.resolve_task_scope(task, normalize_task_ref(&task.id).as_ref())
+                            .ok()
+                            .flatten()
+                            .is_some_and(|ts| {
+                                ts.project == resolved.project
+                                    && ts.owner == resolved.owner
+                                    && ts.collection == resolved.collection
+                            })
+                    })
+                    .collect());
             }
             Ok(tasks)
         }

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" width="1080" height="390" role="img" aria-label="Artesian v1.0.0 boundary-isolated memory architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" width="1080" height="390" role="img" aria-label="Artesian v0.8.0 boundary-isolated memory architecture">
   <title>Artesian Boundary-Isolated Memory Architecture</title>
   <defs>
     <marker id="at-arr-d" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
@@ -23,7 +23,7 @@
     <path d="M9 42.4 H55 V55 H9 Z" fill="#0D9488"/>
   </g>
   <text x="64" y="35" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="16" font-weight="650" letter-spacing="-0.2" fill="#E8F0F6">ACC context governor &amp; boundary-isolated memory</text>
-  <text x="1046" y="35" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#7E93A6" style="font-variant-numeric: tabular-nums;">v1.0.0  ·  Rust 2024  ·  OKF 0.3  ·  Apache-2.0</text>
+  <text x="1046" y="35" text-anchor="end" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#7E93A6" style="font-variant-numeric: tabular-nums;">v0.8.0  ·  Rust 2024  ·  OKF 0.3  ·  Apache-2.0</text>
   <line x1="34" y1="54" x2="1046" y2="54" stroke="rgba(232,240,246,0.10)" stroke-width="1"/>
 
   <!-- Column 1: Agent Loops -->

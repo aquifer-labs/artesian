@@ -62,6 +62,26 @@ async fn store_recall_and_graph_keep_tenancy_and_identity() {
         .insert("source-key".into(), "divergent".into());
     assert!(backend.store(left).await.is_err());
     assert_eq!(backend.projects().await.unwrap(), vec!["blue", "red"]);
+
+    // P1 #13: scan_scoped_records returns >10 records without silent default limit 10.
+    for i in 0..12 {
+        backend.store(atom(&format!("scan-{i:02}"), "blue")).await.unwrap();
+    }
+    let scan_query = MemoryQuery::new("").with_project("blue");
+    let scanned = backend.scan_scoped_records(scan_query, 4).await.unwrap();
+    assert_eq!(scanned.len(), 14);
+    assert!(scanned.iter().all(|r| r.project.as_deref() == Some("blue")));
+    assert!(scanned.iter().all(|r| r.access_count == 0));
+
+    // P0 #2: neighbors_scoped excludes foreign nodes before traversal.
+    let mut scoped_q = MemoryQuery::new("").with_project("blue");
+    scoped_q.user_id = Some("person".into());
+    let scoped_neighbors = backend.neighbors_scoped(&first, 2, &scoped_q).await.unwrap();
+    assert!(
+        scoped_neighbors
+            .iter()
+            .all(|r| r.project.as_deref() == Some("blue"))
+    );
 }
 
 #[test]

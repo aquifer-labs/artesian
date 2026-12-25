@@ -14,7 +14,7 @@ pub use managed::{
     revise_qualified, store_canonical,
 };
 #[cfg(feature = "vector")]
-pub(crate) use managed::{commit_link_journal, commit_retract_journal};
+pub(crate) use managed::{commit_link_journal, commit_retract_journal, read_committed_active_head};
 #[cfg(all(test, feature = "vector"))]
 pub(crate) use managed::project_latest_for_node;
 

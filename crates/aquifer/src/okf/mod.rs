@@ -623,6 +623,31 @@ impl MemoryBackend for OkfBackend {
         .boxed()
     }
 
+    fn scan_scoped_records(
+        &self,
+        mut query: MemoryQuery,
+        _page_size: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        query.track_access = Some(false);
+        self.blocking(move |this| {
+            let include_sessions = crate::query_requests_session_records(&query);
+            Ok(this
+                .read()?
+                .into_values()
+                .filter(|record| {
+                    !is_staged(record)
+                        && query.record_matches_history(record)
+                        && (include_sessions || !crate::is_session_record(record))
+                        && matches_node_filter(record, query.node_id.as_deref(), &query.node_ids)
+                        && query.matches_tags(&record.tags)
+                        && query.matches_record_kind(record)
+                        && matches_tenancy(record, &query)
+                })
+                .collect())
+        })
+        .boxed()
+    }
+
     fn tag_counts(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
         self.blocking(move |this| {
             Ok(crate::tag_counts::count_records(
@@ -652,6 +677,59 @@ impl MemoryBackend for OkfBackend {
         hops: usize,
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         self.neighbors(record.id.as_str(), hops)
+    }
+
+    fn neighbors_scoped<'a>(
+        &'a self,
+        record: &'a MemoryRecord,
+        hops: usize,
+        query: &'a MemoryQuery,
+    ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
+        let key = record.id.as_str().to_owned();
+        async move {
+            if key.trim().is_empty() || hops == 0 {
+                return Ok(Vec::new());
+            }
+            let include_sessions = crate::query_requests_session_records(query);
+            let allow_retracted = query.include_archived || query.include_retracted;
+            let query = query.clone();
+            self.blocking(move |this| {
+                let records = this.read()?;
+                let eligible: BTreeMap<_, _> = records
+                    .into_iter()
+                    .filter(|(_, candidate)| {
+                        let state_ok = match candidate.state {
+                            MemoryState::Active => true,
+                            MemoryState::Archived => query.include_archived,
+                            MemoryState::Retracted => allow_retracted,
+                        };
+                        let session_ok = include_sessions || !crate::is_session_record(candidate);
+                        let tombstone_ok = allow_retracted
+                            || (!candidate.metadata.contains_key("retracted_at")
+                                && candidate.source.as_deref() != Some("artesian.retract"));
+                        !is_staged(candidate)
+                            && state_ok
+                            && session_ok
+                            && tombstone_ok
+                            && candidate.is_memory_entity()
+                            && matches_tenancy(candidate, &query)
+                            && query.matches_tags(&candidate.tags)
+                            && query.matches_record_kind(candidate)
+                    })
+                    .collect();
+                let Some((_, origin)) = find_node(&eligible, &key)? else {
+                    return Ok(vec![]);
+                };
+                let rows: Vec<_> = eligible
+                    .values()
+                    .filter(|target| links::may_reference(origin, target))
+                    .cloned()
+                    .collect();
+                links::linked_neighbors(&rows, origin, hops)
+            })
+            .await
+        }
+        .boxed()
     }
 
     fn by_entity(&self, entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {

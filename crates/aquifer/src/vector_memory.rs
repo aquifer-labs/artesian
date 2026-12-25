@@ -34,7 +34,8 @@ use crate::{
     identity::{stable_memory_id, stable_memory_id_for},
     revision::{
         GROUP, PHASE, ProjectionChange, QualifiedNode, commit_link_journal,
-        commit_retract_journal, is_staged, projection_point_id, stage_record, validate_projection,
+        commit_retract_journal, is_staged, projection_point_id, read_committed_active_head,
+        stage_record, validate_projection,
     },
     rrf::fuse_channels,
     session::{
@@ -1003,19 +1004,30 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
     }
 
     /// Fetch every sibling chunk that shares `parent_node`, sorted by `chunk_index`.
+    /// Paginates completely via `visit_payloads` so active siblings are never dropped by a
+    /// pre-filter fetch cap.
     async fn fetch_siblings(
         &self,
         parent_node: &str,
-        cap: usize,
+        _cap: usize,
         mut filter: Filter,
     ) -> MemoryResult<Vec<MemoryRecord>> {
         filter.must_eq("metadata.parent_node", parent_node);
-        let hits = self.filter_hits(filter, cap.max(1)).await?;
-        let mut records = hits
-            .into_iter()
-            .map(|hit| point_to_record(hit.point))
-            .collect::<MemoryResult<Vec<_>>>()?;
-        records.retain(|record| !is_staged(record));
+        let mut by_physical = std::collections::BTreeMap::new();
+        self.store
+            .visit_payloads(&self.config.collection, filter, &mut |point| {
+                if point.id == COMPAT_POINT_ID || is_internal_point_payload(&point.payload) {
+                    return Ok(());
+                }
+                let physical_id = physical_point_lookup_id(&point);
+                let record = point_to_record(point)?;
+                if !is_staged(&record) {
+                    by_physical.entry(physical_id).or_insert(record);
+                }
+                Ok(())
+            })
+            .await?;
+        let mut records: Vec<_> = by_physical.into_values().collect();
         records.sort_by_key(chunk_index_of);
         Ok(records)
     }
@@ -1260,14 +1272,24 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         Ok(output)
     }
 
-    async fn points_for_node_or_parent(&self, node_id: &str) -> MemoryResult<Vec<VectorPoint>> {
+    async fn all_raw_points_for_node_or_parent(
+        &self,
+        node_id: &str,
+    ) -> MemoryResult<Vec<(VectorPoint, MemoryRecord)>> {
         self.ensure_ready().await?;
         let mut points = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
 
         if let Some(point) = self.store.get(&self.config.collection, node_id).await? {
-            if seen.insert(point.id.clone()) {
-                points.push(point);
+            if point.id != COMPAT_POINT_ID
+                && !point.id.starts_with("__artesian")
+                && point.payload.get("kind").and_then(serde_json::Value::as_str)
+                    != Some("artesian.compat")
+            {
+                let physical_id = physical_point_lookup_id(&point);
+                if seen.insert(physical_id) {
+                    points.push(point);
+                }
             }
         }
 
@@ -1276,12 +1298,22 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             filter.must_eq("metadata.parent_node", node_id);
             filter
         }] {
-            let hits = self.filter_hits(filter, 4_096).await?;
-            for hit in hits {
-                if seen.insert(hit.point.id.clone()) {
-                    points.push(hit.point);
-                }
-            }
+            self.store
+                .visit_payloads(&self.config.collection, filter, &mut |point| {
+                    if point.id == COMPAT_POINT_ID
+                        || point.id.starts_with("__artesian")
+                        || point.payload.get("kind").and_then(serde_json::Value::as_str)
+                            == Some("artesian.compat")
+                    {
+                        return Ok(());
+                    }
+                    let physical_id = physical_point_lookup_id(&point);
+                    if seen.insert(physical_id) {
+                        points.push(point);
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         let rows = points
             .into_iter()
@@ -1295,6 +1327,11 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 ));
             }
         }
+        Ok(rows)
+    }
+
+    async fn points_for_node_or_parent(&self, node_id: &str) -> MemoryResult<Vec<VectorPoint>> {
+        let rows = self.all_raw_points_for_node_or_parent(node_id).await?;
         let managed = rows
             .iter()
             .any(|(_, record)| record.metadata.contains_key(GROUP));
@@ -1916,6 +1953,11 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         && record.is_memory_entity()
                         && query.record_matches_history(&record)
                         && (include_sessions || !is_session_record(&record))
+                        && crate::files::matches_node_filter(
+                            &record,
+                            query.node_id.as_deref(),
+                            &query.node_ids,
+                        )
                         && query.matches_tags(&record.tags)
                         && query.matches_record_kind(&record)
                         && matches_tenancy(&record, &query)
@@ -2479,15 +2521,29 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 }
             }
             sort_points_by_chunk_index(&mut points);
-            let mut physical_ids: std::collections::HashMap<String, String> =
-                std::collections::HashMap::with_capacity(points.len());
+            let mut physical_ids: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
             let mut sources: Vec<MemoryRecord> = Vec::with_capacity(points.len());
             for point in &points {
                 let physical_id = physical_point_lookup_id(point);
                 let record = point_to_record(point.clone())?;
-                physical_ids.insert(record.id.to_string(), physical_id);
+                let entry = physical_ids.entry(record.id.to_string()).or_default();
+                if !entry.contains(&physical_id) {
+                    entry.push(physical_id);
+                }
                 sources.push(record);
             }
+            let legacy_parent = if sources.len() > 1
+                && !sources.iter().any(|r| r.metadata.contains_key(GROUP))
+            {
+                let mut reconstructed =
+                    reconstruct_parent_record(&parent_node_id, sources.clone());
+                reconstructed.metadata.remove("reconstructed");
+                reconstructed.metadata.remove("chunk_count");
+                Some(reconstructed)
+            } else {
+                None
+            };
             self.invalidate_derivations(sources.clone()).await?;
             let now = Utc::now();
             let supersede_node = superseded_by
@@ -2506,6 +2562,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     &journal,
                     &node,
                     &sources,
+                    legacy_parent.as_ref(),
                     reason.as_deref(),
                     superseded_by.as_deref(),
                     &supersede_relation,
@@ -2513,98 +2570,104 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 )
                 .await?;
                 let mut rows = Vec::new();
+                let mut seen_physical = std::collections::BTreeSet::new();
                 for id in affected_ids {
-                    let physical_id = physical_ids
+                    let target_physical_ids = physical_ids
                         .get(id.as_str())
                         .cloned()
-                        .unwrap_or_else(|| id.to_string());
-                    let mut observed = None;
-                    for _ in 0..4 {
-                        let Some(point) = self
-                            .store
-                            .get(&self.config.collection, &physical_id)
-                            .await?
-                        else {
-                            return Err(MemoryError::Backend(format!(
-                                "retract target point {} ({physical_id}) was not found during projection",
-                                id.as_str()
-                            )));
-                        };
-                        let mut record = point_to_record(point)?;
-                        if record.state == MemoryState::Retracted && !is_staged(&record) {
-                            observed = Some(record);
-                            break;
+                        .unwrap_or_else(|| vec![id.to_string()]);
+                    for physical_id in target_physical_ids {
+                        if !seen_physical.insert(physical_id.clone()) {
+                            continue;
                         }
-                        let expected_state = record.state;
-                        let expected_staged = is_staged(&record);
-                        record.state = MemoryState::Retracted;
-                        record.metadata.remove(PHASE);
-                        record
-                            .metadata
-                            .insert("retracted_at".to_string(), now.to_rfc3339());
-                        record.metadata.insert(
-                            crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.to_string(),
-                            crate::v2_ext::LifecycleState::Retracted
-                                .as_str()
-                                .to_string(),
-                        );
-                        if let Some(ref reason) = reason {
-                            record
-                                .metadata
-                                .insert("retracted_reason".to_string(), reason.clone());
-                        }
-                        if let Some(ref target) = superseded_by {
-                            record
-                                .metadata
-                                .insert("superseded_by".to_string(), target.clone());
-                        }
-                        record.relations = normalize_relations(
-                            record
-                                .relations
-                                .iter()
-                                .cloned()
-                                .chain(std::iter::once(supersede_relation.clone())),
-                            &record.node_id,
-                        );
-                        let patched = serde_json::json!({
-                            "state": record.state,
-                            "lifecycle_state": crate::v2_ext::LifecycleState::Retracted.as_str(),
-                            "metadata": record.metadata,
-                            "relations": record.relations,
-                        });
-                        self.store
-                            .compare_revision_state(
-                                &self.config.collection,
-                                &physical_id,
-                                expected_state,
-                                expected_staged,
-                                patched,
-                            )
-                            .await?;
-                        let after = self
-                            .store
-                            .get(&self.config.collection, &physical_id)
-                            .await?
-                            .ok_or_else(|| {
-                                MemoryError::Backend(format!(
-                                    "retract target point {} ({physical_id}) disappeared after CAS",
+                        let mut observed = None;
+                        for _ in 0..4 {
+                            let Some(point) = self
+                                .store
+                                .get(&self.config.collection, &physical_id)
+                                .await?
+                            else {
+                                return Err(MemoryError::Backend(format!(
+                                    "retract target point {} ({physical_id}) was not found during projection",
                                     id.as_str()
-                                ))
-                            })?;
-                        let after_record = point_to_record(after)?;
-                        if after_record.state == MemoryState::Retracted
-                            && !is_staged(&after_record)
-                        {
-                            observed = Some(after_record);
-                            break;
+                                )));
+                            };
+                            let mut record = point_to_record(point)?;
+                            if record.state == MemoryState::Retracted && !is_staged(&record) {
+                                observed = Some(record);
+                                break;
+                            }
+                            let expected_state = record.state;
+                            let expected_staged = is_staged(&record);
+                            record.state = MemoryState::Retracted;
+                            record.metadata.remove(PHASE);
+                            record
+                                .metadata
+                                .insert("retracted_at".to_string(), now.to_rfc3339());
+                            record.metadata.insert(
+                                crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                                crate::v2_ext::LifecycleState::Retracted
+                                    .as_str()
+                                    .to_string(),
+                            );
+                            if let Some(ref reason) = reason {
+                                record
+                                    .metadata
+                                    .insert("retracted_reason".to_string(), reason.clone());
+                            }
+                            if let Some(ref target) = superseded_by {
+                                record
+                                    .metadata
+                                    .insert("superseded_by".to_string(), target.clone());
+                            }
+                            record.relations = normalize_relations(
+                                record
+                                    .relations
+                                    .iter()
+                                    .cloned()
+                                    .chain(std::iter::once(supersede_relation.clone())),
+                                &record.node_id,
+                            );
+                            let patched = serde_json::json!({
+                                "state": record.state,
+                                "lifecycle_state": crate::v2_ext::LifecycleState::Retracted.as_str(),
+                                "metadata": record.metadata,
+                                "relations": record.relations,
+                            });
+                            self.store
+                                .compare_revision_state(
+                                    &self.config.collection,
+                                    &physical_id,
+                                    expected_state,
+                                    expected_staged,
+                                    patched,
+                                )
+                                .await?;
+                            let after = self
+                                .store
+                                .get(&self.config.collection, &physical_id)
+                                .await?
+                                .ok_or_else(|| {
+                                    MemoryError::Backend(format!(
+                                        "retract target point {} ({physical_id}) disappeared after CAS",
+                                        id.as_str()
+                                    ))
+                                })?;
+                            let after_record = point_to_record(after)?;
+                            if after_record.state == MemoryState::Retracted
+                                && !is_staged(&after_record)
+                            {
+                                observed = Some(after_record);
+                                break;
+                            }
                         }
+                        rows.push(observed.ok_or_else(|| {
+                            MemoryError::Backend(format!(
+                                "retract CAS did not complete for point {} ({physical_id})",
+                                id.as_str()
+                            ))
+                        })?);
                     }
-                    rows.push(observed.ok_or_else(|| {
-                        MemoryError::Backend(format!(
-                            "retract CAS did not complete for point {} ({physical_id})",
-                            id.as_str()
-                        ))
-                    })?);
                 }
                 rows
             } else {
@@ -2721,29 +2784,29 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 });
             }
             let mut candidates = std::collections::BTreeMap::new();
-            if let Some(point) = self.store.get(&self.config.collection, &node_id).await? {
-                if point.id != COMPAT_POINT_ID && !point.id.starts_with("__artesian") {
-                    candidates.insert(point.id.clone(), point);
-                }
-            }
             for filter in [Filter::node_id(node_id.clone()), {
                 let mut f = Filter::default();
                 f.must_eq("metadata.parent_node", &node_id);
                 f
             }] {
-                self.store
-                    .visit_payloads(&self.config.collection, filter, &mut |point| {
-                        if point.id != COMPAT_POINT_ID && !point.id.starts_with("__artesian") {
-                            candidates.insert(point.id.clone(), point);
-                        }
-                        Ok(())
-                    })
-                    .await?;
+            self.store
+                .visit_payloads(&self.config.collection, filter, &mut |point| {
+                    if point.id != COMPAT_POINT_ID
+                        && !point.id.starts_with("__artesian")
+                        && point.payload.get("kind").and_then(serde_json::Value::as_str)
+                            != Some("artesian.compat")
+                    {
+                        let physical_id = physical_point_lookup_id(&point);
+                        candidates.insert(physical_id, point);
+                    }
+                    Ok(())
+                })
+                .await?;
             }
             let mut sources = Vec::new();
             let mut record_ids = Vec::with_capacity(candidates.len());
             let mut id_list = Vec::with_capacity(candidates.len());
-            for (point_id, point) in candidates {
+            for (physical_id, point) in candidates {
                 let record = point_to_record(point)?;
                 if record.metadata.contains_key(GROUP) {
                     return Err(MemoryError::InvalidFile(
@@ -2753,15 +2816,14 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 if record.node_id != node_id
                     && record.metadata.get("parent_node").map(String::as_str)
                         != Some(node_id.as_str())
-                    && record.id.as_str() != node_id.as_str()
                 {
                     return Err(MemoryError::InvalidFile(format!(
-                        "refusing to forget point {point_id:?} whose identity does not match {node_id:?}"
+                        "refusing to forget point {physical_id:?} whose node identity does not match {node_id:?}"
                     )));
                 }
                 record_ids.push(record.id.to_string());
                 sources.push(record);
-                id_list.push(point_id);
+                id_list.push(physical_id);
             }
             if let Some(first) = sources.first() {
                 let owner = QualifiedNode::from_record(first);
@@ -2805,6 +2867,175 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 scrubbed_artifacts: 0,
                 audit_recorded,
             })
+        }
+        .boxed()
+    }
+
+    fn forget_archived_record(&self, record_id: &MemoryId) -> BoxFuture<'_, MemoryResult<bool>> {
+        let record_id = record_id.clone();
+        async move {
+            let raw_id = record_id.as_str().trim().to_string();
+            if raw_id.is_empty() {
+                return Err(MemoryError::InvalidFile(
+                    "forget_archived_record requires a non-empty record_id".into(),
+                ));
+            }
+            if raw_id == COMPAT_POINT_ID || raw_id.starts_with("__artesian") {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget reserved internal record {raw_id:?}"
+                )));
+            }
+            let _guard = SessionLaneLock::default_rooted()
+                .acquire(&self.config.collection, Some("__mutation"))
+                .await?;
+            if !self.prepare_existing_read().await? {
+                return Ok(false);
+            }
+            let is_reserved_point = |point: &VectorPoint| {
+                point.id == COMPAT_POINT_ID
+                    || point.id.starts_with("__artesian")
+                    || point.payload.get("kind").and_then(serde_json::Value::as_str)
+                        == Some("artesian.compat")
+            };
+            let mut candidates: std::collections::BTreeMap<String, MemoryRecord> =
+                std::collections::BTreeMap::new();
+            if let Some(point) = self.store.get(&self.config.collection, &raw_id).await? {
+                if !is_reserved_point(&point) {
+                    let physical_id = physical_point_lookup_id(&point);
+                    candidates.insert(physical_id, point_to_record(point)?);
+                }
+            }
+            for filter in [
+                {
+                    let mut f = Filter::default();
+                    f.must_eq("id", &raw_id);
+                    f
+                },
+                Filter::node_id(raw_id.clone()),
+                {
+                    let mut f = Filter::default();
+                    f.must_eq("metadata.parent_node", &raw_id);
+                    f
+                },
+            ] {
+                self.store
+                    .visit_payloads(&self.config.collection, filter, &mut |point| {
+                        if !is_reserved_point(&point) {
+                            let physical_id = physical_point_lookup_id(&point);
+                            candidates
+                                .entry(physical_id)
+                                .or_insert(point_to_record(point)?);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            let exact_matches: Vec<(String, MemoryRecord)> = candidates
+                .iter()
+                .filter(|(_, r)| r.id == record_id)
+                .map(|(pid, r)| (pid.clone(), r.clone()))
+                .collect();
+            if exact_matches.is_empty() {
+                return Ok(false);
+            }
+            if exact_matches.len() > 1 {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing exact archived delete for {raw_id:?}: multiple physical points share storage ID"
+                )));
+            }
+            let (target_physical_id, target) = exact_matches.into_iter().next().expect("len == 1");
+            if target.node_id.starts_with("__artesian") || target.node_id == COMPAT_POINT_ID {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget reserved internal node {:?}",
+                    target.node_id
+                )));
+            }
+            if is_staged(&target) {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget staged record {raw_id:?}"
+                )));
+            }
+            if target.metadata.contains_key(GROUP) {
+                return Err(MemoryError::InvalidFile(
+                    "forget is not supported for revision-managed nodes yet because the revision journal retains historical bodies; use memory.retract instead".into(),
+                ));
+            }
+            if target.state != MemoryState::Archived {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to hard-delete non-archived record {raw_id:?} (state={:?})",
+                    target.state
+                )));
+            }
+            let target_node = target.node_id.clone();
+            if target_node != raw_id {
+                if let Some(point) = self
+                    .store
+                    .get(&self.config.collection, &target_node)
+                    .await?
+                {
+                    if !is_reserved_point(&point) {
+                        let physical_id = physical_point_lookup_id(&point);
+                        candidates
+                            .entry(physical_id)
+                            .or_insert(point_to_record(point)?);
+                    }
+                }
+                for filter in [Filter::node_id(target_node.clone()), {
+                    let mut f = Filter::default();
+                    f.must_eq("metadata.parent_node", &target_node);
+                    f
+                }] {
+                    self.store
+                        .visit_payloads(&self.config.collection, filter, &mut |point| {
+                            if !is_reserved_point(&point) {
+                                let physical_id = physical_point_lookup_id(&point);
+                                candidates
+                                    .entry(physical_id)
+                                    .or_insert(point_to_record(point)?);
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                }
+            }
+            for (other_physical_id, other) in &candidates {
+                if other_physical_id == &target_physical_id {
+                    continue;
+                }
+                let collides = other.id == target.id
+                    || other.node_id == target_node
+                    || other.metadata.get("parent_node").map(String::as_str)
+                        == Some(target_node.as_str())
+                    || other.id.as_str() == target_node.as_str()
+                    || other.node_id == raw_id
+                    || other.metadata.get("parent_node").map(String::as_str)
+                        == Some(raw_id.as_str());
+                if collides {
+                    return Err(MemoryError::InvalidFile(format!(
+                        "refusing exact archived delete for {raw_id:?} (node={target_node:?}): colliding record {:?} (node={:?}, state={:?})",
+                        other.id, other.node_id, other.state
+                    )));
+                }
+            }
+            self.invalidate_derivations(vec![target.clone()]).await?;
+            let deleted = self
+                .store
+                .delete_points(&self.config.collection, &[target_physical_id])
+                .await?;
+            if deleted > 0 {
+                let entry = crate::eviction::EvictionLogEntry {
+                    ts: Utc::now(),
+                    record_id: target.id.to_string(),
+                    node_id: target.node_id,
+                    action: crate::eviction::EvictionAction::Delete,
+                    reason: "exact archived eviction".to_string(),
+                    retrieval_strength: 0.0,
+                };
+                crate::eviction::append_eviction_log(&[entry])?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         .boxed()
     }
@@ -2914,6 +3145,144 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 .await?;
             let mut points = self.points_for_node_or_parent(&from_node_id).await?;
             if points.is_empty() {
+                // Before failing on missing active source, check whether a committed link journal
+                // needs projection replay (e.g. previous attempt retired old rows and then failed
+                // during Activation).
+                if let Some(journal) = self.control_journal() {
+                    let mut raw_rows = self.all_raw_points_for_node_or_parent(&from_node_id).await?;
+                    if !raw_rows.is_empty() {
+                        let raw_points: Vec<VectorPoint> =
+                            raw_rows.iter().map(|(p, _)| p.clone()).collect();
+                        let parent_node_id = parent_node_for_points(&raw_points, &from_node_id)?;
+                        if parent_node_id != from_node_id {
+                            let expanded =
+                                self.all_raw_points_for_node_or_parent(&parent_node_id).await?;
+                            if !expanded.is_empty() {
+                                raw_rows = expanded;
+                            }
+                        }
+                        let mut node = QualifiedNode::from_record(&raw_rows[0].1);
+                        node.node_id = parent_node_id.clone();
+                        if let Some(committed) =
+                            read_committed_active_head(&journal, &node).await?
+                        {
+                            let entity_kind =
+                                committed.body.metadata.get("entity_kind").map(String::as_str);
+                            let is_work_item_source =
+                                entity_kind.map(str::trim) == Some("work_item");
+                            let asserting_node_id = if is_work_item_source {
+                                committed
+                                    .body
+                                    .node_id
+                                    .clone()
+                                    .unwrap_or_else(|| parent_node_id.clone())
+                            } else {
+                                parent_node_id.clone()
+                            };
+                            let raw_relation = Relation::new(
+                                asserting_node_id.clone(),
+                                predicate.clone(),
+                                to_node_id.clone(),
+                                asserting_node_id.clone(),
+                            );
+                            validate_two_layer_relation(
+                                entity_kind,
+                                &asserting_node_id,
+                                &raw_relation,
+                            )?;
+                            let target = if let Some(target) = self.get_node(&to_node_id).await? {
+                                target
+                            } else if to_node_id.starts_with(WORK_ITEM_PREFIX) {
+                                let mut target_points =
+                                    self.points_for_node_or_parent(&to_node_id).await?;
+                                sort_points_by_chunk_index(&mut target_points);
+                                let Some(point) = target_points.into_iter().next() else {
+                                    return Err(MemoryError::InvalidFile(format!(
+                                        "target node {to_node_id:?} not found"
+                                    )));
+                                };
+                                point_to_record(point)?
+                            } else {
+                                return Err(MemoryError::InvalidFile(format!(
+                                    "target node {to_node_id:?} not found"
+                                )));
+                            };
+                            let source_endpoint = if is_work_item_source {
+                                asserting_node_id.clone()
+                            } else {
+                                node_link_endpoint(&parent_node_id)
+                            };
+                            let target_endpoint = if is_work_item_source
+                                || (predicate == "part_of"
+                                    && target.node_id.starts_with(WORK_ITEM_PREFIX))
+                                || is_work_item_predicate(&predicate)
+                            {
+                                target.node_id.clone()
+                            } else {
+                                node_link_endpoint(&target.node_id)
+                            };
+                            let relation = Relation::new(
+                                source_endpoint,
+                                predicate.clone(),
+                                target_endpoint,
+                                asserting_node_id.clone(),
+                            );
+                            if committed.body.relations.contains(&relation) {
+                                let staged_rows = self
+                                    .stage_revision(committed.id.clone(), committed.body)
+                                    .await?;
+                                let mut retire_ids: Vec<MemoryId> = Vec::new();
+                                let mut seen_retire = std::collections::BTreeSet::new();
+                                for existing in self.revision_records(node.clone()).await? {
+                                    let in_new_gen = existing
+                                        .metadata
+                                        .get(GROUP)
+                                        .is_some_and(|group| group == committed.id.as_str());
+                                    if !in_new_gen
+                                        && (existing.state == MemoryState::Active
+                                            || is_staged(&existing))
+                                        && seen_retire.insert(existing.id.clone())
+                                    {
+                                        retire_ids.push(existing.id);
+                                    }
+                                }
+                                if !retire_ids.is_empty() {
+                                    self.transition_revision(
+                                        node.clone(),
+                                        retire_ids,
+                                        ProjectionChange::Retire,
+                                    )
+                                    .await?;
+                                }
+                                let staged_to_activate: Vec<MemoryId> = staged_rows
+                                    .iter()
+                                    .filter(|row| is_staged(row))
+                                    .map(|row| row.id.clone())
+                                    .collect();
+                                let mut activated = if !staged_to_activate.is_empty() {
+                                    self.transition_revision(
+                                        node,
+                                        staged_to_activate,
+                                        ProjectionChange::Activate,
+                                    )
+                                    .await?
+                                } else {
+                                    staged_rows
+                                };
+                                activated.sort_by_key(|record| {
+                                    record
+                                        .metadata
+                                        .get("chunk_index")
+                                        .and_then(|s| s.parse::<usize>().ok())
+                                        .unwrap_or(1)
+                                });
+                                return activated.into_iter().next().ok_or_else(|| {
+                                    MemoryError::Backend("failed to persist linked record".into())
+                                });
+                            }
+                        }
+                    }
+                }
                 return Err(MemoryError::InvalidFile(format!(
                     "source node {from_node_id:?} not found"
                 )));
@@ -4164,6 +4533,8 @@ fn point_to_record(point: VectorPoint) -> MemoryResult<MemoryRecord> {
             ));
         }
     }
+    // Reject malformed or unsupported v2_ext JSON instead of defaulting to empty.
+    let _ = crate::v2_ext::V2Ext::from_metadata(&payload.metadata)?;
     Ok(MemoryRecord::from(payload))
 }
 
@@ -6226,5 +6597,507 @@ mod tests {
                 == 3,
             "parent node must own the complete store/link/retract journal history"
         );
+    }
+
+    #[tokio::test]
+    async fn r2_p0_3_p1_4_p1_5_p1_7_p1_13_regression_suite() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct R2ControlStorage {
+            entries: Mutex<std::collections::BTreeMap<String, String>>,
+        }
+        impl crate::control::ControlStorage for R2ControlStorage {
+            fn read<'a>(
+                &'a self,
+                address: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Option<String>>> {
+                let value = self.entries.lock().expect("lock").get(address).cloned();
+                async move { Ok(value) }.boxed()
+            }
+            fn compare_exchange<'a>(
+                &'a self,
+                address: &'a str,
+                expected: Option<&'a str>,
+                replacement: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<crate::control::WriteAck>> {
+                let mut map = self.entries.lock().expect("lock");
+                if map.get(address).map(String::as_str) == expected {
+                    map.insert(address.to_string(), replacement.to_string());
+                }
+                async { Ok(crate::control::WriteAck::Received) }.boxed()
+            }
+            fn list_head_addresses<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+                let out = self
+                    .entries
+                    .lock()
+                    .expect("lock")
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                async move { Ok(out) }.boxed()
+            }
+        }
+        struct ArcR2Control(Arc<R2ControlStorage>);
+        impl crate::control::ControlStorage for ArcR2Control {
+            fn read<'a>(
+                &'a self,
+                address: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Option<String>>> {
+                self.0.read(address)
+            }
+            fn compare_exchange<'a>(
+                &'a self,
+                address: &'a str,
+                expected: Option<&'a str>,
+                replacement: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<crate::control::WriteAck>> {
+                self.0.compare_exchange(address, expected, replacement)
+            }
+            fn list_head_addresses<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> BoxFuture<'a, MemoryResult<Vec<String>>> {
+                self.0.list_head_addresses(prefix)
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct R2Store {
+            points: Arc<Mutex<std::collections::BTreeMap<String, VectorPoint>>>,
+            storage: Arc<R2ControlStorage>,
+            fail_next_activate: Arc<AtomicBool>,
+        }
+
+        impl VectorStore for R2Store {
+            fn control_journal(&self, _collection: &str) -> Option<crate::control::ControlJournal> {
+                Some(crate::control::ControlJournal::new(ArcR2Control(
+                    self.storage.clone(),
+                )))
+            }
+            fn ensure_collection(&self, _: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_index(&self, _: &str, _: PayloadIndex) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn upsert(
+                &self,
+                _: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.points.lock().expect("lock");
+                for point in points {
+                    map.insert(physical_point_lookup_id(&point), point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn insert_revision_points(
+                &self,
+                _: &str,
+                points: Vec<VectorPoint>,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.points.lock().expect("lock");
+                for point in points {
+                    map.entry(physical_point_lookup_id(&point)).or_insert(point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn compare_revision_state(
+                &self,
+                _: &str,
+                id: &str,
+                expected: MemoryState,
+                staged: bool,
+                replacement: serde_json::Value,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                let next_state: Option<MemoryState> = replacement
+                    .get("state")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                if next_state == Some(MemoryState::Active)
+                    && self.fail_next_activate.swap(false, Ordering::SeqCst)
+                {
+                    return async { Err(MemoryError::Backend("injected activation failure".into())) }
+                        .boxed();
+                }
+                let mut map = self.points.lock().expect("lock");
+                if let Some(point) = map.get_mut(id) {
+                    let current_state: MemoryState = point
+                        .payload
+                        .get("state")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or(MemoryState::Active);
+                    let current_staged = point
+                        .payload
+                        .get("metadata")
+                        .and_then(|m| m.get(PHASE))
+                        .and_then(|v| v.as_str())
+                        == Some(crate::revision::STAGED);
+                    if current_state == expected
+                        && current_staged == staged
+                        && let (Some(dst), Some(src)) =
+                            (point.payload.as_object_mut(), replacement.as_object())
+                    {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn get(
+                &self,
+                _: &str,
+                point_id: &str,
+            ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+                let value = self.points.lock().expect("lock").get(point_id).cloned();
+                async move { Ok(value) }.boxed()
+            }
+            fn search(
+                &self,
+                _: &str,
+                search: VectorSearch,
+            ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+                let hits = self
+                    .points
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &search.filter))
+                    .take(search.limit)
+                    .map(|p| VectorSearchHit {
+                        point: p.clone(),
+                        score: 1.0,
+                    })
+                    .collect();
+                async move { Ok(hits) }.boxed()
+            }
+            fn visit_payloads<'a>(
+                &'a self,
+                _: &str,
+                filter: Filter,
+                visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                let points: Vec<_> = self
+                    .points
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &filter))
+                    .cloned()
+                    .collect();
+                for point in points {
+                    if let Err(err) = visit(point) {
+                        return async move { Err(err) }.boxed();
+                    }
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                crate::VectorStoreCapabilities::default()
+            }
+            fn delete_points(
+                &self,
+                _: &str,
+                ids: &[String],
+            ) -> BoxFuture<'_, MemoryResult<usize>> {
+                let mut map = self.points.lock().expect("lock");
+                let mut removed = 0;
+                for id in ids {
+                    if map.remove(id).is_some() {
+                        removed += 1;
+                    }
+                }
+                async move { Ok(removed) }.boxed()
+            }
+        }
+
+        struct ConstEmbedder;
+        impl TextEmbedder for ConstEmbedder {
+            fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+            fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+        }
+
+        let store = R2Store::default();
+        let mut cfg = VectorMemoryConfig::new("r2-suite");
+        cfg.dimensions = 3;
+        cfg.embedding_model = "fixed".into();
+        let backend =
+            VectorMemoryBackend::with_embedder(store.clone(), cfg, Arc::new(ConstEmbedder))
+                .unwrap();
+
+        // --- P0 #3: archived node ID == active record storage ID ---
+        let mut active_mem = StoreMemory::atom("active victim");
+        active_mem.node_id = Some("active-victim".into());
+        active_mem.project = Some("proj-p03".into());
+        let active_rec = backend.store(active_mem).await.unwrap();
+        let mut archived_mem = StoreMemory::atom("archived collider");
+        archived_mem.node_id = Some(active_rec.id.to_string());
+        archived_mem.project = Some("proj-p03".into());
+        let archived_rec = backend.store(archived_mem).await.unwrap();
+        backend
+            .transition_revision(
+                QualifiedNode::from_record(&archived_rec),
+                vec![archived_rec.id.clone()],
+                ProjectionChange::Retire,
+            )
+            .await
+            .unwrap();
+        // forget_archived_record refuses active and refuses colliding archived record.
+        assert!(backend.forget_archived_record(&active_rec.id).await.is_err());
+        assert!(backend.forget_archived_record(&archived_rec.id).await.is_err());
+        // Node-wide forget deletes ONLY the archived node, NEVER the active record whose storage ID matches.
+        let forget_report = backend.forget(&archived_rec.node_id, "cleanup").await.unwrap();
+        assert_eq!(forget_report.deleted_points, 1);
+        assert!(backend.get_node("active-victim").await.unwrap().is_some());
+
+        // Sole archived record deletes cleanly via forget_archived_record.
+        let mut sole_mem = StoreMemory::atom("sole archived");
+        sole_mem.node_id = Some("sole-archived".into());
+        sole_mem.project = Some("proj-p03".into());
+        let sole_rec = backend.store(sole_mem).await.unwrap();
+        backend
+            .transition_revision(
+                QualifiedNode::from_record(&sole_rec),
+                vec![sole_rec.id.clone()],
+                ProjectionChange::Retire,
+            )
+            .await
+            .unwrap();
+        assert!(backend.forget_archived_record(&sole_rec.id).await.unwrap());
+        assert!(!backend.forget_archived_record(&sole_rec.id).await.unwrap());
+
+        // --- P1 #4 (a): >4,096 retired sibling rows do not cap discovery of active generation ---
+        {
+            let mut map = store.points.lock().expect("lock");
+            for i in 0..4_105 {
+                let id = format!("old-sib-{i:04}");
+                let mut rec = MemoryRecord::new(
+                    MemoryId::new(&id),
+                    format!("many-sib#chunk-{i}"),
+                    format!("retired sibling {i}"),
+                    vec![],
+                    std::collections::BTreeMap::from([
+                        ("parent_node".into(), "many-sib".into()),
+                        (GROUP.into(), "old-gen".into()),
+                    ]),
+                    MemoryTier::L1Atom,
+                );
+                rec.project = Some("proj-p14".into());
+                rec.state = MemoryState::Archived;
+                map.insert(
+                    id.clone(),
+                    VectorPoint {
+                        id,
+                        vector: vec![1.0, 0.0, 0.0],
+                        payload: serde_json::to_value(MemoryPayload::from(&rec)).unwrap(),
+                    },
+                );
+            }
+            let mut active_sib = MemoryRecord::new(
+                MemoryId::new("zz-active-sib"),
+                "many-sib#chunk-1",
+                "active generation sibling",
+                vec![],
+                std::collections::BTreeMap::from([
+                    ("parent_node".into(), "many-sib".into()),
+                    (GROUP.into(), "new-gen".into()),
+                ]),
+                MemoryTier::L1Atom,
+            );
+            active_sib.project = Some("proj-p14".into());
+            active_sib.state = MemoryState::Active;
+            map.insert(
+                "zz-active-sib".into(),
+                VectorPoint {
+                    id: "zz-active-sib".into(),
+                    vector: vec![1.0, 0.0, 0.0],
+                    payload: serde_json::to_value(MemoryPayload::from(&active_sib)).unwrap(),
+                },
+            );
+        }
+        let discovered = backend.points_for_node_or_parent("many-sib").await.unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "zz-active-sib");
+
+        // --- P1 #4 (b): legacy multi-chunk retract journals full reconstructed parent body ---
+        let chunk_1_id = MemoryId::new("legacy-chunk-1");
+        let chunk_2_id = MemoryId::new("legacy-chunk-2");
+        let mut c1 = MemoryRecord::new(
+            chunk_1_id.clone(),
+            "legacy-parent#chunk-1",
+            "ALPHA-LEGACY-CHUNK-ONE",
+            vec![],
+            std::collections::BTreeMap::from([
+                ("parent_node".into(), "legacy-parent".into()),
+                ("chunk_index".into(), "1".into()),
+            ]),
+            MemoryTier::L1Atom,
+        );
+        c1.project = Some("proj-p14b".into());
+        let mut c2 = MemoryRecord::new(
+            chunk_2_id.clone(),
+            "legacy-parent#chunk-2",
+            "OMEGA-LEGACY-CHUNK-TWO",
+            vec![],
+            std::collections::BTreeMap::from([
+                ("parent_node".into(), "legacy-parent".into()),
+                ("chunk_index".into(), "2".into()),
+            ]),
+            MemoryTier::L1Atom,
+        );
+        c2.project = Some("proj-p14b".into());
+        store
+            .upsert(
+                "r2-suite",
+                vec![
+                    VectorPoint {
+                        id: chunk_1_id.to_string(),
+                        vector: vec![1.0, 0.0, 0.0],
+                        payload: serde_json::to_value(MemoryPayload::from(&c1)).unwrap(),
+                    },
+                    VectorPoint {
+                        id: chunk_2_id.to_string(),
+                        vector: vec![1.0, 0.0, 0.0],
+                        payload: serde_json::to_value(MemoryPayload::from(&c2)).unwrap(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        backend
+            .retract_with_details("legacy-parent", Some("full body test"), None)
+            .await
+            .unwrap()
+            .expect("retract report");
+        let legacy_node = QualifiedNode {
+            node_id: "legacy-parent".into(),
+            project: Some("proj-p14b".into()),
+            scope: None,
+            agent_id: None,
+            session_id: None,
+            task_id: None,
+            user_id: None,
+        };
+        let hist = crate::revision::history(&backend, &legacy_node, 10)
+            .await
+            .unwrap();
+        let journal_body = match &hist[0] {
+            crate::revision::HistoryValue::Revision { body, .. } => body.content.clone(),
+            other => panic!("expected revision journal entry, got {other:?}"),
+        };
+        assert!(journal_body.contains("ALPHA-LEGACY-CHUNK-ONE"));
+        assert!(
+            journal_body.contains("OMEGA-LEGACY-CHUNK-TWO"),
+            "legacy multi-chunk retraction must journal full reconstructed parent body: {journal_body}"
+        );
+
+        // --- P1 #5: activation failure after retirement replays committed link journal on retry ---
+        let mut src_mem = StoreMemory::atom("link source doc");
+        src_mem.node_id = Some("link-src".into());
+        src_mem.project = Some("proj-p15".into());
+        crate::revision::store_canonical(&backend, src_mem)
+            .await
+            .unwrap();
+        let mut tgt_mem = StoreMemory::atom("link target doc");
+        tgt_mem.node_id = Some("link-tgt".into());
+        tgt_mem.project = Some("proj-p15".into());
+        crate::revision::store_canonical(&backend, tgt_mem)
+            .await
+            .unwrap();
+
+        store.fail_next_activate.store(true, Ordering::SeqCst);
+        assert!(
+            backend.link("link-src", "extends", "link-tgt").await.is_err(),
+            "first link attempt should fail during Activation after retirement"
+        );
+        // Confirm ZERO active rows remain right after activation failure.
+        assert!(backend.points_for_node_or_parent("link-src").await.unwrap().is_empty());
+        // Retry MUST replay the committed link journal instead of returning 'source node not found'.
+        let linked = backend
+            .link("link-src", "extends", "link-tgt")
+            .await
+            .expect("retry after activation failure must succeed");
+        assert_eq!(linked.state, MemoryState::Active);
+        assert!(
+            linked
+                .relations
+                .iter()
+                .any(|r| r.predicate == "extends" && r.object == "node:link-tgt")
+        );
+
+        // --- P1 #7: duplicate legacy physical points sharing a logical ID are ALL retracted ---
+        let dup_logical = "dup-logical-id";
+        let mut dup_rec = MemoryRecord::new(
+            MemoryId::new(dup_logical),
+            "dup-node",
+            "duplicate legacy record",
+            vec![],
+            std::collections::BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        dup_rec.project = Some("proj-p17".into());
+        let p1 = VectorPoint {
+            id: dup_logical.into(),
+            vector: vec![1.0, 0.0, 0.0],
+            payload: serde_json::to_value(MemoryPayload::from(&dup_rec)).unwrap(),
+        };
+        let mut p2_payload = serde_json::to_value(MemoryPayload::from(&dup_rec)).unwrap();
+        #[cfg(feature = "qdrant")]
+        {
+            p2_payload
+                .as_object_mut()
+                .unwrap()
+                .insert(crate::qdrant::PHYSICAL_ID_FIELD.into(), serde_json::json!("num:99"));
+        }
+        let p2 = VectorPoint {
+            id: dup_logical.into(),
+            vector: vec![1.0, 0.0, 0.0],
+            payload: p2_payload,
+        };
+        #[cfg(feature = "qdrant")]
+        {
+            store.upsert("r2-suite", vec![p1, p2]).await.unwrap();
+            backend
+                .retract_with_details("dup-node", Some("dup retract"), None)
+                .await
+                .unwrap()
+                .expect("retract dup");
+            let remaining = store.points.lock().expect("lock");
+            for key in [dup_logical, "num:99"] {
+                let rec = point_to_record(remaining.get(key).unwrap().clone()).unwrap();
+                assert_eq!(
+                    rec.state,
+                    MemoryState::Retracted,
+                    "physical point {key} must be retracted"
+                );
+            }
+        }
+        #[cfg(not(feature = "qdrant"))]
+        let _ = (p1, p2);
+
+        // --- P1 #13: VectorMemoryBackend scan_scoped_records returns >10 without access mutation ---
+        for i in 0..14 {
+            let mut m = StoreMemory::atom(format!("vec scan {i}"));
+            m.node_id = Some(format!("vec-scan-{i:02}"));
+            m.project = Some("proj-p113".into());
+            backend.store(m).await.unwrap();
+        }
+        let scanned = backend
+            .scan_scoped_records(MemoryQuery::new("").with_project("proj-p113"), 4)
+            .await
+            .unwrap();
+        assert_eq!(scanned.len(), 14);
+        assert!(scanned.iter().all(|r| r.access_count == 0));
     }
 }

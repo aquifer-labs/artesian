@@ -795,6 +795,14 @@ mod tests {
             let records = self.0.clone();
             async move { Ok(records) }.boxed()
         }
+        fn neighbors_scoped<'a>(
+            &'a self,
+            record: &'a MemoryRecord,
+            hops: usize,
+            _query: &'a crate::MemoryQuery,
+        ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
+            self.neighbors_for_record(record, hops)
+        }
     }
 
     fn make_record(id: &str, node_id: &str, project: &str, generation: Option<&str>) -> MemoryRecord {

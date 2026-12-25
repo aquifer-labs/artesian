@@ -298,6 +298,29 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         self.inner.visit_session_records(filter, visit)
     }
 
+    fn scan_scoped_records(
+        &self,
+        query: MemoryQuery,
+        page_size: usize,
+    ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+        self.inner.scan_scoped_records(query, page_size)
+    }
+
+    fn forget_archived_record(
+        &self,
+        record_id: &crate::MemoryId,
+    ) -> BoxFuture<'_, MemoryResult<bool>> {
+        let record_id = record_id.clone();
+        async move {
+            let deleted = self.inner.forget_archived_record(&record_id).await?;
+            if deleted {
+                self.cache.clear();
+            }
+            Ok(deleted)
+        }
+        .boxed()
+    }
+
     fn neighbors(
         &self,
         node_id: &str,

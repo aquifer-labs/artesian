@@ -231,6 +231,22 @@ pub trait MemoryBackend: Send + Sync {
         async { Err(MemoryError::BackendUnavailable("memory forget".into())) }.boxed()
     }
 
+    /// Atomically delete a single archived record by exact storage `record_id` under one lock
+    /// window, refusing non-archived, staged, revision-managed, reserved, duplicate-physical, or
+    /// colliding sibling/node-ID/parent_node records. Returns `Ok(true)` if deleted, `Ok(false)`
+    /// if absent.
+    fn forget_archived_record(
+        &self,
+        _record_id: &MemoryId,
+    ) -> BoxFuture<'_, MemoryResult<bool>> {
+        async {
+            Err(MemoryError::BackendUnavailable(
+                "exact archived record forget".into(),
+            ))
+        }
+        .boxed()
+    }
+
     fn neighbors(
         &self,
         _node_id: &str,
@@ -249,13 +265,14 @@ pub trait MemoryBackend: Send + Sync {
     }
 
     /// Expand a specific search hit with the caller's authorized recall query scope pushed into storage lookups.
+    /// Fail-closed by default so no backend silently inherits an unscoped neighbor fallback.
     fn neighbors_scoped<'a>(
         &'a self,
-        record: &'a MemoryRecord,
-        hops: usize,
+        _record: &'a MemoryRecord,
+        _hops: usize,
         _query: &'a MemoryQuery,
     ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
-        self.neighbors_for_record(record, hops)
+        async { Ok(Vec::new()) }.boxed()
     }
 
     fn by_entity(&self, _entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
@@ -420,6 +437,10 @@ impl<T: MemoryBackend + ?Sized> MemoryBackend for std::sync::Arc<T> {
         (**self).forget(node_id, reason)
     }
 
+    fn forget_archived_record(&self, record_id: &MemoryId) -> BoxFuture<'_, MemoryResult<bool>> {
+        (**self).forget_archived_record(record_id)
+    }
+
     fn neighbors(
         &self,
         node_id: &str,
@@ -560,5 +581,43 @@ mod tests {
             observed_project.lock().unwrap().as_deref(),
             Some("personal/alice/work/acme/projA")
         );
+    }
+
+    #[tokio::test]
+    async fn default_neighbors_scoped_is_fail_closed_without_unscoped_fallback() {
+        struct UnscopedOnlyBackend;
+        impl MemoryBackend for UnscopedOnlyBackend {
+            fn find(&self, _: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+                async { Ok(Vec::new()) }.boxed()
+            }
+            fn store(&self, _: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+                async { Err(MemoryError::Backend("unused".into())) }.boxed()
+            }
+            fn get_node(&self, _: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+                async { Ok(None) }.boxed()
+            }
+            fn neighbors_for_record(
+                &self,
+                _: &MemoryRecord,
+                _: usize,
+            ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+                panic!("neighbors_scoped must never fall back to unscoped neighbors_for_record");
+            }
+        }
+
+        let seed = MemoryRecord::new(
+            MemoryId::new("seed-1"),
+            "node:seed",
+            "seed",
+            vec![],
+            Default::default(),
+            crate::MemoryTier::L1Atom,
+        );
+        let query = MemoryQuery::new("q").with_project("projA");
+        let got = UnscopedOnlyBackend
+            .neighbors_scoped(&seed, 1, &query)
+            .await
+            .unwrap();
+        assert!(got.is_empty());
     }
 }

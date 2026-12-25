@@ -325,6 +325,14 @@ impl MemoryBackend for StubBackend {
         let recs = self.0.clone();
         async move { Ok(recs) }.boxed()
     }
+    fn neighbors_scoped<'a>(
+        &'a self,
+        record: &'a MemoryRecord,
+        hops: usize,
+        _query: &'a MemoryQuery,
+    ) -> BoxFuture<'a, MemoryResult<Vec<MemoryRecord>>> {
+        self.neighbors_for_record(record, hops)
+    }
 }
 
 #[tokio::test]
