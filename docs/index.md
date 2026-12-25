@@ -1,18 +1,18 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 ---
 title: Artesian — Memory Control Plane
-description: An open, portable, governed memory control plane for AI agents. Headgate Spillway identity · OKF v0.3 & OCF v0.2.1.
+description: An open, portable, governed memory control plane for AI agents. Spillway Profile v3.0.0 identity · OKF v0.3 & OCF v0.2.1.
 hide:
   - navigation
   - toc
 ---
 
 <div class="art-hero">
-  <img src="brand/artesian-headgate-mark.svg" class="art-logo" alt="Artesian — Rising Spring">
+  <img src="brand/artesian-headgate-mark.svg" class="art-logo" alt="Artesian — Spillway Profile">
   <p class="art-tagline">
     An open, portable, governed memory control plane for AI agents.
   </p>
-  <p class="art-sub">Rising Spring · 7 Laws · OKF v0.3 &amp; OCF v0.2.1 · Target release v0.8.1</p>
+  <p class="art-sub">Spillway Profile · 7 Laws · OKF v0.3 &amp; OCF v0.2.1 · Release v0.8.2</p>
   <div class="art-actions">
     <a href="onboarding/" class="md-button md-button--primary">Get started</a>
     <a href="memory-constitution/" class="md-button">7 Laws</a>
@@ -123,8 +123,8 @@ hide:
 
 | Component | Target Version | Role |
 | --- | --- | --- |
-| `artesian` | **`v0.8.1`** | Context governor & memory engine (`14` crates) |
-| `arisoo` | **`v0.5.0`** | Lakehouse & read-only Memory Observatory |
+| `artesian` | **`v0.8.2`** | Context governor & memory engine (`14` crates) |
+| `arisoo` | **`v0.5.1`** | Lakehouse & read-only Memory Observatory |
 | `ocf` | **`v0.2.1`** | Open Committed-state Format specification |
 | `piaduct` | **`v0.0.7`** | Pi integration bridge |
 | `artesian-langchain` | **`v0.2.0`** | LangChain / LangGraph adapter |
@@ -152,7 +152,7 @@ Live Qdrant `v1.19.2` (`58,907` points): **`ART-22` = `ACTIVATE task_refs INDEX`
 `850.35 ms` paginated; heuristic multi-ref `16.50%`); **`ART-23` = `DEFERRED`** (swap `6.15 / 7.17 GiB`,
 `9,837 MiB` available, candidate models not cached).
 
-[:octicons-arrow-right-24: Brand & Design System (Headgate Spillway)](brand/DESIGN.md) ·
+[:octicons-arrow-right-24: Brand & Design System (Spillway Profile v3.0.0)](brand/DESIGN.md) ·
 [:octicons-arrow-right-24: Full benchmark methodology](positioning.md#how-it-compares)
 
 ---

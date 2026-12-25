@@ -1,24 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 704 28" width="704" height="28" role="img" aria-label="Artesian badges">
   <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="11.5" font-weight="600" style="font-variant-numeric: tabular-nums;">
-    <rect x="0.5" y="2" width="72" height="24" rx="6" fill="#0C2D42" stroke="#0284C7"/>
-    <text x="36.5" y="18" text-anchor="middle" fill="#7DD3FC">v0.8.1</text>
+    <rect x="0.5" y="2" width="72" height="24" rx="6" fill="#0F2B34" stroke="#1F748B"/>
+    <text x="36.5" y="18" text-anchor="middle" fill="#82E6F5">v0.8.2</text>
 
-    <rect x="80.5" y="2" width="84" height="24" rx="6" fill="#1E293B" stroke="#475569"/>
-    <text x="122.5" y="18" text-anchor="middle" fill="#CBD5E1">Rust 2024</text>
+    <rect x="80.5" y="2" width="84" height="24" rx="6" fill="#23282D" stroke="#3B444C"/>
+    <text x="122.5" y="18" text-anchor="middle" fill="#E8EBEE">Rust 2024</text>
 
-    <rect x="172.5" y="2" width="74" height="24" rx="6" fill="#0C3331" stroke="#0D9488"/>
-    <text x="209.5" y="18" text-anchor="middle" fill="#5EEAD4">OKF 0.3</text>
+    <rect x="172.5" y="2" width="74" height="24" rx="6" fill="#0E2B2A" stroke="#1D736B"/>
+    <text x="209.5" y="18" text-anchor="middle" fill="#74DEC9">OKF 0.3</text>
 
-    <rect x="254.5" y="2" width="102" height="24" rx="6" fill="#131C26" stroke="#334155"/>
-    <text x="305.5" y="18" text-anchor="middle" fill="#E8F0F6">Qdrant Edge</text>
+    <rect x="254.5" y="2" width="102" height="24" rx="6" fill="#191D20" stroke="#3B444C"/>
+    <text x="305.5" y="18" text-anchor="middle" fill="#EEF1F3">Qdrant Edge</text>
 
-    <rect x="364.5" y="2" width="118" height="24" rx="6" fill="#131C26" stroke="#334155"/>
-    <text x="423.5" y="18" text-anchor="middle" fill="#E8F0F6">ResolvedScope</text>
+    <rect x="364.5" y="2" width="118" height="24" rx="6" fill="#191D20" stroke="#3B444C"/>
+    <text x="423.5" y="18" text-anchor="middle" fill="#EEF1F3">ResolvedScope</text>
 
-    <rect x="490.5" y="2" width="108" height="24" rx="6" fill="#131C26" stroke="#334155"/>
-    <text x="544.5" y="18" text-anchor="middle" fill="#E8F0F6">MCP + Plugins</text>
+    <rect x="490.5" y="2" width="108" height="24" rx="6" fill="#191D20" stroke="#3B444C"/>
+    <text x="544.5" y="18" text-anchor="middle" fill="#EEF1F3">MCP + Plugins</text>
 
-    <rect x="606.5" y="2" width="96" height="24" rx="6" fill="#18212B" stroke="#334155"/>
-    <text x="654.5" y="18" text-anchor="middle" fill="#94A3B8">Apache-2.0</text>
+    <rect x="606.5" y="2" width="96" height="24" rx="6" fill="#16191C" stroke="#293036"/>
+    <text x="654.5" y="18" text-anchor="middle" fill="#ABB3BC">Apache-2.0</text>
   </g>
 </svg>
