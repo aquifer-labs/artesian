@@ -421,11 +421,25 @@ fn detect_heading_only_stub(trimmed: &str) -> Option<String> {
         .map(str::trim)
         .filter(|l| !is_horizontal_rule_or_sep(l))
         .collect();
-    if non_empty.len() == 1 && is_markdown_heading_line(non_empty[0]) {
-        Some(sample_snippet(non_empty[0], 64))
-    } else {
-        None
+    if non_empty.len() != 1 || !is_markdown_heading_line(non_empty[0]) {
+        return None;
     }
+    let line = non_empty[0];
+    let heading_text = line.trim_start_matches('#').trim();
+    // Flattened single-line markdown chunks (e.g. `### Title 1. **Item**: ...`) carry real body
+    // prose and must not be mistaken for empty heading-only stubs.
+    let char_len = heading_text.chars().count();
+    let word_count = heading_text.split_whitespace().count();
+    let has_flattened_body = heading_text.contains(" - **")
+        || heading_text.contains(" 1. ")
+        || heading_text.contains(" 2. ")
+        || heading_text.contains("**")
+        || heading_text.contains("`: ")
+        || heading_text.matches(". ").count() >= 2;
+    if char_len > 140 || word_count > 16 || has_flattened_body {
+        return None;
+    }
+    Some(sample_snippet(line, 64))
 }
 
 /// Inspect text for collapsed whitespace (for example words glued together after broken copy/paste).
@@ -788,6 +802,8 @@ mod tests {
             "## [1] user 09:00\nDecision: always preserve legacy wire compatibility for MemoryRecord and Relation.",
             "# Note\n```rust\nlet x = 1;\n```\nVerified invariant.",
             "2026-04-01T10:00:00Z INFO deployment finished cleanly without errors.",
+            "### 5 Fixes & Divergence Upgrades in v1.3 1. **Sleep Reflection**: Step 1 runs read-only check and summarizes daily changes cleanly.",
+            "### 1. Three-Contour Model - **Slow 3-Axis Vector**: warmth starts at 20 and evolves gradually across sessions.",
         ];
         for fact in valid_facts {
             let findings = inspect_memory_hygiene(fact);
