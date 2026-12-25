@@ -39,6 +39,7 @@ pub const KEY_EXCLUDE_FROM_DREAM: &str = "exclude_from_dream";
 
 // ── Compiler & Consolidation Markers ──────────────────────────────────────────
 pub const COMPILED_MARKER_KEY: &str = "artesian.compiled_v1";
+pub const COMPILED_V2_MARKER_KEY: &str = "artesian.compiled_v2";
 pub const ARCHIVE_REASON_KEY: &str = "artesian.archive_reason";
 pub const CONSOLIDATED_INTO_KEY: &str = "artesian.consolidated_into";
 
@@ -72,7 +73,9 @@ pub const LIFECYCLE_COLD_ARCHIVE: &str = "cold_archive";
 
 // ── GraphRAG & Consolidation Limits ───────────────────────────────────────────
 pub const CONSOLIDATION_ATOMIC_MAX_CHARS: usize = 1_500;
-pub const NEAR_DUP_COSINE_THRESHOLD: f32 = 0.92;
+pub const CONSOLIDATION_NEAR_DUP_MAX_CHARS: usize = 2_500;
+pub const CONSOLIDATION_MAX_NEAR_DUP_ABSORBS: usize = 4;
+pub const NEAR_DUP_COSINE_THRESHOLD: f32 = 0.96;
 pub const GRAPHRAG_L0_RESOLUTION: f64 = 1.5;
 pub const GRAPHRAG_L1_RESOLUTION: f64 = 0.65;
 pub const GRAPHRAG_MAX_ITERATIONS: usize = 20;

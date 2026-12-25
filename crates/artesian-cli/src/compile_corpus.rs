@@ -21,13 +21,14 @@ use anyhow::{Context, Result, bail, ensure};
 use aquifer::{
     MAX_RELATIONS_PER_RECORD, RecordKind, Relation,
     constants::{
-        ARCHIVE_REASON_KEY, COMPILED_MARKER_KEY, COMMUNITY_REPORT_ENTITY_KIND,
-        COMMUNITY_REPORT_OKF_TYPE, CONSOLIDATED_INTO_KEY, CONSOLIDATION_ATOMIC_MAX_CHARS,
-        ENTITY_KIND_COMPAT, ENTITY_KIND_CONTROL, ENTITY_KIND_EVIDENCE_CHUNK, ENTITY_KIND_WORK_ITEM,
-        KEY_CHILD_COMMUNITY_IDS, KEY_COMMUNITY_ID, KEY_COMMUNITY_LEVEL, KEY_ENTITY_KIND,
-        KEY_MEMBER_COUNT, KEY_MEMBER_NODE_IDS, KEY_PARENT_COMMUNITY_ID, KEY_TOP_ENTITIES,
-        LIFECYCLE_COLD_ARCHIVE, NEAR_DUP_COSINE_THRESHOLD, STATE_ACTIVE, STATE_ARCHIVED,
-        VECTOR_DENSE, VECTOR_LEXICAL,
+        ARCHIVE_REASON_KEY, COMPILED_MARKER_KEY, COMPILED_V2_MARKER_KEY,
+        COMMUNITY_REPORT_ENTITY_KIND, COMMUNITY_REPORT_OKF_TYPE, CONSOLIDATED_INTO_KEY,
+        CONSOLIDATION_ATOMIC_MAX_CHARS, CONSOLIDATION_MAX_NEAR_DUP_ABSORBS,
+        CONSOLIDATION_NEAR_DUP_MAX_CHARS, ENTITY_KIND_COMPAT, ENTITY_KIND_CONTROL,
+        ENTITY_KIND_EVIDENCE_CHUNK, ENTITY_KIND_WORK_ITEM, KEY_CHILD_COMMUNITY_IDS,
+        KEY_COMMUNITY_ID, KEY_COMMUNITY_LEVEL, KEY_ENTITY_KIND, KEY_MEMBER_COUNT,
+        KEY_MEMBER_NODE_IDS, KEY_PARENT_COMMUNITY_ID, KEY_TOP_ENTITIES, LIFECYCLE_COLD_ARCHIVE,
+        NEAR_DUP_COSINE_THRESHOLD, STATE_ACTIVE, STATE_ARCHIVED, VECTOR_DENSE, VECTOR_LEXICAL,
     },
     enrichment::{
         LinkCandidate, auto_link_candidates, dedup_key, derive_clean_title,
@@ -396,14 +397,15 @@ fn derive_active_lifecycle_tier(point: &LoadedPoint) -> &'static str {
     }
 }
 
-fn apply_archive_patch(point: &mut LoadedPoint, reason: String) {
-    apply_archive_patch_with_target(point, reason, None);
+fn apply_archive_patch(point: &mut LoadedPoint, reason: String, stamp_v2: bool) {
+    apply_archive_patch_with_target(point, reason, None, stamp_v2);
 }
 
 fn apply_archive_patch_with_target(
     point: &mut LoadedPoint,
     reason: String,
     consolidated_into: Option<&str>,
+    stamp_v2: bool,
 ) {
     point.archived_reason = Some(reason.clone());
     point.metadata.insert(
@@ -426,6 +428,12 @@ fn apply_archive_patch_with_target(
     point
         .metadata
         .insert(COMPILED_MARKER_KEY.to_string(), Value::String("1".to_string()));
+    if stamp_v2 {
+        point.metadata.insert(
+            COMPILED_V2_MARKER_KEY.to_string(),
+            Value::String("1".to_string()),
+        );
+    }
     point
         .dirty_patch
         .insert("state".to_string(), Value::String(STATE_ARCHIVED.to_string()));
@@ -548,6 +556,46 @@ fn merge_relations_unique(dst: &mut Vec<Relation>, src: &[Relation]) -> bool {
     dst.len() > before
 }
 
+fn insert_node_id_variants(set: &mut BTreeSet<String>, node_id: &str) {
+    let trimmed = node_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    set.insert(trimmed.to_string());
+    if let Some(bare) = trimmed.strip_prefix("node:")
+        && !bare.is_empty()
+    {
+        set.insert(bare.to_string());
+    }
+}
+
+fn insert_node_remap(
+    remap: &mut BTreeMap<(String, String, String), String>,
+    tenant: &str,
+    project: &str,
+    absorbed_node_id: &str,
+    winner_node_id: &str,
+) {
+    let absorbed = absorbed_node_id.trim();
+    let winner = winner_node_id.trim();
+    if absorbed.is_empty() || winner.is_empty() || absorbed == winner {
+        return;
+    }
+    remap.insert(
+        (tenant.to_string(), project.to_string(), absorbed.to_string()),
+        winner.to_string(),
+    );
+    if let Some(bare) = absorbed.strip_prefix("node:")
+        && !bare.is_empty()
+        && bare != winner
+    {
+        remap.insert(
+            (tenant.to_string(), project.to_string(), bare.to_string()),
+            winner.to_string(),
+        );
+    }
+}
+
 fn resolve_remap<'a>(
     remap: &'a BTreeMap<(String, String, String), String>,
     tenant: &str,
@@ -576,18 +624,77 @@ fn remap_endpoint(
     project: &str,
 ) -> (String, bool) {
     let trimmed = raw.trim();
-    if let Some(bare) = trimmed.strip_prefix("node:") {
-        let resolved = resolve_remap(remap, tenant, project, bare);
-        if resolved != bare {
-            return (format_node_endpoint(resolved), true);
+    let resolved_exact = resolve_remap(remap, tenant, project, trimmed);
+    if resolved_exact != trimmed {
+        if trimmed.starts_with("node:") {
+            return (format_node_endpoint(resolved_exact), true);
         }
-        return (trimmed.to_string(), false);
+        return (resolved_exact.to_string(), true);
     }
-    let resolved = resolve_remap(remap, tenant, project, trimmed);
-    if resolved != trimmed {
-        (resolved.to_string(), true)
-    } else {
-        (trimmed.to_string(), false)
+    if let Some(bare) = trimmed.strip_prefix("node:") {
+        let resolved_bare = resolve_remap(remap, tenant, project, bare);
+        if resolved_bare != bare {
+            return (format_node_endpoint(resolved_bare), true);
+        }
+    }
+    (trimmed.to_string(), false)
+}
+
+fn remap_and_prune_relations(
+    loaded: &mut [LoadedPoint],
+    node_remap: &BTreeMap<(String, String, String), String>,
+    archived_node_ids: &BTreeSet<String>,
+    report: &mut CollectionCompileReport,
+) {
+    if node_remap.is_empty() && archived_node_ids.is_empty() {
+        return;
+    }
+    for p in loaded.iter_mut() {
+        if p.archived_reason.is_some() || p.relations.is_empty() {
+            continue;
+        }
+        let tenant = p.tenant_partition.as_deref().unwrap_or("");
+        let project = p.project.as_deref().unwrap_or("");
+        let mut changed = false;
+        let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut updated_rels = Vec::with_capacity(p.relations.len());
+        for rel in &p.relations {
+            let (new_subj, sc) = remap_endpoint(&rel.subject, node_remap, tenant, project);
+            let (new_obj, oc) = remap_endpoint(&rel.object, node_remap, tenant, project);
+            if sc || oc {
+                changed = true;
+                report.relations_remapped += 1;
+            }
+            let bare_s = new_subj.strip_prefix("node:").unwrap_or(&new_subj);
+            let bare_o = new_obj.strip_prefix("node:").unwrap_or(&new_obj);
+            if bare_s == bare_o {
+                changed = true;
+                continue;
+            }
+            if let Some(obj_bare) = new_obj.strip_prefix("node:")
+                && (archived_node_ids.contains(&new_obj) || archived_node_ids.contains(obj_bare))
+            {
+                changed = true;
+                report.relations_remapped += 1;
+                continue;
+            }
+            let key = (new_subj.clone(), rel.predicate.clone(), new_obj.clone());
+            if !seen.insert(key) {
+                changed = true;
+                continue;
+            }
+            let mut next = rel.clone();
+            next.subject = new_subj;
+            next.object = new_obj;
+            updated_rels.push(next);
+        }
+        if changed {
+            updated_rels.truncate(MAX_RELATIONS_PER_RECORD);
+            p.relations = updated_rels;
+            if let Ok(v) = serde_json::to_value(&p.relations) {
+                set_patch_if_changed(p, "relations", v);
+            }
+        }
     }
 }
 
@@ -639,10 +746,10 @@ async fn fetch_vector_schema(
 fn consolidate_chunks_and_near_dups(
     loaded: &mut [LoadedPoint],
     near_dup_threshold: f32,
+    stamp_v2: bool,
+    node_remap: &mut BTreeMap<(String, String, String), String>,
     report: &mut CollectionCompileReport,
 ) {
-    let mut node_remap: BTreeMap<(String, String, String), String> = BTreeMap::new();
-
     // 1. Lossless multi-chunk consolidation (`<base>#chunk-1..N` in same scope).
     let mut chunk_groups: BTreeMap<(String, String, String), Vec<(usize, usize)>> = BTreeMap::new();
     for (idx, p) in loaded.iter().enumerate() {
@@ -736,8 +843,9 @@ fn consolidate_chunks_and_near_dups(
                     &mut loaded[cur_idx],
                     "consolidated_chunk".to_string(),
                     Some(&winner_node_id),
+                    stamp_v2,
                 );
-                node_remap.insert((tenant.clone(), project.clone(), absorbed_node_id), winner_node_id);
+                insert_node_remap(node_remap, &tenant, &project, &absorbed_node_id, &winner_node_id);
                 report.chunks_consolidated += 1;
             } else {
                 // Start a new minimal atomic segment.
@@ -817,6 +925,7 @@ fn consolidate_chunks_and_near_dups(
 
         // Union-find merge candidates above cosine threshold, picking deterministic best winner.
         let mut absorbed_into: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut winner_absorbs: BTreeMap<usize, usize> = BTreeMap::new();
         for (a_pos, b_pos) in candidate_pairs {
             let (Some(va), Some(vb)) = (&units[a_pos], &units[b_pos]) else {
                 continue;
@@ -854,12 +963,27 @@ fn consolidate_chunks_and_near_dups(
             } else {
                 (ib, ia)
             };
+            if winner_absorbs.contains_key(&lose_idx) {
+                continue;
+            }
+            if winner_absorbs.get(&win_idx).copied().unwrap_or(0)
+                >= CONSOLIDATION_MAX_NEAR_DUP_ABSORBS
+            {
+                continue;
+            }
+            let merged_content =
+                merge_unique_lines(&loaded[win_idx].content, &loaded[lose_idx].content);
+            if merged_content != loaded[win_idx].content
+                && merged_content.chars().count() > CONSOLIDATION_NEAR_DUP_MAX_CHARS
+            {
+                continue;
+            }
             absorbed_into.insert(lose_idx, win_idx);
+            *winner_absorbs.entry(win_idx).or_insert(0) += 1;
 
             let winner_id = loaded[win_idx].id.clone();
             let winner_node_id = loaded[win_idx].node_id.clone();
             let lose_node_id = loaded[lose_idx].node_id.clone();
-            let lose_content = loaded[lose_idx].content.clone();
             let lose_tags = loaded[lose_idx].tags.clone();
             let lose_refs = loaded[lose_idx].ext.entity_refs.clone();
             let lose_rels = loaded[lose_idx].relations.clone();
@@ -868,7 +992,6 @@ fn consolidate_chunks_and_near_dups(
             let lose_useful = loaded[lose_idx].useful_count;
 
             let winner = &mut loaded[win_idx];
-            let merged_content = merge_unique_lines(&winner.content, &lose_content);
             if merged_content != winner.content {
                 winner.content = merged_content;
                 let v = Value::String(winner.content.clone());
@@ -913,53 +1036,10 @@ fn consolidate_chunks_and_near_dups(
                 &mut loaded[lose_idx],
                 format!("near_dup_of:{winner_id}"),
                 Some(&winner_node_id),
+                stamp_v2,
             );
-            node_remap.insert((tenant.clone(), project.clone(), lose_node_id), winner_node_id);
+            insert_node_remap(node_remap, &tenant, &project, &lose_node_id, &winner_node_id);
             report.near_dups_consolidated += 1;
-        }
-    }
-
-    // 3. Remap ALL incoming & outgoing relations[] onto surviving node_ids (zero dangling edges!).
-    if !node_remap.is_empty() {
-        for p in loaded.iter_mut() {
-            if p.archived_reason.is_some() || p.relations.is_empty() {
-                continue;
-            }
-            let tenant = p.tenant_partition.as_deref().unwrap_or("");
-            let project = p.project.as_deref().unwrap_or("");
-            let mut changed = false;
-            let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-            let mut updated_rels = Vec::with_capacity(p.relations.len());
-            for rel in &p.relations {
-                let (new_subj, sc) = remap_endpoint(&rel.subject, &node_remap, tenant, project);
-                let (new_obj, oc) = remap_endpoint(&rel.object, &node_remap, tenant, project);
-                if sc || oc {
-                    changed = true;
-                    report.relations_remapped += 1;
-                }
-                let bare_s = new_subj.strip_prefix("node:").unwrap_or(&new_subj);
-                let bare_o = new_obj.strip_prefix("node:").unwrap_or(&new_obj);
-                if bare_s == bare_o {
-                    changed = true;
-                    continue;
-                }
-                let key = (new_subj.clone(), rel.predicate.clone(), new_obj.clone());
-                if !seen.insert(key) {
-                    changed = true;
-                    continue;
-                }
-                let mut next = rel.clone();
-                next.subject = new_subj;
-                next.object = new_obj;
-                updated_rels.push(next);
-            }
-            if changed {
-                updated_rels.truncate(MAX_RELATIONS_PER_RECORD);
-                p.relations = updated_rels;
-                if let Ok(v) = serde_json::to_value(&p.relations) {
-                    set_patch_if_changed(p, "relations", v);
-                }
-            }
         }
     }
 }
@@ -1108,7 +1188,10 @@ async fn compile_collection(
     let mut offset = checkpoint.offsets.get(collection).cloned();
     let mut loaded: Vec<LoadedPoint> = Vec::new();
     let with_vector = !args.skip_linking || args.consolidate || args.build_communities;
+    let want_v2 = args.consolidate || args.build_communities;
     let mut existing_community_reports: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut skipped_active_node_ids: BTreeSet<String> = BTreeSet::new();
+    let mut inactive_node_ids: BTreeSet<String> = BTreeSet::new();
 
     loop {
         let mut body = json!({
@@ -1151,9 +1234,18 @@ async fn compile_collection(
                 .cloned()
                 .unwrap_or_default();
 
+            let pt_node_id = non_empty_str(payload.get("node_id")).unwrap_or(&id);
+            let pt_state = non_empty_str(payload.get("state")).unwrap_or("active");
+            let pt_lifecycle = non_empty_str(payload.get("lifecycle_state"))
+                .or_else(|| non_empty_str(meta.get(LIFECYCLE_STATE_METADATA_KEY)))
+                .unwrap_or("");
+            let pt_is_inactive = pt_state != "active"
+                || matches!(pt_lifecycle, "archived" | "retracted" | "superseded");
+
             // Track existing CommunityReport points so repeat --dry-run reports 0 pending upserts.
             if non_empty_str(payload.get(KEY_ENTITY_KIND)) == Some(COMMUNITY_REPORT_ENTITY_KIND) {
-                existing_community_reports.insert(id, payload);
+                insert_node_id_variants(&mut skipped_active_node_ids, pt_node_id);
+                existing_community_reports.insert(id.clone(), payload);
                 report.skipped_already_compiled += 1;
                 continue;
             }
@@ -1174,17 +1266,24 @@ async fn compile_collection(
                             .or_else(|| non_empty_str(meta.get(OKF_TYPE_METADATA_KEY)));
                         let cur_title = non_empty_str(meta.get("heading"))
                             .or_else(|| non_empty_str(meta.get("title")));
-                        let needs_refresh = args.consolidate
-                            || args.build_communities
+                        let has_v2 =
+                            meta.get(COMPILED_V2_MARKER_KEY).and_then(Value::as_str) == Some("1");
+                        let needs_refresh = (want_v2 && !has_v2)
                             || is_generic_okf_type(cur_okf)
                             || cur_title.is_some_and(is_dirty_title);
                         if !needs_refresh {
+                            insert_node_id_variants(&mut skipped_active_node_ids, pt_node_id);
                             report.skipped_already_compiled += 1;
                             continue;
                         }
                     }
                 }
                 if !matches!(skip, SkipKind::AlreadyCompiled) {
+                    if pt_is_inactive {
+                        insert_node_id_variants(&mut inactive_node_ids, pt_node_id);
+                    } else {
+                        insert_node_id_variants(&mut skipped_active_node_ids, pt_node_id);
+                    }
                     continue;
                 }
             }
@@ -1193,6 +1292,11 @@ async fn compile_collection(
             let ext = match strict_parse_v2_ext(&meta) {
                 Ok(e) => e,
                 Err(reason) => {
+                    if pt_is_inactive {
+                        insert_node_id_variants(&mut inactive_node_ids, pt_node_id);
+                    } else {
+                        insert_node_id_variants(&mut skipped_active_node_ids, pt_node_id);
+                    }
                     report.skipped_invalid_v2_ext.push(InvalidV2ExtEntry {
                         id,
                         node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
@@ -1204,10 +1308,12 @@ async fn compile_collection(
 
             // Re-check v2_ext-backed flags ONLY (`immutable`, `exclude_from_dream`).
             if ext.immutable == Some(true) {
+                insert_node_id_variants(&mut skipped_active_node_ids, pt_node_id);
                 report.skipped_immutable += 1;
                 continue;
             }
             if ext.exclude_from_dream == Some(true) {
+                insert_node_id_variants(&mut skipped_active_node_ids, pt_node_id);
                 report.skipped_exclude_from_dream += 1;
                 continue;
             }
@@ -1314,10 +1420,12 @@ async fn compile_collection(
         }
         let findings = inspect_memory_hygiene(&point.content);
         if let Some(first) = findings.first() {
-            apply_archive_patch(point, format!("hygiene:{}", first.kind.as_str()));
+            apply_archive_patch(point, format!("hygiene:{}", first.kind.as_str()), want_v2);
             report.junk_archived += 1;
         }
     }
+
+    let mut node_remap: BTreeMap<(String, String, String), String> = BTreeMap::new();
 
     // Exact normalized-content dedup within identical (collection, tenant_partition, project).
     let mut dup_groups: BTreeMap<(String, String, String, String), Vec<usize>> = BTreeMap::new();
@@ -1348,8 +1456,24 @@ async fn compile_collection(
                 .then_with(|| pa.id.cmp(&pb.id))
         });
         let winner_id = loaded[indices[0]].id.clone();
+        let winner_node_id = loaded[indices[0]].node_id.clone();
+        let winner_tenant = loaded[indices[0]].tenant_partition.clone().unwrap_or_default();
+        let winner_project = loaded[indices[0]].project.clone().unwrap_or_default();
         for &dup_idx in &indices[1..] {
-            apply_archive_patch(&mut loaded[dup_idx], format!("exact_dup_of:{winner_id}"));
+            let dup_node_id = loaded[dup_idx].node_id.clone();
+            apply_archive_patch_with_target(
+                &mut loaded[dup_idx],
+                format!("exact_dup_of:{winner_id}"),
+                Some(&winner_node_id),
+                want_v2,
+            );
+            insert_node_remap(
+                &mut node_remap,
+                &winner_tenant,
+                &winner_project,
+                &dup_node_id,
+                &winner_node_id,
+            );
             report.exact_dups_archived += 1;
         }
     }
@@ -1581,6 +1705,12 @@ async fn compile_collection(
             COMPILED_MARKER_KEY.to_string(),
             Value::String("1".to_string()),
         );
+        if want_v2 {
+            point.metadata.insert(
+                COMPILED_V2_MARKER_KEY.to_string(),
+                Value::String("1".to_string()),
+            );
+        }
         let meta_changed = point.payload.get("metadata").and_then(Value::as_object)
             != Some(&point.metadata);
         if meta_changed {
@@ -1596,8 +1726,29 @@ async fn compile_collection(
 
     // ── Phase 2.5: Lossless Multi-Chunk & Near-Duplicate Consolidation ───────
     if args.consolidate {
-        consolidate_chunks_and_near_dups(&mut loaded, args.near_dup_threshold, &mut report);
+        consolidate_chunks_and_near_dups(
+            &mut loaded,
+            args.near_dup_threshold,
+            want_v2,
+            &mut node_remap,
+            &mut report,
+        );
     }
+
+    // Remap absorbed node references and prune dangling edges pointing to archived targets.
+    let mut surviving_active_node_ids = skipped_active_node_ids;
+    let mut archived_node_ids = inactive_node_ids;
+    for p in &loaded {
+        if p.archived_reason.is_some() {
+            insert_node_id_variants(&mut archived_node_ids, &p.node_id);
+        } else {
+            insert_node_id_variants(&mut surviving_active_node_ids, &p.node_id);
+        }
+    }
+    for active_id in &surviving_active_node_ids {
+        archived_node_ids.remove(active_id);
+    }
+    remap_and_prune_relations(&mut loaded, &node_remap, &archived_node_ids, &mut report);
 
     // ── Phase 3: Same-Scope Knowledge Graph Linking ──────────────────────────
     if !args.skip_linking {
@@ -1875,7 +2026,9 @@ async fn compile_collection(
 
     // ── Phase 4: Native Rust GraphRAG Community Detection & Reports ──────────
     let mut report_upserts: Vec<Value> = Vec::new();
-    if args.build_communities {
+    let skip_community_rebuild =
+        want_v2 && loaded.is_empty() && !existing_community_reports.is_empty();
+    if args.build_communities && !skip_community_rebuild {
         let graph_inputs: Vec<GraphNodeInput> = loaded
             .iter()
             .filter(|p| p.archived_reason.is_none())
@@ -1988,6 +2141,9 @@ async fn compile_collection(
                 Value::String(serde_json::to_string(&cr.top_entities).unwrap_or_default()),
             );
             md.insert(COMPILED_MARKER_KEY.into(), Value::String("1".into()));
+            if want_v2 {
+                md.insert(COMPILED_V2_MARKER_KEY.into(), Value::String("1".into()));
+            }
             payload.insert("metadata".into(), Value::Object(md));
 
             // Idempotency check against existing CommunityReport payload.
@@ -2873,5 +3029,283 @@ mod tests {
             .unwrap();
         assert_eq!(dry.pending_updates, 0, "repeat dry-run must report 0 pending updates");
         assert_eq!(dry.community_reports_upserted, 0, "repeat dry-run must not re-upsert reports");
+    }
+
+    #[tokio::test]
+    async fn compile_corpus_remaps_node_prefixed_absorbed_ids_and_prunes_archived_targets() {
+        let initial = vec![
+            // Winner near-dup whose node_id carries a `node:` prefix
+            json!({
+                "id": "w1",
+                "vector": { "dense": [1.0, 0.0, 0.0] },
+                "payload": {
+                    "node_id": "node:winner-hash",
+                    "entity_kind": "memory",
+                    "okf_type": "Invariant",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "access_count": 5,
+                    "content": "Backup snapshots live on T7 SSD with checksum verification."
+                }
+            }),
+            // Absorbed near-dup whose node_id carries a `node:` prefix
+            json!({
+                "id": "l1",
+                "vector": { "dense": [0.999, 0.04, 0.0] },
+                "payload": {
+                    "node_id": "node:loser-hash",
+                    "entity_kind": "memory",
+                    "okf_type": "Invariant",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "access_count": 0,
+                    "content": "Backup snapshots live on T7 SSD with checksum verification.\nVerify SHA-256."
+                }
+            }),
+            // Hygiene-archived junk node
+            json!({
+                "id": "junk1",
+                "vector": { "dense": [0.0, 1.0, 0.0] },
+                "payload": {
+                    "node_id": "node:junk-hash",
+                    "entity_kind": "memory",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "content": "Unmatched prompt history row: /status"
+                }
+            }),
+            // Active observer linking to BOTH `node:loser-hash` and `node:junk-hash`
+            json!({
+                "id": "obs",
+                "vector": { "dense": [0.0, 0.0, 1.0] },
+                "payload": {
+                    "node_id": "node:observer",
+                    "entity_kind": "memory",
+                    "okf_type": "Reference",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "content": "Index pointing to backup invariant and a stale junk node.",
+                    "relations": [
+                        {
+                            "subject": "node:observer",
+                            "predicate": "complements",
+                            "object": "node:loser-hash",
+                            "source_node_id": "node:observer"
+                        },
+                        {
+                            "subject": "node:observer",
+                            "predicate": "complements",
+                            "object": "node:junk-hash",
+                            "source_node_id": "node:observer"
+                        }
+                    ]
+                }
+            }),
+        ];
+
+        let (url, mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["homelab".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: true,
+            consolidate: true,
+            near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
+            build_communities: true,
+        };
+
+        let rep = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(rep.near_dups_consolidated, 1);
+        assert_eq!(rep.junk_archived, 1);
+        assert!(rep.relations_remapped >= 2);
+
+        let pts = mock.points.lock().unwrap().clone();
+        let obs = pts.iter().find(|p| p["id"] == "obs").unwrap();
+        let rels = obs["payload"]["relations"].as_array().unwrap();
+        assert_eq!(rels.len(), 1, "junk edge must be pruned and loser edge remapped");
+        assert_eq!(rels[0]["object"], "node:winner-hash");
+
+        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(dry.pending_updates, 0);
+        assert_eq!(dry.community_reports_upserted, 0);
+    }
+
+    #[tokio::test]
+    async fn compile_corpus_caps_near_dup_size_and_group_absorbs() {
+        // 1. Group cap: 7 identical-vector records with distinct lines -> max 4 absorbs (winner + 2 unmerged).
+        let mut initial: Vec<Value> = (0..7)
+            .map(|i| {
+                json!({
+                    "id": format!("g{i}"),
+                    "vector": { "dense": [1.0, 0.0, 0.0] },
+                    "payload": {
+                        "node_id": format!("node:g{i}"),
+                        "entity_kind": "memory",
+                        "okf_type": "Reference",
+                        "tenant_partition": "alice:personal",
+                        "project": "ops",
+                        "state": "active",
+                        "access_count": if i == 0 { 10 } else { 0 },
+                        "content": format!("Operational note entry number {i} with distinct context.")
+                    }
+                })
+            })
+            .collect();
+
+        // 2. Size cap: two near-dup records whose combined content exceeds 2,500 chars -> MUST NOT merge.
+        let big_a = "A".repeat(1_400);
+        let big_b = "B".repeat(1_400);
+        initial.push(json!({
+            "id": "big-a",
+            "vector": { "dense": [0.0, 1.0, 0.0] },
+            "payload": {
+                "node_id": "node:big-a",
+                "entity_kind": "memory",
+                "okf_type": "Reference",
+                "tenant_partition": "alice:personal",
+                "project": "ops",
+                "state": "active",
+                "content": big_a
+            }
+        }));
+        initial.push(json!({
+            "id": "big-b",
+            "vector": { "dense": [0.0, 0.999, 0.04] },
+            "payload": {
+                "node_id": "node:big-b",
+                "entity_kind": "memory",
+                "okf_type": "Reference",
+                "tenant_partition": "alice:personal",
+                "project": "ops",
+                "state": "active",
+                "content": big_b
+            }
+        }));
+
+        let (url, mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["homelab".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: true,
+            consolidate: true,
+            near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
+            build_communities: false,
+        };
+
+        let _ = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
+            .await
+            .unwrap();
+        let pts = mock.points.lock().unwrap().clone();
+        let g0 = pts.iter().find(|p| p["id"] == "g0").unwrap();
+        assert_eq!(g0["payload"]["state"], "active");
+        let g0_absorbed = pts
+            .iter()
+            .filter(|p| {
+                p["payload"]["state"] == "archived"
+                    && p["payload"][CONSOLIDATED_INTO_KEY] == "node:g0"
+            })
+            .count();
+        assert!(
+            g0_absorbed <= CONSOLIDATION_MAX_NEAR_DUP_ABSORBS,
+            "winner absorbed {g0_absorbed} > cap {CONSOLIDATION_MAX_NEAR_DUP_ABSORBS}"
+        );
+        let big_a_pt = pts.iter().find(|p| p["id"] == "big-a").unwrap();
+        let big_b_pt = pts.iter().find(|p| p["id"] == "big-b").unwrap();
+        assert_eq!(big_a_pt["payload"]["state"], "active");
+        assert_eq!(big_b_pt["payload"]["state"], "active");
+        assert!(
+            big_a_pt["payload"]["content"].as_str().unwrap().chars().count()
+                <= CONSOLIDATION_NEAR_DUP_MAX_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn compile_corpus_default_threshold_does_not_merge_094_cosine_neighbors() {
+        // cos([1,0,0], [0.94, 0.3412, 0]) = 0.94 < NEAR_DUP_COSINE_THRESHOLD (0.96)
+        let initial = vec![
+            json!({
+                "id": "n1",
+                "vector": { "dense": [1.0, 0.0, 0.0] },
+                "payload": {
+                    "node_id": "node:n1",
+                    "entity_kind": "memory",
+                    "okf_type": "Reference",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "content": "OKDWH daily sync runbook for tenant principalwater."
+                }
+            }),
+            json!({
+                "id": "n2",
+                "vector": { "dense": [0.94, 0.3412, 0.0] },
+                "payload": {
+                    "node_id": "node:n2",
+                    "entity_kind": "memory",
+                    "okf_type": "Reference",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "content": "OKDWH weekly digest runbook for tenant happyfox."
+                }
+            }),
+        ];
+
+        let (url, _mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["homelab".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: true,
+            consolidate: true,
+            near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
+            build_communities: true,
+        };
+
+        let rep = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(rep.near_dups_consolidated, 0);
+        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(dry.pending_updates, 0);
+        assert_eq!(dry.community_reports_upserted, 0);
     }
 }
