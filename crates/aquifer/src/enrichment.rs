@@ -499,6 +499,16 @@ pub fn enrich_record_metadata(
     Ok(summary)
 }
 
+/// Format a relation endpoint ID without duplicating an existing `node:` or `work_item:` prefix.
+pub fn format_node_endpoint(node_id: &str) -> String {
+    let trimmed = node_id.trim();
+    if trimmed.starts_with("node:") || trimmed.starts_with("work_item:") {
+        trimmed.to_string()
+    } else {
+        format!("node:{trimmed}")
+    }
+}
+
 /// Parse `<base>#chunk-<N>` node IDs (`N >= 1`), returning `(base, N)`.
 pub fn parse_chunk_parent(node_id: &str) -> Option<(String, usize)> {
     let (base, suffix) = node_id.rsplit_once("#chunk-")?;
@@ -594,7 +604,7 @@ pub fn auto_link_candidates(
                         .find(|c| c.node_id == *base)
                 });
             if let Some(p) = parent {
-                let target_endpoint = format!("node:{}", p.node_id);
+                let target_endpoint = format_node_endpoint(&p.node_id);
                 let rel = Relation::new(
                     source_node_id.to_string(),
                     "part_of",
@@ -653,7 +663,7 @@ pub fn auto_link_candidates(
         } else {
             continue;
         };
-        let target_endpoint = format!("node:{}", cand.node_id);
+        let target_endpoint = format_node_endpoint(&cand.node_id);
         let rel = Relation::new(
             source_node_id.to_string(),
             predicate,
@@ -862,5 +872,42 @@ mod tests {
     fn extract_event_start_skips_invalid_calendar_dates() {
         assert_eq!(extract_event_start("Bad date 2025-02-31, real date 2026-01-15.", None), Some("2026-01-15T00:00:00Z".into()));
         assert_eq!(extract_event_start("No date here.", None), None);
+    }
+
+    #[test]
+    fn format_node_endpoint_preserves_existing_prefixes() {
+        assert_eq!(format_node_endpoint("node:abc123"), "node:abc123");
+        assert_eq!(format_node_endpoint("work_item:task-1"), "work_item:task-1");
+        assert_eq!(format_node_endpoint("my-node"), "node:my-node");
+        assert_eq!(format_node_endpoint("  doc:a#chunk-1 "), "node:doc:a#chunk-1");
+    }
+
+    #[test]
+    fn auto_link_candidates_avoids_double_node_prefix() {
+        let candidates = vec![LinkCandidate {
+            node_id: "node:peer-hash".into(),
+            score: 0.92,
+            tenant_partition: Some("alice:personal".into()),
+            project: Some("ops".into()),
+            entity_refs: vec![],
+            tags: vec![],
+            entity_kind: Some("memory".into()),
+            state: Some("active".into()),
+        }];
+        let links = auto_link_candidates(
+            "node:src-hash",
+            Some("memory"),
+            Some("alice:personal"),
+            Some("ops"),
+            &[],
+            &[],
+            &candidates,
+            &[],
+            0.80,
+            3,
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].object, "node:peer-hash");
+        assert!(!links[0].object.starts_with("node:node:"));
     }
 }

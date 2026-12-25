@@ -22,8 +22,8 @@ use aquifer::{
     MAX_RELATIONS_PER_RECORD, RecordKind, Relation,
     enrichment::{
         LinkCandidate, auto_link_candidates, dedup_key, derive_clean_title,
-        extract_clean_entity_refs, extract_event_start, infer_memory_class, infer_okf_type,
-        infer_record_kind, parse_chunk_parent,
+        extract_clean_entity_refs, extract_event_start, format_node_endpoint, infer_memory_class,
+        infer_okf_type, infer_record_kind, parse_chunk_parent,
     },
     inspect_memory_hygiene,
     v2_ext::{
@@ -776,9 +776,22 @@ async fn compile_collection(
             }
         };
 
-        // okf_type
+        // okf_type (always mirror to indexed top-level payload if absent)
         let effective_okf_type = match point.okf_type.clone() {
-            Some(existing) => existing,
+            Some(existing) => {
+                if non_empty_str(point.payload.get(OKF_TYPE_METADATA_KEY)).is_none() {
+                    point
+                        .dirty_patch
+                        .insert(OKF_TYPE_METADATA_KEY.to_string(), Value::String(existing.clone()));
+                }
+                if non_empty_str(point.metadata.get(OKF_TYPE_METADATA_KEY)).is_none() {
+                    point.metadata.insert(
+                        OKF_TYPE_METADATA_KEY.to_string(),
+                        Value::String(existing.clone()),
+                    );
+                }
+                existing
+            }
             None => {
                 let inferred =
                     infer_okf_type(&point.content, effective_title.as_deref(), &point.tags)
@@ -828,43 +841,90 @@ async fn compile_collection(
             ext_changed = true;
         }
 
-        // trust_tier
-        if point.trust_tier.is_none() {
-            let tt = infer_trust_tier(&point.payload, &point.metadata).to_string();
-            point.trust_tier = Some(tt.clone());
-            point.metadata.insert(
-                TRUST_TIER_METADATA_KEY.to_string(),
-                Value::String(tt.clone()),
-            );
-            point
-                .dirty_patch
-                .insert(TRUST_TIER_METADATA_KEY.to_string(), Value::String(tt));
-        }
-
-        // lifecycle_state
-        if point.lifecycle_state.is_none() {
-            let ls = derive_active_lifecycle_tier(point).to_string();
-            point.lifecycle_state = Some(ls.clone());
-            point.metadata.insert(
-                LIFECYCLE_STATE_METADATA_KEY.to_string(),
-                Value::String(ls.clone()),
-            );
-            point
-                .dirty_patch
-                .insert(LIFECYCLE_STATE_METADATA_KEY.to_string(), Value::String(ls));
-        }
-
-        // event_start from explicit ISO dates
-        if point.event_start.is_none() {
-            if let Some(ts) = extract_event_start(&point.content, effective_title.as_deref()) {
-                point.event_start = Some(ts.clone());
+        // trust_tier (always mirror to indexed top-level payload if absent)
+        match point.trust_tier.clone() {
+            Some(existing) => {
+                if non_empty_str(point.payload.get(TRUST_TIER_METADATA_KEY)).is_none() {
+                    point
+                        .dirty_patch
+                        .insert(TRUST_TIER_METADATA_KEY.to_string(), Value::String(existing.clone()));
+                }
+                if non_empty_str(point.metadata.get(TRUST_TIER_METADATA_KEY)).is_none() {
+                    point.metadata.insert(
+                        TRUST_TIER_METADATA_KEY.to_string(),
+                        Value::String(existing),
+                    );
+                }
+            }
+            None => {
+                let tt = infer_trust_tier(&point.payload, &point.metadata).to_string();
+                point.trust_tier = Some(tt.clone());
                 point.metadata.insert(
-                    EVENT_START_METADATA_KEY.to_string(),
-                    Value::String(ts.clone()),
+                    TRUST_TIER_METADATA_KEY.to_string(),
+                    Value::String(tt.clone()),
                 );
                 point
                     .dirty_patch
-                    .insert(EVENT_START_METADATA_KEY.to_string(), Value::String(ts));
+                    .insert(TRUST_TIER_METADATA_KEY.to_string(), Value::String(tt));
+            }
+        }
+
+        // lifecycle_state (always mirror to indexed top-level payload if absent)
+        match point.lifecycle_state.clone() {
+            Some(existing) => {
+                if non_empty_str(point.payload.get(LIFECYCLE_STATE_METADATA_KEY)).is_none() {
+                    point.dirty_patch.insert(
+                        LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                        Value::String(existing.clone()),
+                    );
+                }
+                if non_empty_str(point.metadata.get(LIFECYCLE_STATE_METADATA_KEY)).is_none() {
+                    point.metadata.insert(
+                        LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                        Value::String(existing),
+                    );
+                }
+            }
+            None => {
+                let ls = derive_active_lifecycle_tier(point).to_string();
+                point.lifecycle_state = Some(ls.clone());
+                point.metadata.insert(
+                    LIFECYCLE_STATE_METADATA_KEY.to_string(),
+                    Value::String(ls.clone()),
+                );
+                point
+                    .dirty_patch
+                    .insert(LIFECYCLE_STATE_METADATA_KEY.to_string(), Value::String(ls));
+            }
+        }
+
+        // event_start from explicit ISO dates (always mirror to indexed top-level payload if absent)
+        match point.event_start.clone() {
+            Some(existing) => {
+                if non_empty_str(point.payload.get(EVENT_START_METADATA_KEY)).is_none() {
+                    point.dirty_patch.insert(
+                        EVENT_START_METADATA_KEY.to_string(),
+                        Value::String(existing.clone()),
+                    );
+                }
+                if non_empty_str(point.metadata.get(EVENT_START_METADATA_KEY)).is_none() {
+                    point.metadata.insert(
+                        EVENT_START_METADATA_KEY.to_string(),
+                        Value::String(existing),
+                    );
+                }
+            }
+            None => {
+                if let Some(ts) = extract_event_start(&point.content, effective_title.as_deref()) {
+                    point.event_start = Some(ts.clone());
+                    point.metadata.insert(
+                        EVENT_START_METADATA_KEY.to_string(),
+                        Value::String(ts.clone()),
+                    );
+                    point
+                        .dirty_patch
+                        .insert(EVENT_START_METADATA_KEY.to_string(), Value::String(ts));
+                }
             }
         }
 
@@ -964,7 +1024,7 @@ async fn compile_collection(
                             node_index.get(&(p.tenant_partition.clone(), p.project.clone(), base))
                         });
                     if let Some(parent_node_id) = parent_opt {
-                        let target = format!("node:{parent_node_id}");
+                        let target = format_node_endpoint(parent_node_id);
                         let rel = Relation::new(
                             p.node_id.clone(),
                             "part_of",
@@ -1029,7 +1089,7 @@ async fn compile_collection(
                 if newer.relations.len() >= MAX_RELATIONS_PER_RECORD {
                     continue;
                 }
-                let target = format!("node:{older_node_id}");
+                let target = format_node_endpoint(&older_node_id);
                 let dup = newer
                     .relations
                     .iter()
@@ -1199,31 +1259,41 @@ async fn compile_collection(
         }
     }
 
-    // ── Apply or report payload patches ──────────────────────────────────────
-    let payload_url = format!("{base_url}/collections/{collection}/points/payload?wait=true");
-    for p in &loaded {
-        if p.dirty_patch.is_empty() {
-            continue;
-        }
-        report.pending_updates += 1;
-        if apply {
-            let body = json!({
-                "points": [p.id],
-                "payload": p.dirty_patch,
-            });
-            let resp = apply_auth(client.post(&payload_url).json(&body), api_key)
+    // ── Apply or report payload patches (batched via /points/batch) ─────────
+    let dirty: Vec<&LoadedPoint> = loaded
+        .iter()
+        .filter(|p| !p.dirty_patch.is_empty())
+        .collect();
+    report.pending_updates = dirty.len();
+    if apply && !dirty.is_empty() {
+        let batch_url = format!("{base_url}/collections/{collection}/points/batch?wait=true");
+        let chunk_size = args.batch_size.clamp(1, 256);
+        for chunk in dirty.chunks(chunk_size) {
+            let ops: Vec<Value> = chunk
+                .iter()
+                .map(|p| {
+                    json!({
+                        "set_payload": {
+                            "points": [p.id],
+                            "payload": p.dirty_patch,
+                        }
+                    })
+                })
+                .collect();
+            let body = json!({ "operations": ops });
+            let resp = apply_auth(client.post(&batch_url).json(&body), api_key)
                 .send()
                 .await
-                .with_context(|| format!("POST {payload_url} failed"))?;
+                .with_context(|| format!("POST {batch_url} failed"))?;
             let status = resp.status();
             let data: Value = resp
                 .json()
                 .await
-                .with_context(|| format!("parse payload update response for {}", p.id))?;
+                .with_context(|| format!("parse batch payload update response for {collection}"))?;
             if !status.is_success() {
-                bail!("Qdrant payload update for {} failed ({status}): {data}", p.id);
+                bail!("Qdrant batch payload update for {collection} failed ({status}): {data}");
             }
-            report.applied_updates += 1;
+            report.applied_updates += chunk.len();
         }
     }
 
@@ -1297,6 +1367,25 @@ mod tests {
                         let resp_body = if path.contains("/points/scroll") {
                             let pts = st.points.lock().unwrap().clone();
                             json!({ "result": { "points": pts, "next_page_offset": null } })
+                        } else if path.contains("/points/batch") {
+                            let ops = req_json["operations"].as_array().cloned().unwrap_or_default();
+                            let mut pts = st.points.lock().unwrap();
+                            for op in ops {
+                                if let Some(sp) = op.get("set_payload") {
+                                    let ids = sp["points"].as_array().cloned().unwrap_or_default();
+                                    let patch = sp["payload"].as_object().cloned().unwrap_or_default();
+                                    for pt in pts.iter_mut() {
+                                        if ids.iter().any(|i| i == &pt["id"]) {
+                                            if let Some(pl) = pt["payload"].as_object_mut() {
+                                                for (k, v) in &patch {
+                                                    pl.insert(k.clone(), v.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            json!({ "result": [] })
                         } else if path.contains("/points/payload") {
                             let ids = req_json["points"].as_array().cloned().unwrap_or_default();
                             let patch = req_json["payload"].as_object().cloned().unwrap_or_default();
@@ -1553,16 +1642,22 @@ mod tests {
         assert_eq!(c1_pl["trust_tier"], "unverified");
         assert_eq!(c1_pl["metadata"]["heading"], "Qdrant Guide");
 
-        // Zero cross-tenant links.
+        // Zero cross-tenant links and zero double `node:node:` prefixes anywhere.
         for pt in &pts {
             if let Some(rels) = pt["payload"]["relations"].as_array() {
                 for r in rels {
+                    let obj = r["object"].as_str().unwrap_or("");
+                    assert!(!obj.starts_with("node:node:"), "double node: prefix in {obj}");
                     if pt["payload"]["tenant_partition"] == "alice:personal" {
-                        assert_ne!(r["object"], "node:node:other-tenant");
+                        assert_ne!(obj, "node:other-tenant");
                     }
                 }
             }
         }
+
+        // sk-new supersedes sk-old without double prefix (`node:sk-old`, never `node:node:sk-old`).
+        let sk_new_rels = find("sk-new")["payload"]["relations"].as_array().unwrap().clone();
+        assert!(sk_new_rels.iter().any(|r| r["predicate"] == "supersedes" && r["object"] == "node:sk-old"));
 
         // Malformed v2_ext untouched.
         assert_eq!(find("bad-ext")["payload"]["metadata"]["artesian.v2.ext"], "{broken");
@@ -1572,5 +1667,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dry_report.pending_updates, 0, "repeat dry-run must report 0 diffs");
+    }
+
+    #[tokio::test]
+    async fn compile_corpus_mirrors_existing_metadata_okf_type_to_top_level() {
+        let initial = vec![
+            json!({
+                "id": "meta-only",
+                "vector": { "dense": [1.0, 0.0, 0.0] },
+                "payload": {
+                    "node_id": "node:aaa111",
+                    "entity_kind": "memory",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "content": "Existing metadata okf_type record with enough detail.",
+                    "metadata": {
+                        "okf_type": "memory",
+                        "trust_tier": "verified",
+                        "lifecycle_state": "warm_state",
+                        "event_start": "2026-04-01T00:00:00Z"
+                    }
+                }
+            }),
+            json!({
+                "id": "peer-node",
+                "vector": { "dense": [1.0, 0.0, 0.0] },
+                "payload": {
+                    "node_id": "node:bbb222",
+                    "entity_kind": "memory",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "content": "Companion peer record in identical scope and topic."
+                }
+            }),
+        ];
+        let (url, mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["homelab".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: false,
+        };
+        let report = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(report.applied_updates, 2);
+        let pts = mock.points.lock().unwrap().clone();
+        let p0 = pts.iter().find(|p| p["id"] == "meta-only").unwrap();
+        assert_eq!(p0["payload"]["okf_type"], "memory");
+        assert_eq!(p0["payload"]["trust_tier"], "verified");
+        assert_eq!(p0["payload"]["lifecycle_state"], "warm_state");
+        assert_eq!(p0["payload"]["event_start"], "2026-04-01T00:00:00Z");
+        let rels = p0["payload"]["relations"].as_array().unwrap();
+        assert!(rels.iter().any(|r| r["object"] == "node:bbb222"));
+        assert!(rels.iter().all(|r| !r["object"].as_str().unwrap_or("").starts_with("node:node:")));
+
+        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(dry.pending_updates, 0);
     }
 }
