@@ -1354,6 +1354,9 @@ enum MemoryCommand {
         /// Filter to records with this exact event_start timestamp.
         #[arg(long)]
         event_start: Option<String>,
+        /// GraphRAG retrieval mode (hybrid, local, global, drift).
+        #[arg(long, value_enum, default_value_t = SearchModeArg::Hybrid)]
+        mode: SearchModeArg,
         /// Expand results one hop through explicit entity-relation links.
         #[arg(long)]
         expand: bool,
@@ -1888,6 +1891,25 @@ enum ScopeArg {
     Agent,
     Session,
     Task,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SearchModeArg {
+    Hybrid,
+    Local,
+    Global,
+    Drift,
+}
+
+impl From<SearchModeArg> for aquifer::SearchMode {
+    fn from(value: SearchModeArg) -> Self {
+        match value {
+            SearchModeArg::Hybrid => Self::Hybrid,
+            SearchModeArg::Local => Self::Local,
+            SearchModeArg::Global => Self::Global,
+            SearchModeArg::Drift => Self::Drift,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -4836,6 +4858,7 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             infer_mode,
             expires_at,
             event_start,
+            mode,
             expand,
             mmr,
             mmr_lambda,
@@ -4890,8 +4913,11 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             }
             memory_query.include_archived = include_archived;
             memory_query.include_retracted = include_retracted;
-            let expansion_filter = expand.then(|| memory_query.clone());
-            let mut hits = backend.find(memory_query).await?;
+            let search_mode: aquifer::SearchMode = mode.into();
+            memory_query.mode = search_mode;
+            let expansion_filter =
+                (expand && search_mode == aquifer::SearchMode::Hybrid).then(|| memory_query.clone());
+            let mut hits = aquifer::find_with_mode(backend.as_ref(), memory_query, search_mode).await?;
             if let Some(ref expected) = evidence_ref {
                 hits.retain(|hit| hit.record.evidence_ref.as_deref() == Some(expected.as_str()));
             }
@@ -8498,10 +8524,7 @@ fn resolve_command_memory_config(
 }
 
 fn effective_project(requested: Option<String>, config: &MemoryConfig) -> String {
-    requested
-        .and_then(normalize_project)
-        .or_else(|| config.project.clone().and_then(normalize_project))
-        .unwrap_or_else(|| SHARED_PROJECT.to_string())
+    artesian_mcp::effective_project(requested, config.project.as_deref())
 }
 
 fn apply_project_scope(query: &mut MemoryQuery, project: &str) {
@@ -10562,6 +10585,8 @@ agent = "claude-code"
                     "memory",
                     "find",
                     "region",
+                    "--mode",
+                    "drift",
                     "--state-key",
                     "deploy.region",
                     "--infer-mode",
@@ -10576,6 +10601,7 @@ agent = "claude-code"
                     Command::Memory {
                         command:
                             MemoryCommand::Find {
+                                mode,
                                 state_key,
                                 infer_mode,
                                 expires_at,
@@ -10583,6 +10609,7 @@ agent = "claude-code"
                                 ..
                             },
                     } => {
+                        assert_eq!(mode, SearchModeArg::Drift);
                         assert_eq!(state_key.as_deref(), Some("deploy.region"));
                         assert_eq!(infer_mode, Some(InferModeArg::Extract));
                         assert_eq!(expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));

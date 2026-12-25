@@ -2418,9 +2418,9 @@ pub(crate) fn qdrant_error(error: impl std::fmt::Display) -> MemoryError {
     MemoryError::Backend(error.to_string())
 }
 
-const QDRANT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const QDRANT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const QDRANT_PRIMARY_COOLDOWN: Duration = Duration::from_secs(30);
+use crate::constants::{
+    QDRANT_CONNECT_TIMEOUT, QDRANT_PRIMARY_COOLDOWN, QDRANT_REQUEST_TIMEOUT, QDRANT_RETRY_DELAY,
+};
 
 /// Return `true` when REST calls to `url` should ignore `HTTP_PROXY`/`HTTPS_PROXY`.
 pub(crate) fn should_bypass_proxy(url: &str, explicit_no_proxy: bool) -> bool {
@@ -2517,8 +2517,7 @@ pub(crate) fn is_transient_connect_error(display: &str) -> bool {
     transient_connect_error_class(display).is_some()
 }
 
-/// Delay before the single same-endpoint retry attempt.
-const QDRANT_RETRY_DELAY: Duration = Duration::from_millis(250);
+// QDRANT_RETRY_DELAY imported from crate::constants.
 
 /// Emits the one-time-per-process stderr warning for a transient Qdrant failure. Guarded by
 /// `Once` so a host that keeps flapping does not spam stderr on every subsequent retry.

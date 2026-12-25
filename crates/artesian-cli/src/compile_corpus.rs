@@ -20,11 +20,21 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use aquifer::{
     MAX_RELATIONS_PER_RECORD, RecordKind, Relation,
+    constants::{
+        ARCHIVE_REASON_KEY, COMPILED_MARKER_KEY, COMMUNITY_REPORT_ENTITY_KIND,
+        COMMUNITY_REPORT_OKF_TYPE, CONSOLIDATED_INTO_KEY, CONSOLIDATION_ATOMIC_MAX_CHARS,
+        ENTITY_KIND_COMPAT, ENTITY_KIND_CONTROL, ENTITY_KIND_EVIDENCE_CHUNK, ENTITY_KIND_WORK_ITEM,
+        KEY_CHILD_COMMUNITY_IDS, KEY_COMMUNITY_ID, KEY_COMMUNITY_LEVEL, KEY_ENTITY_KIND,
+        KEY_MEMBER_COUNT, KEY_MEMBER_NODE_IDS, KEY_PARENT_COMMUNITY_ID, KEY_TOP_ENTITIES,
+        LIFECYCLE_COLD_ARCHIVE, NEAR_DUP_COSINE_THRESHOLD, STATE_ACTIVE, STATE_ARCHIVED,
+        VECTOR_DENSE, VECTOR_LEXICAL,
+    },
     enrichment::{
         LinkCandidate, auto_link_candidates, dedup_key, derive_clean_title,
         extract_clean_entity_refs, extract_event_start, format_node_endpoint, infer_memory_class,
-        infer_okf_type, infer_record_kind, parse_chunk_parent,
+        infer_okf_type, infer_record_kind, is_dirty_title, parse_chunk_parent,
     },
+    graphrag::{GraphNodeInput, build_communities, sparse_encode_lexical},
     inspect_memory_hygiene,
     v2_ext::{
         EVENT_START_METADATA_KEY, LIFECYCLE_STATE_METADATA_KEY, OKF_TYPE_METADATA_KEY,
@@ -38,8 +48,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-pub const COMPILED_MARKER_KEY: &str = "artesian.compiled_v1";
-pub const ARCHIVE_REASON_KEY: &str = "artesian.archive_reason";
 pub const CONTROL_KIND: &str = "artesian.control.v1";
 pub const CONTROL_ID_PREFIX: &str = "artesian-control-v1:";
 pub const COMPAT_POINT_ID: &str = "__artesian_compat";
@@ -91,6 +99,18 @@ pub(super) struct Args {
     /// Skip Phase 3 graph linking (run only archival/dedup and OKF v0.3 enrichment).
     #[arg(long)]
     pub(super) skip_linking: bool,
+
+    /// Run lossless multi-chunk consolidation, same-scope near-duplicate merging, and relation remapping.
+    #[arg(long)]
+    pub(super) consolidate: bool,
+
+    /// Minimum cosine similarity for same-scope near-duplicate merging (used with --consolidate).
+    #[arg(long, default_value_t = NEAR_DUP_COSINE_THRESHOLD)]
+    pub(super) near_dup_threshold: f32,
+
+    /// Run native Rust GraphRAG Leiden community detection and upsert deterministic CommunityReport points.
+    #[arg(long)]
+    pub(super) build_communities: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,11 +137,20 @@ pub struct CollectionCompileReport {
     pub skipped_invalid_v2_ext: Vec<InvalidV2ExtEntry>,
     pub junk_archived: usize,
     pub exact_dups_archived: usize,
+    pub okf_memory_reclassified: usize,
+    pub dirty_titles_cleaned: usize,
+    pub chunks_consolidated: usize,
+    pub near_dups_consolidated: usize,
+    pub relations_remapped: usize,
     pub enriched_points: usize,
     pub links_part_of_added: usize,
     pub links_supersedes_added: usize,
     pub links_extends_added: usize,
     pub links_complements_added: usize,
+    pub communities_l0: usize,
+    pub communities_l1: usize,
+    pub community_assignments_updated: usize,
+    pub community_reports_upserted: usize,
     pub pending_updates: usize,
     pub applied_updates: usize,
     pub resumed_from_offset: Option<Value>,
@@ -252,19 +281,19 @@ fn classify_skip(
         .unwrap_or("");
     let node_id = non_empty_str(payload.get("node_id")).unwrap_or("");
 
-    if id == COMPAT_POINT_ID || kind == COMPAT_KIND || kind == COMPAT_KIND_V1 || entity_kind == "compat" {
+    if id == COMPAT_POINT_ID || kind == COMPAT_KIND || kind == COMPAT_KIND_V1 || entity_kind == ENTITY_KIND_COMPAT {
         return Some(SkipKind::Compat);
     }
-    if kind == CONTROL_KIND || id.starts_with(CONTROL_ID_PREFIX) || entity_kind == "control" {
+    if kind == CONTROL_KIND || id.starts_with(CONTROL_ID_PREFIX) || entity_kind == ENTITY_KIND_CONTROL {
         return Some(SkipKind::Control);
     }
-    if entity_kind == "evidence_chunk" {
+    if entity_kind == ENTITY_KIND_EVIDENCE_CHUNK {
         return Some(SkipKind::EvidenceChunk);
     }
     if is_true_flag(payload.get("quarantined")) || is_true_flag(meta.get("quarantined")) {
         return Some(SkipKind::Quarantined);
     }
-    if entity_kind == "work_item" || node_id.starts_with("work_item:") {
+    if entity_kind == ENTITY_KIND_WORK_ITEM || node_id.starts_with("work_item:") {
         return Some(SkipKind::WorkItem);
     }
     if is_true_flag(payload.get("immutable"))
@@ -371,28 +400,571 @@ fn derive_active_lifecycle_tier(point: &LoadedPoint) -> &'static str {
 }
 
 fn apply_archive_patch(point: &mut LoadedPoint, reason: String) {
+    apply_archive_patch_with_target(point, reason, None);
+}
+
+fn apply_archive_patch_with_target(
+    point: &mut LoadedPoint,
+    reason: String,
+    consolidated_into: Option<&str>,
+) {
     point.archived_reason = Some(reason.clone());
     point.metadata.insert(
         LIFECYCLE_STATE_METADATA_KEY.to_string(),
-        Value::String("cold_archive".to_string()),
+        Value::String(LIFECYCLE_COLD_ARCHIVE.to_string()),
     );
     point
         .metadata
         .insert(ARCHIVE_REASON_KEY.to_string(), Value::String(reason));
+    if let Some(target) = consolidated_into {
+        point.metadata.insert(
+            CONSOLIDATED_INTO_KEY.to_string(),
+            Value::String(target.to_string()),
+        );
+        point.dirty_patch.insert(
+            CONSOLIDATED_INTO_KEY.to_string(),
+            Value::String(target.to_string()),
+        );
+    }
     point
         .metadata
         .insert(COMPILED_MARKER_KEY.to_string(), Value::String("1".to_string()));
     point
         .dirty_patch
-        .insert("state".to_string(), Value::String("archived".to_string()));
+        .insert("state".to_string(), Value::String(STATE_ARCHIVED.to_string()));
     point.dirty_patch.insert(
         "lifecycle_state".to_string(),
-        Value::String("cold_archive".to_string()),
+        Value::String(LIFECYCLE_COLD_ARCHIVE.to_string()),
     );
     point.dirty_patch.insert(
         "metadata".to_string(),
         Value::Object(point.metadata.clone()),
     );
+}
+
+fn set_patch_if_changed(point: &mut LoadedPoint, key: &str, value: Value) {
+    if point.payload.get(key) != Some(&value) {
+        point.dirty_patch.insert(key.to_string(), value);
+    }
+}
+
+fn is_generic_okf_type(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(s) => {
+            let t = s.trim();
+            t.is_empty() || t.eq_ignore_ascii_case("memory")
+        }
+    }
+}
+
+fn normalize_unit(v: &[f32]) -> Option<Vec<f32>> {
+    let norm = v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return None;
+    }
+    Some(v.iter().map(|x| (*x as f64 / norm) as f32).collect())
+}
+
+fn cosine_unit(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+fn simhash_band(vec: &[f32], seed: u64) -> u16 {
+    let mut sig = 0u16;
+    for bit in 0..16u64 {
+        let mut h = seed.wrapping_add(bit.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut acc = 0.0f32;
+        for (i, &x) in vec.iter().enumerate() {
+            h = h
+                .wrapping_add((i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                .rotate_left(13);
+            h = (h ^ (h >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let sign = if (h & 1) == 0 { 1.0 } else { -1.0 };
+            acc += sign * x;
+        }
+        if acc >= 0.0 {
+            sig |= 1 << bit;
+        }
+    }
+    sig
+}
+
+fn merge_unique_lines(base: &str, addition: &str) -> String {
+    let mut seen: BTreeSet<String> = base
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+        .collect();
+    let mut out = base.trim_end().to_string();
+    for raw in addition.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let key = line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if seen.insert(key) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(raw.trim_end());
+        }
+    }
+    out
+}
+
+fn merge_strings_unique(dst: &mut Vec<String>, src: &[String]) -> bool {
+    let mut seen: BTreeSet<String> = dst.iter().cloned().collect();
+    let before = dst.len();
+    for s in src {
+        let t = s.trim();
+        if !t.is_empty() && seen.insert(t.to_string()) {
+            dst.push(t.to_string());
+        }
+    }
+    dst.len() > before
+}
+
+fn merge_relations_unique(dst: &mut Vec<Relation>, src: &[Relation]) -> bool {
+    let mut seen: BTreeSet<(String, String, String)> = dst
+        .iter()
+        .map(|r| (r.subject.clone(), r.predicate.clone(), r.object.clone()))
+        .collect();
+    let before = dst.len();
+    for rel in src {
+        if dst.len() >= MAX_RELATIONS_PER_RECORD {
+            break;
+        }
+        let key = (rel.subject.clone(), rel.predicate.clone(), rel.object.clone());
+        if seen.insert(key) {
+            dst.push(rel.clone());
+        }
+    }
+    dst.len() > before
+}
+
+fn resolve_remap<'a>(
+    remap: &'a BTreeMap<(String, String, String), String>,
+    tenant: &str,
+    project: &str,
+    node_id: &'a str,
+) -> &'a str {
+    let mut cur = node_id;
+    for _ in 0..16 {
+        let key = (tenant.to_string(), project.to_string(), cur.to_string());
+        if let Some(next) = remap.get(&key) {
+            if next == cur {
+                break;
+            }
+            cur = next.as_str();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn remap_endpoint(
+    raw: &str,
+    remap: &BTreeMap<(String, String, String), String>,
+    tenant: &str,
+    project: &str,
+) -> (String, bool) {
+    let trimmed = raw.trim();
+    if let Some(bare) = trimmed.strip_prefix("node:") {
+        let resolved = resolve_remap(remap, tenant, project, bare);
+        if resolved != bare {
+            return (format_node_endpoint(resolved), true);
+        }
+        return (trimmed.to_string(), false);
+    }
+    let resolved = resolve_remap(remap, tenant, project, trimmed);
+    if resolved != trimmed {
+        (resolved.to_string(), true)
+    } else {
+        (trimmed.to_string(), false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct VectorSchema {
+    named_dense: bool,
+    has_lexical_sparse: bool,
+}
+
+async fn fetch_vector_schema(
+    client: &Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    collection: &str,
+) -> VectorSchema {
+    let url = format!("{base_url}/collections/{collection}");
+    let Ok(resp) = apply_auth(client.get(&url), api_key).send().await else {
+        return VectorSchema {
+            named_dense: true,
+            has_lexical_sparse: false,
+        };
+    };
+    if !resp.status().is_success() {
+        return VectorSchema {
+            named_dense: true,
+            has_lexical_sparse: false,
+        };
+    }
+    let Ok(data) = resp.json::<Value>().await else {
+        return VectorSchema {
+            named_dense: true,
+            has_lexical_sparse: false,
+        };
+    };
+    let params = &data["result"]["config"]["params"];
+    let vectors = &params["vectors"];
+    let named_dense = vectors
+        .as_object()
+        .is_some_and(|m| m.contains_key(VECTOR_DENSE));
+    let has_lexical_sparse = params["sparse_vectors"]
+        .as_object()
+        .is_some_and(|m| m.contains_key(VECTOR_LEXICAL));
+    VectorSchema {
+        named_dense: if vectors.is_null() { true } else { named_dense },
+        has_lexical_sparse,
+    }
+}
+
+fn consolidate_chunks_and_near_dups(
+    loaded: &mut [LoadedPoint],
+    near_dup_threshold: f32,
+    report: &mut CollectionCompileReport,
+) {
+    let mut node_remap: BTreeMap<(String, String, String), String> = BTreeMap::new();
+
+    // 1. Lossless multi-chunk consolidation (`<base>#chunk-1..N` in same scope).
+    let mut chunk_groups: BTreeMap<(String, String, String), Vec<(usize, usize)>> = BTreeMap::new();
+    for (idx, p) in loaded.iter().enumerate() {
+        if p.archived_reason.is_some() {
+            continue;
+        }
+        if let Some((base, chunk_idx)) = parse_chunk_parent(&p.node_id) {
+            chunk_groups
+                .entry((
+                    p.tenant_partition.clone().unwrap_or_default(),
+                    p.project.clone().unwrap_or_default(),
+                    base,
+                ))
+                .or_default()
+                .push((chunk_idx, idx));
+        }
+    }
+
+    for ((tenant, project, _base), mut entries) in chunk_groups {
+        if entries.len() < 2 {
+            continue;
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| loaded[a.1].id.cmp(&loaded[b.1].id)));
+
+        let mut seg_winner = entries[0].1;
+        for &(_, cur_idx) in &entries[1..] {
+            let candidate_merged = merge_unique_lines(&loaded[seg_winner].content, &loaded[cur_idx].content);
+            if candidate_merged.chars().count() <= CONSOLIDATION_ATOMIC_MAX_CHARS {
+                // Absorb cur_idx into seg_winner losslessly.
+                let winner_node_id = loaded[seg_winner].node_id.clone();
+                let absorbed_node_id = loaded[cur_idx].node_id.clone();
+                let absorbed_tags = loaded[cur_idx].tags.clone();
+                let absorbed_refs = loaded[cur_idx].ext.entity_refs.clone();
+                let absorbed_rels = loaded[cur_idx].relations.clone();
+                let absorbed_ev = loaded[cur_idx].evidence_ref.clone();
+                let absorbed_access = loaded[cur_idx].access_count;
+                let absorbed_useful = loaded[cur_idx].useful_count;
+
+                let winner = &mut loaded[seg_winner];
+                let content_changed = candidate_merged != winner.content;
+                winner.content = candidate_merged;
+                winner.access_count = winner.access_count.saturating_add(absorbed_access);
+                winner.useful_count = winner.useful_count.saturating_add(absorbed_useful);
+                let tags_changed = merge_strings_unique(&mut winner.tags, &absorbed_tags);
+                let refs_changed = {
+                    let before = winner.ext.entity_refs.len();
+                    winner.ext.add_entity_refs(absorbed_refs);
+                    winner.ext.entity_refs.len() > before
+                };
+                let rels_changed = merge_relations_unique(&mut winner.relations, &absorbed_rels);
+                let mut ev_changed = false;
+                if winner.evidence_ref.is_none() && absorbed_ev.is_some() {
+                    winner.evidence_ref = absorbed_ev;
+                    ev_changed = true;
+                }
+                if content_changed {
+                    let v = Value::String(winner.content.clone());
+                    set_patch_if_changed(winner, "content", v);
+                }
+                if tags_changed {
+                    let v = json!(winner.tags);
+                    set_patch_if_changed(winner, "tags", v);
+                }
+                if refs_changed {
+                    let v = json!(winner.ext.entity_refs);
+                    set_patch_if_changed(winner, "entity_refs", v);
+                    winner.ext.v = V2_EXT_VERSION;
+                    if let Ok(ser) = serde_json::to_string(&winner.ext) {
+                        winner.metadata.insert(V2_EXT_METADATA_KEY.into(), Value::String(ser));
+                    }
+                    let meta_val = Value::Object(winner.metadata.clone());
+                    set_patch_if_changed(winner, "metadata", meta_val);
+                }
+                if rels_changed {
+                    if let Ok(v) = serde_json::to_value(&winner.relations) {
+                        set_patch_if_changed(winner, "relations", v);
+                    }
+                }
+                if ev_changed {
+                    if let Some(ref ev) = winner.evidence_ref {
+                        let v = Value::String(ev.clone());
+                        set_patch_if_changed(winner, "evidence_ref", v);
+                    }
+                }
+                let access_v = json!(winner.access_count);
+                set_patch_if_changed(winner, "access_count", access_v);
+                let useful_v = json!(winner.useful_count);
+                set_patch_if_changed(winner, "useful_count", useful_v);
+
+                apply_archive_patch_with_target(
+                    &mut loaded[cur_idx],
+                    "consolidated_chunk".to_string(),
+                    Some(&winner_node_id),
+                );
+                node_remap.insert((tenant.clone(), project.clone(), absorbed_node_id), winner_node_id);
+                report.chunks_consolidated += 1;
+            } else {
+                // Start a new minimal atomic segment.
+                seg_winner = cur_idx;
+            }
+        }
+    }
+
+    // 2. Same-scope near-duplicate consolidation (`cosine >= threshold`, same tenant, project, okf_type).
+    let mut nd_groups: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    for (idx, p) in loaded.iter().enumerate() {
+        if p.archived_reason.is_some() || p.dense_vector.is_none() {
+            continue;
+        }
+        let okf = p
+            .okf_type
+            .as_deref()
+            .unwrap_or("Reference")
+            .trim()
+            .to_lowercase();
+        nd_groups
+            .entry((
+                p.tenant_partition.clone().unwrap_or_default(),
+                p.project.clone().unwrap_or_default(),
+                okf,
+            ))
+            .or_default()
+            .push(idx);
+    }
+
+    for ((tenant, project, _okf), indices) in nd_groups {
+        if indices.len() < 2 {
+            continue;
+        }
+        let units: Vec<Option<Vec<f32>>> = indices
+            .iter()
+            .map(|&i| loaded[i].dense_vector.as_deref().and_then(normalize_unit))
+            .collect();
+
+        // Collect candidate index pairs within this bucket (exact for <= 2000, SimHash LSH otherwise).
+        let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
+        if indices.len() <= 2_000 {
+            for a in 0..indices.len() {
+                if units[a].is_none() {
+                    continue;
+                }
+                for b in (a + 1)..indices.len() {
+                    if units[b].is_some() {
+                        candidate_pairs.push((a, b));
+                    }
+                }
+            }
+        } else {
+            let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+            for seed in [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc, 0xdead_beef_cafe_babe] {
+                let mut buckets: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+                for (pos, u) in units.iter().enumerate() {
+                    if let Some(vec) = u {
+                        buckets.entry(simhash_band(vec, seed)).or_default().push(pos);
+                    }
+                }
+                for members in buckets.values() {
+                    if members.len() > 256 {
+                        continue;
+                    }
+                    for i in 0..members.len() {
+                        for j in (i + 1)..members.len() {
+                            let pair = (members[i].min(members[j]), members[i].max(members[j]));
+                            if seen_pairs.insert(pair) {
+                                candidate_pairs.push(pair);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Union-find merge candidates above cosine threshold, picking deterministic best winner.
+        let mut absorbed_into: BTreeMap<usize, usize> = BTreeMap::new();
+        for (a_pos, b_pos) in candidate_pairs {
+            let (Some(va), Some(vb)) = (&units[a_pos], &units[b_pos]) else {
+                continue;
+            };
+            if cosine_unit(va, vb) < near_dup_threshold {
+                continue;
+            }
+            let ia = indices[a_pos];
+            let ib = indices[b_pos];
+            if absorbed_into.contains_key(&ia) || absorbed_into.contains_key(&ib) {
+                continue;
+            }
+            if loaded[ia].archived_reason.is_some() || loaded[ib].archived_reason.is_some() {
+                continue;
+            }
+            // Do not merge different chunks of the same doc here (handled losslessly above).
+            if let (Some((ba, _)), Some((bb, _))) =
+                (parse_chunk_parent(&loaded[ia].node_id), parse_chunk_parent(&loaded[ib].node_id))
+                && ba == bb
+            {
+                continue;
+            }
+            fn rank(p: &LoadedPoint) -> (usize, u64, usize, &str) {
+                (
+                    p.relations.len(),
+                    p.access_count,
+                    p.content.len(),
+                    p.created_at.as_deref().unwrap_or(""),
+                )
+            }
+            let (win_idx, lose_idx) = if rank(&loaded[ia]) > rank(&loaded[ib])
+                || (rank(&loaded[ia]) == rank(&loaded[ib]) && loaded[ia].id <= loaded[ib].id)
+            {
+                (ia, ib)
+            } else {
+                (ib, ia)
+            };
+            absorbed_into.insert(lose_idx, win_idx);
+
+            let winner_id = loaded[win_idx].id.clone();
+            let winner_node_id = loaded[win_idx].node_id.clone();
+            let lose_node_id = loaded[lose_idx].node_id.clone();
+            let lose_content = loaded[lose_idx].content.clone();
+            let lose_tags = loaded[lose_idx].tags.clone();
+            let lose_refs = loaded[lose_idx].ext.entity_refs.clone();
+            let lose_rels = loaded[lose_idx].relations.clone();
+            let lose_ev = loaded[lose_idx].evidence_ref.clone();
+            let lose_access = loaded[lose_idx].access_count;
+            let lose_useful = loaded[lose_idx].useful_count;
+
+            let winner = &mut loaded[win_idx];
+            let merged_content = merge_unique_lines(&winner.content, &lose_content);
+            if merged_content != winner.content {
+                winner.content = merged_content;
+                let v = Value::String(winner.content.clone());
+                set_patch_if_changed(winner, "content", v);
+            }
+            winner.access_count = winner.access_count.saturating_add(lose_access);
+            winner.useful_count = winner.useful_count.saturating_add(lose_useful);
+            let access_v = json!(winner.access_count);
+            set_patch_if_changed(winner, "access_count", access_v);
+            let useful_v = json!(winner.useful_count);
+            set_patch_if_changed(winner, "useful_count", useful_v);
+            if merge_strings_unique(&mut winner.tags, &lose_tags) {
+                let v = json!(winner.tags);
+                set_patch_if_changed(winner, "tags", v);
+            }
+            let before_refs = winner.ext.entity_refs.len();
+            winner.ext.add_entity_refs(lose_refs);
+            if winner.ext.entity_refs.len() > before_refs {
+                let v = json!(winner.ext.entity_refs);
+                set_patch_if_changed(winner, "entity_refs", v);
+                winner.ext.v = V2_EXT_VERSION;
+                if let Ok(ser) = serde_json::to_string(&winner.ext) {
+                    winner.metadata.insert(V2_EXT_METADATA_KEY.into(), Value::String(ser));
+                }
+                let meta_val = Value::Object(winner.metadata.clone());
+                set_patch_if_changed(winner, "metadata", meta_val);
+            }
+            if winner.evidence_ref.is_none() && lose_ev.is_some() {
+                winner.evidence_ref = lose_ev;
+                if let Some(ref ev) = winner.evidence_ref {
+                    let v = Value::String(ev.clone());
+                    set_patch_if_changed(winner, "evidence_ref", v);
+                }
+            }
+            if merge_relations_unique(&mut winner.relations, &lose_rels)
+                && let Ok(v) = serde_json::to_value(&winner.relations)
+            {
+                set_patch_if_changed(winner, "relations", v);
+            }
+
+            apply_archive_patch_with_target(
+                &mut loaded[lose_idx],
+                format!("near_dup_of:{winner_id}"),
+                Some(&winner_node_id),
+            );
+            node_remap.insert((tenant.clone(), project.clone(), lose_node_id), winner_node_id);
+            report.near_dups_consolidated += 1;
+        }
+    }
+
+    // 3. Remap ALL incoming & outgoing relations[] onto surviving node_ids (zero dangling edges!).
+    if !node_remap.is_empty() {
+        for p in loaded.iter_mut() {
+            if p.archived_reason.is_some() || p.relations.is_empty() {
+                continue;
+            }
+            let tenant = p.tenant_partition.as_deref().unwrap_or("");
+            let project = p.project.as_deref().unwrap_or("");
+            let mut changed = false;
+            let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+            let mut updated_rels = Vec::with_capacity(p.relations.len());
+            for rel in &p.relations {
+                let (new_subj, sc) = remap_endpoint(&rel.subject, &node_remap, tenant, project);
+                let (new_obj, oc) = remap_endpoint(&rel.object, &node_remap, tenant, project);
+                if sc || oc {
+                    changed = true;
+                    report.relations_remapped += 1;
+                }
+                let bare_s = new_subj.strip_prefix("node:").unwrap_or(&new_subj);
+                let bare_o = new_obj.strip_prefix("node:").unwrap_or(&new_obj);
+                if bare_s == bare_o {
+                    changed = true;
+                    continue;
+                }
+                let key = (new_subj.clone(), rel.predicate.clone(), new_obj.clone());
+                if !seen.insert(key) {
+                    changed = true;
+                    continue;
+                }
+                let mut next = rel.clone();
+                next.subject = new_subj;
+                next.object = new_obj;
+                updated_rels.push(next);
+            }
+            if changed {
+                updated_rels.truncate(MAX_RELATIONS_PER_RECORD);
+                p.relations = updated_rels;
+                if let Ok(v) = serde_json::to_value(&p.relations) {
+                    set_patch_if_changed(p, "relations", v);
+                }
+            }
+        }
+    }
 }
 
 fn apply_auth(req: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
@@ -481,18 +1053,27 @@ pub(super) async fn run(args: Args) -> Result<()> {
         println!("# artesian memory compile-corpus ({mode})");
         for c in &run_report.collections {
             println!(
-                "  {}: scanned={} pending={} applied={} junk_archived={} dups_archived={} enriched={} links(part_of={}, supersedes={}, extends={}, complements={}) skipped(control={}, compat={}, evidence={}, quarantined={}, immutable={}, exclude_dream={}, work_item={}, inactive={}, compiled={}, invalid_v2_ext={})",
+                "  {}: scanned={} pending={} applied={} junk_archived={} dups_archived={} okf_reclassified={} titles_cleaned={} chunks_merged={} near_dups_merged={} rels_remapped={} enriched={} links(part_of={}, supersedes={}, extends={}, complements={}) communities(L0={}, L1={}, assigned={}, reports={}) skipped(control={}, compat={}, evidence={}, quarantined={}, immutable={}, exclude_dream={}, work_item={}, inactive={}, compiled={}, invalid_v2_ext={})",
                 c.collection,
                 c.points_scanned,
                 c.pending_updates,
                 c.applied_updates,
                 c.junk_archived,
                 c.exact_dups_archived,
+                c.okf_memory_reclassified,
+                c.dirty_titles_cleaned,
+                c.chunks_consolidated,
+                c.near_dups_consolidated,
+                c.relations_remapped,
                 c.enriched_points,
                 c.links_part_of_added,
                 c.links_supersedes_added,
                 c.links_extends_added,
                 c.links_complements_added,
+                c.communities_l0,
+                c.communities_l1,
+                c.community_assignments_updated,
+                c.community_reports_upserted,
                 c.skipped_control,
                 c.skipped_compat,
                 c.skipped_evidence_chunk,
@@ -529,7 +1110,8 @@ async fn compile_collection(
     let scroll_url = format!("{base_url}/collections/{collection}/points/scroll");
     let mut offset = checkpoint.offsets.get(collection).cloned();
     let mut loaded: Vec<LoadedPoint> = Vec::new();
-    let with_vector = !args.skip_linking;
+    let with_vector = !args.skip_linking || args.consolidate || args.build_communities;
+    let mut existing_community_reports: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
 
     loop {
         let mut body = json!({
@@ -572,6 +1154,13 @@ async fn compile_collection(
                 .cloned()
                 .unwrap_or_default();
 
+            // Track existing CommunityReport points so repeat --dry-run reports 0 pending upserts.
+            if non_empty_str(payload.get(KEY_ENTITY_KIND)) == Some(COMMUNITY_REPORT_ENTITY_KIND) {
+                existing_community_reports.insert(id, payload);
+                report.skipped_already_compiled += 1;
+                continue;
+            }
+
             // Pre-check structural skips before parsing v2_ext so control/compat never fail.
             if let Some(skip) = classify_skip(&id, &payload, &meta, None) {
                 match skip {
@@ -583,9 +1172,24 @@ async fn compile_collection(
                     SkipKind::ExcludeFromDream => report.skipped_exclude_from_dream += 1,
                     SkipKind::WorkItem => report.skipped_work_item += 1,
                     SkipKind::Inactive => report.skipped_inactive += 1,
-                    SkipKind::AlreadyCompiled => report.skipped_already_compiled += 1,
+                    SkipKind::AlreadyCompiled => {
+                        let cur_okf = non_empty_str(payload.get(OKF_TYPE_METADATA_KEY))
+                            .or_else(|| non_empty_str(meta.get(OKF_TYPE_METADATA_KEY)));
+                        let cur_title = non_empty_str(meta.get("heading"))
+                            .or_else(|| non_empty_str(meta.get("title")));
+                        let needs_refresh = args.consolidate
+                            || args.build_communities
+                            || is_generic_okf_type(cur_okf)
+                            || cur_title.is_some_and(is_dirty_title);
+                        if !needs_refresh {
+                            report.skipped_already_compiled += 1;
+                            continue;
+                        }
+                    }
                 }
-                continue;
+                if !matches!(skip, SkipKind::AlreadyCompiled) {
+                    continue;
+                }
             }
 
             // Strictly validate existing artesian.v2.ext; NEVER overwrite malformed values.
@@ -760,14 +1364,17 @@ async fn compile_collection(
         }
         let mut ext_changed = false;
 
-        // Clean L0 title (`heading` in metadata when both `heading` and `title` are absent).
+        // Clean L0 title (`heading` in metadata when absent OR dirty).
         let existing_title =
             meta_str(&point.metadata, "heading").or_else(|| meta_str(&point.metadata, "title"));
         let effective_title = match existing_title {
-            Some(t) => Some(t),
-            None => {
+            Some(ref t) if !is_dirty_title(t) => Some(t.clone()),
+            _ => {
                 let derived = derive_clean_title(&point.content);
                 if let Some(ref t) = derived {
+                    if existing_title.is_some() {
+                        report.dirty_titles_cleaned += 1;
+                    }
                     point
                         .metadata
                         .insert("heading".to_string(), Value::String(t.clone()));
@@ -776,36 +1383,35 @@ async fn compile_collection(
             }
         };
 
-        // okf_type (always mirror to indexed top-level payload if absent)
-        let effective_okf_type = match point.okf_type.clone() {
-            Some(existing) => {
-                if non_empty_str(point.payload.get(OKF_TYPE_METADATA_KEY)).is_none() {
-                    point
-                        .dirty_patch
-                        .insert(OKF_TYPE_METADATA_KEY.to_string(), Value::String(existing.clone()));
-                }
-                if non_empty_str(point.metadata.get(OKF_TYPE_METADATA_KEY)).is_none() {
-                    point.metadata.insert(
-                        OKF_TYPE_METADATA_KEY.to_string(),
-                        Value::String(existing.clone()),
-                    );
-                }
-                existing
+        // okf_type (re-classify generic "memory" into semantic OKF v0.3 types; mirror top-level)
+        let effective_okf_type = if is_generic_okf_type(point.okf_type.as_deref()) {
+            let was_generic = point
+                .okf_type
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("memory"));
+            let inferred =
+                infer_okf_type(&point.content, effective_title.as_deref(), &point.tags)
+                    .to_string();
+            if was_generic {
+                report.okf_memory_reclassified += 1;
             }
-            None => {
-                let inferred =
-                    infer_okf_type(&point.content, effective_title.as_deref(), &point.tags)
-                        .to_string();
-                point.okf_type = Some(inferred.clone());
+            point.okf_type = Some(inferred.clone());
+            point.metadata.insert(
+                OKF_TYPE_METADATA_KEY.to_string(),
+                Value::String(inferred.clone()),
+            );
+            set_patch_if_changed(point, OKF_TYPE_METADATA_KEY, Value::String(inferred.clone()));
+            inferred
+        } else {
+            let existing = point.okf_type.clone().unwrap();
+            set_patch_if_changed(point, OKF_TYPE_METADATA_KEY, Value::String(existing.clone()));
+            if non_empty_str(point.metadata.get(OKF_TYPE_METADATA_KEY)).is_none() {
                 point.metadata.insert(
                     OKF_TYPE_METADATA_KEY.to_string(),
-                    Value::String(inferred.clone()),
+                    Value::String(existing.clone()),
                 );
-                point
-                    .dirty_patch
-                    .insert(OKF_TYPE_METADATA_KEY.to_string(), Value::String(inferred.clone()));
-                inferred
             }
+            existing
         };
 
         // record_kind (never sets `record` without non-empty evidence_ref)
@@ -978,11 +1584,22 @@ async fn compile_collection(
             COMPILED_MARKER_KEY.to_string(),
             Value::String("1".to_string()),
         );
-        point.dirty_patch.insert(
-            "metadata".to_string(),
-            Value::Object(point.metadata.clone()),
-        );
-        report.enriched_points += 1;
+        let meta_changed = point.payload.get("metadata").and_then(Value::as_object)
+            != Some(&point.metadata);
+        if meta_changed {
+            point.dirty_patch.insert(
+                "metadata".to_string(),
+                Value::Object(point.metadata.clone()),
+            );
+        }
+        if !point.dirty_patch.is_empty() {
+            report.enriched_points += 1;
+        }
+    }
+
+    // ── Phase 2.5: Lossless Multi-Chunk & Near-Duplicate Consolidation ───────
+    if args.consolidate {
+        consolidate_chunks_and_near_dups(&mut loaded, args.near_dup_threshold, &mut report);
     }
 
     // ── Phase 3: Same-Scope Knowledge Graph Linking ──────────────────────────
@@ -1259,12 +1876,172 @@ async fn compile_collection(
         }
     }
 
+    // ── Phase 4: Native Rust GraphRAG Community Detection & Reports ──────────
+    let mut report_upserts: Vec<Value> = Vec::new();
+    if args.build_communities {
+        let graph_inputs: Vec<GraphNodeInput> = loaded
+            .iter()
+            .filter(|p| p.archived_reason.is_none())
+            .map(|p| GraphNodeInput {
+                id: p.id.clone(),
+                node_id: p.node_id.clone(),
+                tenant_partition: p.tenant_partition.clone(),
+                project: p.project.clone(),
+                title: meta_str(&p.metadata, "heading").or_else(|| meta_str(&p.metadata, "title")),
+                content: p.content.clone(),
+                okf_type: p.okf_type.clone(),
+                entity_refs: p.ext.entity_refs.clone(),
+                tags: p.tags.clone(),
+                relations: p.relations.clone(),
+                dense_vector: p.dense_vector.clone(),
+            })
+            .collect();
+
+        let comm_result = build_communities(&graph_inputs);
+        report.communities_l0 = comm_result.l0_count;
+        report.communities_l1 = comm_result.l1_count;
+
+        let assign_by_id: BTreeMap<&str, &aquifer::graphrag::CommunityAssignment> = comm_result
+            .assignments
+            .iter()
+            .map(|a| (a.point_id.as_str(), a))
+            .collect();
+
+        for p in &mut loaded {
+            if p.archived_reason.is_some() {
+                continue;
+            }
+            if let Some(assign) = assign_by_id.get(p.id.as_str()) {
+                let mut changed = false;
+                let cid_val = Value::String(assign.community_id.clone());
+                if p.payload.get(KEY_COMMUNITY_ID) != Some(&cid_val) {
+                    p.dirty_patch.insert(KEY_COMMUNITY_ID.to_string(), cid_val.clone());
+                    changed = true;
+                }
+                let lvl_val = json!(assign.community_level);
+                if p.payload.get(KEY_COMMUNITY_LEVEL) != Some(&lvl_val) {
+                    p.dirty_patch.insert(KEY_COMMUNITY_LEVEL.to_string(), lvl_val.clone());
+                    changed = true;
+                }
+                if p.metadata.get(KEY_COMMUNITY_ID) != Some(&cid_val)
+                    || p.metadata.get(KEY_COMMUNITY_LEVEL) != Some(&Value::String(assign.community_level.to_string()))
+                {
+                    p.metadata.insert(KEY_COMMUNITY_ID.to_string(), cid_val);
+                    p.metadata.insert(
+                        KEY_COMMUNITY_LEVEL.to_string(),
+                        Value::String(assign.community_level.to_string()),
+                    );
+                    if let Some(ref macro_id) = assign.macro_community_id {
+                        p.metadata.insert(
+                            KEY_PARENT_COMMUNITY_ID.to_string(),
+                            Value::String(macro_id.clone()),
+                        );
+                    }
+                    p.dirty_patch.insert(
+                        "metadata".to_string(),
+                        Value::Object(p.metadata.clone()),
+                    );
+                    changed = true;
+                }
+                if changed {
+                    report.community_assignments_updated += 1;
+                }
+            }
+        }
+
+        let schema = fetch_vector_schema(client, base_url, api_key, collection).await;
+        for cr in comm_result.reports {
+            let mut payload = Map::new();
+            payload.insert("id".into(), Value::String(cr.report_id.clone()));
+            payload.insert("node_id".into(), Value::String(cr.node_id.clone()));
+            payload.insert(KEY_ENTITY_KIND.into(), Value::String(cr.entity_kind.clone()));
+            payload.insert(OKF_TYPE_METADATA_KEY.into(), Value::String(cr.okf_type.clone()));
+            payload.insert("state".into(), Value::String(STATE_ACTIVE.into()));
+            payload.insert("content".into(), Value::String(cr.content.clone()));
+            if let Some(ref tp) = cr.tenant_partition {
+                payload.insert("tenant_partition".into(), Value::String(tp.clone()));
+            }
+            if let Some(ref proj) = cr.project {
+                payload.insert("project".into(), Value::String(proj.clone()));
+            }
+            payload.insert(KEY_COMMUNITY_ID.into(), Value::String(cr.community_id.clone()));
+            payload.insert(KEY_COMMUNITY_LEVEL.into(), json!(cr.community_level));
+            if let Some(ref pid) = cr.parent_community_id {
+                payload.insert(KEY_PARENT_COMMUNITY_ID.into(), Value::String(pid.clone()));
+            }
+            if !cr.child_community_ids.is_empty() {
+                payload.insert(KEY_CHILD_COMMUNITY_IDS.into(), json!(cr.child_community_ids));
+            }
+            payload.insert(KEY_MEMBER_COUNT.into(), json!(cr.member_count));
+            payload.insert(KEY_TOP_ENTITIES.into(), json!(cr.top_entities));
+            payload.insert(KEY_MEMBER_NODE_IDS.into(), json!(cr.member_node_ids));
+            payload.insert("tags".into(), json!(cr.top_entities));
+
+            let mut md = Map::new();
+            md.insert("heading".into(), Value::String(cr.title.clone()));
+            md.insert(KEY_ENTITY_KIND.into(), Value::String(cr.entity_kind.clone()));
+            md.insert(OKF_TYPE_METADATA_KEY.into(), Value::String(cr.okf_type.clone()));
+            md.insert(KEY_COMMUNITY_ID.into(), Value::String(cr.community_id.clone()));
+            md.insert(
+                KEY_COMMUNITY_LEVEL.into(),
+                Value::String(cr.community_level.to_string()),
+            );
+            md.insert(
+                KEY_TOP_ENTITIES.into(),
+                Value::String(serde_json::to_string(&cr.top_entities).unwrap_or_default()),
+            );
+            md.insert(COMPILED_MARKER_KEY.into(), Value::String("1".into()));
+            payload.insert("metadata".into(), Value::Object(md));
+
+            // Idempotency check against existing CommunityReport payload.
+            if let Some(existing) = existing_community_reports.get(&cr.report_id) {
+                if existing.get("content") == payload.get("content")
+                    && existing.get(KEY_COMMUNITY_ID) == payload.get(KEY_COMMUNITY_ID)
+                    && existing.get(KEY_MEMBER_COUNT) == payload.get(KEY_MEMBER_COUNT)
+                    && existing.get(KEY_TOP_ENTITIES) == payload.get(KEY_TOP_ENTITIES)
+                    && existing.get(KEY_MEMBER_NODE_IDS) == payload.get(KEY_MEMBER_NODE_IDS)
+                {
+                    continue;
+                }
+            }
+
+            let Some(dense) = cr.dense_vector else {
+                continue;
+            };
+            let vector_json = if schema.named_dense {
+                let mut vmap = Map::new();
+                vmap.insert(VECTOR_DENSE.into(), json!(dense));
+                if schema.has_lexical_sparse {
+                    let sparse = sparse_encode_lexical(&cr.content);
+                    if !sparse.is_empty() {
+                        let indices: Vec<u32> = sparse.iter().map(|(i, _)| *i).collect();
+                        let values: Vec<f32> = sparse.iter().map(|(_, v)| *v).collect();
+                        vmap.insert(
+                            VECTOR_LEXICAL.into(),
+                            json!({ "indices": indices, "values": values }),
+                        );
+                    }
+                }
+                Value::Object(vmap)
+            } else {
+                json!(dense)
+            };
+
+            report_upserts.push(json!({
+                "id": cr.report_id,
+                "vector": vector_json,
+                "payload": payload,
+            }));
+        }
+        report.community_reports_upserted = report_upserts.len();
+    }
+
     // ── Apply or report payload patches (batched via /points/batch) ─────────
     let dirty: Vec<&LoadedPoint> = loaded
         .iter()
         .filter(|p| !p.dirty_patch.is_empty())
         .collect();
-    report.pending_updates = dirty.len();
+    report.pending_updates = dirty.len() + report_upserts.len();
     if apply && !dirty.is_empty() {
         let batch_url = format!("{base_url}/collections/{collection}/points/batch?wait=true");
         let chunk_size = args.batch_size.clamp(1, 256);
@@ -1292,6 +2069,26 @@ async fn compile_collection(
                 .with_context(|| format!("parse batch payload update response for {collection}"))?;
             if !status.is_success() {
                 bail!("Qdrant batch payload update for {collection} failed ({status}): {data}");
+            }
+            report.applied_updates += chunk.len();
+        }
+    }
+    if apply && !report_upserts.is_empty() {
+        let upsert_url = format!("{base_url}/collections/{collection}/points?wait=true");
+        let chunk_size = args.batch_size.clamp(1, 128);
+        for chunk in report_upserts.chunks(chunk_size) {
+            let body = json!({ "points": chunk });
+            let resp = apply_auth(client.put(&upsert_url).json(&body), api_key)
+                .send()
+                .await
+                .with_context(|| format!("PUT {upsert_url} failed"))?;
+            let status = resp.status();
+            let data: Value = resp
+                .json()
+                .await
+                .with_context(|| format!("parse community report upsert response for {collection}"))?;
+            if !status.is_success() {
+                bail!("Qdrant community report upsert for {collection} failed ({status}): {data}");
             }
             report.applied_updates += chunk.len();
         }
@@ -1343,6 +2140,7 @@ mod tests {
                         }
                         let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
                         let first_line = headers.lines().next().unwrap_or("");
+                        let method = first_line.split_whitespace().next().unwrap_or("");
                         let path = first_line.split_whitespace().nth(1).unwrap_or("");
                         let content_len: usize = headers
                             .lines()
@@ -1364,7 +2162,29 @@ mod tests {
                         let req_json: Value =
                             serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
 
-                        let resp_body = if path.contains("/points/scroll") {
+                        let resp_body = if method == "GET" && path.starts_with("/collections/") {
+                            json!({
+                                "result": {
+                                    "config": {
+                                        "params": {
+                                            "vectors": { "dense": { "size": 3, "distance": "Cosine" } },
+                                            "sparse_vectors": { "lexical_v1": { "modifier": "idf" } }
+                                        }
+                                    }
+                                }
+                            })
+                        } else if method == "PUT" && path.contains("/points") {
+                            let upserts = req_json["points"].as_array().cloned().unwrap_or_default();
+                            let mut pts = st.points.lock().unwrap();
+                            for u in upserts {
+                                if let Some(pos) = pts.iter().position(|p| p["id"] == u["id"]) {
+                                    pts[pos] = u;
+                                } else {
+                                    pts.push(u);
+                                }
+                            }
+                            json!({ "result": { "status": "completed" } })
+                        } else if path.contains("/points/scroll") {
                             let pts = st.points.lock().unwrap().clone();
                             json!({ "result": { "points": pts, "next_page_offset": null } })
                         } else if path.contains("/points/batch") {
@@ -1609,6 +2429,9 @@ mod tests {
             min_link_score: 0.80,
             max_links_per_node: 3,
             skip_linking: false,
+            consolidate: false,
+            near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
+            build_communities: false,
         };
 
         let report = compile_collection(&client, &url, None, "personal", &args, true, &mut checkpoint)
@@ -1718,6 +2541,9 @@ mod tests {
             min_link_score: 0.80,
             max_links_per_node: 3,
             skip_linking: false,
+            consolidate: false,
+            near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
+            build_communities: false,
         };
         let report = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
             .await
@@ -1725,7 +2551,7 @@ mod tests {
         assert_eq!(report.applied_updates, 2);
         let pts = mock.points.lock().unwrap().clone();
         let p0 = pts.iter().find(|p| p["id"] == "meta-only").unwrap();
-        assert_eq!(p0["payload"]["okf_type"], "memory");
+        assert_eq!(p0["payload"]["okf_type"], "Reference");
         assert_eq!(p0["payload"]["trust_tier"], "verified");
         assert_eq!(p0["payload"]["lifecycle_state"], "warm_state");
         assert_eq!(p0["payload"]["event_start"], "2026-04-01T00:00:00Z");
@@ -1737,5 +2563,210 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dry.pending_updates, 0);
+    }
+
+    #[tokio::test]
+    async fn compile_corpus_consolidates_chunks_near_dups_remaps_edges_and_builds_communities() {
+        let initial = vec![
+            // Dirty title + generic okf_type: "memory" + multi-chunk doc
+            json!({
+                "id": "ch1",
+                "vector": { "dense": [0.9, 0.1, 0.0] },
+                "payload": {
+                    "node_id": "doc:alpha#chunk-1",
+                    "entity_kind": "memory",
+                    "okf_type": "memory",
+                    "tenant_partition": "alice:personal",
+                    "project": "homelab",
+                    "state": "active",
+                    "tags": ["qdrant"],
+                    "content": "We decided to keep Qdrant backups on T7 SSD.",
+                    "metadata": { "heading": "[2026-12-12] Summary: ---" }
+                }
+            }),
+            json!({
+                "id": "ch2",
+                "vector": { "dense": [0.89, 0.11, 0.0] },
+                "payload": {
+                    "node_id": "doc:alpha#chunk-2",
+                    "entity_kind": "memory",
+                    "okf_type": "memory",
+                    "tenant_partition": "alice:personal",
+                    "project": "homelab",
+                    "state": "active",
+                    "tags": ["backup"],
+                    "content": "Nightly verification runs at 03:00 UTC.",
+                    "relations": [{
+                        "subject": "doc:alpha#chunk-2",
+                        "predicate": "extends",
+                        "object": "node:other-doc",
+                        "source_node_id": "doc:alpha#chunk-2"
+                    }]
+                }
+            }),
+            // Point linking TO absorbed chunk-2 -> must be remapped to chunk-1!
+            json!({
+                "id": "other-doc",
+                "vector": { "dense": [0.5, 0.5, 0.7] },
+                "payload": {
+                    "node_id": "other-doc",
+                    "entity_kind": "memory",
+                    "okf_type": "Decision",
+                    "tenant_partition": "alice:personal",
+                    "project": "homelab",
+                    "state": "active",
+                    "content": "Retention policy keeps 14 daily snapshots.",
+                    "relations": [{
+                        "subject": "other-doc",
+                        "predicate": "complements",
+                        "object": "node:doc:alpha#chunk-2",
+                        "source_node_id": "other-doc"
+                    }]
+                }
+            }),
+            // Near-duplicate pair in same scope & okf_type (cosine >= 0.99)
+            json!({
+                "id": "nd1",
+                "vector": { "dense": [0.0, 1.0, 0.0] },
+                "payload": {
+                    "node_id": "node:nd1",
+                    "entity_kind": "memory",
+                    "okf_type": "Invariant",
+                    "tenant_partition": "alice:personal",
+                    "project": "homelab",
+                    "state": "active",
+                    "access_count": 5,
+                    "content": "Never print raw API keys in logs."
+                }
+            }),
+            json!({
+                "id": "nd2",
+                "vector": { "dense": [0.01, 0.9999, 0.0] },
+                "payload": {
+                    "node_id": "node:nd2",
+                    "entity_kind": "memory",
+                    "okf_type": "Invariant",
+                    "tenant_partition": "alice:personal",
+                    "project": "homelab",
+                    "state": "active",
+                    "access_count": 0,
+                    "content": "Never print raw API keys in logs.\nAlways use Keychain references."
+                }
+            }),
+            // Same vector in DIFFERENT tenant -> MUST NEVER merge!
+            json!({
+                "id": "bob-nd",
+                "vector": { "dense": [0.0, 1.0, 0.0] },
+                "payload": {
+                    "node_id": "node:bob-nd",
+                    "entity_kind": "memory",
+                    "okf_type": "Invariant",
+                    "tenant_partition": "bob:personal",
+                    "project": "homelab",
+                    "state": "active",
+                    "content": "Never print raw API keys in logs."
+                }
+            }),
+            // New hygiene noise -> archived
+            json!({
+                "id": "noise-prompt",
+                "vector": { "dense": [0.0, 0.0, 1.0] },
+                "payload": {
+                    "node_id": "node:noise-prompt",
+                    "entity_kind": "memory",
+                    "tenant_partition": "alice:personal",
+                    "project": "homelab",
+                    "state": "active",
+                    "content": "Unmatched prompt history row: /status"
+                }
+            }),
+            // Protected immutable record -> never touched!
+            json!({
+                "id": "imm",
+                "vector": { "dense": [0.0, 1.0, 0.0] },
+                "payload": {
+                    "node_id": "node:imm",
+                    "entity_kind": "memory",
+                    "okf_type": "Invariant",
+                    "immutable": true,
+                    "tenant_partition": "alice:personal",
+                    "project": "homelab",
+                    "state": "active",
+                    "content": "Unmatched prompt history row: /status"
+                }
+            }),
+        ];
+
+        let (url, mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["homelab".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: true,
+            consolidate: true,
+            near_dup_threshold: 0.92,
+            build_communities: true,
+        };
+
+        let rep = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(rep.junk_archived, 1);
+        assert_eq!(rep.chunks_consolidated, 1);
+        assert_eq!(rep.near_dups_consolidated, 1);
+        assert!(rep.relations_remapped >= 2);
+        assert!(rep.okf_memory_reclassified >= 1);
+        assert!(rep.dirty_titles_cleaned >= 1);
+        assert!(rep.communities_l0 >= 1);
+        assert!(rep.community_reports_upserted >= 1);
+
+        let pts = mock.points.lock().unwrap().clone();
+        let get = |id: &str| pts.iter().find(|p| p["id"] == id).unwrap().clone();
+
+        // Multi-chunk merged losslessly & absorbed archived with consolidated_into.
+        assert_eq!(get("ch1")["payload"]["state"], "active");
+        assert!(get("ch1")["payload"]["content"].as_str().unwrap().contains("Nightly verification"));
+        assert_eq!(get("ch1")["payload"]["okf_type"], "Decision");
+        assert_eq!(get("ch2")["payload"]["state"], "archived");
+        assert_eq!(get("ch2")["payload"][CONSOLIDATED_INTO_KEY], "doc:alpha#chunk-1");
+
+        // Incoming relation remapped off chunk-2 onto chunk-1.
+        let other_rels = get("other-doc")["payload"]["relations"].as_array().unwrap().clone();
+        assert!(other_rels.iter().any(|r| r["object"] == "node:doc:alpha#chunk-1"));
+        assert!(!other_rels.iter().any(|r| r["object"] == "node:doc:alpha#chunk-2"));
+
+        // Near-dup merged same-scope, bob tenant untouched, immutable untouched.
+        assert_eq!(get("nd1")["payload"]["state"], "active");
+        assert!(get("nd1")["payload"]["content"].as_str().unwrap().contains("Keychain references"));
+        assert_eq!(get("nd2")["payload"]["state"], "archived");
+        assert_eq!(get("nd2")["payload"][CONSOLIDATED_INTO_KEY], "node:nd1");
+        assert_eq!(get("bob-nd")["payload"]["state"], "active");
+        assert_eq!(get("imm")["payload"]["state"], "active");
+        assert_eq!(get("noise-prompt")["payload"]["state"], "archived");
+
+        // CommunityReport point upserted with named dense + lexical_v1 vectors.
+        let report_pts: Vec<_> = pts
+            .iter()
+            .filter(|p| p["payload"]["entity_kind"] == COMMUNITY_REPORT_ENTITY_KIND)
+            .collect();
+        assert!(!report_pts.is_empty());
+        assert_eq!(report_pts[0]["payload"]["okf_type"], COMMUNITY_REPORT_OKF_TYPE);
+        assert!(report_pts[0]["vector"]["dense"].is_array());
+        assert!(report_pts[0]["vector"]["lexical_v1"]["indices"].is_array());
+
+        // Repeat --dry-run MUST report 0 pending updates!
+        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(dry.pending_updates, 0, "repeat dry-run must report 0 pending updates");
     }
 }

@@ -34,6 +34,10 @@ pub enum HygieneKind {
     ChatHeaderStub,
     FenceStub,
     SeparatorOnly,
+    UnmatchedPromptRow,
+    EnvContextWrapper,
+    ChatFillerTurn,
+    SeparatorOrEmptyBody,
 }
 
 impl HygieneKind {
@@ -45,6 +49,10 @@ impl HygieneKind {
             Self::ChatHeaderStub => "chat_header_stub",
             Self::FenceStub => "fence_stub",
             Self::SeparatorOnly => "separator_only",
+            Self::UnmatchedPromptRow => "unmatched_prompt_row",
+            Self::EnvContextWrapper => "env_context_wrapper",
+            Self::ChatFillerTurn => "chat_filler_turn",
+            Self::SeparatorOrEmptyBody => "separator_or_empty_body",
         }
     }
 }
@@ -76,6 +84,25 @@ pub fn inspect_memory_hygiene(content: &str) -> Vec<HygieneFinding> {
             kind: HygieneKind::SeparatorOnly,
             reason: "content is empty or contains only whitespace/separator characters".to_string(),
             sample: sample_snippet(trimmed, 64),
+        });
+        return findings;
+    }
+
+    if let Some(sample) = detect_unmatched_prompt_row(trimmed) {
+        findings.push(HygieneFinding {
+            kind: HygieneKind::UnmatchedPromptRow,
+            reason: "detected unmatched prompt history row or bare slash command".to_string(),
+            sample,
+        });
+        return findings;
+    }
+
+    if let Some(sample) = detect_env_context_wrapper(trimmed) {
+        findings.push(HygieneFinding {
+            kind: HygieneKind::EnvContextWrapper,
+            reason: "detected <environment_context> XML wrapper without substantive fact body"
+                .to_string(),
+            sample,
         });
         return findings;
     }
@@ -113,6 +140,19 @@ pub fn inspect_memory_hygiene(content: &str) -> Vec<HygieneFinding> {
         findings.push(HygieneFinding {
             kind: HygieneKind::HeadingOnlyStub,
             reason: "detected standalone markdown heading with zero body text".to_string(),
+            sample,
+        });
+    } else if let Some(sample) = detect_chat_filler_turn(trimmed) {
+        findings.push(HygieneFinding {
+            kind: HygieneKind::ChatFillerTurn,
+            reason: "detected bare chat filler/acknowledgement turn".to_string(),
+            sample,
+        });
+    } else if let Some(sample) = detect_separator_or_empty_body(trimmed) {
+        findings.push(HygieneFinding {
+            kind: HygieneKind::SeparatorOrEmptyBody,
+            reason: "detected wrapper-only short body (<45 chars) without substantive content"
+                .to_string(),
             sample,
         });
     }
@@ -174,6 +214,219 @@ fn is_fence_line(line: &str) -> Option<&str> {
 fn is_horizontal_rule_or_sep(line: &str) -> bool {
     let t = line.trim();
     t.is_empty() || !t.chars().any(char::is_alphanumeric)
+}
+
+fn strip_xml_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn detect_unmatched_prompt_row(trimmed: &str) -> Option<String> {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("unmatched prompt history row") {
+        return Some(sample_snippet(trimmed, 64));
+    }
+    let single = trimmed.trim();
+    if !single.contains('\n') && single.len() <= 32 {
+        let cmd = single.to_ascii_lowercase();
+        if matches!(
+            cmd.as_str(),
+            "/status"
+                | "/usage"
+                | "/help"
+                | "/clear"
+                | "/exit"
+                | "/quit"
+                | "/model"
+                | "/context"
+                | "/compact"
+                | "/cost"
+                | "/doctor"
+                | "/resume"
+        ) {
+            return Some(sample_snippet(single, 64));
+        }
+    }
+    None
+}
+
+fn detect_env_context_wrapper(trimmed: &str) -> Option<String> {
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("<environment_context") {
+        return None;
+    }
+    let remainder = if let (Some(start), Some(end)) = (
+        lower.find("<environment_context"),
+        lower.rfind("</environment_context>"),
+    ) {
+        let end_after = end + "</environment_context>".len();
+        if end_after <= trimmed.len() && start <= end {
+            format!("{}{}", &trimmed[..start], &trimmed[end_after..])
+        } else {
+            String::new()
+        }
+    } else {
+        strip_xml_tags(trimmed)
+    };
+    let alnum = remainder.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum < 24 {
+        Some(sample_snippet(trimmed, 64))
+    } else {
+        None
+    }
+}
+
+fn detect_chat_filler_turn(trimmed: &str) -> Option<String> {
+    let mut lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_horizontal_rule_or_sep(l) && is_fence_line(l).is_none())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if is_chat_header_line(lines[0]) {
+        lines.remove(0);
+    }
+    if lines.is_empty() || lines.len() > 2 {
+        return None;
+    }
+    let mut joined = lines.join(" ");
+    let lower = joined.to_lowercase();
+    for prefix in [
+        "user:",
+        "assistant:",
+        "system:",
+        "tool:",
+        "human:",
+        "bot:",
+        "me:",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let offset = lower.len() - rest.len();
+            if offset <= joined.len() {
+                joined = joined[offset..].trim().to_string();
+                break;
+            }
+        }
+    }
+    let normalized: String = joined
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if matches!(
+        normalized.as_str(),
+        "ok" | "okay"
+            | "k"
+            | "kk"
+            | "yes"
+            | "no"
+            | "yep"
+            | "yup"
+            | "nope"
+            | "sure"
+            | "thanks"
+            | "thank you"
+            | "thank you so much"
+            | "thx"
+            | "ty"
+            | "got it"
+            | "sounds good"
+            | "looks good"
+            | "lgtm"
+            | "done"
+            | "continue"
+            | "proceed"
+            | "go ahead"
+            | "hi"
+            | "hello"
+            | "hey"
+            | "bye"
+            | "good"
+            | "great"
+            | "nice"
+            | "cool"
+            | "understood"
+            | "noted"
+            | "please continue"
+            | "carry on"
+            | "ок"
+            | "окей"
+            | "да"
+            | "нет"
+            | "угу"
+            | "ага"
+            | "спасибо"
+            | "понял"
+            | "понятно"
+            | "привет"
+            | "пока"
+            | "хорошо"
+            | "ладно"
+            | "продолжай"
+            | "готово"
+    ) {
+        Some(sample_snippet(trimmed, 64))
+    } else {
+        None
+    }
+}
+
+fn detect_separator_or_empty_body(trimmed: &str) -> Option<String> {
+    if trimmed.chars().count() >= 45 {
+        return None;
+    }
+    let has_wrapper = trimmed.contains("```")
+        || trimmed.contains("~~~")
+        || trimmed.contains("---")
+        || trimmed.contains("===")
+        || (trimmed.contains('<') && trimmed.contains('>'))
+        || trimmed.lines().any(is_chat_header_line)
+        || (trimmed.starts_with('[') && has_timestamp_token(trimmed));
+    if !has_wrapper {
+        return None;
+    }
+    let no_xml = strip_xml_tags(trimmed);
+    let mut substantive_chars = 0usize;
+    for line in no_xml.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || is_fence_line(t).is_some()
+            || is_chat_header_line(t)
+            || is_horizontal_rule_or_sep(t)
+        {
+            continue;
+        }
+        let mut s = t.trim_start_matches('#').trim();
+        if s.starts_with('[')
+            && let Some((bracket, rest)) = s.split_once(']')
+            && has_timestamp_token(bracket)
+        {
+            s = rest.trim();
+        }
+        substantive_chars += s.chars().filter(|c| c.is_alphanumeric()).count();
+    }
+    if substantive_chars < 12 {
+        Some(sample_snippet(trimmed, 64))
+    } else {
+        None
+    }
 }
 
 fn detect_process_dump(trimmed: &str) -> Option<String> {
@@ -812,6 +1065,51 @@ mod tests {
                 "false positive on valid fact {fact:?}: {findings:?}"
             );
             assert!(enforce_memory_hygiene(fact, false, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn hygiene_detects_new_noise_kinds_without_false_positives() {
+        assert!(
+            inspect_memory_hygiene("Unmatched prompt history row: /status")
+                .iter()
+                .any(|f| f.kind == HygieneKind::UnmatchedPromptRow)
+        );
+        assert!(
+            inspect_memory_hygiene("/usage")
+                .iter()
+                .any(|f| f.kind == HygieneKind::UnmatchedPromptRow)
+        );
+        assert!(
+            inspect_memory_hygiene(
+                "<environment_context>\n  <cwd>/Users/me</cwd>\n  <shell>zsh</shell>\n</environment_context>"
+            )
+            .iter()
+            .any(|f| f.kind == HygieneKind::EnvContextWrapper)
+        );
+        for filler in ["ok", "thanks!", "User: got it.", "assistant: sure", "спасибо"] {
+            assert!(
+                inspect_memory_hygiene(filler)
+                    .iter()
+                    .any(|f| f.kind == HygieneKind::ChatFillerTurn),
+                "expected ChatFillerTurn for {filler:?}"
+            );
+        }
+        for short_wrap in ["---\n<div/>\n---", "[2026-12-12] ---", "<wrap>hi</wrap>"] {
+            assert!(
+                inspect_memory_hygiene(short_wrap)
+                    .iter()
+                    .any(|f| f.kind == HygieneKind::SeparatorOrEmptyBody),
+                "expected SeparatorOrEmptyBody for {short_wrap:?}"
+            );
+        }
+        for ok in [
+            "Port 6333 is Qdrant REST.",
+            "У Люды есть собака.",
+            "Мужа Люды зовут Влад.",
+            "Qdrant stays on Mac Studio.",
+        ] {
+            assert!(inspect_memory_hygiene(ok).is_empty(), "false positive: {ok}");
         }
     }
 }

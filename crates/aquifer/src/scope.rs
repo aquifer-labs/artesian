@@ -227,7 +227,12 @@ pub(crate) fn canonicalize_project(
 }
 
 pub(crate) fn is_memory_entity(kind: &str) -> bool {
-    matches!(kind, "memory" | "okf_concept")
+    matches!(
+        kind,
+        crate::constants::ENTITY_KIND_MEMORY
+            | "okf_concept"
+            | crate::constants::COMMUNITY_REPORT_ENTITY_KIND
+    )
 }
 
 impl MemoryRecord {

@@ -8,8 +8,8 @@ use qdrant_client::qdrant::{
 
 use super::*;
 
-pub(super) const DENSE: &str = "dense";
-const LEXICAL: &str = "lexical_v1";
+pub(super) const DENSE: &str = crate::constants::VECTOR_DENSE;
+const LEXICAL: &str = crate::constants::VECTOR_LEXICAL;
 
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
@@ -60,20 +60,7 @@ pub(super) fn configure(
 }
 
 fn sparse_encode(text: &str) -> Vec<(u32, f32)> {
-    use sha2::{Digest, Sha256};
-    let mut counts = BTreeMap::<u32, f32>::new();
-    for token in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-    {
-        let digest = Sha256::digest(token.to_lowercase().as_bytes());
-        let index = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
-        *counts.entry(index).or_default() += 1.0;
-    }
-    counts
-        .into_iter()
-        .map(|(index, count)| (index, 1.0 + count.ln()))
-        .collect()
+    crate::graphrag::sparse_encode_lexical(text)
 }
 
 fn vectors(layout: Layout, dense: Vec<f32>, text: Option<&str>) -> Vectors {

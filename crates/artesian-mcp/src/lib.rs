@@ -2,8 +2,18 @@
 
 pub mod cli;
 mod compat;
+mod constants;
 mod governed_session;
 mod mcplog;
+
+pub use constants::CORE_EAGER_TOOLS;
+use constants::{
+    DEFAULT_CONTEXT_INDEX_CHARS, DEFAULT_FIND_LIMIT, DEFAULT_INDEX_LINE_MAX_CHARS,
+    EXPOSURE_CORE_EAGER, EXPOSURE_SECONDARY_LAZY, GOAL_INVARIANT_LIMIT, INVARIANT_TAG,
+    META_CORE_EAGER, META_EXPOSURE, TEAM_OUTPUT_DEFAULT_MAX_CHARS, TEAM_OUTPUT_HARD_MAX_CHARS,
+    TEAM_TASK_AWAIT_DEFAULT_POLL, TEAM_TASK_AWAIT_DEFAULT_TIMEOUT, TEAM_TASK_AWAIT_MAX_POLL,
+    TEAM_TASK_AWAIT_MIN_POLL, TOOL_INSTRUCTIONS,
+};
 
 pub use governed_session::{
     SessionLifecycleAction, SessionLifecycleOutcome, SessionLifecycleRequest, SessionPhase,
@@ -96,18 +106,6 @@ use aquifer::{QdrantVectorStore, QdrantVectorStoreConfig};
 #[cfg(feature = "sqlite-vec")]
 use aquifer::{SqliteVecVectorStore, SqliteVecVectorStoreConfig};
 
-const TOOL_INSTRUCTIONS: &str =
-    "ALWAYS search the project memory before non-trivial work; store durable, reusable learnings.";
-/// Exact 4-tool core eager surface loaded unconditionally for low-friction recall and writes.
-/// All remaining tools in `PluginToolset::Memory` (including future additions) stay secondary
-/// lazy so the eager core never expands beyond these 4 tools.
-pub const CORE_EAGER_TOOLS: &[&str] = &[
-    "memory.context",
-    "memory.store",
-    "memory.revise",
-    "memory.find",
-];
-
 /// Returns `true` if `name` (canonical dotted name or underscore alias) is in `CORE_EAGER_TOOLS`.
 pub fn is_core_eager_tool(name: &str) -> bool {
     let sanitized = sanitize_name(name);
@@ -119,9 +117,9 @@ pub fn is_core_eager_tool(name: &str) -> bool {
 /// Exposure tier label emitted in MCP tool `_meta`.
 pub fn tool_exposure_tier(name: &str) -> &'static str {
     if is_core_eager_tool(name) {
-        "core_eager"
+        EXPOSURE_CORE_EAGER
     } else {
-        "secondary_lazy"
+        EXPOSURE_SECONDARY_LAZY
     }
 }
 
@@ -129,20 +127,12 @@ fn apply_exposure_meta(tool: &mut Tool, canonical_name: &str) {
     let core_eager = is_core_eager_tool(canonical_name);
     let meta = tool.meta.get_or_insert_with(Meta::new);
     meta.0
-        .insert("core_eager".to_string(), serde_json::Value::Bool(core_eager));
+        .insert(META_CORE_EAGER.to_string(), serde_json::Value::Bool(core_eager));
     meta.0.insert(
-        "exposure".to_string(),
+        META_EXPOSURE.to_string(),
         serde_json::Value::String(tool_exposure_tier(canonical_name).to_string()),
     );
 }
-const INVARIANT_TAG: &str = "invariant";
-const GOAL_INVARIANT_LIMIT: usize = 8;
-const TEAM_TASK_AWAIT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const TEAM_TASK_AWAIT_DEFAULT_POLL: Duration = Duration::from_millis(500);
-const TEAM_TASK_AWAIT_MIN_POLL: Duration = Duration::from_millis(50);
-const TEAM_TASK_AWAIT_MAX_POLL: Duration = Duration::from_secs(5);
-const TEAM_OUTPUT_DEFAULT_MAX_CHARS: usize = 4_000;
-const TEAM_OUTPUT_HARD_MAX_CHARS: usize = 64 * 1024;
 const ORCHESTRATION_TOOLS: &[&str] = &[
     "agents.list",
     "orchestrate.bind",
@@ -1186,6 +1176,9 @@ pub struct FindRequest {
     pub task_id: Option<String>,
     pub user_id: Option<String>,
     pub project: Option<String>,
+    /// GraphRAG retrieval mode: `hybrid` (default), `local`, `global`, or `drift`.
+    #[serde(default)]
+    pub mode: Option<aquifer::SearchMode>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1308,6 +1301,9 @@ pub struct AnswerRequest {
     pub collection: Option<String>,
     pub question: String,
     pub limit: Option<usize>,
+    /// GraphRAG retrieval mode: `hybrid` (default), `local`, `global`, or `drift`.
+    #[serde(default)]
+    pub mode: Option<aquifer::SearchMode>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1342,6 +1338,9 @@ pub struct ContextRequest {
     /// Per-call override for access-count write-back. `false` makes recall strictly read-only.
     #[serde(default)]
     pub track_access: Option<bool>,
+    /// GraphRAG retrieval mode: `hybrid` (default), `local`, `global`, or `drift`.
+    #[serde(default)]
+    pub mode: Option<aquifer::SearchMode>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -2176,9 +2175,20 @@ pub async fn answer_memory(
     question: &str,
     limit: usize,
 ) -> anyhow::Result<AnswerResponse> {
+    answer_memory_with_mode(backend, acc, question, limit, aquifer::SearchMode::Hybrid).await
+}
+
+pub async fn answer_memory_with_mode(
+    backend: &dyn MemoryBackend,
+    acc: &AccConfig,
+    question: &str,
+    limit: usize,
+    mode: aquifer::SearchMode,
+) -> anyhow::Result<AnswerResponse> {
     let mut query = MemoryQuery::new(question).with_limit(limit.max(1));
     query.track_access = Some(false);
-    let hits = backend.find(query).await?;
+    query.mode = mode;
+    let hits = aquifer::find_with_mode(backend, query, mode).await?;
     let sources = answer_sources(&hits);
     if let Some(answer) = maybe_llm_answer(acc, question, &hits).await? {
         return Ok(AnswerResponse {
@@ -2714,7 +2724,7 @@ fn validate_mcp_import_relation(
     Ok(())
 }
 
-fn effective_project(requested: Option<String>, configured: Option<&str>) -> String {
+pub fn effective_project(requested: Option<String>, configured: Option<&str>) -> String {
     requested
         .and_then(normalize_project)
         .or_else(|| configured.and_then(normalize_project))
@@ -2723,6 +2733,41 @@ fn effective_project(requested: Option<String>, configured: Option<&str>) -> Str
 
 fn apply_project_scope(query: &mut MemoryQuery, project: &str) {
     query.project = Some(project.to_string());
+}
+
+async fn run_scoped_find(
+    slot: &CollectionSlot,
+    query: MemoryQuery,
+    search_mode: aquifer::SearchMode,
+    expand: bool,
+    limit: usize,
+) -> Result<Vec<SearchHit>, ErrorData> {
+    let expansion_filter =
+        (expand && search_mode == aquifer::SearchMode::Hybrid).then(|| query.clone());
+    let mut hits = aquifer::find_with_mode(slot.backend.as_ref(), query, search_mode)
+        .await
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+    let expanded = expansion_filter.is_some();
+    if let Some(filter) = expansion_filter {
+        hits = aquifer::expand_scoped_neighbors(
+            slot.backend.as_ref(),
+            hits,
+            aquifer::DEFAULT_GRAPH_HOPS,
+            &filter,
+        )
+        .await
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+    }
+    hits.retain(|hit| {
+        aquifer::evidence_is_current(
+            slot.headwater_root.as_deref(),
+            hit.record.evidence_ref.as_deref(),
+        )
+    });
+    if expanded {
+        sort_and_cap_expanded_hits(&mut hits, limit);
+    }
+    Ok(hits)
 }
 
 fn scope_applied(project: &str, user_id: Option<String>, collection: &str) -> ScopeApplied {
@@ -4352,7 +4397,9 @@ impl MemoryServer {
             .await?;
         let query_text = request.query.unwrap_or_default();
         let mut query = MemoryQuery::new(query_text).with_tags(request.tags_all, request.tags_any);
-        query.limit = request.limit.unwrap_or(10);
+        let search_mode = request.mode.unwrap_or(aquifer::SearchMode::Hybrid);
+        query.limit = request.limit.unwrap_or(DEFAULT_FIND_LIMIT);
+        query.mode = search_mode;
         query.node_id = request.node_id;
         query.node_ids = normalize_tags_vec(request.node_ids.unwrap_or_default());
         query.sort_by = request.sort_by;
@@ -4387,32 +4434,7 @@ impl MemoryServer {
             ));
         }
         let requested_limit = query.limit;
-        let expansion_filter = expand.then(|| query.clone());
-        let mut hits = slot
-            .backend
-            .find(query)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let expanded = expansion_filter.is_some();
-        if let Some(filter) = expansion_filter {
-            hits = aquifer::expand_scoped_neighbors(
-                slot.backend.as_ref(),
-                hits,
-                aquifer::DEFAULT_GRAPH_HOPS,
-                &filter,
-            )
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        }
-        hits.retain(|hit| {
-            aquifer::evidence_is_current(
-                slot.headwater_root.as_deref(),
-                hit.record.evidence_ref.as_deref(),
-            )
-        });
-        if expanded {
-            sort_and_cap_expanded_hits(&mut hits, requested_limit);
-        }
+        let hits = run_scoped_find(&slot, query, search_mode, expand, requested_limit).await?;
         let hits: Vec<FindHit> = hits
             .into_iter()
             .map(|hit| find_hit_with_options(hit, slot.native_okf, with_annotations))
@@ -4544,11 +4566,12 @@ impl MemoryServer {
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
-        let response = answer_memory(
+        let response = answer_memory_with_mode(
             slot.backend.as_ref(),
             &self.acc,
             &request.question,
-            request.limit.unwrap_or(10),
+            request.limit.unwrap_or(DEFAULT_FIND_LIMIT),
+            request.mode.unwrap_or(aquifer::SearchMode::Hybrid),
         )
         .await
         .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
@@ -4598,11 +4621,13 @@ impl MemoryServer {
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
-        let index_budget = request.index_chars.unwrap_or(4_000);
-        let hit_limit = request.limit.unwrap_or(10);
+        let index_budget = request.index_chars.unwrap_or(DEFAULT_CONTEXT_INDEX_CHARS);
+        let hit_limit = request.limit.unwrap_or(DEFAULT_FIND_LIMIT);
+        let search_mode = request.mode.unwrap_or(aquifer::SearchMode::Hybrid);
         let mut query =
             MemoryQuery::new(request.query).with_tags(request.tags_all, request.tags_any);
         query.limit = hit_limit;
+        query.mode = search_mode;
         query.track_access = request.track_access;
         let expand = request.expand.unwrap_or(false);
         query.scope = request.scope.map(Into::into);
@@ -4629,32 +4654,7 @@ impl MemoryServer {
             query.tags.push("invariant".into());
             query
         });
-        let expansion_filter = expand.then(|| query.clone());
-        let mut hits = slot
-            .backend
-            .find(query)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let expanded = expansion_filter.is_some();
-        if let Some(filter) = expansion_filter {
-            hits = aquifer::expand_scoped_neighbors(
-                slot.backend.as_ref(),
-                hits,
-                aquifer::DEFAULT_GRAPH_HOPS,
-                &filter,
-            )
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        }
-        hits.retain(|hit| {
-            aquifer::evidence_is_current(
-                slot.headwater_root.as_deref(),
-                hit.record.evidence_ref.as_deref(),
-            )
-        });
-        if expanded {
-            sort_and_cap_expanded_hits(&mut hits, hit_limit);
-        }
+        let hits = run_scoped_find(&slot, query, search_mode, expand, hit_limit).await?;
         let mut index = String::new();
         let mut seen = std::collections::BTreeSet::new();
         let mut remaining = index_budget;
@@ -4672,7 +4672,7 @@ impl MemoryServer {
             let line = format!(
                 "- {}: {}\n",
                 hit.record.node_id,
-                summary.chars().take(240).collect::<String>()
+                summary.chars().take(DEFAULT_INDEX_LINE_MAX_CHARS).collect::<String>()
             );
             if let Some(next) = remaining.checked_sub(line.chars().count()) {
                 index.push_str(&line);
@@ -10933,6 +10933,7 @@ mod tests {
         // Read works on discovered read-only collection and produces ZERO writes (no track_access).
         let found = server
             .memory_find(Parameters(FindRequest {
+                mode: None,
                 record_kind: None,
                 collection: Some("homelab".to_string()),
                 query: Some("homelab dns".to_string()),
@@ -11054,6 +11055,7 @@ mod tests {
         // Excluded and incompatible collections are rejected clearly on explicit access.
         let excluded_err = server
             .memory_find(Parameters(FindRequest {
+                mode: None,
                 record_kind: None,
                 collection: Some("tmp-scratch".to_string()),
                 query: Some("junk".to_string()),
@@ -11082,6 +11084,7 @@ mod tests {
 
         let foreign_err = server
             .memory_find(Parameters(FindRequest {
+                mode: None,
                 record_kind: None,
                 collection: Some("foreign-1536".to_string()),
                 query: Some("x".to_string()),
@@ -11323,6 +11326,7 @@ mod tests {
 
         let find_res = server
             .memory_find(Parameters(FindRequest {
+                mode: None,
                 collection: None,
                 query: Some("anchorquery".to_string()),
                 limit: Some(3),
@@ -11360,6 +11364,7 @@ mod tests {
 
         let ctx_res = server
             .memory_context(Parameters(ContextRequest {
+                mode: None,
                 collection: None,
                 query: "anchorquery".to_string(),
                 limit: Some(3),
@@ -11444,6 +11449,7 @@ mod tests {
         // Default memory.find omits annotations completely.
         let default_find = server
             .memory_find(Parameters(FindRequest {
+                mode: None,
                 collection: None,
                 query: None,
                 tags_all: Vec::new(),
@@ -11474,6 +11480,7 @@ mod tests {
         // Opt-in with_annotations=true returns XML-fenced untrusted annotations.
         let opt_in = server
             .memory_find(Parameters(FindRequest {
+                mode: None,
                 collection: None,
                 query: None,
                 tags_all: Vec::new(),

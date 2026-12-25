@@ -36,6 +36,7 @@ pub const OKF_TYPES: &[&str] = &[
     "Architecture",
     "Preference",
     "Contract",
+    "Observation",
     "Reference",
 ];
 
@@ -78,33 +79,75 @@ pub fn dedup_key(content: &str) -> String {
     format!("{digest:x}")
 }
 
-/// Derive a clean L0 title (`<= 96` chars on a char boundary) from `content`.
-///
-/// Strips leading markdown `#` prefixes, skips raw chat headers like `## [68] assistant`,
-/// separator lines, and fence markers, and collapses internal whitespace.
-pub fn derive_clean_title(content: &str) -> Option<String> {
-    for raw_line in content.lines() {
-        let mut line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+/// Returns `true` when an existing title is dirty and should be re-derived.
+pub fn is_dirty_title(title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || !t.chars().any(char::is_alphanumeric)
+        || t.starts_with("---")
+        || t.starts_with("### ")
+        || t.starts_with("## ")
+        || t.starts_with("# ")
+        || t.starts_with('[')
+            && t.split_once(']')
+                .is_some_and(|(head, _)| head.starts_with("[20") || head.starts_with("[19"))
+}
+
+fn strip_title_wrappers(mut line: &str) -> &str {
+    loop {
+        let prev = line;
+        line = line.trim();
+        if let Some(rest) = line.strip_prefix("---") {
+            line = rest.trim();
         }
-        if line.starts_with("```") || line.starts_with("~~~") {
-            continue;
-        }
-        if is_chat_header_line(line) {
-            continue;
-        }
-        if !line.chars().any(char::is_alphanumeric) {
-            continue;
+        if let Some(rest) = line.strip_suffix("---") {
+            line = rest.trim();
         }
         if line.starts_with('#') {
             line = line.trim_start_matches('#').trim();
         }
+        if line.starts_with('[')
+            && let Some((head, rest)) = line.split_once(']')
+            && (head.starts_with("[20") || head.starts_with("[19"))
+        {
+            let tail = rest.trim();
+            line = tail
+                .strip_prefix("Summary:")
+                .or_else(|| tail.strip_prefix("summary:"))
+                .or_else(|| tail.strip_prefix("SUMMARY:"))
+                .map(str::trim)
+                .unwrap_or(tail);
+        }
         if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             line = rest.trim();
         }
-        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        let cleaned = collapsed.trim_end_matches(':').trim();
+        if line == prev {
+            break;
+        }
+    }
+    line
+}
+
+/// Derive a clean L0 title (`<= 96` chars on a char boundary) from `content`.
+///
+/// Strips leading markdown `#` prefixes, timestamped `[2026-...] Summary:` headers,
+/// `--- ... ---` wrappers, raw chat headers like `## [68] assistant`,
+/// separator lines, and fence markers, and collapses internal whitespace.
+pub fn derive_clean_title(content: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("```") || line.starts_with("~~~") {
+            continue;
+        }
+        if is_chat_header_line(line) || !line.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let unwrapped = strip_title_wrappers(line);
+        let collapsed = unwrapped.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cleaned = collapsed
+            .trim_matches(|c: char| matches!(c, '-' | '=' | '*'))
+            .trim_end_matches(':')
+            .trim();
         if cleaned.is_empty() || !cleaned.chars().any(char::is_alphanumeric) {
             continue;
         }
@@ -176,6 +219,7 @@ pub fn infer_okf_type(content: &str, title: Option<&str>, tags: &[String]) -> &'
             "architecture" | "arch" => return "Architecture",
             "preference" | "pref" => return "Preference",
             "contract" | "sla" | "slo" => return "Contract",
+            "observation" | "obs" | "metric" | "status" => return "Observation",
             _ => {}
         }
     }
@@ -309,6 +353,28 @@ pub fn infer_okf_type(content: &str, title: Option<&str>, tags: &[String]) -> &'
         ],
     ) {
         return "Preference";
+    }
+    if contains_any(
+        &combined,
+        &[
+            "observed ",
+            "observation",
+            "measured ",
+            "latency ",
+            "throughput",
+            "disk usage",
+            "memory usage",
+            "status:",
+            "health check",
+            "snapshot shows",
+            "count:",
+            "benchmark",
+            "наблюдение",
+            "замер",
+            "метрика",
+        ],
+    ) {
+        return "Observation";
     }
     "Reference"
 }
@@ -734,6 +800,14 @@ mod tests {
             derive_clean_title("## [68] assistant 14:22\n## Qdrant Backup Invariant:\nAlways verify snapshots."),
             Some("Qdrant Backup Invariant".into())
         );
+        assert_eq!(
+            derive_clean_title("---\n[2026-12-12 09:00:00] Summary: ### Node Health Check ---"),
+            Some("Node Health Check".into())
+        );
+        assert!(is_dirty_title("---"));
+        assert!(is_dirty_title("[2026-12-12] Summary: foo"));
+        assert!(is_dirty_title("### Heading"));
+        assert!(!is_dirty_title("Qdrant Backup Invariant"));
         let long_ru = format!("# {}", "Очень длинное русское описание архитектурного решения ".repeat(4));
         let title = derive_clean_title(&long_ru).unwrap();
         assert!(title.chars().count() <= TITLE_MAX_CHARS);

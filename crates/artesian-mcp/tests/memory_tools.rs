@@ -420,6 +420,7 @@ async fn memory_tools_store_and_find_with_files_backend() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            mode: None,
             record_kind: None,
             collection: None,
             tags_all: Vec::new(),
@@ -454,6 +455,7 @@ async fn memory_tools_store_and_find_with_files_backend() {
 
     let answer = server
         .memory_answer(Parameters(AnswerRequest {
+            mode: None,
             collection: None,
             question: "What round trip does MCP remember?".to_string(),
             limit: Some(1),
@@ -505,6 +507,7 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            mode: None,
             record_kind: None,
             collection: None,
             tags_all: Vec::new(),
@@ -618,6 +621,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let default_find = server
         .memory_find(Parameters(FindRequest {
+            mode: None,
             record_kind: None,
             collection: None,
             tags_all: Vec::new(),
@@ -647,6 +651,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let capped_find = server
         .memory_find(Parameters(FindRequest {
+            mode: None,
             record_kind: None,
             collection: None,
             tags_all: Vec::new(),
@@ -676,6 +681,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
 
     let expanded_find = server
         .memory_find(Parameters(FindRequest {
+            mode: None,
             record_kind: None,
             collection: None,
             tags_all: Vec::new(),
@@ -2260,6 +2266,7 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
 
     let found = server
         .memory_find(Parameters(FindRequest {
+            mode: None,
             record_kind: None,
             collection: None,
             tags_all: Vec::new(),
@@ -3026,6 +3033,7 @@ async fn memory_learn_and_skills_list() {
     // Pin to AlphaSkill's node_id so the query is exact and BetaSkill is excluded.
     let found = server
         .memory_find(Parameters(FindRequest {
+            mode: None,
             record_kind: None,
             collection: None,
             tags_all: Vec::new(),

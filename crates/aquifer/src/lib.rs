@@ -8,6 +8,7 @@ mod backfill;
 mod chunking;
 #[cfg(feature = "vector")]
 mod compat;
+pub mod constants;
 pub mod control;
 pub mod decay;
 pub mod enrichment;
@@ -20,6 +21,7 @@ pub use evidence::evidence_is_current;
 mod files;
 mod goal;
 pub mod graph;
+pub mod graphrag;
 mod harness_import;
 #[cfg(feature = "vector")]
 mod headwater_coverage;
@@ -87,7 +89,7 @@ pub use enrichment::{
     COMPLEMENTS_STRONG_THRESHOLD, DEFAULT_MIN_LINK_SCORE, EXTENDS_LINK_THRESHOLD,
     EnrichmentSummary, LinkCandidate, OKF_TYPES, TITLE_MAX_CHARS, auto_link_candidates, dedup_key,
     derive_clean_title, enrich_record_metadata, extract_clean_entity_refs, extract_event_start,
-    infer_memory_class, infer_okf_type, infer_record_kind, parse_chunk_parent,
+    infer_memory_class, infer_okf_type, infer_record_kind, is_dirty_title, parse_chunk_parent,
 };
 pub use entity::{EntityIndex, extract_entities};
 pub use episode::EpisodeIndex;
@@ -107,6 +109,11 @@ pub use graph::{
     expand_scoped_neighbors_with_options, inverse_work_item_predicate, is_curated_predicate,
     is_work_item_predicate, is_work_item_record, scan_work_item_refs_page,
     validate_curated_predicate, validate_two_layer_relation, work_item_edges_for_key,
+};
+pub use graphrag::{
+    COMMUNITY_UUID_NAMESPACE, CommunityAssignment, CommunityBuildResult, CommunityReport,
+    GraphNodeInput, SearchMode, build_communities, deterministic_uuid_v5, find_with_mode,
+    is_community_report_hit, sparse_encode_lexical,
 };
 pub use harness_import::{
     HarnessKind, HarnessMemoryCandidate, HarnessParseReport, parse_harness_candidates,

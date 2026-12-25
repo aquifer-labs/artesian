@@ -496,6 +496,9 @@ pub struct MemoryQuery {
     /// When `true`, include historical/superseded/retracted/archived/T4 records.
     #[serde(default)]
     pub include_history: bool,
+    /// GraphRAG retrieval mode (`hybrid`, `local`, `global`, `drift`).
+    #[serde(default)]
+    pub mode: crate::SearchMode,
 }
 
 const fn default_true() -> bool {
@@ -525,6 +528,7 @@ impl MemoryQuery {
             with_annotations: false,
             latest_only: true,
             include_history: false,
+            mode: crate::SearchMode::Hybrid,
         }
     }
 
