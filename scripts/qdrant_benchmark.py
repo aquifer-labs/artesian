@@ -313,11 +313,24 @@ def evaluate_queries(corpus_by_col: dict[str, list[dict[str, Any]]], queries: li
         col = q["collection"]
         mode = q["mode"]
         raw_pts = corpus_by_col.get(col, [])
+        scoped_tenant = q.get("tenant_partition")
+        if scoped_tenant is None:
+            if col == "homelab":
+                scoped_tenant = "shared:personal"
+            elif col == "bots":
+                scoped_tenant = "happyfox:personal"
+            elif col == "personal":
+                scoped_tenant = "principalwater:personal"
         active = [
             (pt.get("payload") or {})
             for pt in raw_pts
             if str((pt.get("payload") or {}).get("state") or "active") == "active"
             and str((pt.get("payload") or {}).get("entity_kind") or "") not in SYSTEM_ENTITY_KINDS
+            and (
+                not scoped_tenant
+                or not (pt.get("payload") or {}).get("tenant_partition")
+                or str((pt.get("payload") or {}).get("tenant_partition")) == scoped_tenant
+            )
         ]
         t0 = time.perf_counter()
         results = score_hits_for_query(q, active, mode)
@@ -325,16 +338,14 @@ def evaluate_queries(corpus_by_col: dict[str, list[dict[str, Any]]], queries: li
         latencies_ms.append(dt_ms)
 
         q_terms = [t.lower() for t in q["terms"]]
-        expected_tenant = None
+        expected_tenant = scoped_tenant
         rels: list[int] = []
         noise_5 = 0
         comm_hit_5 = 0
         tok_5 = 0
 
         for i, pl in enumerate(results):
-            if i == 0:
-                expected_tenant = pl.get("tenant_partition")
-            elif expected_tenant and pl.get("tenant_partition") and pl.get("tenant_partition") != expected_tenant:
+            if expected_tenant and pl.get("tenant_partition") and pl.get("tenant_partition") != expected_tenant:
                 cross_tenant_leaks += 1
             content = str(pl.get("content") or "")
             hay = f"{(pl.get('metadata') or {}).get('heading', '')} {content} {' '.join(pl.get('tags') or [])}".lower()

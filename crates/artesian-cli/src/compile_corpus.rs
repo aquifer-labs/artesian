@@ -313,10 +313,7 @@ fn classify_skip(
         .or_else(|| non_empty_str(meta.get(LIFECYCLE_STATE_METADATA_KEY)))
         .unwrap_or("");
     if state != "active"
-        || matches!(
-            lifecycle,
-            "archived" | "retracted" | "cold_archive" | "superseded"
-        )
+        || matches!(lifecycle, "archived" | "retracted" | "superseded")
     {
         return Some(SkipKind::Inactive);
     }
@@ -1205,13 +1202,13 @@ async fn compile_collection(
                 }
             };
 
-            // Re-check v2_ext-backed flags (`immutable`, `exclude_from_dream`).
-            if let Some(skip) = classify_skip(&id, &payload, &meta, Some(&ext)) {
-                match skip {
-                    SkipKind::Immutable => report.skipped_immutable += 1,
-                    SkipKind::ExcludeFromDream => report.skipped_exclude_from_dream += 1,
-                    _ => report.skipped_inactive += 1,
-                }
+            // Re-check v2_ext-backed flags ONLY (`immutable`, `exclude_from_dream`).
+            if ext.immutable == Some(true) {
+                report.skipped_immutable += 1;
+                continue;
+            }
+            if ext.exclude_from_dream == Some(true) {
+                report.skipped_exclude_from_dream += 1;
                 continue;
             }
 
@@ -2768,5 +2765,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dry.pending_updates, 0, "repeat dry-run must report 0 pending updates");
+    }
+
+    #[tokio::test]
+    async fn compile_corpus_reprocesses_v1_compiled_active_cold_archive_points() {
+        let initial = vec![
+            json!({
+                "id": "v1-active-cold",
+                "vector": { "dense": [0.9, 0.1, 0.0] },
+                "payload": {
+                    "node_id": "doc:legacy#chunk-1",
+                    "entity_kind": "memory",
+                    "okf_type": "memory",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "lifecycle_state": "cold_archive",
+                    "metadata": {
+                        "artesian.compiled_v1": "1",
+                        "heading": "Legacy Chunk",
+                        "okf_type": "memory",
+                        "lifecycle_state": "cold_archive"
+                    },
+                    "content": "Decision: keep backup verification enabled for Qdrant snapshots."
+                }
+            }),
+            json!({
+                "id": "v1-active-cold-2",
+                "vector": { "dense": [0.9, 0.1, 0.0] },
+                "payload": {
+                    "node_id": "doc:legacy#chunk-2",
+                    "entity_kind": "memory",
+                    "okf_type": "memory",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "lifecycle_state": "cold_archive",
+                    "metadata": {
+                        "artesian.compiled_v1": "1",
+                        "heading": "Legacy Chunk 2",
+                        "okf_type": "memory",
+                        "lifecycle_state": "cold_archive"
+                    },
+                    "content": "Always check SHA-256 checksums after snapshot export."
+                }
+            }),
+            json!({
+                "id": "v1-active-peer",
+                "vector": { "dense": [0.85, 0.15, 0.0] },
+                "payload": {
+                    "node_id": "doc:peer-qdrant",
+                    "entity_kind": "memory",
+                    "okf_type": "Reference",
+                    "tenant_partition": "alice:personal",
+                    "project": "ops",
+                    "state": "active",
+                    "lifecycle_state": "cold_archive",
+                    "metadata": {
+                        "artesian.compiled_v1": "1",
+                        "heading": "Qdrant Snapshot Storage",
+                        "okf_type": "Reference",
+                        "lifecycle_state": "cold_archive"
+                    },
+                    "content": "Store verified Qdrant snapshot archives on /Volumes/t7_ssd with SHA-256 manifests."
+                }
+            }),
+        ];
+
+        let (url, mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["homelab".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: false,
+            consolidate: true,
+            near_dup_threshold: 0.92,
+            build_communities: true,
+        };
+
+        let rep = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(rep.skipped_inactive, 0, "state=active + cold_archive must not be skipped");
+        assert_eq!(rep.chunks_consolidated, 1);
+        assert!(rep.okf_memory_reclassified >= 1);
+        assert!(rep.communities_l0 >= 1);
+        assert!(rep.community_reports_upserted >= 1);
+
+        let pts = mock.points.lock().unwrap().clone();
+        let c1 = pts.iter().find(|p| p["id"] == "v1-active-cold").unwrap();
+        assert_eq!(c1["payload"]["okf_type"], "Decision");
+        assert!(c1["payload"]["content"].as_str().unwrap().contains("SHA-256"));
+        let c2 = pts.iter().find(|p| p["id"] == "v1-active-cold-2").unwrap();
+        assert_eq!(c2["payload"]["state"], "archived");
+
+        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(dry.pending_updates, 0, "repeat dry-run must report 0 pending updates");
+        assert_eq!(dry.community_reports_upserted, 0, "repeat dry-run must not re-upsert reports");
     }
 }
