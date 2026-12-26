@@ -40,9 +40,9 @@ pub mod text_quality;
 pub mod upkeep;
 pub use okf::{
     ChunkReconstructStats, OkfBackend, OkfBundleExportReport, OkfBundleImportReport,
-    OkfBundleValidationReport, OkfConceptVerification, OkfContext, okf_context,
-    okf_export_bundle, okf_import_bundle, okf_validate_bundle, okf_verify_concept,
-    publication as okf_publication, reconstruct_parent_chunks,
+    OkfBundleValidationReport, OkfConceptVerification, OkfContext, okf_context, okf_export_bundle,
+    okf_import_bundle, okf_validate_bundle, okf_verify_concept, publication as okf_publication,
+    reconstruct_parent_chunks,
 };
 #[cfg(feature = "pgvector")]
 mod pgvector;
@@ -83,7 +83,8 @@ pub use backfill::{
 };
 pub use chunking::{Chunk, ChunkConfig, chunk_text};
 #[cfg(feature = "vector")]
-pub use compat::{COMPAT_POINT_ID, CollectionCompat};
+pub use compat::CollectionCompat;
+pub use constants::COMPAT_POINT_ID;
 pub use decay::{DecayConfig, retrieval_strength};
 pub use enrichment::{
     COMPLEMENTS_STRONG_THRESHOLD, DEFAULT_MIN_LINK_SCORE, EXTENDS_LINK_THRESHOLD,
@@ -104,11 +105,11 @@ pub use files::{
 pub use graph::{
     CURATED_PREDICATES, ComputedWorkItemEdge, DEFAULT_GRAPH_HOPS, FallbackMatch,
     FallbackMatchReason, FallbackPageRequest, GRAPH_EXPANSION_LIMIT, GRAPH_SCAN_LIMIT,
-    MAX_GRAPH_HOPS, MAX_RELATIONS_PER_RECORD, Relation, WORK_ITEM_PREDICATES,
-    WorkItemFallbackPage, expand_hits_with_neighbors, expand_scoped_neighbors,
-    expand_scoped_neighbors_with_options, inverse_work_item_predicate, is_curated_predicate,
-    is_work_item_predicate, is_work_item_record, scan_work_item_refs_page,
-    validate_curated_predicate, validate_two_layer_relation, work_item_edges_for_key,
+    MAX_GRAPH_HOPS, MAX_RELATIONS_PER_RECORD, Relation, WORK_ITEM_PREDICATES, WorkItemFallbackPage,
+    expand_hits_with_neighbors, expand_scoped_neighbors, expand_scoped_neighbors_with_options,
+    inverse_work_item_predicate, is_curated_predicate, is_work_item_predicate, is_work_item_record,
+    scan_work_item_refs_page, validate_curated_predicate, validate_two_layer_relation,
+    work_item_edges_for_key,
 };
 pub use graphrag::{
     COMMUNITY_UUID_NAMESPACE, CommunityAssignment, CommunityBuildResult, CommunityReport,
@@ -157,6 +158,13 @@ pub use tag_counts::TagCount;
 pub use tag_schema::{
     TagSchema, TagSchemaMode, TagSeparatorStyle, TagValidationOutcome, apply_tag_schema,
 };
+pub use task_ref::{
+    BUILTIN_PROVIDERS, LEGACY_TASK_PREFIX, MAX_PARSE_INPUT_BYTES, MAX_TASK_REF_CHARS,
+    MAX_WORK_ITEM_NODE_CHARS, ParseTaskRefsConfig, ParsedTaskRefs, TaskRef, TrackerPatternRule,
+    UrlValidationPolicy, WORK_ITEM_PREFIX, WorkItemKey, encode_path_segment, encode_query_value,
+    is_work_item_or_task_target, parse_task_refs, render_task_url, validate_external_url,
+    validate_work_item_node_id,
+};
 pub use temporal::{
     apply_knowledge_supersession, apply_recency_decay, entity_timeline, sort_hits_by_event_time,
 };
@@ -183,23 +191,6 @@ pub use upgrade::{
     HeadwaterExportReport, HeadwaterVerifyReport, MigrationReport, SnapshotReport,
     export_headwater_bundle, migration_manifest_path, verify_headwater_bundle,
 };
-pub use task_ref::{
-    BUILTIN_PROVIDERS, LEGACY_TASK_PREFIX, MAX_PARSE_INPUT_BYTES, MAX_TASK_REF_CHARS,
-    MAX_WORK_ITEM_NODE_CHARS, ParseTaskRefsConfig, ParsedTaskRefs, TaskRef, TrackerPatternRule,
-    UrlValidationPolicy, WORK_ITEM_PREFIX, WorkItemKey, encode_path_segment, encode_query_value,
-    is_work_item_or_task_target, parse_task_refs, render_task_url, validate_external_url,
-    validate_work_item_node_id,
-};
-pub use v2_ext::{
-    EVENT_START_METADATA_KEY, EXPIRES_AT_METADATA_KEY, FeedbackKind, FeedbackReason,
-    GENERATED_BY_METADATA_KEY, INDEXED_TASK_REFS_LIMIT, InferMode, LIFECYCLE_STATE_METADATA_KEY,
-    LifecycleState, LocalAnnotation, MAX_SECONDARY_REFS_PER_RECORD, MAX_WORK_ITEM_TITLE_CHARS,
-    OKF_TYPE_METADATA_KEY, STALE_AFTER_METADATA_KEY, STATE_KEY_METADATA_KEY,
-    TRUST_TIER_METADATA_KEY, V2_EXT_METADATA_KEY, V2_EXT_VERSION, V2Ext, WORK_ITEM_STATUSES,
-    WorkItemExt, WorkItemRef, WriteHygieneOptions, WriteHygieneReport, extract_entity_refs,
-    format_untrusted_annotations, record_annotation, record_feedback,
-    strip_annotations_from_metadata, validate_write_hygiene,
-};
 #[cfg(feature = "vector")]
 pub use upgrade::{
     MigrationPlan, VectorCollectionAdmin, default_migration_collection, migrate_headwater_bundle,
@@ -212,6 +203,16 @@ pub use upkeep::{
     UPKEEP_STATE_FILE, UpkeepEvictMode, UpkeepOutcome, UpkeepPolicy, UpkeepReport,
     UpkeepRunOptions, UpkeepSkipReason, UpkeepState, default_upkeep_state_path, load_upkeep_state,
     run_upkeep, save_upkeep_state, upkeep_state_path_for,
+};
+pub use v2_ext::{
+    EVENT_START_METADATA_KEY, EXPIRES_AT_METADATA_KEY, FeedbackKind, FeedbackReason,
+    GENERATED_BY_METADATA_KEY, INDEXED_TASK_REFS_LIMIT, InferMode, LIFECYCLE_STATE_METADATA_KEY,
+    LifecycleState, LocalAnnotation, MAX_SECONDARY_REFS_PER_RECORD, MAX_WORK_ITEM_TITLE_CHARS,
+    OKF_TYPE_METADATA_KEY, STALE_AFTER_METADATA_KEY, STATE_KEY_METADATA_KEY,
+    TRUST_TIER_METADATA_KEY, V2_EXT_METADATA_KEY, V2_EXT_VERSION, V2Ext, WORK_ITEM_STATUSES,
+    WorkItemExt, WorkItemRef, WriteHygieneOptions, WriteHygieneReport, extract_entity_refs,
+    format_untrusted_annotations, record_annotation, record_feedback,
+    strip_annotations_from_metadata, validate_write_hygiene,
 };
 #[cfg(feature = "vector")]
 pub use vector::{

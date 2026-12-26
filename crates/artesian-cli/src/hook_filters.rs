@@ -144,13 +144,14 @@ pub(crate) fn is_trivial_ack(text: &str) -> bool {
     }
     let tokens: Vec<String> = clean
         .to_lowercase()
-        .split(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ';' | ':' | '!' | '?' | '.' | '…')
-        })
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '!' | '?' | '.' | '…'))
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect();
-    (1..=3).contains(&tokens.len()) && tokens.iter().all(|w| TRIVIAL_ACK_WORDS.contains(&w.as_str()))
+    (1..=3).contains(&tokens.len())
+        && tokens
+            .iter()
+            .all(|w| TRIVIAL_ACK_WORDS.contains(&w.as_str()))
 }
 
 /// True for host background/routine/watchdog envelopes and empty/ack noise.
@@ -287,7 +288,11 @@ fn strip_openbot_tag(s: &str) -> Option<String> {
     let close_tag = format!("</openbot_{tag_suffix}>");
     let after_open = &rest[name_end + 1..];
     let close_idx = after_open.find(&close_tag)?;
-    Some(after_open[close_idx + close_tag.len()..].trim_start().to_string())
+    Some(
+        after_open[close_idx + close_tag.len()..]
+            .trim_start()
+            .to_string(),
+    )
 }
 
 fn strip_mail_header(s: &str) -> Option<String> {
@@ -551,9 +556,7 @@ mod tests {
         assert!(is_non_anchor_prompt(
             "[Orca sent this automation run.] check status"
         ));
-        assert!(is_non_anchor_prompt(
-            "[Orca: Item TASK-12 is In progress]"
-        ));
+        assert!(is_non_anchor_prompt("[Orca: Item TASK-12 is In progress]"));
         assert!(is_non_anchor_prompt("[Routine: daily digest]"));
         assert!(!is_non_anchor_prompt(
             "Implement scoped candidate queue with 0600 permissions"
@@ -602,8 +605,9 @@ mod tests {
             .expect("salient invariant");
         assert_eq!(inv.kind, SalienceKind::Invariant);
 
-        let fix = detect_salience("Root cause was missing frontmatter detection; fixed by scanner.")
-            .expect("salient fix");
+        let fix =
+            detect_salience("Root cause was missing frontmatter detection; fixed by scanner.")
+                .expect("salient fix");
         assert_eq!(fix.kind, SalienceKind::Fix);
     }
 }

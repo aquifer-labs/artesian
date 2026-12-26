@@ -61,7 +61,10 @@ async fn sixteen_processes_mint_unique_local_ids_without_duplicates() {
             .lines()
             .find_map(|l| l.strip_prefix("MINTED_ID="))
             .expect("child printed MINTED_ID");
-        assert!(line.starts_with("local:T-"), "expected canonical local id, got {line}");
+        assert!(
+            line.starts_with("local:T-"),
+            "expected canonical local id, got {line}"
+        );
         assert!(ids.insert(line.to_string()), "duplicate id minted: {line}");
     }
     assert_eq!(ids.len(), 16);
@@ -143,7 +146,10 @@ async fn blocked_blocker_keeps_dependent_non_eligible_until_done() {
 
     let tasks = store.list().await.unwrap();
     let dep = tasks.iter().find(|t| t.id == "local:T-002").unwrap();
-    assert!(!dep.is_dispatch_eligible(&tasks), "Blocked blocker must not unlock dependent");
+    assert!(
+        !dep.is_dispatch_eligible(&tasks),
+        "Blocked blocker must not unlock dependent"
+    );
     assert!(
         store
             .claim(ClaimRequest {
@@ -213,7 +219,10 @@ async fn crash_pending_sync_recovery_and_work_item_vector_indexing() {
         .await
         .unwrap()
         .expect("T-001 indexed as work_item");
-    assert_eq!(rec1.metadata.get("entity_kind").map(String::as_str), Some("work_item"));
+    assert_eq!(
+        rec1.metadata.get("entity_kind").map(String::as_str),
+        Some("work_item")
+    );
     assert_eq!(rec1.task_id.as_deref(), Some("local:T-001"));
     assert!(rec1.relations.iter().any(|r| {
         r.subject == "work_item:local:T-001"
@@ -320,7 +329,11 @@ impl MemoryBackend for RecordingWorkItemBackend {
         let id = MemoryId::new(format!(
             "rec-{idx}-{}-{}",
             memory.user_id.as_deref().unwrap_or("none"),
-            memory.project.as_deref().unwrap_or("none").replace('/', "_")
+            memory
+                .project
+                .as_deref()
+                .unwrap_or("none")
+                .replace('/', "_")
         ));
         let now = memory.created_at.unwrap_or_else(Utc::now);
         let mut record = MemoryRecord::new(
@@ -369,7 +382,8 @@ impl MemoryBackend for RecordingWorkItemBackend {
 /// identical local:T-001 tasks in separate projects do not overwrite one another,
 /// and ambiguous missing/conflicting scope is rejected.
 #[tokio::test]
-async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_rejects_ambiguous_scope() {
+async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_rejects_ambiguous_scope()
+{
     let tempdir = TempDir::new("headrace-p1-9-scope");
     let shared_files_memory = Arc::new(FilesBackend::new(tempdir.join("files-memory")));
     let recording_memory = Arc::new(RecordingWorkItemBackend::default());
@@ -408,7 +422,11 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
         .filter(|e| {
             let name = e.file_name();
             let s = name.to_string_lossy();
-            s.ends_with(".md") && !matches!(s.as_ref(), "soul.md" | "user.md" | "identity.md" | "memory.md")
+            s.ends_with(".md")
+                && !matches!(
+                    s.as_ref(),
+                    "soul.md" | "user.md" | "identity.md" | "memory.md"
+                )
         })
         .count();
     assert_eq!(
@@ -417,10 +435,16 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
     );
 
     // Verify full persisted payload and scoped find isolation via RecordingWorkItemBackend.
-    let rec_a = VectorTaskStore::new(FilesTaskStore::new(tempdir.join("rec-a")), recording_memory.clone())
-        .with_scope("personal", "personal/alice/work/acme/projA", "alice");
-    let rec_b = VectorTaskStore::new(FilesTaskStore::new(tempdir.join("rec-b")), recording_memory.clone())
-        .with_scope("personal", "personal/alice/work/acme/projB", "alice");
+    let rec_a = VectorTaskStore::new(
+        FilesTaskStore::new(tempdir.join("rec-a")),
+        recording_memory.clone(),
+    )
+    .with_scope("personal", "personal/alice/work/acme/projA", "alice");
+    let rec_b = VectorTaskStore::new(
+        FilesTaskStore::new(tempdir.join("rec-b")),
+        recording_memory.clone(),
+    )
+    .with_scope("personal", "personal/alice/work/acme/projB", "alice");
 
     let mut task_alpha = NewTask::primitive("alpha task");
     task_alpha.id = Some("local:T-001".into());
@@ -433,14 +457,20 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
 
     let inputs = recording_memory.stored_inputs();
     assert_eq!(inputs.len(), 2);
-    assert_eq!(inputs[0].project.as_deref(), Some("personal/alice/work/acme/projA"));
+    assert_eq!(
+        inputs[0].project.as_deref(),
+        Some("personal/alice/work/acme/projA")
+    );
     assert_eq!(inputs[0].user_id.as_deref(), Some("alice"));
     assert_eq!(inputs[0].scope, Some(MemoryScope::Task));
     assert_eq!(
         inputs[0].metadata.get("work_item_key").map(String::as_str),
         Some("personal::personal/alice/work/acme/projA::local:T-001")
     );
-    assert_eq!(inputs[1].project.as_deref(), Some("personal/alice/work/acme/projB"));
+    assert_eq!(
+        inputs[1].project.as_deref(),
+        Some("personal/alice/work/acme/projB")
+    );
     assert_eq!(inputs[1].user_id.as_deref(), Some("alice"));
     assert_eq!(inputs[1].scope, Some(MemoryScope::Task));
     assert_eq!(
@@ -453,7 +483,10 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
     assert_eq!(found_a.len(), 1);
     assert_eq!(found_a[0].title, "alpha task");
     let found_cross = rec_a.find("beta only needle").await.unwrap();
-    assert!(found_cross.is_empty(), "projA find must not leak projB task");
+    assert!(
+        found_cross.is_empty(),
+        "projA find must not leak projB task"
+    );
 
     // Ambiguous / missing / conflicting scope must be rejected explicitly.
     let missing_owner = VectorTaskStore::new(
@@ -469,7 +502,12 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
         recording_memory.clone(),
     )
     .with_owner("alice");
-    assert!(missing_project.create(NewTask::primitive("x")).await.is_err());
+    assert!(
+        missing_project
+            .create(NewTask::primitive("x"))
+            .await
+            .is_err()
+    );
     assert!(missing_project.find("x").await.is_err());
 
     let missing_org = VectorTaskStore::new(
@@ -485,7 +523,12 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
     )
     .with_project("personal/alice/work/acme/projA")
     .with_owner("bob");
-    assert!(mismatched_owner.create(NewTask::primitive("x")).await.is_err());
+    assert!(
+        mismatched_owner
+            .create(NewTask::primitive("x"))
+            .await
+            .is_err()
+    );
 
     // Importing a task with ambiguous missing owner must fail before writing any file.
     let unscoped = VectorTaskStore::new(
@@ -494,7 +537,10 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
     );
     let now = Utc::now();
     let mut extra = BTreeMap::new();
-    extra.insert("project".to_string(), serde_yaml::Value::String("flat-proj".into()));
+    extra.insert(
+        "project".to_string(),
+        serde_yaml::Value::String("flat-proj".into()),
+    );
     let bad_task = Task {
         id: "local:T-099".into(),
         title: "missing owner".into(),
@@ -535,7 +581,12 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
         )
         .is_err()
     );
-    assert!(unscoped.create(NewTask::primitive("unscoped write")).await.is_err());
+    assert!(
+        unscoped
+            .create(NewTask::primitive("unscoped write"))
+            .await
+            .is_err()
+    );
     assert!(unscoped.find("unscoped search").await.is_err());
 
     let missing_key_mem = Arc::new(RecordingWorkItemBackend::default());
@@ -545,7 +596,9 @@ async fn p1_9_vector_task_store_persists_scope_isolates_same_local_id_and_reject
     forged.project = Some("personal/alice/work/acme/projA".into());
     forged.user_id = Some("alice".into());
     forged.scope = Some(MemoryScope::Task);
-    forged.metadata.insert("entity_kind".into(), "work_item".into());
+    forged
+        .metadata
+        .insert("entity_kind".into(), "work_item".into());
     missing_key_mem.store(forged).await.unwrap();
     let scoped_src = FilesTaskStore::new(tempdir.join("sc-missing-key"));
     let scoped_store = VectorTaskStore::scoped(
@@ -674,7 +727,10 @@ async fn p1_10_rejects_unsafe_task_id_path_components_before_lookup_and_publicat
         "updated_at: \"2026-08-12T00:00:00Z\"\n",
         "---\n\nbody\n"
     );
-    assert!(FilesTaskStore::parse_task_like_markdown(&store_root.join("tasks/todo/evil.md"), evil_md).is_err());
+    assert!(
+        FilesTaskStore::parse_task_like_markdown(&store_root.join("tasks/todo/evil.md"), evil_md)
+            .is_err()
+    );
 }
 
 /// P1 #11 regression: local:T-1 and local:T-001 canonicalize to the same reservation and file identity.
@@ -735,7 +791,10 @@ async fn p1_11_canonicalizes_local_task_ids_before_reservation_and_publication()
     assert_eq!(second.task().id, "local:T-002");
 
     // Lookup, claim, transition, and pending-sync all accept non-canonical alias.
-    assert_eq!(store.get("local:T-2").await.unwrap().unwrap().id, "local:T-002");
+    assert_eq!(
+        store.get("local:T-2").await.unwrap().unwrap().id,
+        "local:T-002"
+    );
     let claimed = store
         .claim(ClaimRequest {
             task_id: Some("local:T-2".into()),

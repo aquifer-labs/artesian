@@ -21,8 +21,8 @@ use crate::{
         COMMUNITY_REPORT_ENTITY_KIND, COMMUNITY_REPORT_OKF_TYPE, GRAPHRAG_DRIFT_PRIMERS,
         GRAPHRAG_L0_RESOLUTION, GRAPHRAG_L1_RESOLUTION, GRAPHRAG_MAX_ENTITY_DF,
         GRAPHRAG_MAX_ITERATIONS, GRAPHRAG_MAX_MEMBER_IDS, GRAPHRAG_MAX_REPORT_CHARS,
-        GRAPHRAG_MAX_TOP_ENTITIES, GRAPHRAG_RELATION_WEIGHT, KEY_COMMUNITY_ID,
-        KEY_COMMUNITY_LEVEL, KEY_ENTITY_KIND, KEY_OKF_TYPE, KEY_TOP_ENTITIES,
+        GRAPHRAG_MAX_TOP_ENTITIES, GRAPHRAG_RELATION_WEIGHT, KEY_COMMUNITY_ID, KEY_COMMUNITY_LEVEL,
+        KEY_ENTITY_KIND, KEY_OKF_TYPE, KEY_TOP_ENTITIES,
     },
     graph::{MAX_GRAPH_HOPS, expand_scoped_neighbors},
 };
@@ -149,8 +149,22 @@ pub fn deterministic_uuid_v5(namespace: &[u8; 16], name: &str) -> String {
     b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -322,7 +336,9 @@ fn detect_communities_leiden(graph: &WeightedGraph, resolution: f64) -> Vec<usiz
                 }
                 let gain = k_in - resolution * (comm_degree[cand_c] * k_u) / two_m;
                 if gain > best_gain + 1e-12
-                    || ((gain - best_gain).abs() <= 1e-12 && cand_c < best_c && gain > cur_gain + 1e-12)
+                    || ((gain - best_gain).abs() <= 1e-12
+                        && cand_c < best_c
+                        && gain > cur_gain + 1e-12)
                 {
                     best_c = cand_c;
                     best_gain = gain;
@@ -852,8 +868,7 @@ pub async fn find_with_mode(
             if primers.is_empty() {
                 // Graceful fallback to local search if no CommunityReports exist yet.
                 let base_hits = backend.find(query.clone()).await?;
-                let mut expanded =
-                    expand_scoped_neighbors(backend, base_hits, 1, &query).await?;
+                let mut expanded = expand_scoped_neighbors(backend, base_hits, 1, &query).await?;
                 sort_and_cap_hits(&mut expanded, requested_limit);
                 return Ok(expanded);
             }
@@ -903,8 +918,7 @@ pub async fn find_with_mode(
                     let _ = level;
                 }
             }
-            let mut combined =
-                expand_scoped_neighbors(backend, local_hits, 1, &query).await?;
+            let mut combined = expand_scoped_neighbors(backend, local_hits, 1, &query).await?;
             combined.extend(primers.into_iter().take(2));
             sort_and_cap_hits(&mut combined, requested_limit);
             Ok(combined)
@@ -975,7 +989,12 @@ mod tests {
                 "alice:personal",
                 "homelab",
                 &["Airflow", "DAG"],
-                vec![Relation::new("node:a4", "complements", "node:a5", "node:a4")],
+                vec![Relation::new(
+                    "node:a4",
+                    "complements",
+                    "node:a5",
+                    "node:a4",
+                )],
                 vec![0.0, 1.0],
             ),
             node(
@@ -983,7 +1002,12 @@ mod tests {
                 "alice:personal",
                 "homelab",
                 &["Airflow", "Postgres"],
-                vec![Relation::new("node:a5", "complements", "node:a3", "node:a5")],
+                vec![Relation::new(
+                    "node:a5",
+                    "complements",
+                    "node:a3",
+                    "node:a5",
+                )],
                 vec![0.1, 0.9],
             ),
             // Tenant B with IDENTICAL entity names — MUST remain completely separate!
@@ -1007,26 +1031,47 @@ mod tests {
 
         let run1 = build_communities(&nodes);
         let run2 = build_communities(&nodes);
-        assert_eq!(run1, run2, "community detection must be strictly deterministic");
+        assert_eq!(
+            run1, run2,
+            "community detection must be strictly deterministic"
+        );
         assert!(run1.l0_count >= 2);
-        assert!(run1.reports.iter().all(|r| r.entity_kind == "community_report"));
+        assert!(
+            run1.reports
+                .iter()
+                .all(|r| r.entity_kind == "community_report")
+        );
         assert!(run1.reports.iter().all(|r| r.okf_type == "CommunityReport"));
 
         // Verify zero cross-tenant leakage in reports.
         for report in &run1.reports {
             match report.tenant_partition.as_deref() {
                 Some("alice:personal") => {
-                    assert!(report.member_node_ids.iter().all(|id| id.starts_with("node:a")));
+                    assert!(
+                        report
+                            .member_node_ids
+                            .iter()
+                            .all(|id| id.starts_with("node:a"))
+                    );
                 }
                 Some("bob:personal") => {
-                    assert!(report.member_node_ids.iter().all(|id| id.starts_with("node:b")));
+                    assert!(
+                        report
+                            .member_node_ids
+                            .iter()
+                            .all(|id| id.starts_with("node:b"))
+                    );
                 }
                 other => panic!("unexpected tenant: {other:?}"),
             }
             // UUIDv5 format check (8-4-4-4-12 with version nibble '5').
             let parts: Vec<&str> = report.report_id.split('-').collect();
             assert_eq!(parts.len(), 5);
-            assert!(parts[2].starts_with('5'), "expected UUIDv5, got {}", report.report_id);
+            assert!(
+                parts[2].starts_with('5'),
+                "expected UUIDv5, got {}",
+                report.report_id
+            );
         }
 
         // Verify normalized centroid vectors.
@@ -1059,10 +1104,8 @@ mod tests {
                         let score = if q.trim().is_empty() {
                             0.5
                         } else {
-                            let matched = q
-                                .split_whitespace()
-                                .filter(|tok| hay.contains(tok))
-                                .count();
+                            let matched =
+                                q.split_whitespace().filter(|tok| hay.contains(tok)).count();
                             0.2 + (matched as f32) * 0.3
                         };
                         SearchHit {
@@ -1134,8 +1177,18 @@ mod tests {
     async fn find_with_mode_supports_hybrid_local_global_and_drift() {
         let backend = MockBackend {
             records: vec![
-                rec("node:m1", "Qdrant backup schedule on Mac Studio", "memory", "cL0-1"),
-                rec("node:m2", "Snapshot verification passes daily", "memory", "cL0-1"),
+                rec(
+                    "node:m1",
+                    "Qdrant backup schedule on Mac Studio",
+                    "memory",
+                    "cL0-1",
+                ),
+                rec(
+                    "node:m2",
+                    "Snapshot verification passes daily",
+                    "memory",
+                    "cL0-1",
+                ),
                 rec(
                     "community:s:L0:cL0-1",
                     "Community L0 summary for Qdrant Backup",
@@ -1144,7 +1197,9 @@ mod tests {
                 ),
             ],
         };
-        let q = MemoryQuery::new("Qdrant backup").with_project("homelab").with_limit(5);
+        let q = MemoryQuery::new("Qdrant backup")
+            .with_project("homelab")
+            .with_limit(5);
 
         let global = find_with_mode(&backend, q.clone(), SearchMode::Global)
             .await
@@ -1158,7 +1213,9 @@ mod tests {
         assert!(local.iter().any(|h| h.record.node_id == "node:m1"));
         assert!(local.iter().any(is_community_report_hit));
 
-        let drift = find_with_mode(&backend, q, SearchMode::Drift).await.unwrap();
+        let drift = find_with_mode(&backend, q, SearchMode::Drift)
+            .await
+            .unwrap();
         assert!(drift.iter().any(|h| h.record.node_id == "node:m1"));
         assert!(drift.iter().any(is_community_report_hit));
     }

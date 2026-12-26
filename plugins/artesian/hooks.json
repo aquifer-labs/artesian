@@ -1,47 +1,24 @@
 {
-  "hooks": {
+  "artesian-memory": {
     "SessionStart": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/bin/artesian\" hooks antigravity session-start",
-            "timeout": 10
-          }
-        ]
+        "type": "command",
+        "command": "./bin/artesian hooks antigravity session-start",
+        "timeout": 10
       }
     ],
-    "UserPromptSubmit": [
+    "PreInvocation": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/bin/artesian\" hooks antigravity prompt-submit",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PreCompact": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/bin/artesian\" hooks antigravity pre-compact",
-            "timeout": 10
-          }
-        ]
+        "type": "command",
+        "command": "./bin/artesian hooks antigravity prompt-submit",
+        "timeout": 5
       }
     ],
     "Stop": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${PLUGIN_ROOT}/bin/artesian\" hooks antigravity stop",
-            "timeout": 10
-          }
-        ]
+        "type": "command",
+        "command": "./bin/artesian hooks antigravity stop",
+        "timeout": 10
       }
     ]
   }

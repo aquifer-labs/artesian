@@ -46,8 +46,26 @@ local_tasks_root = "./.artesian"
 
     let cfg = ArtesianConfig::from_toml_validated(toml).expect("valid config");
     assert!(cfg.memory.projects.get("oktech").unwrap().require_user_id);
-    assert_eq!(cfg.projects.get("oktech").unwrap().tracker.as_ref().unwrap().provider, "jira");
-    assert_eq!(cfg.projects.get("solo_vault").unwrap().tracker.as_ref().unwrap().provider, "local");
+    assert_eq!(
+        cfg.projects
+            .get("oktech")
+            .unwrap()
+            .tracker
+            .as_ref()
+            .unwrap()
+            .provider,
+        "jira"
+    );
+    assert_eq!(
+        cfg.projects
+            .get("solo_vault")
+            .unwrap()
+            .tracker
+            .as_ref()
+            .unwrap()
+            .provider,
+        "local"
+    );
 
     let encoded = cfg.to_toml().unwrap();
     let decoded = ArtesianConfig::from_toml_validated(&encoded).unwrap();

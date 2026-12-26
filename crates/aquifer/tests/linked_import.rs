@@ -102,8 +102,9 @@ fn atom(content: &str) -> StoreMemory {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-/// With `relation_extraction = true`, storing a memory with a camelCase entity in its content
-/// should produce `mentions` relations visible on retrieval, so `by_entity` returns the record.
+/// With `relation_extraction = true`, storing a memory extracts entity references into
+/// `metadata["artesian.v2.ext"].entity_refs[]` without fabricating `mentions` edges in
+/// `relations[]` (Law 4). Explicit curated relations remain queryable via `by_entity`.
 #[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn import_with_relation_extraction_makes_by_entity_return_links() {
@@ -111,53 +112,69 @@ async fn import_with_relation_extraction_makes_by_entity_return_links() {
 
     // Content contains `RustLang` (PascalCase entity), tags contain `backend`.
     let memory = atom_with_tags("We use RustLang for all backend systems", vec!["backend"]);
-    backend.store(memory).await.expect("store should succeed");
+    let stored = backend.store(memory).await.expect("store should succeed");
 
-    // `by_entity` should find the record via the `RustLang` entity extracted from content.
+    // v2 contract: extracted entities go to entity_refs[], NEVER synthetic relations[].
+    assert!(stored.relations.is_empty());
+    let refs = aquifer::v2_ext::entity_refs_from_metadata(&stored.metadata);
+    assert!(refs.contains(&"RustLang".to_string()), "got refs={refs:?}");
+    assert!(refs.contains(&"backend".to_string()), "got refs={refs:?}");
+
+    // Uncurated co-occurrences do not pollute semantic graph queries (`by_entity`).
     let by_rust = backend
         .by_entity("RustLang")
         .await
         .expect("by_entity should succeed");
-    assert!(
-        !by_rust.is_empty(),
-        "by_entity('RustLang') should return the stored record when relation_extraction is on"
-    );
+    assert!(by_rust.is_empty());
 
-    // Also reachable by tag-derived entity.
-    let by_backend = backend
-        .by_entity("backend")
+    // Explicit curated relations are returned by `by_entity`.
+    let mut linked = atom_with_tags("Curated link to RustLang runtime", vec!["backend"]);
+    linked.relations = vec![aquifer::Relation::new(
+        "node:curated",
+        "corroborates",
+        "RustLang",
+        "node:curated",
+    )];
+    linked.node_id = Some("node:curated".to_string());
+    backend.store(linked).await.expect("store linked");
+    let by_curated = backend
+        .by_entity("RustLang")
         .await
         .expect("by_entity should succeed");
-    assert!(
-        !by_backend.is_empty(),
-        "by_entity('backend') should return the stored record via tag-derived relation"
-    );
+    assert_eq!(by_curated.len(), 1);
+    assert_eq!(by_curated[0].node_id, "node:curated");
 }
 
-/// With `relation_extraction = true`, two records that share an entity should be reachable from
-/// each other via `neighbors` (1-hop through the shared relation).
+/// With `relation_extraction = true`, records sharing an explicit curated relation entity are
+/// reachable via `neighbors`, while uncurated `entity_refs[]` do not fabricate graph hops.
 #[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn import_with_relation_extraction_makes_neighbors_return_linked_records() {
     let backend = make_backend("link-neighbors", true);
 
-    // Both records mention `AquiferDB` — extraction gives both a `mentions AquiferDB` relation.
-    let r1 = backend
-        .store(atom_with_tags(
-            "AquiferDB is our primary vector store",
-            vec!["AquiferDB"],
-        ))
-        .await
-        .expect("store r1");
-    let r2 = backend
-        .store(atom_with_tags(
-            "AquiferDB supports multi-user tenancy",
-            vec!["AquiferDB"],
-        ))
-        .await
-        .expect("store r2");
+    let mut m1 = atom_with_tags("AquiferDB is our primary vector store", vec!["AquiferDB"]);
+    m1.node_id = Some("node:r1".to_string());
+    m1.relations = vec![aquifer::Relation::new(
+        "node:r1",
+        "corroborates",
+        "AquiferDB",
+        "node:r1",
+    )];
+    let mut m2 = atom_with_tags("AquiferDB supports multi-user tenancy", vec!["AquiferDB"]);
+    m2.node_id = Some("node:r2".to_string());
+    m2.relations = vec![aquifer::Relation::new(
+        "node:r2",
+        "extends",
+        "AquiferDB",
+        "node:r2",
+    )];
+    let r1 = backend.store(m1).await.expect("store r1");
+    let r2 = backend.store(m2).await.expect("store r2");
+    assert!(
+        aquifer::v2_ext::entity_refs_from_metadata(&r1.metadata).contains(&"AquiferDB".to_string())
+    );
 
-    // Neighbors of r1 should include r2 (they share the `AquiferDB` entity edge).
+    // Neighbors of r1 should include r2 via the explicit curated `AquiferDB` entity edge.
     let neighbors = backend
         .neighbors(&r1.node_id, 1)
         .await
@@ -165,8 +182,7 @@ async fn import_with_relation_extraction_makes_neighbors_return_linked_records()
     let neighbor_ids: Vec<_> = neighbors.iter().map(|r| r.node_id.clone()).collect();
     assert!(
         neighbor_ids.contains(&r2.node_id),
-        "neighbors of r1 should include r2 when both share an extracted entity relation; \
-         got {:?}",
+        "neighbors of r1 should include r2 via shared curated relation; got {:?}",
         neighbor_ids
     );
 }
@@ -234,7 +250,8 @@ async fn import_with_relation_extraction_is_idempotent() {
     );
 }
 
-/// Bulk import (`bulk_store`) with `relation_extraction = true` also produces linked records.
+/// Bulk import (`bulk_store`) with `relation_extraction = true` extracts `entity_refs[]`
+/// without fabricating `mentions` edges in `relations[]`.
 #[cfg(feature = "sqlite-vec")]
 #[tokio::test]
 async fn bulk_import_with_relation_extraction_links_entities() {
@@ -251,16 +268,26 @@ async fn bulk_import_with_relation_extraction_links_entities() {
     assert_eq!(report.stored, 2, "both records should be stored");
     assert!(report.failures.is_empty(), "no failures expected");
 
-    // Both records are linked via the `PostgreSQL` entity.
+    let hits = backend
+        .find(MemoryQuery::new("PostgreSQL").with_limit(10))
+        .await
+        .expect("find should succeed");
+    assert_eq!(hits.len(), 2);
+    for hit in &hits {
+        assert!(hit.record.relations.is_empty());
+        let refs = aquifer::v2_ext::entity_refs_from_metadata(&hit.record.metadata);
+        assert!(
+            refs.contains(&"PostgreSQL".to_string()),
+            "expected PostgreSQL in entity_refs: {refs:?}"
+        );
+    }
+
+    // No synthetic relations fabricated for `by_entity`.
     let by_pg = backend
         .by_entity("PostgreSQL")
         .await
         .expect("by_entity should succeed");
-    assert_eq!(
-        by_pg.len(),
-        2,
-        "bulk_store with relation_extraction should produce two linked records"
-    );
+    assert!(by_pg.is_empty());
 }
 
 /// Guard for the LLM consolidation path: calling `consolidation_pass` with zero records and

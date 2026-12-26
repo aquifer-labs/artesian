@@ -377,9 +377,7 @@ fn okf_lint_error(record: &MemoryRecord) -> Option<&'static str> {
     {
         return Some("OKF lint failed: blank okf_type");
     }
-    if let Some(stale) = record
-        .metadata
-        .get(crate::v2_ext::STALE_AFTER_METADATA_KEY)
+    if let Some(stale) = record.metadata.get(crate::v2_ext::STALE_AFTER_METADATA_KEY)
         && DateTime::parse_from_rfc3339(stale.trim()).is_err()
         && chrono::NaiveDate::parse_from_str(stale.trim(), "%Y-%m-%d").is_err()
     {
@@ -1314,7 +1312,8 @@ mod tests {
         let mut canonical = make_accessed_record("canon", "the exact shared decision", 12);
         canonical.useful_count = 5;
 
-        let mut duplicate = make_accessed_record("dup-contradicted", "the exact shared decision", 1);
+        let mut duplicate =
+            make_accessed_record("dup-contradicted", "the exact shared decision", 1);
         duplicate.created_at = Utc::now() - chrono::Duration::days(10);
         duplicate.relations.push(crate::Relation::new(
             duplicate.node_id.clone(),

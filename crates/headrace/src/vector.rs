@@ -230,80 +230,85 @@ impl VectorTaskStore {
         // Durable pending-sync journal marker written before modifying the vector backend.
         self.source.record_pending_sync(task)?;
 
-        let (node_id, task_id_field, relations, mut metadata) = if let Some(ref parsed) =
-            canonical_ref
-        {
-            let self_node = parsed.node_id();
-            let mut wi = WorkItemRef::new(parsed);
-            wi.status = Some(task.status.directory().to_string());
-            wi.title = Some(task.title.chars().take(240).collect());
+        let (node_id, task_id_field, relations, mut metadata) =
+            if let Some(ref parsed) = canonical_ref {
+                let self_node = parsed.node_id();
+                let mut wi = WorkItemRef::new(parsed);
+                wi.status = Some(task.status.directory().to_string());
+                wi.title = Some(task.title.chars().take(240).collect());
 
-            if let Some(parent_val) = task.extra.get("parent_ref").and_then(|v| v.as_str()) {
-                if let Some(parent_ref) = normalize_task_ref(parent_val) {
-                    wi.parent_ref = Some(parent_ref.canonical);
+                if let Some(parent_val) = task.extra.get("parent_ref").and_then(|v| v.as_str()) {
+                    if let Some(parent_ref) = normalize_task_ref(parent_val) {
+                        wi.parent_ref = Some(parent_ref.canonical);
+                    }
                 }
-            }
-            if let Some(ext_url) = task.extra.get("external_url").and_then(|v| v.as_str()) {
-                wi.external_url = Some(ext_url.to_string());
-            }
-            if let Some(sec_seq) = task.extra.get("secondary_refs").and_then(|v| v.as_sequence()) {
-                let sec_refs: Vec<String> = sec_seq
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
-                let _ = wi.set_secondary_refs(sec_refs);
-            }
-
-            let mut ext = V2Ext::default();
-            ext.work_item = Some(wi);
-            let mut meta = BTreeMap::new();
-            meta.insert("entity_kind".to_string(), "work_item".to_string());
-            meta.insert("task_id".to_string(), parsed.canonical.clone());
-            meta.insert(
-                "task_status".to_string(),
-                task.status.directory().to_string(),
-            );
-            ext.apply_to_metadata(&mut meta)?;
-
-            let mut rels = Vec::new();
-            for blocker in &task.blockers {
-                if let Some(bref) = normalize_task_ref(blocker) {
-                    rels.push(Relation::new(
-                        bref.node_id(),
-                        "blocks",
-                        self_node.clone(),
-                        self_node.clone(),
-                    ));
+                if let Some(ext_url) = task.extra.get("external_url").and_then(|v| v.as_str()) {
+                    wi.external_url = Some(ext_url.to_string());
                 }
-            }
-            for child in &task.children {
-                if let Some(cref) = normalize_task_ref(child) {
-                    rels.push(Relation::new(
-                        self_node.clone(),
-                        "parent_of",
-                        cref.node_id(),
-                        self_node.clone(),
-                    ));
+                if let Some(sec_seq) = task
+                    .extra
+                    .get("secondary_refs")
+                    .and_then(|v| v.as_sequence())
+                {
+                    let sec_refs: Vec<String> = sec_seq
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    let _ = wi.set_secondary_refs(sec_refs);
                 }
-            }
 
-            (self_node, parsed.canonical.clone(), rels, meta)
-        } else {
-            // Legacy unprefixed IDs stay readable/indexable without silent renaming.
-            let mut meta = BTreeMap::new();
-            meta.insert("entity_kind".to_string(), "work_item".to_string());
-            meta.insert("task_id".to_string(), task.id.clone());
-            meta.insert(
-                "task_status".to_string(),
-                task.status.directory().to_string(),
-            );
-            (
-                format!("{WORK_ITEM_PREFIX}{}", task.id),
-                task.id.clone(),
-                Vec::new(),
-                meta,
-            )
-        };
+                let ext = V2Ext {
+                    work_item: Some(wi),
+                    ..Default::default()
+                };
+                let mut meta = BTreeMap::new();
+                meta.insert("entity_kind".to_string(), "work_item".to_string());
+                meta.insert("task_id".to_string(), parsed.canonical.clone());
+                meta.insert(
+                    "task_status".to_string(),
+                    task.status.directory().to_string(),
+                );
+                ext.apply_to_metadata(&mut meta)?;
+
+                let mut rels = Vec::new();
+                for blocker in &task.blockers {
+                    if let Some(bref) = normalize_task_ref(blocker) {
+                        rels.push(Relation::new(
+                            bref.node_id(),
+                            "blocks",
+                            self_node.clone(),
+                            self_node.clone(),
+                        ));
+                    }
+                }
+                for child in &task.children {
+                    if let Some(cref) = normalize_task_ref(child) {
+                        rels.push(Relation::new(
+                            self_node.clone(),
+                            "parent_of",
+                            cref.node_id(),
+                            self_node.clone(),
+                        ));
+                    }
+                }
+
+                (self_node, parsed.canonical.clone(), rels, meta)
+            } else {
+                // Legacy unprefixed IDs stay readable/indexable without silent renaming.
+                let mut meta = BTreeMap::new();
+                meta.insert("entity_kind".to_string(), "work_item".to_string());
+                meta.insert("task_id".to_string(), task.id.clone());
+                meta.insert(
+                    "task_status".to_string(),
+                    task.status.directory().to_string(),
+                );
+                (
+                    format!("{WORK_ITEM_PREFIX}{}", task.id),
+                    task.id.clone(),
+                    Vec::new(),
+                    meta,
+                )
+            };
 
         if let Some(ref claimant) = task.claimed_by {
             metadata.insert("claimed_by".to_string(), claimant.clone());
@@ -450,60 +455,58 @@ fn resolve_scope_fields(
         ));
     };
 
-    let (resolved_collection, resolved_project, resolved_owner, resolved_scope_str) =
-        if let Some(ns) = ResolvedScope::for_project(raw_project)
+    let (resolved_collection, resolved_project, resolved_owner, resolved_scope_str) = if let Some(
+        ns,
+    ) =
+        ResolvedScope::for_project(raw_project)
             .map_err(|error| TaskError::InvalidFile(error.to_string()))?
-        {
-            if ns.boundary_id.is_none() {
+    {
+        if ns.boundary_id.is_none() {
+            return Err(TaskError::InvalidFile(format!(
+                "ambiguous task scope: namespace {raw_project:?} is missing an organization boundary"
+            )));
+        }
+        if let Some(explicit_owner) = owner_trimmed {
+            if explicit_owner != ns.owner {
                 return Err(TaskError::InvalidFile(format!(
-                    "ambiguous task scope: namespace {raw_project:?} is missing an organization boundary"
+                    "task owner {explicit_owner:?} does not match namespace owner {:?}",
+                    ns.owner
                 )));
             }
-            if let Some(explicit_owner) = owner_trimmed {
-                if explicit_owner != ns.owner {
-                    return Err(TaskError::InvalidFile(format!(
-                        "task owner {explicit_owner:?} does not match namespace owner {:?}",
-                        ns.owner
-                    )));
-                }
-            }
-            let coll = match collection_trimmed {
-                Some(explicit_coll) if explicit_coll != ns.collection => {
-                    return Err(TaskError::InvalidFile(format!(
-                        "task collection {explicit_coll:?} does not match namespace collection {:?}",
-                        ns.collection
-                    )));
-                }
-                Some(explicit_coll) => explicit_coll.to_string(),
-                None => ns.collection,
-            };
-            (
-                coll,
-                ns.namespace_path.clone(),
-                ns.owner,
-                ns.namespace_path,
-            )
-        } else {
-            let Some(explicit_owner) = owner_trimmed else {
+        }
+        let coll = match collection_trimmed {
+            Some(explicit_coll) if explicit_coll != ns.collection => {
                 return Err(TaskError::InvalidFile(format!(
-                    "ambiguous task scope: owner is required for project {raw_project:?}"
+                    "task collection {explicit_coll:?} does not match namespace collection {:?}",
+                    ns.collection
                 )));
-            };
-            let coll = collection_trimmed
-                .unwrap_or(DEFAULT_WORK_ITEM_COLLECTION)
-                .to_string();
-            (
-                coll,
-                raw_project.to_string(),
-                explicit_owner.to_string(),
-                format!("{explicit_owner}/{raw_project}"),
-            )
+            }
+            Some(explicit_coll) => explicit_coll.to_string(),
+            None => ns.collection,
         };
+        (coll, ns.namespace_path.clone(), ns.owner, ns.namespace_path)
+    } else {
+        let Some(explicit_owner) = owner_trimmed else {
+            return Err(TaskError::InvalidFile(format!(
+                "ambiguous task scope: owner is required for project {raw_project:?}"
+            )));
+        };
+        let coll = collection_trimmed
+            .unwrap_or(DEFAULT_WORK_ITEM_COLLECTION)
+            .to_string();
+        (
+            coll,
+            raw_project.to_string(),
+            explicit_owner.to_string(),
+            format!("{explicit_owner}/{raw_project}"),
+        )
+    };
 
     let work_item_key = match canonical_ref {
         Some(parsed) => {
-            let key = WorkItemKey::new(&resolved_collection, &resolved_scope_str, &parsed.canonical)
-                .map_err(|error| TaskError::InvalidFile(error.to_string()))?;
+            let key =
+                WorkItemKey::new(&resolved_collection, &resolved_scope_str, &parsed.canonical)
+                    .map_err(|error| TaskError::InvalidFile(error.to_string()))?;
             if let Some(explicit_key) = explicit_work_item_key {
                 let expected = key.to_string();
                 if explicit_key != expected {

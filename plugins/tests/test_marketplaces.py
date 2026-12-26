@@ -158,7 +158,7 @@ class MarketplaceTests(unittest.TestCase):
         self.assertEqual(server["name"], "artesian-memory")
         self.assertEqual(server["type"], "stdio")
         hook_events = {hook["event"] for hook in report["provides"]["hooks"]}
-        self.assertEqual(hook_events, {"PreCompact", "SessionStart"})
+        self.assertEqual(hook_events, {"PreCompact", "SessionStart", "Stop", "UserPromptSubmit"})
         self.command("claude", "plugin", "marketplace", "add", str(ROOT), "--json")
         result = self.command("claude", "plugin", "install", SELECTOR, "--json")
         self.assertEqual(result["pluginId"], SELECTOR)

@@ -128,10 +128,9 @@ fn parse_obsidian_checkbox_line(clean_path: &str, line: &str) -> Option<Obsidian
         .or_else(|| after_bullet.strip_prefix("[X] "))
     {
         (TaskStatus::Done, r)
-    } else if let Some(r) = after_bullet.strip_prefix("[-] ") {
-        (TaskStatus::Blocked, r)
     } else {
-        return None;
+        let r = after_bullet.strip_prefix("[-] ")?;
+        (TaskStatus::Blocked, r)
     };
 
     let (title_part, anchor_raw) = rest.rsplit_once(" ^")?;
@@ -166,7 +165,10 @@ fn parse_obsidian_heading_line(clean_path: &str, line: &str) -> Option<ObsidianT
         return None;
     }
     let title_trimmed = title_raw.trim_start_matches(['-', ':', ' ']).trim();
-    let (status, title) = if let Some(r) = title_trimmed.strip_prefix("[x] ").or_else(|| title_trimmed.strip_prefix("[X] ")) {
+    let (status, title) = if let Some(r) = title_trimmed
+        .strip_prefix("[x] ")
+        .or_else(|| title_trimmed.strip_prefix("[X] "))
+    {
         (TaskStatus::Done, r.trim())
     } else if let Some(r) = title_trimmed.strip_prefix("[/] ") {
         (TaskStatus::Doing, r.trim())
@@ -193,9 +195,9 @@ fn parse_obsidian_heading_line(clean_path: &str, line: &str) -> Option<ObsidianT
 /// Never overwrites an existing file: if `dest` already exists (`EEXIST` / `AlreadyExists`),
 /// removes the temp file and returns `TaskError::InvalidFile` instead of clobbering.
 pub fn publish_file_no_clobber(dest: &Path, contents: &[u8]) -> TaskResult<()> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| TaskError::InvalidFile(format!("destination missing parent: {}", dest.display())))?;
+    let parent = dest.parent().ok_or_else(|| {
+        TaskError::InvalidFile(format!("destination missing parent: {}", dest.display()))
+    })?;
     std::fs::create_dir_all(parent)?;
 
     let tmp_path = unique_temp_path(parent);
@@ -215,20 +217,20 @@ pub fn publish_file_no_clobber(dest: &Path, contents: &[u8]) -> TaskResult<()> {
             sync_dir(parent)?;
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
-            TaskError::InvalidFile(format!(
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(TaskError::InvalidFile(format!(
                 "refusing to clobber existing task file: {}",
                 dest.display()
-            )),
-        ),
+            )))
+        }
         Err(error) => Err(TaskError::Io(error)),
     }
 }
 
 fn replace_file_atomic(dest: &Path, contents: &[u8]) -> TaskResult<()> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| TaskError::InvalidFile(format!("destination missing parent: {}", dest.display())))?;
+    let parent = dest.parent().ok_or_else(|| {
+        TaskError::InvalidFile(format!("destination missing parent: {}", dest.display()))
+    })?;
     std::fs::create_dir_all(parent)?;
 
     let tmp_path = unique_temp_path(parent);
@@ -371,6 +373,7 @@ struct FileLockGuard {
 }
 
 impl Drop for FileLockGuard {
+    #[allow(clippy::incompatible_msrv)]
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }

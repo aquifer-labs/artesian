@@ -235,10 +235,7 @@ pub trait MemoryBackend: Send + Sync {
     /// window, refusing non-archived, staged, revision-managed, reserved, duplicate-physical, or
     /// colliding sibling/node-ID/parent_node records. Returns `Ok(true)` if deleted, `Ok(false)`
     /// if absent.
-    fn forget_archived_record(
-        &self,
-        _record_id: &MemoryId,
-    ) -> BoxFuture<'_, MemoryResult<bool>> {
+    fn forget_archived_record(&self, _record_id: &MemoryId) -> BoxFuture<'_, MemoryResult<bool>> {
         async {
             Err(MemoryError::BackendUnavailable(
                 "exact archived record forget".into(),

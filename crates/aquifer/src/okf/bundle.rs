@@ -15,7 +15,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{MemoryError, MemoryId, MemoryRecord, MemoryResult, MemoryState, chunking::ChunkConfig};
+use crate::{
+    MemoryError, MemoryId, MemoryRecord, MemoryResult, MemoryState, chunking::ChunkConfig,
+};
 
 use super::{
     OkfBackend, codec,
@@ -161,7 +163,10 @@ fn append_with_overlap(acc: &mut String, next: &str, max_overlap: usize) {
     acc.push_str(&rest);
 }
 
-fn assemble_parent_record(parent_node: &str, mut siblings: Vec<MemoryRecord>) -> Option<MemoryRecord> {
+fn assemble_parent_record(
+    parent_node: &str,
+    mut siblings: Vec<MemoryRecord>,
+) -> Option<MemoryRecord> {
     if siblings.len() < 2 {
         return None;
     }
@@ -169,7 +174,10 @@ fn assemble_parent_record(parent_node: &str, mut siblings: Vec<MemoryRecord>) ->
     if expected_count != siblings.len() {
         return None;
     }
-    if siblings.iter().any(|r| chunk_count_of(r) != Some(expected_count)) {
+    if siblings
+        .iter()
+        .any(|r| chunk_count_of(r) != Some(expected_count))
+    {
         return None;
     }
     // Every chunk must parse to a valid integer index forming contiguous 1..=N or 0..N.
@@ -392,7 +400,9 @@ pub fn okf_validate_bundle(root: &Path) -> MemoryResult<OkfBundleValidationRepor
     let meta = match fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(err) => {
-            report.errors.push(format!("cannot inspect bundle root: {err}"));
+            report
+                .errors
+                .push(format!("cannot inspect bundle root: {err}"));
             return Ok(report);
         }
     };
@@ -403,7 +413,9 @@ pub fn okf_validate_bundle(root: &Path) -> MemoryResult<OkfBundleValidationRepor
         return Ok(report);
     }
     if !meta.is_dir() {
-        report.errors.push("OKF bundle root must be a directory".to_owned());
+        report
+            .errors
+            .push("OKF bundle root must be a directory".to_owned());
         return Ok(report);
     }
 
@@ -497,8 +509,8 @@ pub fn okf_export_bundle(
             )
         })?
     } else {
-        let dir =
-            disk::open_root(backend.root(), true)?.ok_or_else(|| invalid("missing OKF bundle root"))?;
+        let dir = disk::open_root(backend.root(), true)?
+            .ok_or_else(|| invalid("missing OKF bundle root"))?;
         let _lock = disk::lock(&dir).map_err(|e| invalid(format!("could not lock bundle: {e}")))?;
         plan(
             Some(&dir),
@@ -564,8 +576,9 @@ pub fn okf_import_bundle(
     if project.is_some_and(|p| p.trim().is_empty()) {
         return Err(invalid("project name must be nonempty when specified"));
     }
-    let dir = disk::open_root(root, false)?
-        .ok_or_else(|| MemoryError::InvalidFile(format!("OKF bundle does not exist: {}", root.display())))?;
+    let dir = disk::open_root(root, false)?.ok_or_else(|| {
+        MemoryError::InvalidFile(format!("OKF bundle does not exist: {}", root.display()))
+    })?;
     let raw: Vec<MemoryRecord> = disk::consistent_read(Some(&dir), || {
         Ok(snapshot(Some(&dir), disk::Intent::Read)?
             .into_values()
@@ -608,8 +621,12 @@ pub fn okf_verify_concept(
             relative_path.display()
         )));
     }
-    let dir = disk::open_root(bundle_root, false)?
-        .ok_or_else(|| invalid(format!("OKF bundle does not exist: {}", bundle_root.display())))?;
+    let dir = disk::open_root(bundle_root, false)?.ok_or_else(|| {
+        invalid(format!(
+            "OKF bundle does not exist: {}",
+            bundle_root.display()
+        ))
+    })?;
     disk::validate_target(Some(&dir), relative_path)?;
 
     let canonical_root = fs::canonicalize(bundle_root)?;
@@ -622,12 +639,25 @@ pub fn okf_verify_concept(
         )));
     }
 
-    let text = disk::original(&dir, relative_path, codec::MAX_DOCUMENT_BYTES)?
-        .ok_or_else(|| invalid(format!("OKF concept not found: {}", relative_path.display())))?;
-    let record = codec::parse_record(relative_path, &text)?
-        .ok_or_else(|| invalid(format!("{} is not a typed OKF concept", relative_path.display())))?;
-    let ctx = codec::okf_context_at(&record, Utc::now(), true)
-        .ok_or_else(|| invalid(format!("missing OKF context for {}", relative_path.display())))?;
+    let text =
+        disk::original(&dir, relative_path, codec::MAX_DOCUMENT_BYTES)?.ok_or_else(|| {
+            invalid(format!(
+                "OKF concept not found: {}",
+                relative_path.display()
+            ))
+        })?;
+    let record = codec::parse_record(relative_path, &text)?.ok_or_else(|| {
+        invalid(format!(
+            "{} is not a typed OKF concept",
+            relative_path.display()
+        ))
+    })?;
+    let ctx = codec::okf_context_at(&record, Utc::now(), true).ok_or_else(|| {
+        invalid(format!(
+            "missing OKF context for {}",
+            relative_path.display()
+        ))
+    })?;
 
     let mut symlink_violations = Vec::new();
     let mut errors = Vec::new();

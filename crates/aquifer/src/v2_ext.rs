@@ -11,8 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     MemoryError, MemoryResult, MemoryState, RecordKind, StoreMemory, entity::extract_entities,
-    graph::validate_two_layer_relation,
-    task_ref::TaskRef,
+    graph::validate_two_layer_relation, task_ref::TaskRef,
 };
 
 pub const V2_EXT_METADATA_KEY: &str = "artesian.v2.ext";
@@ -449,7 +448,10 @@ impl V2Ext {
                 self.v
             )));
         }
-        metadata.insert(V2_EXT_METADATA_KEY.to_string(), serde_json::to_string(self)?);
+        metadata.insert(
+            V2_EXT_METADATA_KEY.to_string(),
+            serde_json::to_string(self)?,
+        );
         Ok(())
     }
 
@@ -664,7 +666,9 @@ pub fn validate_rfc3339(field: &str, value: &str) -> MemoryResult<DateTime<Utc>>
     DateTime::parse_from_rfc3339(value.trim())
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|error| {
-            MemoryError::InvalidFile(format!("{field} must be a valid RFC 3339 timestamp: {error}"))
+            MemoryError::InvalidFile(format!(
+                "{field} must be a valid RFC 3339 timestamp: {error}"
+            ))
         })
 }
 
@@ -725,7 +729,7 @@ pub fn validate_write_hygiene(
 
     // Law 2: infer_mode (defaults to Extract; validates v2_ext if present).
     let ext = V2Ext::from_metadata(&memory.metadata)?;
-    if let Some(ref work_item) = ext.as_ref().and_then(|e| e.work_item.as_ref()) {
+    if let Some(work_item) = ext.as_ref().and_then(|e| e.work_item.as_ref()) {
         work_item.validate(memory.task_id.as_deref())?;
     }
     let infer_mode = ext
@@ -936,15 +940,18 @@ mod tests {
         memory
             .metadata
             .insert(GENERATED_BY_METADATA_KEY.into(), "agent:coder".into());
-        memory
-            .metadata
-            .insert(EVENT_START_METADATA_KEY.into(), "2025-01-01T00:00:00Z".into());
-        memory
-            .metadata
-            .insert(STALE_AFTER_METADATA_KEY.into(), "2025-02-01T00:00:00Z".into());
-        memory
-            .metadata
-            .insert(EXPIRES_AT_METADATA_KEY.into(), "2025-03-01T00:00:00Z".into());
+        memory.metadata.insert(
+            EVENT_START_METADATA_KEY.into(),
+            "2025-01-01T00:00:00Z".into(),
+        );
+        memory.metadata.insert(
+            STALE_AFTER_METADATA_KEY.into(),
+            "2025-02-01T00:00:00Z".into(),
+        );
+        memory.metadata.insert(
+            EXPIRES_AT_METADATA_KEY.into(),
+            "2025-03-01T00:00:00Z".into(),
+        );
         memory
             .metadata
             .insert(STATE_KEY_METADATA_KEY.into(), "deploy.region".into());
@@ -987,9 +994,10 @@ mod tests {
 
         // Bitemporal violation rejected.
         let mut bad_time = memory.clone();
-        bad_time
-            .metadata
-            .insert(EXPIRES_AT_METADATA_KEY.into(), "2024-12-31T00:00:00Z".into());
+        bad_time.metadata.insert(
+            EXPIRES_AT_METADATA_KEY.into(),
+            "2024-12-31T00:00:00Z".into(),
+        );
         assert!(validate_write_hygiene(&bad_time, WriteHygieneOptions::default()).is_err());
 
         // Missing evidence_ref on record_kind="record" rejected.
@@ -1046,7 +1054,11 @@ mod tests {
 
         let content_tags: Vec<String> = (0..75).map(|i| format!("tag-{i:03}")).collect();
         let extracted = extract_entity_refs("plain body", &content_tags);
-        assert_eq!(extracted.len(), 75, "extract_entity_refs must not cap at 64");
+        assert_eq!(
+            extracted.len(),
+            75,
+            "extract_entity_refs must not cap at 64"
+        );
 
         let mut bad_meta = BTreeMap::new();
         bad_meta.insert(V2_EXT_METADATA_KEY.into(), "{broken-json".into());
@@ -1062,8 +1074,10 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let mut wi_ext = V2Ext::default();
-        wi_ext.work_item = Some(wi);
+        let wi_ext = V2Ext {
+            work_item: Some(wi),
+            ..Default::default()
+        };
         let mut wi_meta = BTreeMap::new();
         wi_ext.apply_to_metadata(&mut wi_meta).unwrap();
         let indexed = try_indexed_task_refs_from_metadata(&mut wi_meta).unwrap();

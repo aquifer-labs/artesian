@@ -1216,10 +1216,14 @@ impl TrackerConfig {
         // Collect all (label, provider, pattern_str, compiled_regex) to check validity & overlap.
         let mut compiled: Vec<(String, String, String, regex::Regex)> = Vec::new();
         for raw in &self.key_patterns {
-            let re = regex::Regex::new(raw).map_err(|e| {
-                format!("invalid key_pattern {raw:?} in {context}: {e}")
-            })?;
-            compiled.push((context.to_string(), self.provider.to_ascii_lowercase(), raw.clone(), re));
+            let re = regex::Regex::new(raw)
+                .map_err(|e| format!("invalid key_pattern {raw:?} in {context}: {e}"))?;
+            compiled.push((
+                context.to_string(),
+                self.provider.to_ascii_lowercase(),
+                raw.clone(),
+                re,
+            ));
         }
 
         let mut origins = self.allowed_origins.clone();
@@ -1241,7 +1245,10 @@ impl TrackerConfig {
                 false,
             )?;
             let origin = format_origin(&parsed_base)?;
-            if !origins.iter().any(|o| parse_origin(o).ok().as_deref() == Some(origin.as_str())) {
+            if !origins
+                .iter()
+                .any(|o| parse_origin(o).ok().as_deref() == Some(origin.as_str()))
+            {
                 origins.push(origin);
             }
         }
@@ -1294,7 +1301,8 @@ impl TrackerConfig {
                     sec_origins.push(origin);
                 }
             }
-            if sec.url_template.is_some() || sec.pr_url_template.is_some() || sec.base_url.is_some() {
+            if sec.url_template.is_some() || sec.pr_url_template.is_some() || sec.base_url.is_some()
+            {
                 validate_synthetic_templates(
                     &sec.provider,
                     sec.base_url.as_deref(),
@@ -1306,10 +1314,14 @@ impl TrackerConfig {
                 )?;
             }
             for raw in &sec.key_patterns {
-                let re = regex::Regex::new(raw).map_err(|e| {
-                    format!("invalid key_pattern {raw:?} in {sec_ctx}: {e}")
-                })?;
-                compiled.push((sec_ctx.clone(), sec.provider.to_ascii_lowercase(), raw.clone(), re));
+                let re = regex::Regex::new(raw)
+                    .map_err(|e| format!("invalid key_pattern {raw:?} in {sec_ctx}: {e}"))?;
+                compiled.push((
+                    sec_ctx.clone(),
+                    sec.provider.to_ascii_lowercase(),
+                    raw.clone(),
+                    re,
+                ));
             }
         }
 
@@ -1324,7 +1336,7 @@ impl TrackerConfig {
             .flat_map(|ws| ws.iter().cloned())
             .collect();
         for (i, (ctx_i, prov_i, raw_i, re_i)) in compiled.iter().enumerate() {
-            for (j, (ctx_j, prov_j, raw_j, re_j)) in compiled.iter().enumerate().skip(i + 1) {
+            for (_j, (ctx_j, prov_j, raw_j, re_j)) in compiled.iter().enumerate().skip(i + 1) {
                 if raw_i == raw_j {
                     return Err(format!(
                         "overlapping tracker key_pattern {raw_i:?} duplicated between {ctx_i} ({prov_i}) and {ctx_j} ({prov_j})"
@@ -1371,7 +1383,10 @@ fn format_origin(url: &url::Url) -> Result<String, String> {
     let port = url
         .port_or_known_default()
         .ok_or_else(|| format!("URL {url} missing port"))?;
-    Ok(format!("{}://{host}:{port}", url.scheme().to_ascii_lowercase()))
+    Ok(format!(
+        "{}://{host}:{port}",
+        url.scheme().to_ascii_lowercase()
+    ))
 }
 
 fn parse_origin(raw: &str) -> Result<String, String> {
@@ -1416,7 +1431,8 @@ fn validate_config_url(
             "invalid URL {raw:?} in {context}: contains forbidden encoded traversal or control sequence"
         ));
     }
-    let parsed = url::Url::parse(raw).map_err(|e| format!("invalid URL {raw:?} in {context}: {e}"))?;
+    let parsed =
+        url::Url::parse(raw).map_err(|e| format!("invalid URL {raw:?} in {context}: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(format!(
             "invalid URL {raw:?} in {context}: userinfo/credentials are forbidden"
@@ -1445,9 +1461,7 @@ fn validate_config_url(
                 match k.as_ref() {
                     "vault" => {
                         if v.is_empty() || v.contains("..") || v.contains('/') || v.contains('\\') {
-                            return Err(format!(
-                                "invalid obsidian vault parameter in {context}"
-                            ));
+                            return Err(format!("invalid obsidian vault parameter in {context}"));
                         }
                     }
                     "file" => {
@@ -1455,16 +1469,12 @@ fn validate_config_url(
                             || v.contains('\\')
                             || v.split('/').any(|seg| seg == "..")
                         {
-                            return Err(format!(
-                                "invalid obsidian file parameter in {context}"
-                            ));
+                            return Err(format!("invalid obsidian file parameter in {context}"));
                         }
                     }
                     "heading" => {
                         if v.chars().any(char::is_control) {
-                            return Err(format!(
-                                "invalid obsidian heading parameter in {context}"
-                            ));
+                            return Err(format!("invalid obsidian heading parameter in {context}"));
                         }
                     }
                     other => {
@@ -1545,16 +1555,13 @@ fn validate_synthetic_templates(
     allow_loopback_http: bool,
     context: &str,
 ) -> Result<(), String> {
-    let base = match base_url {
-        Some(b) => b,
-        None => {
-            if url_template.is_some() || pr_url_template.is_some() {
-                return Err(format!(
-                    "{context}: url_template/pr_url_template requires base_url"
-                ));
-            }
-            return Ok(());
+    let Some(base) = base_url else {
+        if url_template.is_some() || pr_url_template.is_some() {
+            return Err(format!(
+                "{context}: url_template/pr_url_template requires base_url"
+            ));
         }
+        return Ok(());
     };
     let is_obs = base.starts_with("obsidian://") || provider.eq_ignore_ascii_case("obs");
     if is_obs {
@@ -1562,7 +1569,13 @@ fn validate_synthetic_templates(
             let rendered = tmpl
                 .replace("{base_url}", base)
                 .replace("{key}", "projects%2Fsample");
-            validate_config_url(&rendered, &format!("{context}.url_template"), allowed_origins, allow_loopback_http, true)?;
+            validate_config_url(
+                &rendered,
+                &format!("{context}.url_template"),
+                allowed_origins,
+                allow_loopback_http,
+                true,
+            )?;
         }
         return Ok(());
     }
@@ -1621,13 +1634,9 @@ fn generate_pattern_witnesses(raw: &str, re: &regex::Regex) -> Vec<String> {
     ];
 
     // Extract simple literal prefix / alternation tokens before `-` or `#`.
-    let core = raw
-        .trim_start_matches('^')
-        .trim_end_matches('$');
+    let core = raw.trim_start_matches('^').trim_end_matches('$');
     if let Some((prefix_part, _)) = core.split_once('-') {
-        let cleaned = prefix_part
-            .trim_start_matches('(')
-            .trim_end_matches(')');
+        let cleaned = prefix_part.trim_start_matches('(').trim_end_matches(')');
         for alt in cleaned.split('|') {
             let trimmed = alt.trim();
             if !trimmed.is_empty()
@@ -1645,10 +1654,7 @@ fn generate_pattern_witnesses(raw: &str, re: &regex::Regex) -> Vec<String> {
         candidates.push(format!("{repo_part}#1"));
     }
 
-    candidates
-        .into_iter()
-        .filter(|c| re.is_match(c))
-        .collect()
+    candidates.into_iter().filter(|c| re.is_match(c)).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -12,7 +12,7 @@ hide:
   <p class="art-tagline">
     An open, portable, governed memory control plane for AI agents.
   </p>
-  <p class="art-sub">Spillway Profile · 7 Laws · OKF v0.3 &amp; OCF v0.2.1 · Release v0.8.2</p>
+  <p class="art-sub">Spillway Profile · 7 Laws · OKF v0.3 &amp; OCF v0.2.1 · Release v0.8.3</p>
   <div class="art-actions">
     <a href="onboarding/" class="md-button md-button--primary">Get started</a>
     <a href="memory-constitution/" class="md-button">7 Laws</a>
@@ -123,7 +123,7 @@ hide:
 
 | Component | Target Version | Role |
 | --- | --- | --- |
-| `artesian` | **`v0.8.2`** | Context governor & memory engine (`14` crates) |
+| `artesian` | **`v0.8.3`** | Context governor & memory engine (`14` crates) |
 | `arisoo` | **`v0.5.1`** | Lakehouse & read-only Memory Observatory |
 | `ocf` | **`v0.2.1`** | Open Committed-state Format specification |
 | `piaduct` | **`v0.0.7`** | Pi integration bridge |

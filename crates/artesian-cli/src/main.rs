@@ -53,9 +53,8 @@ use flume::{
 };
 use headgate::{
     Headgate, HeadgateConfig, LifecycleEntry, MemoryRecallStore, RecallStore, SnapshotEntry,
-    WorkingContextBundle, WorkingContextSnapshot, count_tokens, load_savings_rollup,
-    load_telemetry_v2_rollup, TelemetryV2Rollup,
-    qualify_legacy_checkpoint, record_savings,
+    TelemetryV2Rollup, WorkingContextBundle, WorkingContextSnapshot, count_tokens,
+    load_savings_rollup, load_telemetry_v2_rollup, qualify_legacy_checkpoint, record_savings,
 };
 use headrace::{
     ClaimRequest, CommandVerifier, FilesTaskStore, NewTask, TaskKind, TaskStore, VectorTaskStore,
@@ -104,12 +103,12 @@ mod compile_corpus;
 mod compile_okf;
 mod hook_filters;
 mod import;
-mod onboard_splice;
-mod onboard_wizard;
 mod mcp_doctor;
 mod migrate_v2;
 mod okf;
 mod okf_upstream;
+mod onboard_splice;
+mod onboard_wizard;
 mod rebuild;
 mod runs;
 mod runtime;
@@ -1258,6 +1257,9 @@ enum MemoryCommand {
         user_id: Option<String>,
         #[arg(long)]
         project: Option<String>,
+        /// Override the configured memory collection for this invocation without modifying config files.
+        #[arg(long)]
+        collection: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1303,6 +1305,9 @@ enum MemoryCommand {
         project: Option<String>,
         #[arg(long)]
         user_id: Option<String>,
+        /// Override the configured memory collection for this invocation without modifying config files.
+        #[arg(long)]
+        collection: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1379,6 +1384,9 @@ enum MemoryCommand {
         /// Perform a strictly read-only recall without updating access_count/last_access.
         #[arg(long, default_value_t = false)]
         no_track_access: bool,
+        /// Override the configured memory collection for this invocation without modifying config files.
+        #[arg(long)]
+        collection: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1492,6 +1500,9 @@ enum MemoryCommand {
         no_track_access: bool,
         #[arg(long)]
         project: Option<String>,
+        /// Override the configured memory collection for this invocation without modifying config files.
+        #[arg(long)]
+        collection: Option<String>,
         #[arg(long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
         #[arg(long, default_value = ".artesian")]
@@ -1687,6 +1698,9 @@ struct RevisionTargetArgs {
     task_id: Option<String>,
     #[arg(long)]
     user_id: Option<String>,
+    /// Override the configured memory collection for this invocation without modifying config files.
+    #[arg(long)]
+    collection: Option<String>,
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
     #[arg(long, default_value = ".artesian")]
@@ -1697,7 +1711,8 @@ struct RevisionTargetArgs {
 
 impl RevisionTargetArgs {
     fn resolve(self) -> Result<(aquifer::revision::QualifiedNode, MemoryConfig)> {
-        let config = memory_config_for_command(&self.config, self.root, self.backend)?;
+        let mut config = memory_config_for_command(&self.config, self.root, self.backend)?;
+        apply_collection_override(&mut config, self.collection)?;
         let node = aquifer::revision::QualifiedNode {
             node_id: self.node_id,
             project: Some(effective_project(self.project, &config)),
@@ -3199,7 +3214,13 @@ async fn doctor(
     let p95_label = format_optional_ms(v2.hook_latency_ms_p95);
     println!(
         "  telemetry: reads={} hits={} writes={} mark_used={} ratio={} hook_p50={} hook_p95={}",
-        v2.read_calls, v2.read_calls_with_hits, v2.write_calls, v2.mark_used_calls, ratio_label, p50_label, p95_label
+        v2.read_calls,
+        v2.read_calls_with_hits,
+        v2.write_calls,
+        v2.mark_used_calls,
+        ratio_label,
+        p50_label,
+        p95_label
     );
     let backlog = candidate_queue_backlog();
     println!(
@@ -4158,87 +4179,33 @@ fn build_antigravity_hook_command(event: &str, config: Option<&Path>) -> String 
     }
 }
 
-fn ensure_hook_command_with_timeout(
-    root: &mut Value,
-    event: &str,
-    subcommand: &str,
-    command: &str,
-    timeout_secs: u64,
-) -> Result<()> {
-    if !root.is_object() {
-        *root = json!({});
-    }
-    let hooks = ensure_object(root, "hooks")?;
-    let event_groups = hooks
-        .entry(event.to_string())
-        .or_insert_with(|| Value::Array(Vec::new()))
-        .as_array_mut()
-        .with_context(|| format!("hooks.{event} must be a JSON array"))?;
-
-    let is_our_hook = |cmd: &str| {
-        cmd == command
-            || (cmd.contains("hooks antigravity")
-                && cmd.split_whitespace().any(|tok| tok == subcommand))
+fn remove_legacy_artesian_wrapper_hooks(root: &mut Value) {
+    let Some(hooks_obj) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return;
     };
-
-    for group in event_groups.iter_mut() {
-        let matcher_is_none = group
-            .as_object()
-            .and_then(|object| object.get("matcher"))
-            .is_none();
-        if !matcher_is_none {
+    let events: Vec<String> = hooks_obj.keys().cloned().collect();
+    for event in events {
+        let Some(groups) = hooks_obj.get_mut(&event).and_then(Value::as_array_mut) else {
             continue;
-        }
-        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-            for handler in handlers.iter_mut() {
-                let is_command = handler
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t == "command");
-                if !is_command {
-                    continue;
-                }
-                let existing = handler
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if is_our_hook(existing)
-                    && let Some(obj) = handler.as_object_mut()
-                {
-                    obj.insert("command".to_string(), json!(command));
-                    obj.insert("timeout".to_string(), json!(timeout_secs));
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    event_groups.push(json!({
-        "hooks": [
-            {
-                "type": "command",
-                "command": command,
-                "timeout": timeout_secs
-            }
-        ]
-    }));
-    Ok(())
-}
-
-fn is_legacy_artesian_antigravity_hooks(val: &Value) -> bool {
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    obj.values().any(|events| {
-        events.as_array().is_some_and(|arr| {
-            arr.iter().any(|entry| {
-                entry
-                    .get("command")
+        };
+        groups.retain_mut(|group| {
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            handlers.retain(|h| {
+                !h.get("command")
                     .and_then(Value::as_str)
                     .is_some_and(|cmd| cmd.contains("hooks antigravity"))
-            })
-        })
-    })
+            });
+            !handlers.is_empty()
+        });
+        if groups.is_empty() {
+            hooks_obj.remove(&event);
+        }
+    }
+    if hooks_obj.is_empty() {
+        root.as_object_mut().map(|m| m.remove("hooks"));
+    }
 }
 
 fn install_antigravity_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Result<bool> {
@@ -4250,22 +4217,27 @@ fn install_antigravity_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Res
     if !root.is_object() {
         root = json!({});
     }
-    // Remove legacy broken top-level "artesian-memory" entry emitted by older releases.
-    if let Some(map) = root.as_object_mut()
-        && map
-            .get("artesian-memory")
-            .is_some_and(is_legacy_artesian_antigravity_hooks)
-    {
-        map.remove("artesian-memory");
-    }
+    // Remove legacy Claude-wrapped "hooks" entries emitted by older releases for Antigravity.
+    remove_legacy_artesian_wrapper_hooks(&mut root);
     let start_cmd = build_antigravity_hook_command("session-start", config);
     let prompt_cmd = build_antigravity_hook_command("prompt-submit", config);
-    let compact_cmd = build_antigravity_hook_command("pre-compact", config);
     let stop_cmd = build_antigravity_hook_command("stop", config);
-    ensure_hook_command_with_timeout(&mut root, "SessionStart", "session-start", &start_cmd, 10)?;
-    ensure_hook_command_with_timeout(&mut root, "UserPromptSubmit", "prompt-submit", &prompt_cmd, 5)?;
-    ensure_hook_command_with_timeout(&mut root, "PreCompact", "pre-compact", &compact_cmd, 10)?;
-    ensure_hook_command_with_timeout(&mut root, "Stop", "stop", &stop_cmd, 10)?;
+    if let Some(map) = root.as_object_mut() {
+        map.insert(
+            "artesian-memory".to_string(),
+            json!({
+                "SessionStart": [
+                    { "type": "command", "command": start_cmd, "timeout": 10 }
+                ],
+                "PreInvocation": [
+                    { "type": "command", "command": prompt_cmd, "timeout": 5 }
+                ],
+                "Stop": [
+                    { "type": "command", "command": stop_cmd, "timeout": 10 }
+                ]
+            }),
+        );
+    }
     let changed = root != original;
     if changed {
         write_json(hooks_path, &root)?;
@@ -4690,11 +4662,13 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             task_id,
             user_id,
             project,
+            collection,
             config,
             root,
             backend,
         } => {
-            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let mut memory_config = memory_config_for_command(&config, root, backend)?;
+            apply_collection_override(&mut memory_config, collection)?;
             let project = effective_project(project, &memory_config);
             let backend = open_memory_backend(&memory_config)?;
             let mut tags = tags;
@@ -4821,11 +4795,13 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
         MemoryCommand::Tags {
             project,
             user_id,
+            collection,
             config,
             root,
             backend,
         } => {
-            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let mut memory_config = memory_config_for_command(&config, root, backend)?;
+            apply_collection_override(&mut memory_config, collection)?;
             let project = effective_project(project, &memory_config);
             let mut query = MemoryQuery::new("");
             apply_project_scope(&mut query, &project);
@@ -4866,13 +4842,15 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             include_archived,
             include_retracted,
             no_track_access,
+            collection,
             config,
             root,
             backend,
         } => {
             // Use memory_config_for_command (instead of the one-shot open_backend_for_command)
             // so we have access to collection + track_savings for savings recording.
-            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let mut memory_config = memory_config_for_command(&config, root, backend)?;
+            apply_collection_override(&mut memory_config, collection)?;
             let backend = open_memory_backend(&memory_config)?;
             let diversify = mmr || mmr_lambda.is_some();
             let infer_mode_filter: Option<aquifer::InferMode> = infer_mode.map(Into::into);
@@ -4900,7 +4878,9 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             memory_query.session_id = session_id;
             memory_query.task_id = task_id;
             memory_query.record_kind = record_kind;
-            if has_post_filter && memory_query.text.trim().is_empty() && memory_query.sort_by.is_none()
+            if has_post_filter
+                && memory_query.text.trim().is_empty()
+                && memory_query.sort_by.is_none()
             {
                 memory_query.sort_by = Some(aquifer::MemorySort::CreatedDesc);
             }
@@ -4915,9 +4895,10 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             memory_query.include_retracted = include_retracted;
             let search_mode: aquifer::SearchMode = mode.into();
             memory_query.mode = search_mode;
-            let expansion_filter =
-                (expand && search_mode == aquifer::SearchMode::Hybrid).then(|| memory_query.clone());
-            let mut hits = aquifer::find_with_mode(backend.as_ref(), memory_query, search_mode).await?;
+            let expansion_filter = (expand && search_mode == aquifer::SearchMode::Hybrid)
+                .then(|| memory_query.clone());
+            let mut hits =
+                aquifer::find_with_mode(backend.as_ref(), memory_query, search_mode).await?;
             if let Some(ref expected) = evidence_ref {
                 hits.retain(|hit| hit.record.evidence_ref.as_deref() == Some(expected.as_str()));
             }
@@ -5262,11 +5243,13 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
             expand,
             no_track_access,
             project,
+            collection,
             config,
             root,
             backend,
         } => {
-            let memory_config = memory_config_for_command(&config, root, backend)?;
+            let mut memory_config = memory_config_for_command(&config, root, backend)?;
+            apply_collection_override(&mut memory_config, collection)?;
             let index = if memory_config.backend == MemoryBackendKind::Okf {
                 None // The bundle index can list concepts from other projects.
             } else {
@@ -5947,7 +5930,12 @@ async fn run_evict_on_backend(
     policy: &EvictionPolicy,
     default_project: Option<&str>,
     dry_run: bool,
-) -> Result<(aquifer::EvictionReport, usize, usize, Vec<aquifer::EvictionLogEntry>)> {
+) -> Result<(
+    aquifer::EvictionReport,
+    usize,
+    usize,
+    Vec<aquifer::EvictionLogEntry>,
+)> {
     let all_records = collect_records_for_eviction(backend, default_project).await?;
     let report = evict(&all_records, policy);
     if dry_run {
@@ -6529,10 +6517,7 @@ fn enqueue_hook_candidate(
     let Ok(queue_dir) = candidate_queue::resolve_queue_dir() else {
         return;
     };
-    let project = memory
-        .project
-        .as_deref()
-        .unwrap_or(SHARED_PROJECT);
+    let project = memory.project.as_deref().unwrap_or(SHARED_PROJECT);
     let boundary = env::var("ARTESIAN_BOUNDARY_ID")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -6742,8 +6727,7 @@ async fn antigravity_stop(
     }
     let _ = enter_hook_cwd(&input);
     let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
-    if let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend)
-    {
+    if let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend) {
         let anchor_store = open_anchor_store(&memory);
         let key = SessionKey::new(None, input.session_id.clone(), None);
         let mut anchor = anchor_store
@@ -7664,9 +7648,7 @@ fn resolve_cli_task_scope(
                 .filter(|s| !s.is_empty())
         })
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                "task scope is unresolved: pass --project or configure memory.project"
-            )
+            anyhow::anyhow!("task scope is unresolved: pass --project or configure memory.project")
         })?;
     let owner_from_flag_or_env = requested_owner
         .map(str::trim)
@@ -7680,9 +7662,7 @@ fn resolve_cli_task_scope(
         });
     if let Some(ns) = aquifer::ResolvedScope::for_project(project)? {
         if ns.boundary_id.is_none() {
-            bail!(
-                "task namespace {project:?} is ambiguous: missing organization boundary"
-            );
+            bail!("task namespace {project:?} is ambiguous: missing organization boundary");
         }
         if let Some(explicit_owner) = owner_from_flag_or_env.as_deref() {
             if explicit_owner != ns.owner {
@@ -7736,9 +7716,7 @@ fn open_import_task_store(
     // Reject invalid/ambiguous canonical namespaces or conflicting owners/collections immediately.
     if let Some(ns) = aquifer::ResolvedScope::for_project(project)? {
         if ns.boundary_id.is_none() {
-            bail!(
-                "task namespace {project:?} is ambiguous: missing organization boundary"
-            );
+            bail!("task namespace {project:?} is ambiguous: missing organization boundary");
         }
         return open_scoped_task_store(
             source,
@@ -8086,10 +8064,8 @@ async fn consolidate(
     let mut apply_errors = 0usize;
 
     if apply && report.dedup_removed > 0 {
-        let by_id: std::collections::HashMap<String, &MemoryRecord> = records
-            .iter()
-            .map(|r| (r.id.to_string(), r))
-            .collect();
+        let by_id: std::collections::HashMap<String, &MemoryRecord> =
+            records.iter().map(|r| (r.id.to_string(), r)).collect();
         for claim in &report.claims {
             if claim.source_ids.len() <= 1 {
                 continue;
@@ -8454,6 +8430,17 @@ fn resolve_hook_config_path_for_cwd(config: PathBuf, payload_cwd: Option<&Path>)
         xdg_config_home.as_deref(),
         home.as_deref(),
     )
+}
+
+fn apply_collection_override(config: &mut MemoryConfig, collection: Option<String>) -> Result<()> {
+    if let Some(collection) = collection {
+        let trimmed = collection.trim();
+        if trimmed.is_empty() {
+            bail!("--collection must not be empty");
+        }
+        config.collection = trimmed.to_string();
+    }
+    Ok(())
 }
 
 fn memory_config_for_command(
@@ -9962,36 +9949,43 @@ mod tests {
         let agy_val: Value =
             serde_json::from_str(&fs::read_to_string(&agy_hooks).unwrap()).unwrap();
         assert!(agy_val.get("orca-status").is_some());
-        assert!(agy_val.get("artesian-memory").is_none());
+        assert!(agy_val.get("artesian-memory").is_some());
         mcp_doctor::validate_hooks_json_schema(&agy_val)
-            .expect("installed antigravity hooks.json must match standard schema");
-        let start_cmd = agy_val["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .expect("installed antigravity hooks.json must match Antigravity named-hook schema");
+        let start_cmd = agy_val["artesian-memory"]["SessionStart"][0]["command"]
             .as_str()
             .expect("SessionStart command string");
-        let stop_cmd = agy_val["hooks"]["Stop"][0]["hooks"][0]["command"]
+        let prompt_cmd = agy_val["artesian-memory"]["PreInvocation"][0]["command"]
+            .as_str()
+            .expect("PreInvocation command string");
+        let stop_cmd = agy_val["artesian-memory"]["Stop"][0]["command"]
             .as_str()
             .expect("Stop command string");
         assert!(
             start_cmd.starts_with('/') || start_cmd.starts_with("\"/"),
             "expected absolute binary path: {start_cmd}"
         );
-        assert!(start_cmd.contains("hooks antigravity session-start --config /tmp/test-artesian.toml"));
+        assert!(
+            start_cmd.contains("hooks antigravity session-start --config /tmp/test-artesian.toml")
+        );
         assert!(!start_cmd.contains("--root .artesian"));
+        assert!(
+            prompt_cmd.contains("hooks antigravity prompt-submit --config /tmp/test-artesian.toml")
+        );
         assert!(stop_cmd.contains("hooks antigravity stop --config /tmp/test-artesian.toml"));
         assert!(!stop_cmd.contains("--root .artesian"));
-        assert_eq!(agy_val["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 10);
-        assert_eq!(agy_val["hooks"]["Stop"][0]["hooks"][0]["timeout"], 10);
+        assert_eq!(agy_val["artesian-memory"]["SessionStart"][0]["timeout"], 10);
+        assert_eq!(agy_val["artesian-memory"]["PreInvocation"][0]["timeout"], 5);
+        assert_eq!(agy_val["artesian-memory"]["Stop"][0]["timeout"], 10);
 
-        // Legacy broken top-level artesian-memory entry is migrated away without losing orca-status
-        // or unrelated handlers inside hooks.Stop.
+        // Legacy Claude-wrapped artesian antigravity entries are migrated away without losing
+        // orca-status or unrelated handlers inside hooks.Stop.
         fs::write(
             &agy_hooks,
             serde_json::to_string_pretty(&json!({
                 "orca-status": {"Stop": [{"type": "command", "command": "orca-hook"}]},
-                "artesian-memory": {
-                    "SessionStart": [{"type": "command", "command": "artesian hooks antigravity session-start --root .artesian"}]
-                },
                 "hooks": {
+                    "SessionStart": [{"hooks": [{"type": "command", "command": "artesian hooks antigravity session-start"}]}],
                     "Stop": [{"hooks": [{"type": "command", "command": "echo keep-me"}]}]
                 }
             }))
@@ -10002,19 +9996,19 @@ mod tests {
         let migrated: Value =
             serde_json::from_str(&fs::read_to_string(&agy_hooks).unwrap()).unwrap();
         assert!(migrated.get("orca-status").is_some());
-        assert!(migrated.get("artesian-memory").is_none());
+        assert!(migrated.get("artesian-memory").is_some());
         assert_eq!(count_hook_command(&migrated, "Stop", "echo keep-me"), 1);
-        let migrated_start = migrated["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        assert!(migrated["hooks"].get("SessionStart").is_none());
+        let migrated_start = migrated["artesian-memory"]["SessionStart"][0]["command"]
             .as_str()
             .unwrap();
         assert!(migrated_start.ends_with("hooks antigravity session-start"));
         assert!(!migrated_start.contains("--root .artesian"));
-        assert_eq!(
-            migrated["hooks"]["Stop"][1]["hooks"][0]["command"]
+        assert!(
+            migrated["artesian-memory"]["Stop"][0]["command"]
                 .as_str()
                 .unwrap()
-                .ends_with("hooks antigravity stop"),
-            true
+                .ends_with("hooks antigravity stop")
         );
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -10311,14 +10305,18 @@ agent = "claude-code"
         let text = fs::read_to_string(&hooks_path).expect("read plugins/artesian/hooks.json");
         let val: Value = serde_json::from_str(&text).expect("parse hooks.json");
         mcp_doctor::validate_hooks_json_schema(&val).expect("valid hooks.json schema");
-        assert!(val.get("artesian-memory").is_none());
-        for (event, expected_subcmd) in [("SessionStart", "session-start"), ("Stop", "stop")] {
-            let cmd = val["hooks"][event][0]["hooks"][0]["command"]
+        assert!(val.get("hooks").is_none());
+        for (event, expected_subcmd) in [
+            ("SessionStart", "session-start"),
+            ("PreInvocation", "prompt-submit"),
+            ("Stop", "stop"),
+        ] {
+            let cmd = val["artesian-memory"][event][0]["command"]
                 .as_str()
                 .expect("command string");
             assert_eq!(
                 cmd,
-                format!("\"${{PLUGIN_ROOT}}/bin/artesian\" hooks antigravity {expected_subcmd}")
+                format!("./bin/artesian hooks antigravity {expected_subcmd}")
             );
             assert!(!cmd.contains("--root .artesian"));
         }
@@ -10439,6 +10437,111 @@ agent = "claude-code"
             PathBuf::from(DEFAULT_CONFIG)
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_memory_collection_override_parses_and_applies_in_memory() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let store_cli = Cli::try_parse_from([
+                    "artesian",
+                    "memory",
+                    "store",
+                    "--collection",
+                    "bots",
+                    "--project",
+                    "ops",
+                    "--",
+                    "hello world",
+                ])
+                .expect("parse store --collection");
+                match store_cli.command {
+                    Command::Memory {
+                        command:
+                            MemoryCommand::Store {
+                                collection,
+                                content,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(collection.as_deref(), Some("bots"));
+                        assert_eq!(content, "hello world");
+                    }
+                    _ => panic!("expected MemoryCommand::Store"),
+                }
+
+                let revise_cli = Cli::try_parse_from([
+                    "artesian",
+                    "memory",
+                    "revise",
+                    "--collection",
+                    "homelab",
+                    "--expected",
+                    "gen-1",
+                    "--request-id",
+                    "req-1",
+                    "--",
+                    "node-1",
+                    "updated body",
+                ])
+                .expect("parse revise --collection");
+                match revise_cli.command {
+                    Command::Memory {
+                        command:
+                            MemoryCommand::Revise {
+                                target, content, ..
+                            },
+                    } => {
+                        assert_eq!(target.collection.as_deref(), Some("homelab"));
+                        assert_eq!(target.node_id, "node-1");
+                        assert_eq!(content, "updated body");
+                    }
+                    _ => panic!("expected MemoryCommand::Revise"),
+                }
+
+                let find_cli = Cli::try_parse_from([
+                    "artesian",
+                    "memory",
+                    "find",
+                    "query",
+                    "--collection",
+                    "personal",
+                ])
+                .expect("parse find --collection");
+                match find_cli.command {
+                    Command::Memory {
+                        command: MemoryCommand::Find { collection, .. },
+                    } => assert_eq!(collection.as_deref(), Some("personal")),
+                    _ => panic!("expected MemoryCommand::Find"),
+                }
+
+                let context_cli = Cli::try_parse_from([
+                    "artesian",
+                    "memory",
+                    "context",
+                    "query",
+                    "--collection",
+                    "personal",
+                ])
+                .expect("parse context --collection");
+                match context_cli.command {
+                    Command::Memory {
+                        command: MemoryCommand::Context { collection, .. },
+                    } => assert_eq!(collection.as_deref(), Some("personal")),
+                    _ => panic!("expected MemoryCommand::Context"),
+                }
+
+                let mut cfg = resolve_command_memory_config(None, PathBuf::from(".artesian"), None)
+                    .expect("default config");
+                assert_eq!(cfg.collection, "artesian-memory");
+                apply_collection_override(&mut cfg, Some("bots".to_string())).expect("override");
+                assert_eq!(cfg.collection, "bots");
+                assert!(apply_collection_override(&mut cfg, Some("   ".to_string())).is_err());
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
     }
 
     #[test]
@@ -10775,7 +10878,10 @@ agent = "claude-code"
         }
 
         impl MemoryBackend for MockEvictBackend {
-            fn find(&self, query: MemoryQuery) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
+            fn find(
+                &self,
+                query: MemoryQuery,
+            ) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
                 let records = self.records.lock().unwrap().clone();
                 Box::pin(async move {
                     Ok(records
@@ -10792,7 +10898,10 @@ agent = "claude-code"
             fn store(&self, _m: StoreMemory) -> BoxFut<'_, aquifer::MemoryResult<MemoryRecord>> {
                 Box::pin(async { unimplemented!() })
             }
-            fn get_node(&self, _id: &str) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
+            fn get_node(
+                &self,
+                _id: &str,
+            ) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
                 Box::pin(async { Ok(None) })
             }
             fn projects(&self) -> BoxFut<'_, aquifer::MemoryResult<Vec<String>>> {
@@ -10823,7 +10932,9 @@ agent = "claude-code"
                 node_id: &str,
                 _reason: &str,
             ) -> BoxFut<'_, aquifer::MemoryResult<aquifer::ForgetReport>> {
-                panic!("hard eviction must use atomic forget_archived_record, never forget({node_id})");
+                panic!(
+                    "hard eviction must use atomic forget_archived_record, never forget({node_id})"
+                );
             }
             fn forget_archived_record(
                 &self,
@@ -10933,7 +11044,10 @@ agent = "claude-code"
         }
 
         impl MemoryBackend for SiblingMockBackend {
-            fn find(&self, query: MemoryQuery) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
+            fn find(
+                &self,
+                query: MemoryQuery,
+            ) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
                 let records = self.records.lock().unwrap().clone();
                 Box::pin(async move {
                     Ok(records
@@ -10950,7 +11064,10 @@ agent = "claude-code"
             fn store(&self, _m: StoreMemory) -> BoxFut<'_, aquifer::MemoryResult<MemoryRecord>> {
                 Box::pin(async { unimplemented!() })
             }
-            fn get_node(&self, _id: &str) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
+            fn get_node(
+                &self,
+                _id: &str,
+            ) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
                 Box::pin(async { Ok(None) })
             }
             fn projects(&self) -> BoxFut<'_, aquifer::MemoryResult<Vec<String>>> {
@@ -10972,9 +11089,7 @@ agent = "claude-code"
                 let Some(pos) = records.iter().position(|r| r.id == record_id) else {
                     return Box::pin(async { Ok(false) });
                 };
-                let target_state = self
-                    .live_override_state
-                    .unwrap_or(records[pos].state);
+                let target_state = self.live_override_state.unwrap_or(records[pos].state);
                 if target_state != MemoryState::Archived {
                     return Box::pin(async {
                         Err(aquifer::MemoryError::InvalidFile(
@@ -11110,7 +11225,8 @@ agent = "claude-code"
 
     #[test]
     fn p1_9_cli_task_scope_resolution_binds_canonical_owner_and_fails_closed() {
-        let mut cfg = resolve_command_memory_config(None, PathBuf::from(".artesian"), None).unwrap();
+        let mut cfg =
+            resolve_command_memory_config(None, PathBuf::from(".artesian"), None).unwrap();
         cfg.collection = "personal".to_string();
 
         // Org-scoped canonical namespace resolves cleanly without redundant --user-id.
@@ -11145,7 +11261,10 @@ agent = "claude-code"
         // Valid flat project + explicit owner binds cleanly.
         let (col, proj, owner) =
             resolve_cli_task_scope(&cfg, Some("flatproj"), Some("alice")).unwrap();
-        assert_eq!((col.as_str(), proj.as_str(), owner.as_str()), ("personal", "flatproj", "alice"));
+        assert_eq!(
+            (col.as_str(), proj.as_str(), owner.as_str()),
+            ("personal", "flatproj", "alice")
+        );
     }
 
     #[tokio::test]
@@ -11160,13 +11279,19 @@ agent = "claude-code"
         }
 
         impl MemoryBackend for LinkGateMockBackend {
-            fn find(&self, _query: MemoryQuery) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
+            fn find(
+                &self,
+                _query: MemoryQuery,
+            ) -> BoxFut<'_, aquifer::MemoryResult<Vec<SearchHit>>> {
                 Box::pin(async { Ok(Vec::new()) })
             }
             fn store(&self, _m: StoreMemory) -> BoxFut<'_, aquifer::MemoryResult<MemoryRecord>> {
                 Box::pin(async { unimplemented!() })
             }
-            fn get_node(&self, id: &str) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
+            fn get_node(
+                &self,
+                id: &str,
+            ) -> BoxFut<'_, aquifer::MemoryResult<Option<MemoryRecord>>> {
                 let id = id.to_string();
                 let found = self
                     .records
@@ -11241,7 +11366,13 @@ agent = "claude-code"
         }
 
         // Layer 2 predicates are rejected on non-work_item nodes.
-        for pred in ["blocks", "parent_of", "relates_to", "duplicates", "implemented_by"] {
+        for pred in [
+            "blocks",
+            "parent_of",
+            "relates_to",
+            "duplicates",
+            "implemented_by",
+        ] {
             let err = cli_link_memory(&mock, "mem:alpha", pred, "work_item:local:T-002")
                 .await
                 .expect_err("must reject Layer 2 predicate on memory node");
@@ -11290,10 +11421,12 @@ agent = "claude-code"
 
     #[test]
     fn tokens_v2_renders_na_for_null_ratio_and_per_harness_table() {
-        let mut rollup = TelemetryV2Rollup::default();
-        rollup.read_calls = 5;
-        rollup.read_calls_with_hits = 0;
-        rollup.recall_to_use_ratio = None;
+        let mut rollup = TelemetryV2Rollup {
+            read_calls: 5,
+            read_calls_with_hits: 0,
+            recall_to_use_ratio: None,
+            ..Default::default()
+        };
         rollup.by_harness.insert(
             "claude".to_string(),
             headgate::HarnessTelemetry {

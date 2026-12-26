@@ -49,6 +49,7 @@ pub const ENTITY_KIND_WORK_ITEM: &str = "work_item";
 pub const ENTITY_KIND_EVIDENCE_CHUNK: &str = "evidence_chunk";
 pub const ENTITY_KIND_CONTROL: &str = "control";
 pub const ENTITY_KIND_COMPAT: &str = "compat";
+pub const COMPAT_POINT_ID: &str = "__artesian_compat";
 pub const COMMUNITY_REPORT_ENTITY_KIND: &str = "community_report";
 pub const COMMUNITY_REPORT_OKF_TYPE: &str = "CommunityReport";
 

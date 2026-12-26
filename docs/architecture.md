@@ -3,7 +3,7 @@
 # Architecture Overview
 
 Artesian is a multi-agent context governor and boundary-isolated memory engine from **Aquifer Labs**
-(`Headgate Spillway` identity): pluggable **memory**, optional **orchestration**
+(`Spillway Profile v3.0.0` identity): pluggable **memory**, optional **orchestration**
 (`master`/`worker`/`judge`), Two-Layer **task tracking** (`headrace`), and optional **sandboxing**.
 It integrates with agents over **MCP** (`Minimal = 2`, `Memory = 41` with `4` Core Eager + `37`
 Secondary Lazy, `Full = 61`).
@@ -54,7 +54,7 @@ See [memory-constitution.md](memory-constitution.md) for the complete specificat
 - **Orchestration & coordination** → [orchestration.md](orchestration.md)
 - **Self-repair & 4-hook parity** → [self-repair.md](self-repair.md)
 - **Onboarding & Repo Map** → [onboarding.md](onboarding.md)
-- **Brand & Design System (`Headgate Spillway`)** → [brand/DESIGN.md](brand/DESIGN.md)
+- **Brand & Design System (`Spillway Profile v3.0.0`)** → [brand/DESIGN.md](brand/DESIGN.md)
 
 ## Design invariants
 
@@ -68,5 +68,5 @@ See [memory-constitution.md](memory-constitution.md) for the complete specificat
    and local annotations as untrusted data.
 5. **Trait seams, thin adapters.** Storage engines, embedders, judges, compressors, and trackers
    are pluggable behind documented traits.
-6. **Single mutation authority.** Read-only observers (such as `arisoo v0.5.0`) use read-only
+6. **Single mutation authority.** Read-only observers (such as `arisoo v0.5.3`) use read-only
    Qdrant credentials and route mutations through Artesian.

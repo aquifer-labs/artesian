@@ -3,12 +3,7 @@
 //! Canonical `task_ref` grammar, 5-stage deterministic auto-parser, qualified `WorkItemKey`,
 //! and final-parsed-URL validator (§1 & §5.1.1 of `spec_task_spine.md`).
 
-use std::{
-    collections::BTreeSet,
-    fmt,
-    str::FromStr,
-    sync::LazyLock,
-};
+use std::{collections::BTreeSet, fmt, str::FromStr, sync::LazyLock};
 
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use regex::Regex;
@@ -62,7 +57,7 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'=');
 
 /// Strict query-value encoding set.
-const QUERY_VALUE_ENCODE_SET: &AsciiSet = &PATH_SEGMENT_ENCODE_SET;
+const QUERY_VALUE_ENCODE_SET: &AsciiSet = PATH_SEGMENT_ENCODE_SET;
 
 static CUSTOM_PROVIDER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9]+(?:-[a-z0-9]+)*$").expect("valid provider regex"));
@@ -85,7 +80,8 @@ static LOCAL_KEY_RE: LazyLock<Regex> =
 
 // Auto-parser stage regexes (bounded, linear-time, no backtracking).
 static EXPLICIT_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[\s(\[{,;])([A-Za-z0-9][A-Za-z0-9-]*:[^\s)\]},;<>'&]+)").expect("stage1 regex")
+    Regex::new(r"(?:^|[\s(\[{,;])([A-Za-z0-9][A-Za-z0-9-]*:[^\s)\]},;<>'&]+)")
+        .expect("stage1 regex")
 });
 static GH_PR_PHRASE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bpr\s+([a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#\d{1,10})\b")
@@ -103,16 +99,18 @@ static GH_BARE_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("gh bare regex")
 });
-static OBS_WIKILINK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[\[([^\]|#\r\n]+)#([^\]|\r\n]+)(?:\|[^\]]*)?\]\]").expect("obs wikilink regex"));
+static OBS_WIKILINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[\[([^\]|#\r\n]+)#([^\]|\r\n]+)(?:\|[^\]]*)?\]\]").expect("obs wikilink regex")
+});
 static OBS_BARE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[\s(\[{,;])([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+#[A-Za-z0-9_-]+)(?:$|[\s)\]},;])")
         .expect("obs bare regex")
 });
 static LOCAL_BARE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(T-\d{1,10})\b").expect("local bare regex"));
-static UNRESOLVED_BARE_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,10})\b").expect("unresolved key regex"));
+static UNRESOLVED_BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,10})\b").expect("unresolved key regex")
+});
 static URL_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://[^\s)\]},;<>']+").expect("url token regex"));
 
@@ -477,21 +475,26 @@ pub fn parse_task_refs(
     }
 
     // Track explicit caller-provided task_id (always wins as primary_ref).
-    let explicit_primary = if let Some(tid) = explicit_task_id.map(str::trim).filter(|s| !s.is_empty())
-    {
-        if let Ok(parsed) = TaskRef::parse(tid) {
-            Some(parsed)
+    let explicit_primary =
+        if let Some(tid) = explicit_task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(parsed) = TaskRef::parse(tid) {
+                Some(parsed)
+            } else {
+                resolve_bare_key_against_rules(
+                    tid,
+                    &active_patterns,
+                    &secondary_patterns,
+                    config.local_fallback,
+                )
+            }
         } else {
-            resolve_bare_key_against_rules(tid, &active_patterns, &secondary_patterns, config.local_fallback)
-        }
-    } else {
-        None
-    };
+            None
+        };
 
     // Stage 1: Explicit canonical prefixes.
     for caps in EXPLICIT_PREFIX_RE.captures_iter(bounded) {
         let m = caps.get(1).expect("group 1");
-        let token = m.as_str().trim_end_matches(|c: char| matches!(c, '.' | ':' | ',' | ';'));
+        let token = m.as_str().trim_end_matches(['.', ':', ',', ';']);
         if is_non_task_scheme(token) {
             continue;
         }
@@ -863,9 +866,8 @@ pub fn validate_external_url(raw: &str, policy: &UrlValidationPolicy<'_>) -> Mem
         )));
     }
 
-    let parsed = Url::parse(raw).map_err(|e| {
-        MemoryError::InvalidFile(format!("invalid URL {raw:?}: {e}"))
-    })?;
+    let parsed = Url::parse(raw)
+        .map_err(|e| MemoryError::InvalidFile(format!("invalid URL {raw:?}: {e}")))?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(MemoryError::InvalidFile(format!(
@@ -903,7 +905,11 @@ pub fn validate_external_url(raw: &str, policy: &UrlValidationPolicy<'_>) -> Mem
     }
 }
 
-fn validate_obsidian_url(parsed: &Url, raw: &str, required_vault: Option<&str>) -> MemoryResult<Url> {
+fn validate_obsidian_url(
+    parsed: &Url,
+    raw: &str,
+    required_vault: Option<&str>,
+) -> MemoryResult<Url> {
     if parsed.host_str() != Some("open") {
         return Err(MemoryError::InvalidFile(format!(
             "obsidian URL {raw:?} must use action obsidian://open"
@@ -991,13 +997,26 @@ fn is_loopback_host(parsed: &Url) -> bool {
 }
 
 fn origin_string(raw: &str) -> MemoryResult<String> {
-    let url = Url::parse(raw).map_err(|e| MemoryError::InvalidFile(format!("invalid origin URL {raw:?}: {e}")))?;
-    let host = url.host_str().ok_or_else(|| MemoryError::InvalidFile(format!("origin URL {raw:?} missing host")))?;
-    let port = url.port_or_known_default().ok_or_else(|| MemoryError::InvalidFile(format!("origin URL {raw:?} missing port")))?;
-    Ok(format!("{}://{}:{port}", url.scheme().to_ascii_lowercase(), host.to_ascii_lowercase()))
+    let url = Url::parse(raw)
+        .map_err(|e| MemoryError::InvalidFile(format!("invalid origin URL {raw:?}: {e}")))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| MemoryError::InvalidFile(format!("origin URL {raw:?} missing host")))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| MemoryError::InvalidFile(format!("origin URL {raw:?} missing port")))?;
+    Ok(format!(
+        "{}://{}:{port}",
+        url.scheme().to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    ))
 }
 
-fn validate_origin_allowlist(parsed: &Url, raw: &str, allowed_origins: &[String]) -> MemoryResult<()> {
+fn validate_origin_allowlist(
+    parsed: &Url,
+    raw: &str,
+    allowed_origins: &[String],
+) -> MemoryResult<()> {
     if allowed_origins.is_empty() {
         return Err(MemoryError::InvalidFile(format!(
             "URL {raw:?} rejected: allowed_origins is empty"
@@ -1076,7 +1095,10 @@ pub fn render_task_url(
     }
 
     let base = base_url.ok_or_else(|| {
-        MemoryError::InvalidFile(format!("base_url is required for {} links", task_ref.provider))
+        MemoryError::InvalidFile(format!(
+            "base_url is required for {} links",
+            task_ref.provider
+        ))
     })?;
     let template = match task_ref.provider.as_str() {
         "gh-pr" => pr_url_template.unwrap_or("{base_url}{owner}/{repo}/pull/{number}"),
@@ -1103,7 +1125,10 @@ pub fn render_task_url(
 
     let mut origins: Vec<String> = allowed_origins.to_vec();
     let base_origin = origin_string(base)?;
-    if !origins.iter().any(|o| origin_string(o).ok().as_deref() == Some(base_origin.as_str())) {
+    if !origins
+        .iter()
+        .any(|o| origin_string(o).ok().as_deref() == Some(base_origin.as_str()))
+    {
         origins.push(base_origin);
     }
     let policy = UrlValidationPolicy {
@@ -1121,18 +1146,54 @@ mod tests {
     #[test]
     fn parses_all_nine_providers_and_normalizes_casing_and_padding() {
         let cases = [
-            ("JIRA:okdwh-17540", "jira:OKDWH-17540", "work_item:jira:OKDWH-17540"),
-            ("asana:dpt-1234", "asana:DPT-1234", "work_item:asana:DPT-1234"),
-            ("notion:bot-123", "notion:BOT-123", "work_item:notion:BOT-123"),
-            ("notion:GRO-123", "notion:GRO-123", "work_item:notion:GRO-123"),
+            (
+                "JIRA:okdwh-17540",
+                "jira:OKDWH-17540",
+                "work_item:jira:OKDWH-17540",
+            ),
+            (
+                "asana:dpt-1234",
+                "asana:DPT-1234",
+                "work_item:asana:DPT-1234",
+            ),
+            (
+                "notion:bot-123",
+                "notion:BOT-123",
+                "work_item:notion:BOT-123",
+            ),
+            (
+                "notion:GRO-123",
+                "notion:GRO-123",
+                "work_item:notion:GRO-123",
+            ),
             ("Linear:eng-42", "linear:ENG-42", "work_item:linear:ENG-42"),
-            ("trello:board-19", "trello:BOARD-19", "work_item:trello:BOARD-19"),
-            ("GH:Owner/Repo#123", "gh:owner/repo#123", "work_item:gh:owner/repo#123"),
-            ("gh-pr:Owner/Repo#456", "gh-pr:owner/repo#456", "work_item:gh-pr:owner/repo#456"),
-            ("obs:projects/foo.md#t-12", "obs:projects/foo#T-12", "work_item:obs:projects/foo#T-12"),
+            (
+                "trello:board-19",
+                "trello:BOARD-19",
+                "work_item:trello:BOARD-19",
+            ),
+            (
+                "GH:Owner/Repo#123",
+                "gh:owner/repo#123",
+                "work_item:gh:owner/repo#123",
+            ),
+            (
+                "gh-pr:Owner/Repo#456",
+                "gh-pr:owner/repo#456",
+                "work_item:gh-pr:owner/repo#456",
+            ),
+            (
+                "obs:projects/foo.md#t-12",
+                "obs:projects/foo#T-12",
+                "work_item:obs:projects/foo#T-12",
+            ),
             ("local:t-1", "local:T-001", "work_item:local:T-001"),
             ("local:T-1024", "local:T-1024", "work_item:local:T-1024"),
-            ("custom-sys:ITEM-7", "custom-sys:ITEM-7", "work_item:custom-sys:ITEM-7"),
+            (
+                "custom-sys:ITEM-7",
+                "custom-sys:ITEM-7",
+                "work_item:custom-sys:ITEM-7",
+            ),
         ];
         for (raw, expected_canonical, expected_node) in cases {
             let parsed = TaskRef::parse(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
@@ -1191,7 +1252,10 @@ mod tests {
             "notion:BOT-123",
             "local:T-007",
         ] {
-            assert!(canonicals.contains(&expected), "missing {expected} in {canonicals:?}");
+            assert!(
+                canonicals.contains(&expected),
+                "missing {expected} in {canonicals:?}"
+            );
         }
         assert!(
             !canonicals.iter().any(|c| c.contains("ABC-99")),
@@ -1200,9 +1264,13 @@ mod tests {
         assert!(parsed.unresolved_tokens.contains(&"ABC-99".to_string()));
 
         // Caller explicit task_id always wins as primary_ref.
-        let with_explicit = parse_task_refs("mentions OKDWH-17540", &cfg, Some("asana:DPT-99")).unwrap();
+        let with_explicit =
+            parse_task_refs("mentions OKDWH-17540", &cfg, Some("asana:DPT-99")).unwrap();
         assert_eq!(
-            with_explicit.primary_ref.as_ref().map(|r| r.canonical.as_str()),
+            with_explicit
+                .primary_ref
+                .as_ref()
+                .map(|r| r.canonical.as_str()),
             Some("asana:DPT-99")
         );
     }
@@ -1216,8 +1284,16 @@ mod tests {
             obsidian_vault: Some("notes"),
         };
 
-        assert!(validate_external_url("https://jira.oktech.example/browse/OKDWH-1", &strict).is_ok());
-        assert!(validate_external_url("obsidian://open?vault=notes&file=projects%2Ffoo&heading=T-12", &strict).is_ok());
+        assert!(
+            validate_external_url("https://jira.oktech.example/browse/OKDWH-1", &strict).is_ok()
+        );
+        assert!(
+            validate_external_url(
+                "obsidian://open?vault=notes&file=projects%2Ffoo&heading=T-12",
+                &strict
+            )
+            .is_ok()
+        );
 
         for attack in [
             "javascript:alert(1)",
@@ -1254,7 +1330,9 @@ mod tests {
         };
         assert!(validate_external_url("http://127.0.0.1:8080/browse/T-1", &loopback_off).is_err());
         assert!(validate_external_url("http://127.0.0.1:8080/browse/T-1", &loopback_on).is_ok());
-        assert!(validate_external_url("http://evil.example:8080/browse/T-1", &loopback_on).is_err());
+        assert!(
+            validate_external_url("http://evil.example:8080/browse/T-1", &loopback_on).is_err()
+        );
     }
 
     #[test]
@@ -1297,7 +1375,9 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(obs_url.starts_with("obsidian://open?vault=notes&file=projects%2Ffoo&heading=T-12"));
+        assert!(
+            obs_url.starts_with("obsidian://open?vault=notes&file=projects%2Ffoo&heading=T-12")
+        );
     }
 
     #[test]
@@ -1306,7 +1386,9 @@ mod tests {
         assert!(is_work_item_or_task_target("task:T-1"));
         assert!(is_work_item_or_task_target("node:work_item:jira:PROJ-1"));
         assert!(is_work_item_or_task_target("NODE:task:T-1"));
-        assert!(is_work_item_or_task_target("node:node:work_item:local:T-002"));
+        assert!(is_work_item_or_task_target(
+            "node:node:work_item:local:T-002"
+        ));
         assert!(!is_work_item_or_task_target("node:regular-memory"));
         assert!(!is_work_item_or_task_target("commit:abc123"));
     }

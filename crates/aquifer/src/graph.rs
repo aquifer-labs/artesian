@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     MemoryBackend, MemoryError, MemoryRecord, MemoryResult, SearchHit, SearchSource,
-    task_ref::{WORK_ITEM_PREFIX, WorkItemKey, is_work_item_or_task_target, validate_work_item_node_id},
+    task_ref::{
+        WORK_ITEM_PREFIX, WorkItemKey, is_work_item_or_task_target, validate_work_item_node_id,
+    },
     v2_ext::V2Ext,
 };
 
@@ -165,7 +167,7 @@ pub enum FallbackMatchReason {
 }
 
 /// A single record returned by [`scan_work_item_refs_page`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackMatch {
     pub record: MemoryRecord,
     pub key: WorkItemKey,
@@ -180,7 +182,7 @@ pub struct FallbackPageRequest {
 }
 
 /// Paginated result returned by [`scan_work_item_refs_page`] (§2.4).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItemFallbackPage {
     pub items: Vec<FallbackMatch>,
     pub next_cursor: Option<String>,
@@ -229,9 +231,11 @@ pub fn scan_work_item_refs_page(
                 }
             }
         }
-        if record.relations.iter().any(|rel| {
-            rel.predicate == "part_of" && rel.object == target_node
-        }) {
+        if record
+            .relations
+            .iter()
+            .any(|rel| rel.predicate == "part_of" && rel.object == target_node)
+        {
             reasons.push(FallbackMatchReason::PartOfRelation);
         }
 
@@ -578,8 +582,7 @@ pub fn records_by_node_ids(records: &[MemoryRecord], node_ids: Vec<String>) -> V
 }
 
 pub fn is_retraction_tombstone(record: &MemoryRecord) -> bool {
-    record.node_id.starts_with("retract:")
-        || record.source.as_deref() == Some("artesian.retract")
+    record.node_id.starts_with("retract:") || record.source.as_deref() == Some("artesian.retract")
 }
 
 /// Qualified identity + revision generation key for graph traversal deduplication.
@@ -650,8 +653,8 @@ pub fn expand_scoped_neighbors_with_options<'a, B: MemoryBackend + ?Sized>(
         let session_ok =
             crate::query_requests_session_records(query) || !crate::is_session_record(record);
         let tombstone_ok = allow_retracted || !is_retraction_tombstone(record);
-        let entity_ok = record.is_memory_entity()
-            || (include_work_items && is_work_item_record(record));
+        let entity_ok =
+            record.is_memory_entity() || (include_work_items && is_work_item_record(record));
         state_ok
             && session_ok
             && tombstone_ok
@@ -670,10 +673,8 @@ fn expand_matching_neighbors<'a, B: MemoryBackend + ?Sized>(
     eligible: impl Fn(&MemoryRecord) -> bool + Send + 'a,
 ) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
     async move {
-        let mut seen: BTreeSet<GraphNodeKey> = hits
-            .iter()
-            .map(|hit| graph_node_key(&hit.record))
-            .collect();
+        let mut seen: BTreeSet<GraphNodeKey> =
+            hits.iter().map(|hit| graph_node_key(&hit.record)).collect();
         let min_direct = hits
             .iter()
             .map(|hit| hit.score)
@@ -708,12 +709,12 @@ fn expand_matching_neighbors<'a, B: MemoryBackend + ?Sized>(
             };
             for record in neighbors {
                 if eligible(&record) && seen.insert(graph_node_key(&record)) {
-                    let seed_ratio = if max_direct > 0.0 && seed_score.is_finite() && seed_score > 0.0
-                    {
-                        (seed_score / max_direct).clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    };
+                    let seed_ratio =
+                        if max_direct > 0.0 && seed_score.is_finite() && seed_score > 0.0 {
+                            (seed_score / max_direct).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
                     // Bounded secondary rank strictly in (0.0, min_direct): below direct hits, above dropped.
                     let decay = 1.0 / (1.0 + appended as f32 * 0.05);
                     let score = (min_direct * 0.5) * (0.5 + 0.5 * seed_ratio) * decay;
@@ -805,7 +806,12 @@ mod tests {
         }
     }
 
-    fn make_record(id: &str, node_id: &str, project: &str, generation: Option<&str>) -> MemoryRecord {
+    fn make_record(
+        id: &str,
+        node_id: &str,
+        project: &str,
+        generation: Option<&str>,
+    ) -> MemoryRecord {
         let mut record = MemoryRecord::new(
             MemoryId::new(id),
             node_id,
@@ -824,7 +830,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expand_scoped_neighbors_excludes_tombstones_assigns_secondary_score_and_dedups_by_qualified_gen() {
+    async fn expand_scoped_neighbors_excludes_tombstones_assigns_secondary_score_and_dedups_by_qualified_gen()
+     {
         let seed = make_record("seed-id", "node:seed", "proj-a", Some("g1"));
         let tombstone = make_record("tomb-id", "retract:node:old", "proj-a", Some("g1"));
         let neighbor_g1 = make_record("n-g1", "node:same", "proj-a", Some("g1"));
@@ -833,14 +840,10 @@ mod tests {
         let backend = StubBackend(vec![tombstone, neighbor_g1, neighbor_g2, neighbor_dup]);
 
         let query = crate::MemoryQuery::new("test").with_project("proj-a");
-        let expanded = expand_scoped_neighbors(
-            &backend,
-            vec![SearchHit::keyword(seed, 0.8)],
-            1,
-            &query,
-        )
-        .await
-        .unwrap();
+        let expanded =
+            expand_scoped_neighbors(&backend, vec![SearchHit::keyword(seed, 0.8)], 1, &query)
+                .await
+                .unwrap();
 
         assert_eq!(expanded.len(), 3, "tombstone & dup excluded, g1 & g2 kept");
         assert_eq!(expanded[0].record.id.as_str(), "seed-id");
@@ -890,7 +893,10 @@ mod tests {
             &["infra".into(), "ops".into()],
         );
         for expected in ["API", "DNS", "LAN", "infra", "ops"] {
-            assert!(refs.contains(&expected.to_string()), "missing {expected} in {refs:?}");
+            assert!(
+                refs.contains(&expected.to_string()),
+                "missing {expected} in {refs:?}"
+            );
         }
 
         // Cap raised from 16 to 64.

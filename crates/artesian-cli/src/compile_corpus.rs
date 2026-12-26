@@ -21,14 +21,14 @@ use anyhow::{Context, Result, bail, ensure};
 use aquifer::{
     MAX_RELATIONS_PER_RECORD, RecordKind, Relation,
     constants::{
-        ARCHIVE_REASON_KEY, COMPILED_MARKER_KEY, COMPILED_V2_MARKER_KEY,
-        COMMUNITY_REPORT_ENTITY_KIND, COMMUNITY_REPORT_OKF_TYPE, CONSOLIDATED_INTO_KEY,
-        CONSOLIDATION_ATOMIC_MAX_CHARS, CONSOLIDATION_MAX_NEAR_DUP_ABSORBS,
-        CONSOLIDATION_NEAR_DUP_MAX_CHARS, ENTITY_KIND_COMPAT, ENTITY_KIND_CONTROL,
-        ENTITY_KIND_EVIDENCE_CHUNK, ENTITY_KIND_WORK_ITEM, KEY_CHILD_COMMUNITY_IDS,
-        KEY_COMMUNITY_ID, KEY_COMMUNITY_LEVEL, KEY_ENTITY_KIND, KEY_MEMBER_COUNT,
-        KEY_MEMBER_NODE_IDS, KEY_PARENT_COMMUNITY_ID, KEY_TOP_ENTITIES, LIFECYCLE_COLD_ARCHIVE,
-        NEAR_DUP_COSINE_THRESHOLD, STATE_ACTIVE, STATE_ARCHIVED, VECTOR_DENSE, VECTOR_LEXICAL,
+        ARCHIVE_REASON_KEY, COMMUNITY_REPORT_ENTITY_KIND, COMPILED_MARKER_KEY,
+        COMPILED_V2_MARKER_KEY, CONSOLIDATED_INTO_KEY, CONSOLIDATION_ATOMIC_MAX_CHARS,
+        CONSOLIDATION_MAX_NEAR_DUP_ABSORBS, CONSOLIDATION_NEAR_DUP_MAX_CHARS, ENTITY_KIND_COMPAT,
+        ENTITY_KIND_CONTROL, ENTITY_KIND_EVIDENCE_CHUNK, ENTITY_KIND_WORK_ITEM,
+        KEY_CHILD_COMMUNITY_IDS, KEY_COMMUNITY_ID, KEY_COMMUNITY_LEVEL, KEY_ENTITY_KIND,
+        KEY_MEMBER_COUNT, KEY_MEMBER_NODE_IDS, KEY_PARENT_COMMUNITY_ID, KEY_TOP_ENTITIES,
+        LIFECYCLE_COLD_ARCHIVE, NEAR_DUP_COSINE_THRESHOLD, STATE_ACTIVE, STATE_ARCHIVED,
+        VECTOR_DENSE, VECTOR_LEXICAL,
     },
     enrichment::{
         LinkCandidate, auto_link_candidates, dedup_key, derive_clean_title,
@@ -233,10 +233,8 @@ fn extract_dense_vector(raw: Option<&Value>) -> Option<Vec<f32>> {
     let val = raw?;
     let arr = if let Some(a) = val.as_array() {
         a
-    } else if let Some(obj) = val.as_object() {
-        obj.get("dense")?.as_array()?
     } else {
-        return None;
+        val.as_object()?.get("dense")?.as_array()?
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -282,10 +280,17 @@ fn classify_skip(
         .unwrap_or("");
     let node_id = non_empty_str(payload.get("node_id")).unwrap_or("");
 
-    if id == COMPAT_POINT_ID || kind == COMPAT_KIND || kind == COMPAT_KIND_V1 || entity_kind == ENTITY_KIND_COMPAT {
+    if id == COMPAT_POINT_ID
+        || kind == COMPAT_KIND
+        || kind == COMPAT_KIND_V1
+        || entity_kind == ENTITY_KIND_COMPAT
+    {
         return Some(SkipKind::Compat);
     }
-    if kind == CONTROL_KIND || id.starts_with(CONTROL_ID_PREFIX) || entity_kind == ENTITY_KIND_CONTROL {
+    if kind == CONTROL_KIND
+        || id.starts_with(CONTROL_ID_PREFIX)
+        || entity_kind == ENTITY_KIND_CONTROL
+    {
         return Some(SkipKind::Control);
     }
     if entity_kind == ENTITY_KIND_EVIDENCE_CHUNK {
@@ -313,9 +318,7 @@ fn classify_skip(
     let lifecycle = non_empty_str(payload.get("lifecycle_state"))
         .or_else(|| non_empty_str(meta.get(LIFECYCLE_STATE_METADATA_KEY)))
         .unwrap_or("");
-    if state != "active"
-        || matches!(lifecycle, "archived" | "retracted" | "superseded")
-    {
+    if state != "active" || matches!(lifecycle, "archived" | "retracted" | "superseded") {
         return Some(SkipKind::Inactive);
     }
     if meta.get(COMPILED_MARKER_KEY).and_then(Value::as_str) == Some("1") {
@@ -343,9 +346,7 @@ fn strict_parse_v2_ext(meta: &Map<String, Value>) -> Result<V2Ext, String> {
 }
 
 fn infer_trust_tier(payload: &Map<String, Value>, meta: &Map<String, Value>) -> &'static str {
-    let verified = payload
-        .get("verified")
-        .or_else(|| meta.get("verified"));
+    let verified = payload.get("verified").or_else(|| meta.get("verified"));
     if let Some(arr) = verified.and_then(Value::as_array) {
         let mut saw_machine = false;
         for entry in arr {
@@ -425,18 +426,20 @@ fn apply_archive_patch_with_target(
             Value::String(target.to_string()),
         );
     }
-    point
-        .metadata
-        .insert(COMPILED_MARKER_KEY.to_string(), Value::String("1".to_string()));
+    point.metadata.insert(
+        COMPILED_MARKER_KEY.to_string(),
+        Value::String("1".to_string()),
+    );
     if stamp_v2 {
         point.metadata.insert(
             COMPILED_V2_MARKER_KEY.to_string(),
             Value::String("1".to_string()),
         );
     }
-    point
-        .dirty_patch
-        .insert("state".to_string(), Value::String(STATE_ARCHIVED.to_string()));
+    point.dirty_patch.insert(
+        "state".to_string(),
+        Value::String(STATE_ARCHIVED.to_string()),
+    );
     point.dirty_patch.insert(
         "lifecycle_state".to_string(),
         Value::String(LIFECYCLE_COLD_ARCHIVE.to_string()),
@@ -464,7 +467,11 @@ fn is_generic_okf_type(val: Option<&str>) -> bool {
 }
 
 fn normalize_unit(v: &[f32]) -> Option<Vec<f32>> {
-    let norm = v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+    let norm = v
+        .iter()
+        .map(|x| (*x as f64) * (*x as f64))
+        .sum::<f64>()
+        .sqrt();
     if !norm.is_finite() || norm <= 1e-12 {
         return None;
     }
@@ -503,7 +510,12 @@ fn merge_unique_lines(base: &str, addition: &str) -> String {
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+        .map(|l| {
+            l.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        })
         .collect();
     let mut out = base.trim_end().to_string();
     for raw in addition.lines() {
@@ -548,7 +560,11 @@ fn merge_relations_unique(dst: &mut Vec<Relation>, src: &[Relation]) -> bool {
         if dst.len() >= MAX_RELATIONS_PER_RECORD {
             break;
         }
-        let key = (rel.subject.clone(), rel.predicate.clone(), rel.object.clone());
+        let key = (
+            rel.subject.clone(),
+            rel.predicate.clone(),
+            rel.object.clone(),
+        );
         if seen.insert(key) {
             dst.push(rel.clone());
         }
@@ -582,7 +598,11 @@ fn insert_node_remap(
         return;
     }
     remap.insert(
-        (tenant.to_string(), project.to_string(), absorbed.to_string()),
+        (
+            tenant.to_string(),
+            project.to_string(),
+            absorbed.to_string(),
+        ),
         winner.to_string(),
     );
     if let Some(bare) = absorbed.strip_prefix("node:")
@@ -772,11 +792,15 @@ fn consolidate_chunks_and_near_dups(
         if entries.len() < 2 {
             continue;
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| loaded[a.1].id.cmp(&loaded[b.1].id)));
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| loaded[a.1].id.cmp(&loaded[b.1].id))
+        });
 
         let mut seg_winner = entries[0].1;
         for &(_, cur_idx) in &entries[1..] {
-            let candidate_merged = merge_unique_lines(&loaded[seg_winner].content, &loaded[cur_idx].content);
+            let candidate_merged =
+                merge_unique_lines(&loaded[seg_winner].content, &loaded[cur_idx].content);
             if candidate_merged.chars().count() <= CONSOLIDATION_ATOMIC_MAX_CHARS {
                 // Absorb cur_idx into seg_winner losslessly.
                 let winner_node_id = loaded[seg_winner].node_id.clone();
@@ -818,7 +842,9 @@ fn consolidate_chunks_and_near_dups(
                     set_patch_if_changed(winner, "entity_refs", v);
                     winner.ext.v = V2_EXT_VERSION;
                     if let Ok(ser) = serde_json::to_string(&winner.ext) {
-                        winner.metadata.insert(V2_EXT_METADATA_KEY.into(), Value::String(ser));
+                        winner
+                            .metadata
+                            .insert(V2_EXT_METADATA_KEY.into(), Value::String(ser));
                     }
                     let meta_val = Value::Object(winner.metadata.clone());
                     set_patch_if_changed(winner, "metadata", meta_val);
@@ -845,7 +871,13 @@ fn consolidate_chunks_and_near_dups(
                     Some(&winner_node_id),
                     stamp_v2,
                 );
-                insert_node_remap(node_remap, &tenant, &project, &absorbed_node_id, &winner_node_id);
+                insert_node_remap(
+                    node_remap,
+                    &tenant,
+                    &project,
+                    &absorbed_node_id,
+                    &winner_node_id,
+                );
                 report.chunks_consolidated += 1;
             } else {
                 // Start a new minimal atomic segment.
@@ -892,19 +924,32 @@ fn consolidate_chunks_and_near_dups(
                 if units[a].is_none() {
                     continue;
                 }
-                for b in (a + 1)..indices.len() {
-                    if units[b].is_some() {
+                for (b, unit_b) in units
+                    .iter()
+                    .enumerate()
+                    .skip(a + 1)
+                    .take(indices.len() - a - 1)
+                {
+                    if unit_b.is_some() {
                         candidate_pairs.push((a, b));
                     }
                 }
             }
         } else {
             let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
-            for seed in [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc, 0xdead_beef_cafe_babe] {
+            for seed in [
+                0x1111_2222_3333_4444u64,
+                0x5555_6666_7777_8888,
+                0x9999_aaaa_bbbb_cccc,
+                0xdead_beef_cafe_babe,
+            ] {
                 let mut buckets: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
                 for (pos, u) in units.iter().enumerate() {
                     if let Some(vec) = u {
-                        buckets.entry(simhash_band(vec, seed)).or_default().push(pos);
+                        buckets
+                            .entry(simhash_band(vec, seed))
+                            .or_default()
+                            .push(pos);
                     }
                 }
                 for members in buckets.values() {
@@ -942,9 +987,10 @@ fn consolidate_chunks_and_near_dups(
                 continue;
             }
             // Do not merge different chunks of the same doc here (handled losslessly above).
-            if let (Some((ba, _)), Some((bb, _))) =
-                (parse_chunk_parent(&loaded[ia].node_id), parse_chunk_parent(&loaded[ib].node_id))
-                && ba == bb
+            if let (Some((ba, _)), Some((bb, _))) = (
+                parse_chunk_parent(&loaded[ia].node_id),
+                parse_chunk_parent(&loaded[ib].node_id),
+            ) && ba == bb
             {
                 continue;
             }
@@ -1014,7 +1060,9 @@ fn consolidate_chunks_and_near_dups(
                 set_patch_if_changed(winner, "entity_refs", v);
                 winner.ext.v = V2_EXT_VERSION;
                 if let Ok(ser) = serde_json::to_string(&winner.ext) {
-                    winner.metadata.insert(V2_EXT_METADATA_KEY.into(), Value::String(ser));
+                    winner
+                        .metadata
+                        .insert(V2_EXT_METADATA_KEY.into(), Value::String(ser));
                 }
                 let meta_val = Value::Object(winner.metadata.clone());
                 set_patch_if_changed(winner, "metadata", meta_val);
@@ -1038,7 +1086,13 @@ fn consolidate_chunks_and_near_dups(
                 Some(&winner_node_id),
                 stamp_v2,
             );
-            insert_node_remap(node_remap, &tenant, &project, &lose_node_id, &winner_node_id);
+            insert_node_remap(
+                node_remap,
+                &tenant,
+                &project,
+                &lose_node_id,
+                &winner_node_id,
+            );
             report.near_dups_consolidated += 1;
         }
     }
@@ -1457,7 +1511,10 @@ async fn compile_collection(
         });
         let winner_id = loaded[indices[0]].id.clone();
         let winner_node_id = loaded[indices[0]].node_id.clone();
-        let winner_tenant = loaded[indices[0]].tenant_partition.clone().unwrap_or_default();
+        let winner_tenant = loaded[indices[0]]
+            .tenant_partition
+            .clone()
+            .unwrap_or_default();
         let winner_project = loaded[indices[0]].project.clone().unwrap_or_default();
         for &dup_idx in &indices[1..] {
             let dup_node_id = loaded[dup_idx].node_id.clone();
@@ -1511,8 +1568,7 @@ async fn compile_collection(
                 .as_deref()
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("memory"));
             let inferred =
-                infer_okf_type(&point.content, effective_title.as_deref(), &point.tags)
-                    .to_string();
+                infer_okf_type(&point.content, effective_title.as_deref(), &point.tags).to_string();
             if was_generic {
                 report.okf_memory_reclassified += 1;
             }
@@ -1521,11 +1577,19 @@ async fn compile_collection(
                 OKF_TYPE_METADATA_KEY.to_string(),
                 Value::String(inferred.clone()),
             );
-            set_patch_if_changed(point, OKF_TYPE_METADATA_KEY, Value::String(inferred.clone()));
+            set_patch_if_changed(
+                point,
+                OKF_TYPE_METADATA_KEY,
+                Value::String(inferred.clone()),
+            );
             inferred
         } else {
             let existing = point.okf_type.clone().unwrap();
-            set_patch_if_changed(point, OKF_TYPE_METADATA_KEY, Value::String(existing.clone()));
+            set_patch_if_changed(
+                point,
+                OKF_TYPE_METADATA_KEY,
+                Value::String(existing.clone()),
+            );
             if non_empty_str(point.metadata.get(OKF_TYPE_METADATA_KEY)).is_none() {
                 point.metadata.insert(
                     OKF_TYPE_METADATA_KEY.to_string(),
@@ -1562,8 +1626,7 @@ async fn compile_collection(
             .as_deref()
             .is_none_or(|s| s.trim().is_empty())
         {
-            let mc =
-                infer_memory_class(&effective_okf_type, effective_record_kind, &point.content);
+            let mc = infer_memory_class(&effective_okf_type, effective_record_kind, &point.content);
             point.ext.memory_class = Some(mc.to_string());
             ext_changed = true;
         }
@@ -1572,15 +1635,15 @@ async fn compile_collection(
         match point.trust_tier.clone() {
             Some(existing) => {
                 if non_empty_str(point.payload.get(TRUST_TIER_METADATA_KEY)).is_none() {
-                    point
-                        .dirty_patch
-                        .insert(TRUST_TIER_METADATA_KEY.to_string(), Value::String(existing.clone()));
+                    point.dirty_patch.insert(
+                        TRUST_TIER_METADATA_KEY.to_string(),
+                        Value::String(existing.clone()),
+                    );
                 }
                 if non_empty_str(point.metadata.get(TRUST_TIER_METADATA_KEY)).is_none() {
-                    point.metadata.insert(
-                        TRUST_TIER_METADATA_KEY.to_string(),
-                        Value::String(existing),
-                    );
+                    point
+                        .metadata
+                        .insert(TRUST_TIER_METADATA_KEY.to_string(), Value::String(existing));
                 }
             }
             None => {
@@ -1694,8 +1757,8 @@ async fn compile_collection(
 
         if ext_changed {
             point.ext.v = V2_EXT_VERSION;
-            let serialized = serde_json::to_string(&point.ext)
-                .context("serialize compiled artesian.v2.ext")?;
+            let serialized =
+                serde_json::to_string(&point.ext).context("serialize compiled artesian.v2.ext")?;
             point
                 .metadata
                 .insert(V2_EXT_METADATA_KEY.to_string(), Value::String(serialized));
@@ -1711,8 +1774,8 @@ async fn compile_collection(
                 Value::String("1".to_string()),
             );
         }
-        let meta_changed = point.payload.get("metadata").and_then(Value::as_object)
-            != Some(&point.metadata);
+        let meta_changed =
+            point.payload.get("metadata").and_then(Value::as_object) != Some(&point.metadata);
         if meta_changed {
             point.dirty_patch.insert(
                 "metadata".to_string(),
@@ -1767,7 +1830,11 @@ async fn compile_collection(
                 continue;
             }
             node_index.insert(
-                (p.tenant_partition.clone(), p.project.clone(), p.node_id.clone()),
+                (
+                    p.tenant_partition.clone(),
+                    p.project.clone(),
+                    p.node_id.clone(),
+                ),
                 p.node_id.clone(),
             );
         }
@@ -1796,9 +1863,10 @@ async fn compile_collection(
                             target.clone(),
                             p.node_id.clone(),
                         );
-                        let dup = p.relations.iter().any(|r| {
-                            r.predicate == "part_of" && r.object == target
-                        });
+                        let dup = p
+                            .relations
+                            .iter()
+                            .any(|r| r.predicate == "part_of" && r.object == target);
                         if !dup
                             && validate_two_layer_relation(
                                 p.entity_kind.as_deref(),
@@ -1843,8 +1911,16 @@ async fn compile_collection(
             indices.sort_by(|&a, &b| {
                 let pa = &loaded[a];
                 let pb = &loaded[b];
-                let ta = pa.event_start.as_deref().or(pa.created_at.as_deref()).unwrap_or("");
-                let tb = pb.event_start.as_deref().or(pb.created_at.as_deref()).unwrap_or("");
+                let ta = pa
+                    .event_start
+                    .as_deref()
+                    .or(pa.created_at.as_deref())
+                    .unwrap_or("");
+                let tb = pb
+                    .event_start
+                    .as_deref()
+                    .or(pb.created_at.as_deref())
+                    .unwrap_or("");
                 tb.cmp(ta).then_with(|| pa.id.cmp(&pb.id))
             });
             for pair in indices.windows(2) {
@@ -1868,12 +1944,8 @@ async fn compile_collection(
                     target,
                     newer.node_id.clone(),
                 );
-                if validate_two_layer_relation(
-                    newer.entity_kind.as_deref(),
-                    &newer.node_id,
-                    &rel,
-                )
-                .is_ok()
+                if validate_two_layer_relation(newer.entity_kind.as_deref(), &newer.node_id, &rel)
+                    .is_ok()
                 {
                     newer.relations.push(rel);
                     newer.dirty_patch.insert(
@@ -1960,9 +2032,8 @@ async fn compile_collection(
                     continue;
                 }
                 let score = hit.get("score").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let hp = match hit.get("payload").and_then(Value::as_object) {
-                    Some(m) => m,
-                    None => continue,
+                let Some(hp) = hit.get("payload").and_then(Value::as_object) else {
+                    continue;
                 };
                 if is_true_flag(hp.get("quarantined")) {
                     continue;
@@ -2016,10 +2087,8 @@ async fn compile_collection(
                     }
                     p.relations.push(edge);
                 }
-                p.dirty_patch.insert(
-                    "relations".to_string(),
-                    serde_json::to_value(&p.relations)?,
-                );
+                p.dirty_patch
+                    .insert("relations".to_string(), serde_json::to_value(&p.relations)?);
             }
         }
     }
@@ -2065,16 +2134,19 @@ async fn compile_collection(
                 let mut changed = false;
                 let cid_val = Value::String(assign.community_id.clone());
                 if p.payload.get(KEY_COMMUNITY_ID) != Some(&cid_val) {
-                    p.dirty_patch.insert(KEY_COMMUNITY_ID.to_string(), cid_val.clone());
+                    p.dirty_patch
+                        .insert(KEY_COMMUNITY_ID.to_string(), cid_val.clone());
                     changed = true;
                 }
                 let lvl_val = json!(assign.community_level);
                 if p.payload.get(KEY_COMMUNITY_LEVEL) != Some(&lvl_val) {
-                    p.dirty_patch.insert(KEY_COMMUNITY_LEVEL.to_string(), lvl_val.clone());
+                    p.dirty_patch
+                        .insert(KEY_COMMUNITY_LEVEL.to_string(), lvl_val.clone());
                     changed = true;
                 }
                 if p.metadata.get(KEY_COMMUNITY_ID) != Some(&cid_val)
-                    || p.metadata.get(KEY_COMMUNITY_LEVEL) != Some(&Value::String(assign.community_level.to_string()))
+                    || p.metadata.get(KEY_COMMUNITY_LEVEL)
+                        != Some(&Value::String(assign.community_level.to_string()))
                 {
                     p.metadata.insert(KEY_COMMUNITY_ID.to_string(), cid_val);
                     p.metadata.insert(
@@ -2087,10 +2159,8 @@ async fn compile_collection(
                             Value::String(macro_id.clone()),
                         );
                     }
-                    p.dirty_patch.insert(
-                        "metadata".to_string(),
-                        Value::Object(p.metadata.clone()),
-                    );
+                    p.dirty_patch
+                        .insert("metadata".to_string(), Value::Object(p.metadata.clone()));
                     changed = true;
                 }
                 if changed {
@@ -2104,11 +2174,20 @@ async fn compile_collection(
             let mut payload = Map::new();
             payload.insert("id".into(), Value::String(cr.report_id.clone()));
             payload.insert("node_id".into(), Value::String(cr.node_id.clone()));
-            payload.insert(KEY_ENTITY_KIND.into(), Value::String(cr.entity_kind.clone()));
-            payload.insert(OKF_TYPE_METADATA_KEY.into(), Value::String(cr.okf_type.clone()));
+            payload.insert(
+                KEY_ENTITY_KIND.into(),
+                Value::String(cr.entity_kind.clone()),
+            );
+            payload.insert(
+                OKF_TYPE_METADATA_KEY.into(),
+                Value::String(cr.okf_type.clone()),
+            );
             payload.insert("state".into(), Value::String(STATE_ACTIVE.into()));
             payload.insert("tier".into(), Value::String("l3-project".into()));
-            payload.insert("created_at".into(), Value::String(chrono::Utc::now().to_rfc3339()));
+            payload.insert(
+                "created_at".into(),
+                Value::String(chrono::Utc::now().to_rfc3339()),
+            );
             payload.insert("content".into(), Value::String(cr.content.clone()));
             if let Some(ref tp) = cr.tenant_partition {
                 payload.insert("tenant_partition".into(), Value::String(tp.clone()));
@@ -2116,13 +2195,19 @@ async fn compile_collection(
             if let Some(ref proj) = cr.project {
                 payload.insert("project".into(), Value::String(proj.clone()));
             }
-            payload.insert(KEY_COMMUNITY_ID.into(), Value::String(cr.community_id.clone()));
+            payload.insert(
+                KEY_COMMUNITY_ID.into(),
+                Value::String(cr.community_id.clone()),
+            );
             payload.insert(KEY_COMMUNITY_LEVEL.into(), json!(cr.community_level));
             if let Some(ref pid) = cr.parent_community_id {
                 payload.insert(KEY_PARENT_COMMUNITY_ID.into(), Value::String(pid.clone()));
             }
             if !cr.child_community_ids.is_empty() {
-                payload.insert(KEY_CHILD_COMMUNITY_IDS.into(), json!(cr.child_community_ids));
+                payload.insert(
+                    KEY_CHILD_COMMUNITY_IDS.into(),
+                    json!(cr.child_community_ids),
+                );
             }
             payload.insert(KEY_MEMBER_COUNT.into(), json!(cr.member_count));
             payload.insert(KEY_TOP_ENTITIES.into(), json!(cr.top_entities));
@@ -2131,9 +2216,18 @@ async fn compile_collection(
 
             let mut md = Map::new();
             md.insert("heading".into(), Value::String(cr.title.clone()));
-            md.insert(KEY_ENTITY_KIND.into(), Value::String(cr.entity_kind.clone()));
-            md.insert(OKF_TYPE_METADATA_KEY.into(), Value::String(cr.okf_type.clone()));
-            md.insert(KEY_COMMUNITY_ID.into(), Value::String(cr.community_id.clone()));
+            md.insert(
+                KEY_ENTITY_KIND.into(),
+                Value::String(cr.entity_kind.clone()),
+            );
+            md.insert(
+                OKF_TYPE_METADATA_KEY.into(),
+                Value::String(cr.okf_type.clone()),
+            );
+            md.insert(
+                KEY_COMMUNITY_ID.into(),
+                Value::String(cr.community_id.clone()),
+            );
             md.insert(
                 KEY_COMMUNITY_LEVEL.into(),
                 Value::String(cr.community_level.to_string()),
@@ -2238,10 +2332,9 @@ async fn compile_collection(
                 .await
                 .with_context(|| format!("PUT {upsert_url} failed"))?;
             let status = resp.status();
-            let data: Value = resp
-                .json()
-                .await
-                .with_context(|| format!("parse community report upsert response for {collection}"))?;
+            let data: Value = resp.json().await.with_context(|| {
+                format!("parse community report upsert response for {collection}")
+            })?;
             if !status.is_success() {
                 bail!("Qdrant community report upsert for {collection} failed ({status}): {data}");
             }
@@ -2313,7 +2406,8 @@ mod tests {
                             }
                             buf.extend_from_slice(&tmp[..n]);
                         }
-                        let body_bytes = &buf[header_end..header_end + content_len.min(buf.len() - header_end)];
+                        let body_bytes =
+                            &buf[header_end..header_end + content_len.min(buf.len() - header_end)];
                         let req_json: Value =
                             serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
 
@@ -2329,7 +2423,8 @@ mod tests {
                                 }
                             })
                         } else if method == "PUT" && path.contains("/points") {
-                            let upserts = req_json["points"].as_array().cloned().unwrap_or_default();
+                            let upserts =
+                                req_json["points"].as_array().cloned().unwrap_or_default();
                             let mut pts = st.points.lock().unwrap();
                             for u in upserts {
                                 if let Some(pos) = pts.iter().position(|p| p["id"] == u["id"]) {
@@ -2343,12 +2438,16 @@ mod tests {
                             let pts = st.points.lock().unwrap().clone();
                             json!({ "result": { "points": pts, "next_page_offset": null } })
                         } else if path.contains("/points/batch") {
-                            let ops = req_json["operations"].as_array().cloned().unwrap_or_default();
+                            let ops = req_json["operations"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default();
                             let mut pts = st.points.lock().unwrap();
                             for op in ops {
                                 if let Some(sp) = op.get("set_payload") {
                                     let ids = sp["points"].as_array().cloned().unwrap_or_default();
-                                    let patch = sp["payload"].as_object().cloned().unwrap_or_default();
+                                    let patch =
+                                        sp["payload"].as_object().cloned().unwrap_or_default();
                                     for pt in pts.iter_mut() {
                                         if ids.iter().any(|i| i == &pt["id"]) {
                                             if let Some(pl) = pt["payload"].as_object_mut() {
@@ -2363,7 +2462,8 @@ mod tests {
                             json!({ "result": [] })
                         } else if path.contains("/points/payload") {
                             let ids = req_json["points"].as_array().cloned().unwrap_or_default();
-                            let patch = req_json["payload"].as_object().cloned().unwrap_or_default();
+                            let patch =
+                                req_json["payload"].as_object().cloned().unwrap_or_default();
                             let mut pts = st.points.lock().unwrap();
                             for pt in pts.iter_mut() {
                                 if ids.iter().any(|i| i == &pt["id"]) {
@@ -2378,9 +2478,16 @@ mod tests {
                         } else if path.contains("/points/query") {
                             let qvec: Vec<f32> = req_json["query"]
                                 .as_array()
-                                .map(|a| a.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_f64().map(|f| f as f32))
+                                        .collect()
+                                })
                                 .unwrap_or_default();
-                            let must = req_json["filter"]["must"].as_array().cloned().unwrap_or_default();
+                            let must = req_json["filter"]["must"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default();
                             let pts = st.points.lock().unwrap();
                             let mut scored = Vec::new();
                             for pt in pts.iter() {
@@ -2400,7 +2507,11 @@ mod tests {
                                 }
                                 let pvec: Vec<f32> = pt["vector"]["dense"]
                                     .as_array()
-                                    .map(|a| a.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.as_f64().map(|f| f as f32))
+                                            .collect()
+                                    })
                                     .unwrap_or_default();
                                 if pvec.len() != qvec.len() || pvec.is_empty() {
                                     continue;
@@ -2408,7 +2519,11 @@ mod tests {
                                 let dot: f32 = qvec.iter().zip(&pvec).map(|(a, b)| a * b).sum();
                                 let na: f32 = qvec.iter().map(|a| a * a).sum::<f32>().sqrt();
                                 let nb: f32 = pvec.iter().map(|b| b * b).sum::<f32>().sqrt();
-                                let score = if na > 0.0 && nb > 0.0 { dot / (na * nb) } else { 0.0 };
+                                let score = if na > 0.0 && nb > 0.0 {
+                                    dot / (na * nb)
+                                } else {
+                                    0.0
+                                };
                                 scored.push(json!({
                                     "id": pt["id"],
                                     "score": score,
@@ -2589,9 +2704,17 @@ mod tests {
             build_communities: false,
         };
 
-        let report = compile_collection(&client, &url, None, "personal", &args, true, &mut checkpoint)
-            .await
-            .unwrap();
+        let report = compile_collection(
+            &client,
+            &url,
+            None,
+            "personal",
+            &args,
+            true,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
         assert_eq!(report.junk_archived, 1);
         assert_eq!(report.exact_dups_archived, 1);
         assert_eq!(report.skipped_invalid_v2_ext.len(), 1);
@@ -2604,14 +2727,24 @@ mod tests {
 
         // Junk archived & bot fact preserved active.
         assert_eq!(find("junk-ps")["payload"]["state"], "archived");
-        assert_eq!(find("junk-ps")["payload"]["lifecycle_state"], "cold_archive");
+        assert_eq!(
+            find("junk-ps")["payload"]["lifecycle_state"],
+            "cold_archive"
+        );
         assert_eq!(find("bot-fact-1")["payload"]["state"], "active");
         assert_eq!(find("bot-fact-dup")["payload"]["state"], "archived");
         assert_eq!(find("other-tenant")["payload"]["state"], "active");
 
         // Chunk 2 linked part_of -> chunk 1.
-        let c2_rels = find("c2")["payload"]["relations"].as_array().unwrap().clone();
-        assert!(c2_rels.iter().any(|r| r["predicate"] == "part_of" && r["object"] == "node:doc:guide#chunk-1"));
+        let c2_rels = find("c2")["payload"]["relations"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            c2_rels
+                .iter()
+                .any(|r| r["predicate"] == "part_of" && r["object"] == "node:doc:guide#chunk-1")
+        );
 
         // c1 enriched with OKF type, event_start, trust_tier, title.
         let c1_pl = &find("c1")["payload"];
@@ -2625,7 +2758,10 @@ mod tests {
             if let Some(rels) = pt["payload"]["relations"].as_array() {
                 for r in rels {
                     let obj = r["object"].as_str().unwrap_or("");
-                    assert!(!obj.starts_with("node:node:"), "double node: prefix in {obj}");
+                    assert!(
+                        !obj.starts_with("node:node:"),
+                        "double node: prefix in {obj}"
+                    );
                     if pt["payload"]["tenant_partition"] == "alice:personal" {
                         assert_ne!(obj, "node:other-tenant");
                     }
@@ -2634,17 +2770,38 @@ mod tests {
         }
 
         // sk-new supersedes sk-old without double prefix (`node:sk-old`, never `node:node:sk-old`).
-        let sk_new_rels = find("sk-new")["payload"]["relations"].as_array().unwrap().clone();
-        assert!(sk_new_rels.iter().any(|r| r["predicate"] == "supersedes" && r["object"] == "node:sk-old"));
+        let sk_new_rels = find("sk-new")["payload"]["relations"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            sk_new_rels
+                .iter()
+                .any(|r| r["predicate"] == "supersedes" && r["object"] == "node:sk-old")
+        );
 
         // Malformed v2_ext untouched.
-        assert_eq!(find("bad-ext")["payload"]["metadata"]["artesian.v2.ext"], "{broken");
+        assert_eq!(
+            find("bad-ext")["payload"]["metadata"]["artesian.v2.ext"],
+            "{broken"
+        );
 
         // Repeat dry-run MUST report 0 pending updates (100% idempotent)!
-        let dry_report = compile_collection(&client, &url, None, "personal", &args, false, &mut checkpoint)
-            .await
-            .unwrap();
-        assert_eq!(dry_report.pending_updates, 0, "repeat dry-run must report 0 diffs");
+        let dry_report = compile_collection(
+            &client,
+            &url,
+            None,
+            "personal",
+            &args,
+            false,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dry_report.pending_updates, 0,
+            "repeat dry-run must report 0 diffs"
+        );
     }
 
     #[tokio::test]
@@ -2700,9 +2857,10 @@ mod tests {
             near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
             build_communities: false,
         };
-        let report = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
-            .await
-            .unwrap();
+        let report =
+            compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
+                .await
+                .unwrap();
         assert_eq!(report.applied_updates, 2);
         let pts = mock.points.lock().unwrap().clone();
         let p0 = pts.iter().find(|p| p["id"] == "meta-only").unwrap();
@@ -2712,11 +2870,22 @@ mod tests {
         assert_eq!(p0["payload"]["event_start"], "2026-04-01T00:00:00Z");
         let rels = p0["payload"]["relations"].as_array().unwrap();
         assert!(rels.iter().any(|r| r["object"] == "node:bbb222"));
-        assert!(rels.iter().all(|r| !r["object"].as_str().unwrap_or("").starts_with("node:node:")));
+        assert!(
+            rels.iter()
+                .all(|r| !r["object"].as_str().unwrap_or("").starts_with("node:node:"))
+        );
 
-        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
-            .await
-            .unwrap();
+        let dry = compile_collection(
+            &client,
+            &url,
+            None,
+            "homelab",
+            &args,
+            false,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
         assert_eq!(dry.pending_updates, 0);
     }
 
@@ -2889,19 +3058,43 @@ mod tests {
 
         // Multi-chunk merged losslessly & absorbed archived with consolidated_into.
         assert_eq!(get("ch1")["payload"]["state"], "active");
-        assert!(get("ch1")["payload"]["content"].as_str().unwrap().contains("Nightly verification"));
+        assert!(
+            get("ch1")["payload"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Nightly verification")
+        );
         assert_eq!(get("ch1")["payload"]["okf_type"], "Decision");
         assert_eq!(get("ch2")["payload"]["state"], "archived");
-        assert_eq!(get("ch2")["payload"][CONSOLIDATED_INTO_KEY], "doc:alpha#chunk-1");
+        assert_eq!(
+            get("ch2")["payload"][CONSOLIDATED_INTO_KEY],
+            "doc:alpha#chunk-1"
+        );
 
         // Incoming relation remapped off chunk-2 onto chunk-1.
-        let other_rels = get("other-doc")["payload"]["relations"].as_array().unwrap().clone();
-        assert!(other_rels.iter().any(|r| r["object"] == "node:doc:alpha#chunk-1"));
-        assert!(!other_rels.iter().any(|r| r["object"] == "node:doc:alpha#chunk-2"));
+        let other_rels = get("other-doc")["payload"]["relations"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            other_rels
+                .iter()
+                .any(|r| r["object"] == "node:doc:alpha#chunk-1")
+        );
+        assert!(
+            !other_rels
+                .iter()
+                .any(|r| r["object"] == "node:doc:alpha#chunk-2")
+        );
 
         // Near-dup merged same-scope, bob tenant untouched, immutable untouched.
         assert_eq!(get("nd1")["payload"]["state"], "active");
-        assert!(get("nd1")["payload"]["content"].as_str().unwrap().contains("Keychain references"));
+        assert!(
+            get("nd1")["payload"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Keychain references")
+        );
         assert_eq!(get("nd2")["payload"]["state"], "archived");
         assert_eq!(get("nd2")["payload"][CONSOLIDATED_INTO_KEY], "node:nd1");
         assert_eq!(get("bob-nd")["payload"]["state"], "active");
@@ -2914,17 +3107,35 @@ mod tests {
             .filter(|p| p["payload"]["entity_kind"] == COMMUNITY_REPORT_ENTITY_KIND)
             .collect();
         assert!(!report_pts.is_empty());
-        assert_eq!(report_pts[0]["payload"]["okf_type"], COMMUNITY_REPORT_OKF_TYPE);
+        assert_eq!(
+            report_pts[0]["payload"]["okf_type"],
+            aquifer::constants::COMMUNITY_REPORT_OKF_TYPE
+        );
         assert_eq!(report_pts[0]["payload"]["tier"], "l3-project");
-        assert!(report_pts[0]["payload"]["created_at"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            report_pts[0]["payload"]["created_at"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert!(report_pts[0]["vector"]["dense"].is_array());
         assert!(report_pts[0]["vector"]["lexical_v1"]["indices"].is_array());
 
         // Repeat --dry-run MUST report 0 pending updates!
-        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
-            .await
-            .unwrap();
-        assert_eq!(dry.pending_updates, 0, "repeat dry-run must report 0 pending updates");
+        let dry = compile_collection(
+            &client,
+            &url,
+            None,
+            "homelab",
+            &args,
+            false,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dry.pending_updates, 0,
+            "repeat dry-run must report 0 pending updates"
+        );
     }
 
     #[tokio::test]
@@ -3015,7 +3226,10 @@ mod tests {
         let rep = compile_collection(&client, &url, None, "homelab", &args, true, &mut checkpoint)
             .await
             .unwrap();
-        assert_eq!(rep.skipped_inactive, 0, "state=active + cold_archive must not be skipped");
+        assert_eq!(
+            rep.skipped_inactive, 0,
+            "state=active + cold_archive must not be skipped"
+        );
         assert_eq!(rep.chunks_consolidated, 1);
         assert!(rep.okf_memory_reclassified >= 1);
         assert!(rep.communities_l0 >= 1);
@@ -3024,15 +3238,34 @@ mod tests {
         let pts = mock.points.lock().unwrap().clone();
         let c1 = pts.iter().find(|p| p["id"] == "v1-active-cold").unwrap();
         assert_eq!(c1["payload"]["okf_type"], "Decision");
-        assert!(c1["payload"]["content"].as_str().unwrap().contains("SHA-256"));
+        assert!(
+            c1["payload"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("SHA-256")
+        );
         let c2 = pts.iter().find(|p| p["id"] == "v1-active-cold-2").unwrap();
         assert_eq!(c2["payload"]["state"], "archived");
 
-        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
-            .await
-            .unwrap();
-        assert_eq!(dry.pending_updates, 0, "repeat dry-run must report 0 pending updates");
-        assert_eq!(dry.community_reports_upserted, 0, "repeat dry-run must not re-upsert reports");
+        let dry = compile_collection(
+            &client,
+            &url,
+            None,
+            "homelab",
+            &args,
+            false,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dry.pending_updates, 0,
+            "repeat dry-run must report 0 pending updates"
+        );
+        assert_eq!(
+            dry.community_reports_upserted, 0,
+            "repeat dry-run must not re-upsert reports"
+        );
     }
 
     #[tokio::test]
@@ -3141,12 +3374,24 @@ mod tests {
         let pts = mock.points.lock().unwrap().clone();
         let obs = pts.iter().find(|p| p["id"] == "obs").unwrap();
         let rels = obs["payload"]["relations"].as_array().unwrap();
-        assert_eq!(rels.len(), 1, "junk edge must be pruned and loser edge remapped");
+        assert_eq!(
+            rels.len(),
+            1,
+            "junk edge must be pruned and loser edge remapped"
+        );
         assert_eq!(rels[0]["object"], "node:winner-hash");
 
-        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
-            .await
-            .unwrap();
+        let dry = compile_collection(
+            &client,
+            &url,
+            None,
+            "homelab",
+            &args,
+            false,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
         assert_eq!(dry.pending_updates, 0);
         assert_eq!(dry.community_reports_upserted, 0);
     }
@@ -3245,7 +3490,11 @@ mod tests {
         assert_eq!(big_a_pt["payload"]["state"], "active");
         assert_eq!(big_b_pt["payload"]["state"], "active");
         assert!(
-            big_a_pt["payload"]["content"].as_str().unwrap().chars().count()
+            big_a_pt["payload"]["content"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
                 <= CONSOLIDATION_NEAR_DUP_MAX_CHARS
         );
     }
@@ -3306,9 +3555,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rep.near_dups_consolidated, 0);
-        let dry = compile_collection(&client, &url, None, "homelab", &args, false, &mut checkpoint)
-            .await
-            .unwrap();
+        let dry = compile_collection(
+            &client,
+            &url,
+            None,
+            "homelab",
+            &args,
+            false,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
         assert_eq!(dry.pending_updates, 0);
         assert_eq!(dry.community_reports_upserted, 0);
     }

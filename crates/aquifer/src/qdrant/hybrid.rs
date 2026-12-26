@@ -504,7 +504,9 @@ mod tests {
             lexical: true,
         };
         let control = RetrievedPoint {
-            id: Some(PointId::from("00000000-0000-0000-0000-000000000001".to_string())),
+            id: Some(PointId::from(
+                "00000000-0000-0000-0000-000000000001".to_string(),
+            )),
             payload: Payload::try_from(serde_json::json!({
                 "kind": crate::control::CONTROL_KIND,
                 "id": "ctrl:test",

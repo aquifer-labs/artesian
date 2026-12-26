@@ -52,15 +52,6 @@ impl AutonomyProfile {
             Self::Autonomous => "autonomous",
         }
     }
-
-    pub(crate) fn parse_profile(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "advisory" => Some(Self::Advisory),
-            "assisted" => Some(Self::Assisted),
-            "autonomous" => Some(Self::Autonomous),
-            _ => None,
-        }
-    }
 }
 
 /// Planned splice result for one target file.
@@ -80,7 +71,11 @@ struct MarkerSpan {
 }
 
 /// Render the exact profile-specific marker block for a target filename.
-pub(crate) fn render_splice_block(file_name: &str, profile: AutonomyProfile, project: &str) -> String {
+pub(crate) fn render_splice_block(
+    file_name: &str,
+    profile: AutonomyProfile,
+    project: &str,
+) -> String {
     let is_memory_md = file_name.eq_ignore_ascii_case("MEMORY.md");
     let begin = format!(
         "<!-- artesian:memory:begin v1 profile={} -->",
@@ -317,9 +312,7 @@ pub(crate) fn compute_splice(
 
     if let Some(fm_end) = yaml_frontmatter_end(existing) {
         let (head, tail) = existing.split_at(fm_end);
-        let sep_after = if tail.is_empty() {
-            "\n"
-        } else if tail.starts_with('\n') || tail.starts_with("\r\n") {
+        let sep_after = if tail.is_empty() || tail.starts_with('\n') || tail.starts_with("\r\n") {
             "\n"
         } else {
             "\n\n"
@@ -424,13 +417,17 @@ pub(crate) fn splice_files(
         } else {
             None
         };
-        planned.push((existed, existing, SpliceOutcome {
-            path: path.clone(),
-            changed,
-            backup_path: bak_path,
-            diff,
-            updated_content,
-        }));
+        planned.push((
+            existed,
+            existing,
+            SpliceOutcome {
+                path: path.clone(),
+                changed,
+                backup_path: bak_path,
+                diff,
+                updated_content,
+            },
+        ));
     }
 
     if dry_run {
@@ -445,9 +442,7 @@ pub(crate) fn splice_files(
             {
                 fs::create_dir_all(parent)?;
             }
-            if existed
-                && let Some(ref bak) = out.backup_path
-            {
+            if existed && let Some(ref bak) = out.backup_path {
                 fs::write(bak, existing.as_bytes())
                     .with_context(|| format!("write backup {}", bak.display()))?;
             }
@@ -506,13 +501,29 @@ mod tests {
         let initial = "---\ntitle: My Repo\ntags:\n  - rust\n---\n# Existing Heading\n\nKeep me.\n";
         fs::write(&path, initial).unwrap();
 
-        let dry = splice_files(&[path.clone()], AutonomyProfile::Assisted, "proj-x", true).unwrap();
+        let dry = splice_files(
+            std::slice::from_ref(&path),
+            AutonomyProfile::Assisted,
+            "proj-x",
+            true,
+        )
+        .unwrap();
         assert!(dry[0].changed);
         assert!(!dry[0].diff.is_empty());
-        assert_eq!(fs::read_to_string(&path).unwrap(), initial, "dry-run must not mutate");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            initial,
+            "dry-run must not mutate"
+        );
         assert!(!PathBuf::from(format!("{}.bak", path.display())).exists());
 
-        let first = splice_files(&[path.clone()], AutonomyProfile::Assisted, "proj-x", false).unwrap();
+        let first = splice_files(
+            std::slice::from_ref(&path),
+            AutonomyProfile::Assisted,
+            "proj-x",
+            false,
+        )
+        .unwrap();
         assert!(first[0].changed);
         let bak = PathBuf::from(format!("{}.bak", path.display()));
         assert!(bak.exists(), "first write creates .bak");
@@ -523,14 +534,26 @@ mod tests {
         assert!(after_first.contains("# Existing Heading\n\nKeep me.\n"));
 
         // Second run: zero diff, .bak untouched.
-        let second = splice_files(&[path.clone()], AutonomyProfile::Assisted, "proj-x", false).unwrap();
+        let second = splice_files(
+            std::slice::from_ref(&path),
+            AutonomyProfile::Assisted,
+            "proj-x",
+            false,
+        )
+        .unwrap();
         assert!(!second[0].changed);
         assert!(second[0].diff.is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), after_first);
         assert_eq!(fs::read_to_string(&bak).unwrap(), initial);
 
         // Profile upgrade replaces exact span cleanly.
-        let upgraded = splice_files(&[path.clone()], AutonomyProfile::Autonomous, "proj-x", false).unwrap();
+        let upgraded = splice_files(
+            std::slice::from_ref(&path),
+            AutonomyProfile::Autonomous,
+            "proj-x",
+            false,
+        )
+        .unwrap();
         assert!(upgraded[0].changed);
         let after_upgrade = fs::read_to_string(&path).unwrap();
         assert!(after_upgrade.contains("profile=autonomous"));
@@ -555,10 +578,7 @@ mod tests {
                 "unmatched_begin",
                 "<!-- artesian:memory:begin v1 profile=assisted -->\nno end here\n",
             ),
-            (
-                "unmatched_end",
-                "# title\n<!-- artesian:memory:end -->\n",
-            ),
+            ("unmatched_end", "# title\n<!-- artesian:memory:end -->\n"),
             (
                 "nested",
                 "<!-- artesian:memory:begin v1 profile=advisory -->\n<!-- artesian:memory:begin v1 profile=assisted -->\n<!-- artesian:memory:end -->\n<!-- artesian:memory:end -->\n",
@@ -587,14 +607,8 @@ mod tests {
                 "no_leading_space_begin",
                 "<!--artesian:memory:begin v1 profile=advisory -->\n<!-- artesian:memory:end -->\n",
             ),
-            (
-                "uppercase_marker",
-                "<!-- ARTESIAN:MEMORY:END -->\n",
-            ),
-            (
-                "spaces_around_colon",
-                "<!-- artesian : memory : end -->\n",
-            ),
+            ("uppercase_marker", "<!-- ARTESIAN:MEMORY:END -->\n"),
+            ("spaces_around_colon", "<!-- artesian : memory : end -->\n"),
             (
                 "no_trailing_space_end",
                 "<!-- artesian:memory:begin v1 profile=advisory -->\n<!-- artesian:memory:end-->\n",
@@ -603,14 +617,8 @@ mod tests {
                 "extra_inner_space_begin",
                 "<!-- artesian:memory:begin  v1 profile=advisory -->\n<!-- artesian:memory:end -->\n",
             ),
-            (
-                "unknown_submarker",
-                "<!-- artesian:memory:custom -->\n",
-            ),
-            (
-                "unclosed_bare_memory",
-                "<!-- artesian:memory\n",
-            ),
+            ("unknown_submarker", "<!-- artesian:memory:custom -->\n"),
+            ("unclosed_bare_memory", "<!-- artesian:memory\n"),
             (
                 "newline_after_comment_open",
                 "<!--\nartesian:memory:end -->\n",

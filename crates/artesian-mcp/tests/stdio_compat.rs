@@ -1055,20 +1055,15 @@ fn assert_exposure_and_descriptions(tools: &[Value], separator: char, expected_c
     }
 
     if separator == '_' {
-        let store_desc = tools
-            .iter()
-            .find(|t| t["name"] == "memory_store")
-            .unwrap()["description"]
+        let store_desc = tools.iter().find(|t| t["name"] == "memory_store").unwrap()["description"]
             .as_str()
             .unwrap();
         assert!(store_desc.contains("memory_revise"), "{store_desc}");
         assert!(!store_desc.contains("memory.revise"), "{store_desc}");
-        let revise_desc = tools
-            .iter()
-            .find(|t| t["name"] == "memory_revise")
-            .unwrap()["description"]
-            .as_str()
-            .unwrap();
+        let revise_desc =
+            tools.iter().find(|t| t["name"] == "memory_revise").unwrap()["description"]
+                .as_str()
+                .unwrap();
         assert!(revise_desc.contains("memory_store"), "{revise_desc}");
         assert!(!revise_desc.contains("memory.store"), "{revise_desc}");
     }
@@ -1173,7 +1168,10 @@ fn readme_matches_registered_tool_counts_cli_defaults_and_okf_lockfile() {
         format!("| `memory` *(default)* | **{memory_count}** | **{core_eager_count} Core Eager**"),
         format!("+ **{secondary_lazy_count} Secondary Lazy**"),
         format!("| `full` | **{full_count}** |"),
-        format!("All `{memory_count}` memory/OKF tools + `{}`", full_count - memory_count),
+        format!(
+            "All `{memory_count}` memory/OKF tools + `{}`",
+            full_count - memory_count
+        ),
         "default backend = Files".to_string(),
         "default backend = Qdrant".to_string(),
         "crates/aquifer/okf-upstream.lock.toml".to_string(),

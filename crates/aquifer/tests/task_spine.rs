@@ -15,8 +15,10 @@ use futures_util::{FutureExt, future::BoxFuture};
 fn make_work_item_record(id: &str, project: &str, primary: &str) -> MemoryRecord {
     let parsed = TaskRef::parse(primary).unwrap();
     let wi = WorkItemRef::new(&parsed);
-    let mut ext = V2Ext::default();
-    ext.work_item = Some(wi);
+    let ext = V2Ext {
+        work_item: Some(wi),
+        ..Default::default()
+    };
     let mut metadata = BTreeMap::new();
     metadata.insert("entity_kind".into(), "work_item".into());
     ext.apply_to_metadata(&mut metadata).unwrap();
@@ -66,12 +68,17 @@ fn v2_ext_work_item_omits_when_empty_and_rejects_over_256_secondary_refs() {
     let refs_20: Vec<String> = (1..=20).map(|i| format!("local:T-{i}")).collect();
     wi.set_secondary_refs(refs_20).unwrap();
     assert_eq!(wi.secondary_refs.len(), 20);
-    assert!(wi.has_overflow_refs, ">= 16 secondary_refs sets overflow flag");
+    assert!(
+        wi.has_overflow_refs,
+        ">= 16 secondary_refs sets overflow flag"
+    );
     wi.validate(Some("jira:OKDWH-100")).unwrap();
     assert!(wi.validate(Some("jira:OKDWH-999")).is_err());
 
-    let mut ext = V2Ext::default();
-    ext.work_item = Some(wi.clone());
+    let ext = V2Ext {
+        work_item: Some(wi.clone()),
+        ..Default::default()
+    };
     ext.apply_to_metadata(&mut meta).unwrap();
     let decoded = V2Ext::from_metadata(&meta).unwrap().unwrap();
     assert_eq!(decoded.work_item, Some(wi));
@@ -95,14 +102,25 @@ fn two_layer_graph_gate_enforces_layer_separation_and_evidenced_by_ban() {
     validate_two_layer_relation(Some("memory"), "node:mem1", &good_ev).unwrap();
 
     // Layer 2 predicates rejected on non-work_item memory nodes.
-    for pred in ["blocks", "parent_of", "relates_to", "duplicates", "implemented_by"] {
+    for pred in [
+        "blocks",
+        "parent_of",
+        "relates_to",
+        "duplicates",
+        "implemented_by",
+    ] {
         let rel = Relation::new("node:mem1", pred, "work_item:jira:OKDWH-1", "node:mem1");
         let err = validate_two_layer_relation(Some("memory"), "node:mem1", &rel).unwrap_err();
         assert!(err.to_string().contains(pred), "{err}");
     }
 
     // Memory -> work_item allowed via part_of with canonical work_item:<task_ref>.
-    let part_of = Relation::new("node:mem1", "part_of", "work_item:jira:OKDWH-1", "node:mem1");
+    let part_of = Relation::new(
+        "node:mem1",
+        "part_of",
+        "work_item:jira:OKDWH-1",
+        "node:mem1",
+    );
     validate_two_layer_relation(Some("memory"), "node:mem1", &part_of).unwrap();
     let bad_part_of = Relation::new("node:mem1", "part_of", "task:T-1", "node:mem1");
     assert!(validate_two_layer_relation(Some("memory"), "node:mem1", &bad_part_of).is_err());
@@ -123,7 +141,10 @@ fn two_layer_graph_gate_enforces_layer_separation_and_evidenced_by_ban() {
         "work_item:local:T-001",
         "work_item:local:T-001",
     );
-    assert!(validate_two_layer_relation(Some("work_item"), "work_item:local:T-001", &self_loop).is_err());
+    assert!(
+        validate_two_layer_relation(Some("work_item"), "work_item:local:T-001", &self_loop)
+            .is_err()
+    );
 
     // Reject bare ticket literal endpoint.
     let bare_target = Relation::new(
@@ -132,7 +153,10 @@ fn two_layer_graph_gate_enforces_layer_separation_and_evidenced_by_ban() {
         "OKDWH-2",
         "work_item:jira:OKDWH-1",
     );
-    assert!(validate_two_layer_relation(Some("work_item"), "work_item:jira:OKDWH-1", &bare_target).is_err());
+    assert!(
+        validate_two_layer_relation(Some("work_item"), "work_item:jira:OKDWH-1", &bare_target)
+            .is_err()
+    );
 
     // Reject Layer 1 predicate on work_item node.
     let l1_on_wi = Relation::new(
@@ -141,7 +165,10 @@ fn two_layer_graph_gate_enforces_layer_separation_and_evidenced_by_ban() {
         "work_item:jira:OKDWH-2",
         "work_item:jira:OKDWH-1",
     );
-    assert!(validate_two_layer_relation(Some("work_item"), "work_item:jira:OKDWH-1", &l1_on_wi).is_err());
+    assert!(
+        validate_two_layer_relation(Some("work_item"), "work_item:jira:OKDWH-1", &l1_on_wi)
+            .is_err()
+    );
 
     // Reject via write hygiene gate too.
     let mut mem = StoreMemory::atom("decision about ticket");
@@ -200,7 +227,11 @@ fn two_projects_minting_local_t001_stay_isolated_and_inverses_computed_at_read_t
 
     // Verify isolation between proj-a and proj-b local:T-001.
     let edges_a1 = work_item_edges_for_key(&all, &key_a1);
-    assert!(edges_a1.iter().any(|e| e.predicate == "blocks" && e.object == "work_item:local:T-002" && !e.inverse));
+    assert!(
+        edges_a1
+            .iter()
+            .any(|e| e.predicate == "blocks" && e.object == "work_item:local:T-002" && !e.inverse)
+    );
     assert!(!edges_a1.iter().any(|e| e.object == "work_item:local:T-009"));
 
     let edges_b1 = work_item_edges_for_key(&all, &key_b1);
@@ -211,20 +242,40 @@ fn two_projects_minting_local_t001_stay_isolated_and_inverses_computed_at_read_t
     // Verify read-time inverses without duplicate stored edges.
     assert_eq!(inverse_work_item_predicate("blocks"), Some("blocked_by"));
     assert_eq!(inverse_work_item_predicate("parent_of"), Some("subtask_of"));
-    assert_eq!(inverse_work_item_predicate("implemented_by"), Some("implements"));
-    assert_eq!(inverse_work_item_predicate("duplicates"), Some("duplicated_by"));
+    assert_eq!(
+        inverse_work_item_predicate("implemented_by"),
+        Some("implements")
+    );
+    assert_eq!(
+        inverse_work_item_predicate("duplicates"),
+        Some("duplicated_by")
+    );
 
     let edges_a2 = work_item_edges_for_key(&all, &key_a2);
-    assert!(edges_a2.iter().any(|e| e.predicate == "blocked_by" && e.object == "work_item:local:T-001" && e.inverse));
+    assert!(
+        edges_a2.iter().any(|e| e.predicate == "blocked_by"
+            && e.object == "work_item:local:T-001"
+            && e.inverse)
+    );
 
     let edges_a3 = work_item_edges_for_key(&all, &key_a3);
-    assert!(edges_a3.iter().any(|e| e.predicate == "duplicated_by" && e.object == "work_item:local:T-001" && e.inverse));
+    assert!(edges_a3.iter().any(|e| e.predicate == "duplicated_by"
+        && e.object == "work_item:local:T-001"
+        && e.inverse));
 
     let edges_apr = work_item_edges_for_key(&all, &key_apr);
-    assert!(edges_apr.iter().any(|e| e.predicate == "implements" && e.object == "work_item:local:T-001" && e.inverse));
+    assert!(
+        edges_apr.iter().any(|e| e.predicate == "implements"
+            && e.object == "work_item:local:T-001"
+            && e.inverse)
+    );
 
     let edges_b9 = work_item_edges_for_key(&all, &key_b9);
-    assert!(edges_b9.iter().any(|e| e.predicate == "subtask_of" && e.object == "work_item:local:T-001" && e.inverse));
+    assert!(
+        edges_b9.iter().any(|e| e.predicate == "subtask_of"
+            && e.object == "work_item:local:T-001"
+            && e.inverse)
+    );
 }
 
 #[test]
@@ -241,14 +292,17 @@ fn fallback_scan_discovers_secondary_over_16_and_overflow_parent_refs_over_64() 
     sec_refs.push(epic.canonical.clone());
     wi.set_secondary_refs(sec_refs).unwrap();
     assert!(wi.has_overflow_refs);
-    let mut ext = V2Ext::default();
-    ext.work_item = Some(wi);
+    let ext = V2Ext {
+        work_item: Some(wi),
+        ..Default::default()
+    };
     ext.apply_to_metadata(&mut sec_mem.metadata).unwrap();
     records.push(sec_mem);
 
     // 70 child work items carrying parent_ref = jira:OKDWH-1 (beyond MAX_RELATIONS_PER_RECORD = 64).
     for i in 1..=70 {
-        let mut child = make_work_item_record(&format!("child-{i:03}"), "oktech", &format!("local:T-{i}"));
+        let mut child =
+            make_work_item_record(&format!("child-{i:03}"), "oktech", &format!("local:T-{i}"));
         let mut ext = V2Ext::from_metadata(&child.metadata).unwrap().unwrap();
         ext.work_item.as_mut().unwrap().parent_ref = Some(epic.canonical.clone());
         ext.apply_to_metadata(&mut child.metadata).unwrap();
@@ -257,7 +311,9 @@ fn fallback_scan_discovers_secondary_over_16_and_overflow_parent_refs_over_64() 
 
     // Wrong-scope record and control/compat point must never appear.
     let mut other_scope = make_work_item_record("other-1", "other-proj", "local:T-999");
-    let mut o_ext = V2Ext::from_metadata(&other_scope.metadata).unwrap().unwrap();
+    let mut o_ext = V2Ext::from_metadata(&other_scope.metadata)
+        .unwrap()
+        .unwrap();
     o_ext.work_item.as_mut().unwrap().parent_ref = Some(epic.canonical.clone());
     o_ext.apply_to_metadata(&mut other_scope.metadata).unwrap();
     records.push(other_scope);
@@ -291,16 +347,27 @@ fn fallback_scan_discovers_secondary_over_16_and_overflow_parent_refs_over_64() 
     }
     assert!(saw_incomplete);
     assert_eq!(collected.len(), 71);
-    assert!(collected.iter().any(|m| m.record.id.as_str() == "mem-sec-20" && m.reasons.contains(&FallbackMatchReason::SecondaryRef)));
+    assert!(
+        collected
+            .iter()
+            .any(|m| m.record.id.as_str() == "mem-sec-20"
+                && m.reasons.contains(&FallbackMatchReason::SecondaryRef))
+    );
     assert_eq!(
-        collected.iter().filter(|m| m.reasons.contains(&FallbackMatchReason::ParentRef)).count(),
+        collected
+            .iter()
+            .filter(|m| m.reasons.contains(&FallbackMatchReason::ParentRef))
+            .count(),
         70
     );
 
     // Overflow parent_ref edges also surface via work_item_edges_for_key.
     let edges = work_item_edges_for_key(&records, &key_epic);
     assert_eq!(
-        edges.iter().filter(|e| e.predicate == "parent_of" && !e.inverse).count(),
+        edges
+            .iter()
+            .filter(|e| e.predicate == "parent_of" && !e.inverse)
+            .count(),
         70
     );
 }
@@ -343,11 +410,20 @@ async fn expand_scoped_neighbors_excludes_work_items_by_default() {
     let backend = StubBackend(vec![mem_neighbor, wi_neighbor]);
     let query = MemoryQuery::new("q").with_project("proj-a");
 
-    let default_expanded = expand_scoped_neighbors(&backend, vec![SearchHit::keyword(seed.clone(), 0.9)], 1, &query)
-        .await
-        .unwrap();
+    let default_expanded = expand_scoped_neighbors(
+        &backend,
+        vec![SearchHit::keyword(seed.clone(), 0.9)],
+        1,
+        &query,
+    )
+    .await
+    .unwrap();
     assert_eq!(default_expanded.len(), 2, "work_item excluded by default");
-    assert!(default_expanded.iter().all(|h| h.record.id.as_str() != "wi-n"));
+    assert!(
+        default_expanded
+            .iter()
+            .all(|h| h.record.id.as_str() != "wi-n")
+    );
 
     let opted_in = expand_scoped_neighbors_with_options(
         &backend,

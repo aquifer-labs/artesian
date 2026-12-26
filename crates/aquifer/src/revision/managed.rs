@@ -64,7 +64,9 @@ impl ProjectionChange {
 }
 
 #[cfg(feature = "vector")]
-pub(crate) fn is_retracted_record_metadata(metadata: &std::collections::BTreeMap<String, String>) -> bool {
+pub(crate) fn is_retracted_record_metadata(
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> bool {
     metadata
         .get(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY)
         .is_some_and(|v| v == crate::v2_ext::LifecycleState::Retracted.as_str())
@@ -159,7 +161,8 @@ pub(crate) async fn commit_link_journal(
             reason: Some(format!("link {}", relation.predicate)),
             evidence: None,
         };
-        let (reference, prepared) = prepare(journal, &key, &request_id, &fingerprint, &value).await?;
+        let (reference, prepared) =
+            prepare(journal, &key, &request_id, &fingerprint, &value).await?;
         let outcome = journal
             .commit(
                 &key,
@@ -214,6 +217,7 @@ pub(crate) async fn read_committed_active_head(
 
 /// Commit a retraction mutation through the durable `ControlJournal` using CAS.
 /// Returns the predecessor row IDs that must be transitioned to `MemoryState::Retracted`.
+#[allow(clippy::too_many_arguments)]
 #[cfg(feature = "vector")]
 pub(crate) async fn commit_retract_journal(
     journal: &ControlJournal,
@@ -263,7 +267,8 @@ pub(crate) async fn commit_retract_journal(
             crate::v2_ext::LifecycleState::Retracted.as_str().into(),
         );
         if let Some(reason) = reason {
-            body.metadata.insert("retracted_reason".into(), reason.into());
+            body.metadata
+                .insert("retracted_reason".into(), reason.into());
         }
         if let Some(target) = superseded_by {
             body.metadata.insert("superseded_by".into(), target.into());
@@ -329,7 +334,7 @@ pub(crate) async fn commit_retract_journal(
 
 /// Replay the latest accepted journal head for `node` into the projection store.
 /// Never resurrects a retracted head as active.
-#[cfg(feature = "vector")]
+#[cfg(all(test, feature = "vector"))]
 pub(crate) async fn project_latest_for_node(
     backend: &dyn MemoryBackend,
     node: &QualifiedNode,
@@ -2281,15 +2286,16 @@ mod tests {
         record.relations = memory.relations.clone();
         let record_json = serde_json::to_string(&record).unwrap();
 
-        assert_eq!(initial_fp, initial_parent_fp, "generated parent fields must strip identically");
         assert_eq!(
-            initial_fp,
-            "def1681e2120a389c7d75f35ac08baec1b3bcff644482b6850f8ea093379f5ba",
+            initial_fp, initial_parent_fp,
+            "generated parent fields must strip identically"
+        );
+        assert_eq!(
+            initial_fp, "def1681e2120a389c7d75f35ac08baec1b3bcff644482b6850f8ea093379f5ba",
             "StoreMemory initial_write_fingerprint must stay byte-identical for legacy records"
         );
         assert_eq!(
-            intent_fp,
-            "7cae720c5b49c9acfe1f6b0762c6020aec0d6f27944e478c8f0bd19e956de247",
+            intent_fp, "7cae720c5b49c9acfe1f6b0762c6020aec0d6f27944e478c8f0bd19e956de247",
             "RevisionIntent fingerprint must stay byte-identical for legacy records"
         );
         assert_eq!(

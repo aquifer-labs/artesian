@@ -538,7 +538,10 @@ mod tests {
             make_record("c", "A=5 B=9"),
         ];
         let report = consolidation_pass(&records, &ConsolidationOptions::default());
-        assert_eq!(report.output_claims, 2, "A=5 B=9 and A=9 B=5 must NOT merge");
+        assert_eq!(
+            report.output_claims, 2,
+            "A=5 B=9 and A=9 B=5 must NOT merge"
+        );
         assert_eq!(report.dedup_removed, 1, "only exact duplicate merges");
     }
 

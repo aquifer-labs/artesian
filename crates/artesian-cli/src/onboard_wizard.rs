@@ -121,10 +121,9 @@ fn validate_obsidian_vault_name(raw: &str) -> Result<String> {
     if raw.is_empty()
         || raw.trim() != raw
         || raw.contains("..")
-        || raw.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '/' | '\\' | '&' | '=' | '?' | '#' | '%')
-        })
+        || raw
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '&' | '=' | '?' | '#' | '%'))
     {
         bail!("invalid obsidian vault name {raw:?}");
     }
@@ -333,13 +332,19 @@ pub(crate) fn parse_harnesses(raw: Option<&str>) -> Result<Vec<String>> {
             "codex" => out.push("codex".to_string()),
             "antigravity" | "agy" => out.push("antigravity".to_string()),
             "pi" => out.push("pi".to_string()),
-            other => bail!("unknown harness {other:?}; expected claude, codex, antigravity, pi, all, or none"),
+            other => bail!(
+                "unknown harness {other:?}; expected claude, codex, antigravity, pi, all, or none"
+            ),
         }
     }
     Ok(out)
 }
 
-pub(crate) fn parse_splice_targets(directory: &Path, raw: Option<&str>, branch: OnboardBranch) -> Result<Vec<PathBuf>> {
+pub(crate) fn parse_splice_targets(
+    directory: &Path,
+    raw: Option<&str>,
+    branch: OnboardBranch,
+) -> Result<Vec<PathBuf>> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         if matches!(branch, OnboardBranch::Brownfield) {
             let detected: Vec<PathBuf> = SUPPORTED_SPLICE_FILES
@@ -532,13 +537,21 @@ pub(crate) fn run_wizard(config: &WizardConfig) -> Result<String> {
             lines.push("plan: preserve existing docs/frontmatter, create .bak on first write, splice profile markers".to_string());
         }
         OnboardBranch::Existing => {
-            lines.push("plan: attach to existing Artesian collection without re-initializing store".to_string());
+            lines.push(
+                "plan: attach to existing Artesian collection without re-initializing store"
+                    .to_string(),
+            );
         }
         OnboardBranch::Migrate => {
-            lines.push("plan: run read-only inventory before migrating legacy notes to v2 Qdrant/Edge".to_string());
+            lines.push(
+                "plan: run read-only inventory before migrating legacy notes to v2 Qdrant/Edge"
+                    .to_string(),
+            );
         }
         OnboardBranch::Ci => {
-            lines.push("plan: non-interactive deterministic CI onboarding (zero prompts)".to_string());
+            lines.push(
+                "plan: non-interactive deterministic CI onboarding (zero prompts)".to_string(),
+            );
         }
     }
 
@@ -723,7 +736,15 @@ mod tests {
         );
 
         // Obsidian vault validation fails closed on traversal/control/query injection.
-        for bad in ["", "../escape", "a/b", "a\\b", "v&command=run", "v=1", " lead"] {
+        for bad in [
+            "",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "v&command=run",
+            "v=1",
+            " lead",
+        ] {
             assert!(
                 build_tracker_config(TrackerChoice::Obsidian, "sample-proj", Some(bad)).is_err(),
                 "expected rejection for obsidian vault {bad:?}"

@@ -9,14 +9,14 @@ use crate::{
 };
 
 mod managed;
+#[cfg(all(test, feature = "vector"))]
+pub(crate) use managed::project_latest_for_node;
 pub use managed::{
     HistoryValue, ProjectionChange, history, history_guarded, promote, replay_promotion, revise,
     revise_qualified, store_canonical,
 };
 #[cfg(feature = "vector")]
 pub(crate) use managed::{commit_link_journal, commit_retract_journal, read_committed_active_head};
-#[cfg(all(test, feature = "vector"))]
-pub(crate) use managed::project_latest_for_node;
 
 pub(crate) const GROUP: &str = "artesian_revision_group";
 pub(crate) const PHASE: &str = "artesian_revision_phase";

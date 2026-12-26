@@ -1265,49 +1265,69 @@ pub(crate) fn validate_hooks_json_schema(val: &Value) -> std::result::Result<(),
     let Some(obj) = val.as_object() else {
         return Err("hooks.json must be a JSON object".to_string());
     };
-    if obj.contains_key("artesian-memory") {
+    if obj.is_empty() {
+        return Err("hooks.json must define at least one named hook".to_string());
+    }
+    if obj.contains_key("hooks") {
         return Err(
-            "hooks.json uses legacy top-level \"artesian-memory\" key instead of {\"hooks\": {...}}"
+            "hooks.json uses Claude/Codex top-level \"hooks\" wrapper; Antigravity plugins require top-level named hooks with flat handler arrays"
                 .to_string(),
         );
     }
-    let Some(hooks) = obj.get("hooks").and_then(Value::as_object) else {
-        return Err("hooks.json must contain a top-level \"hooks\" object".to_string());
-    };
-    if hooks.is_empty() {
-        return Err("hooks.json \"hooks\" object must define at least one event".to_string());
-    }
-    for (event, groups) in hooks {
-        let Some(groups_arr) = groups.as_array() else {
-            return Err(format!("hooks.{event} must be an array"));
+    for (hook_name, spec) in obj {
+        let Some(spec_obj) = spec.as_object() else {
+            return Err(format!("hook \"{hook_name}\" must be a JSON object"));
         };
-        if groups_arr.is_empty() {
-            return Err(format!("hooks.{event} must not be empty"));
-        }
-        for group in groups_arr {
-            let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
-                return Err(format!(
-                    "hooks.{event} entries must wrap handlers in a \"hooks\" array"
-                ));
-            };
-            if handlers.is_empty() {
-                return Err(format!("hooks.{event} handler array must not be empty"));
+        let mut saw_event = false;
+        for (event, entries) in spec_obj {
+            if event == "enabled" {
+                continue;
             }
-            for handler in handlers {
-                let valid = handler
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t == "command")
-                    && handler
+            saw_event = true;
+            let Some(entries_arr) = entries.as_array() else {
+                return Err(format!("hook \"{hook_name}\".{event} must be an array"));
+            };
+            if entries_arr.is_empty() {
+                return Err(format!("hook \"{hook_name}\".{event} must not be empty"));
+            }
+            for entry in entries_arr {
+                let is_grouped = matches!(event.as_str(), "PreToolUse" | "PostToolUse");
+                let handlers: Vec<&Value> = if is_grouped {
+                    let Some(arr) = entry.get("hooks").and_then(Value::as_array) else {
+                        return Err(format!(
+                            "hook \"{hook_name}\".{event} entries must wrap handlers in a \"hooks\" array"
+                        ));
+                    };
+                    if arr.is_empty() {
+                        return Err(format!(
+                            "hook \"{hook_name}\".{event} handler array must not be empty"
+                        ));
+                    }
+                    arr.iter().collect()
+                } else {
+                    vec![entry]
+                };
+                for handler in handlers {
+                    let valid_type = handler
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == "command");
+                    let valid_cmd = handler
                         .get("command")
                         .and_then(Value::as_str)
                         .is_some_and(|c| !c.trim().is_empty());
-                if !valid {
-                    return Err(format!(
-                        "hooks.{event} handlers must have type=\"command\" and non-empty command"
-                    ));
+                    if !(valid_type && valid_cmd) {
+                        return Err(format!(
+                            "hook \"{hook_name}\".{event} handlers must specify type=\"command\" and non-empty command"
+                        ));
+                    }
                 }
             }
+        }
+        if !saw_event {
+            return Err(format!(
+                "hook \"{hook_name}\" must define at least one event"
+            ));
         }
     }
     Ok(())
@@ -1356,8 +1376,8 @@ pub(crate) fn validate_plugin_bundle(plugin_dir: &Path) -> Vec<String> {
     }
 
     let skill_path = plugin_dir.join("skills/artesian-setup/SKILL.md");
-    let has_skills = skill_path.is_file()
-        && fs::read_to_string(&skill_path).is_ok_and(|s| !s.trim().is_empty());
+    let has_skills =
+        skill_path.is_file() && fs::read_to_string(&skill_path).is_ok_and(|s| !s.trim().is_empty());
     if !has_skills {
         issues.push("missing or empty skills/artesian-setup/SKILL.md".to_string());
     }
@@ -2231,7 +2251,11 @@ mod tests {
         fs::create_dir_all(plugin.join("bin")).unwrap();
         fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
 
-        fs::write(plugin.join("plugin.json"), r#"{"name":"artesian","version":"0.7.0"}"#).unwrap();
+        fs::write(
+            plugin.join("plugin.json"),
+            r#"{"name":"artesian","version":"0.7.0"}"#,
+        )
+        .unwrap();
         fs::write(
             plugin.join(".claude-plugin/plugin.json"),
             r#"{"name":"artesian","version":"0.7.0"}"#,
@@ -2241,7 +2265,7 @@ mod tests {
         fs::write(plugin.join("skills/artesian-setup/SKILL.md"), "# Setup\n").unwrap();
         fs::write(
             plugin.join("hooks.json"),
-            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"\"${PLUGIN_ROOT}/bin/artesian\" hooks antigravity session-start"}]}]}}"#,
+            r#"{"artesian-memory":{"SessionStart":[{"type":"command","command":"./bin/artesian hooks antigravity session-start"}]}}"#,
         )
         .unwrap();
         fs::write(plugin.join("bin/artesian-mcp"), "VERSION = \"0.7.0\"\n").unwrap();
@@ -2251,7 +2275,7 @@ mod tests {
         // Break hooks schema, version parity, rules, and skills.
         fs::write(
             plugin.join("hooks.json"),
-            r#"{"artesian-memory":{"SessionStart":[]}}"#,
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"./bin/artesian hooks antigravity session-start"}]}]}}"#,
         )
         .unwrap();
         fs::write(plugin.join("bin/artesian-mcp"), "VERSION = \"0.6.0\"\n").unwrap();
@@ -2262,11 +2286,13 @@ mod tests {
         assert!(issues.iter().any(|i| i.contains("rules/")), "{issues:?}");
         assert!(issues.iter().any(|i| i.contains("skills/")), "{issues:?}");
         assert!(
-            issues.iter().any(|i| i.contains("legacy top-level")),
+            issues.iter().any(|i| i.contains("top-level named hooks")),
             "{issues:?}"
         );
         assert!(
-            issues.iter().any(|i| i.contains("does not match plugin.json")),
+            issues
+                .iter()
+                .any(|i| i.contains("does not match plugin.json")),
             "{issues:?}"
         );
 

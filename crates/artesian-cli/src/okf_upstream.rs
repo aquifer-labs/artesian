@@ -284,7 +284,11 @@ mod tests {
             .unwrap();
             assert_eq!(changed.status, UpstreamStatus::VersionChangeReviewRequired);
             assert!(changed.review_required);
-            assert!(!serde_json::to_string(&changed).unwrap().contains("compatible_patch"));
+            assert!(
+                !serde_json::to_string(&changed)
+                    .unwrap()
+                    .contains("compatible_patch")
+            );
         }
 
         // Identical bytes at a different commit still flags review.
@@ -296,7 +300,10 @@ mod tests {
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         )
         .unwrap();
-        assert_eq!(commit_moved.status, UpstreamStatus::CommitDriftReviewRequired);
+        assert_eq!(
+            commit_moved.status,
+            UpstreamStatus::CommitDriftReviewRequired
+        );
         assert!(commit_moved.review_required);
     }
 }

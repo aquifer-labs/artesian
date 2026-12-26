@@ -610,8 +610,7 @@ impl QdrantVectorStore {
     ) -> MemoryResult<usize> {
         let total = ids.len();
         for chunk in ids.chunks(batch.max(1) as usize) {
-            let point_ids: Vec<PointId> =
-                chunk.iter().map(PhysicalPointId::to_point_id).collect();
+            let point_ids: Vec<PointId> = chunk.iter().map(PhysicalPointId::to_point_id).collect();
             self.client
                 .delete_points(
                     DeletePointsBuilder::new(collection)
@@ -1129,9 +1128,7 @@ impl VectorStore for QdrantVectorStore {
         hits: &'a [crate::SearchHit],
         at: chrono::DateTime<chrono::Utc>,
     ) -> BoxFuture<'a, MemoryResult<()>> {
-        use qdrant_client::qdrant::{
-            Condition, DatetimeRange, SetPayloadPointsBuilder, Timestamp,
-        };
+        use qdrant_client::qdrant::{Condition, DatetimeRange, SetPayloadPointsBuilder, Timestamp};
         async move {
             const MAX_CAS_ATTEMPTS: usize = 8;
             for hit in hits {
@@ -1259,10 +1256,7 @@ impl VectorStore for QdrantVectorStore {
                     qdrant_point_id(id)
                 }
             })
-            .filter(|pid| {
-                *pid != compat_point
-                    && pid.as_str() != format!("uuid:{compat_point}")
-            })
+            .filter(|pid| *pid != compat_point && pid.as_str() != format!("uuid:{compat_point}"))
             .collect();
         async move {
             if ids.is_empty() {

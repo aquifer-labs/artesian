@@ -191,15 +191,10 @@ pub enum TelemetryEventKind {
 
 fn classify_op(op: &str) -> TelemetryEventKind {
     match op {
-        "memory.store"
-        | "memory.revise"
-        | "memory.retract"
-        | "memory.link"
-        | "memory.forget"
-        | "memory.annotate"
-        | "memory.feedback"
-        | "memory.commit"
-        | "memory.learn" => TelemetryEventKind::Write,
+        "memory.store" | "memory.revise" | "memory.retract" | "memory.link" | "memory.forget"
+        | "memory.annotate" | "memory.feedback" | "memory.commit" | "memory.learn" => {
+            TelemetryEventKind::Write
+        }
         "qualify.reject" => TelemetryEventKind::WriteRejectedQualify,
         "memory.mark_used" => TelemetryEventKind::MarkUsed,
         "hook.skipped" => TelemetryEventKind::HookSkipped,
@@ -265,7 +260,7 @@ fn generate_local_salt() -> String {
     hasher.update(Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
     hasher.update(std::process::id().to_le_bytes());
     let random_state = std::collections::hash_map::RandomState::new();
-    hasher.update(std::hash::BuildHasher::hash_one(&random_state, &bytes).to_le_bytes());
+    hasher.update(std::hash::BuildHasher::hash_one(&random_state, bytes).to_le_bytes());
     let digest = hasher.finalize();
     hex_encode(&digest)
 }
@@ -1505,7 +1500,11 @@ mod tests {
         assert_eq!(rollup.by_session.len(), 1);
         let (session_key, _) = rollup.by_session.iter().next().unwrap();
         assert_eq!(session_key.len(), 16);
-        assert!(session_key.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            session_key
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
 
         // Harness normalization verified.
         assert_eq!(rollup.by_harness["agy"].read_calls, 1);
@@ -1540,7 +1539,10 @@ mod tests {
         assert_eq!(normalize_harness_name(Some("antigravity-client")), "agy");
         assert_eq!(normalize_harness_name(Some("AGY")), "agy");
         assert_eq!(normalize_harness_name(Some("claude-code")), "claude-code");
-        assert_eq!(normalize_harness_name(Some("Claude Desktop")), "claude-code");
+        assert_eq!(
+            normalize_harness_name(Some("Claude Desktop")),
+            "claude-code"
+        );
         assert_eq!(normalize_harness_name(Some("codex")), "codex");
         assert_eq!(normalize_harness_name(Some("pi")), "pi");
         assert_eq!(normalize_harness_name(Some("piaduct")), "pi");

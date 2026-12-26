@@ -203,10 +203,7 @@ fn derive_partition_from_canonical_path(collection: &str, raw: &str) -> Option<S
     scope.boundary_id
 }
 
-fn resolve_canonical_partition(
-    collection: &str,
-    payload: &Map<String, Value>,
-) -> Option<String> {
+fn resolve_canonical_partition(collection: &str, payload: &Map<String, Value>) -> Option<String> {
     let from_ns = non_empty_str(payload.get("namespace_path"))
         .and_then(|ns| derive_partition_from_canonical_path(collection, ns));
     let from_project = non_empty_str(payload.get("project"))
@@ -218,7 +215,9 @@ fn resolve_canonical_partition(
     }
 }
 
-fn parse_existing_v2_ext_strict(meta_map: Option<&Map<String, Value>>) -> std::result::Result<V2Ext, String> {
+fn parse_existing_v2_ext_strict(
+    meta_map: Option<&Map<String, Value>>,
+) -> std::result::Result<V2Ext, String> {
     let Some(val) = meta_map.and_then(|m| m.get(V2_EXT_METADATA_KEY)) else {
         return Ok(V2Ext::default());
     };
@@ -316,12 +315,11 @@ pub fn plan_point_transform(
         return outcome;
     }
 
-    let meta_map = payload
-        .get("metadata")
-        .and_then(Value::as_object);
+    let meta_map = payload.get("metadata").and_then(Value::as_object);
 
     // Audit-only chunk detection (never deleted).
-    outcome.is_chunk = meta_map.is_some_and(|m| m.contains_key("parent_node") || m.contains_key("chunk_index"))
+    outcome.is_chunk = meta_map
+        .is_some_and(|m| m.contains_key("parent_node") || m.contains_key("chunk_index"))
         || payload.contains_key("chunk_index");
 
     // Audit-only bare filler detection (<45 trimmed chars, never deleted).
@@ -354,9 +352,10 @@ pub fn plan_point_transform(
     if !has_tenant_partition {
         if entity_kind == Some("memory") {
             if let Some(boundary) = non_empty_str(payload.get("boundary_id")) {
-                outcome
-                    .patch
-                    .insert("tenant_partition".to_string(), Value::String(boundary.to_string()));
+                outcome.patch.insert(
+                    "tenant_partition".to_string(),
+                    Value::String(boundary.to_string()),
+                );
                 outcome.tenant_repaired_boundary = true;
             } else if let Some(tp) = resolve_canonical_partition(collection, payload) {
                 outcome
@@ -490,7 +489,9 @@ pub fn plan_point_transform(
                     outcome.invalid_v2_ext = Some(InvalidV2ExtReport {
                         id: point_id.to_string(),
                         node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
-                        reason: format!("merged {V2_EXT_METADATA_KEY} failed round-trip equality check"),
+                        reason: format!(
+                            "merged {V2_EXT_METADATA_KEY} failed round-trip equality check"
+                        ),
                     });
                     return outcome;
                 }
@@ -503,7 +504,9 @@ pub fn plan_point_transform(
                     outcome.invalid_v2_ext = Some(InvalidV2ExtReport {
                         id: point_id.to_string(),
                         node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
-                        reason: format!("merged {V2_EXT_METADATA_KEY} failed round-trip parse: {e}"),
+                        reason: format!(
+                            "merged {V2_EXT_METADATA_KEY} failed round-trip parse: {e}"
+                        ),
                     });
                     return outcome;
                 }
@@ -553,9 +556,8 @@ pub fn plan_point_transform(
 
 fn resolve_api_key(explicit_env: Option<&str>, is_apply: bool) -> Result<Option<String>> {
     if let Some(var_name) = explicit_env {
-        let val = std::env::var(var_name).with_context(|| {
-            format!("required API key env var {var_name:?} is not set")
-        })?;
+        let val = std::env::var(var_name)
+            .with_context(|| format!("required API key env var {var_name:?} is not set"))?;
         let trimmed = val.trim().to_string();
         ensure!(
             !trimmed.is_empty(),
@@ -584,10 +586,7 @@ fn resolve_api_key(explicit_env: Option<&str>, is_apply: bool) -> Result<Option<
     Ok(None)
 }
 
-fn apply_auth(
-    req: reqwest::RequestBuilder,
-    api_key: Option<&str>,
-) -> reqwest::RequestBuilder {
+fn apply_auth(req: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
     if let Some(key) = api_key {
         req.header("api-key", key)
     } else {
@@ -710,6 +709,7 @@ async fn set_point_payload(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn migrate_collection(
     client: &Client,
     base_url: &str,
@@ -873,8 +873,15 @@ async fn migrate_collection(
             if outcome.has_changes() {
                 report.points_to_update += 1;
                 if is_apply {
-                    set_point_payload(client, base_url, collection, raw_id, &outcome.patch, api_key)
-                        .await?;
+                    set_point_payload(
+                        client,
+                        base_url,
+                        collection,
+                        raw_id,
+                        &outcome.patch,
+                        api_key,
+                    )
+                    .await?;
                     report.points_updated += 1;
                 }
             }
@@ -888,7 +895,9 @@ async fn migrate_collection(
         if is_apply {
             match next_offset {
                 Some(ref off) => {
-                    checkpoint.offsets.insert(collection.to_string(), off.clone());
+                    checkpoint
+                        .offsets
+                        .insert(collection.to_string(), off.clone());
                     save_checkpoint(checkpoint_path, checkpoint)?;
                 }
                 None => {
@@ -1034,7 +1043,10 @@ mod tests {
         assert!(out.skipped.is_none());
         assert!(out.is_bare_filler);
         assert!(out.is_chunk);
-        assert!(!out.has_changes(), "filler must never be mutated or deleted");
+        assert!(
+            !out.has_changes(),
+            "filler must never be mutated or deleted"
+        );
     }
 
     #[test]
@@ -1265,7 +1277,10 @@ mod tests {
         }));
         let out1 = plan_point_transform("personal", "bad1", &invalid_json);
         assert_eq!(out1.skipped, Some(SkipReason::InvalidV2Ext));
-        assert!(!out1.has_changes(), "invalid v2.ext point must remain untouched");
+        assert!(
+            !out1.has_changes(),
+            "invalid v2.ext point must remain untouched"
+        );
         assert!(out1.invalid_v2_ext.is_some());
         assert_eq!(out1.mentions_edges_moved, 0);
 
@@ -1323,7 +1338,11 @@ mod tests {
         }));
 
         let out1 = plan_point_transform("personal", "many1", &payload);
-        assert!(out1.skipped.is_none(), "unexpected skip: {:?}", out1.invalid_v2_ext);
+        assert!(
+            out1.skipped.is_none(),
+            "unexpected skip: {:?}",
+            out1.invalid_v2_ext
+        );
         assert_eq!(out1.mentions_edges_moved, 75);
         assert!(out1.patch["relations"].as_array().unwrap().is_empty());
 
@@ -1347,7 +1366,10 @@ mod tests {
         }
         let out2 = plan_point_transform("personal", "many1", &applied);
         assert!(out2.skipped.is_none());
-        assert!(!out2.has_changes(), "dry-run after apply must report 0 diffs");
+        assert!(
+            !out2.has_changes(),
+            "dry-run after apply must report 0 diffs"
+        );
     }
 
     #[test]
@@ -1371,7 +1393,13 @@ mod tests {
             assert!(REQUIRED_PAYLOAD_INDEXES.contains(&kw));
             assert_eq!(expected_schema_type(kw), "keyword");
         }
-        assert_eq!(qdrant_native_field("relations.subject"), "relations[].subject");
-        assert_eq!(qdrant_native_field("relations.object"), "relations[].object");
+        assert_eq!(
+            qdrant_native_field("relations.subject"),
+            "relations[].subject"
+        );
+        assert_eq!(
+            qdrant_native_field("relations.object"),
+            "relations[].object"
+        );
     }
 }

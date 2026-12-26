@@ -413,6 +413,8 @@ async fn memory_tools_store_and_find_with_files_backend() {
             task_id: None,
             user_id: None,
             project: None,
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("store should succeed")
@@ -500,6 +502,8 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
                 task_id: None,
                 user_id: None,
                 project: Some(project.to_string()),
+                infer_mode: None,
+                auto_enrich: None,
             }))
             .await
             .expect("store should succeed");
@@ -586,6 +590,8 @@ async fn memory_find_expand_includes_relation_neighbor() {
             task_id: None,
             user_id: None,
             project: None,
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("store anchor should succeed");
@@ -615,6 +621,8 @@ async fn memory_find_expand_includes_relation_neighbor() {
             task_id: None,
             user_id: None,
             project: None,
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("store neighbor should succeed");
@@ -746,6 +754,8 @@ async fn memory_commit_runs_acc_cycle_with_files_backend() {
                 task_id: None,
                 user_id: None,
                 project: None,
+                infer_mode: None,
+                auto_enrich: None,
             }))
             .await
             .expect("store should succeed");
@@ -800,6 +810,8 @@ async fn memory_qualify_returns_audited_admit_and_reject_decisions() {
             task_id: None,
             user_id: None,
             project: None,
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("store should succeed");
@@ -891,6 +903,8 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
             task_id: Some("task-a".to_string()),
             user_id: Some("user-a".to_string()),
             project: None,
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("session memory should store");
@@ -2260,6 +2274,8 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
             task_id: None,
             user_id: None,
             project: None,
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("store should succeed");
@@ -2607,8 +2623,15 @@ async fn orchestrate_loop_reaches_max_turns_when_goal_never_holds() {
     let tempdir = TempDir::new("mcp-loop-max-turns");
     let server = MemoryServer::new(tempdir.path()).with_mode(artesian_core::Mode::Orchestrate);
 
+    let quota = flume::quota::QuotaLoopConfig {
+        reader: flume::quota::QuotaReadOptions {
+            codex_home: Some(tempdir.path().join("no-codex")),
+            claude_roots: Vec::new(),
+        },
+        ..flume::quota::QuotaLoopConfig::default()
+    };
     let response = server
-        .orchestrate_loop_inner(
+        .orchestrate_loop_inner_with_quota(
             LoopRequest {
                 goal: "false".to_string(),
                 worker: Some("true".to_string()),
@@ -2619,6 +2642,7 @@ async fn orchestrate_loop_reaches_max_turns_when_goal_never_holds() {
             },
             CancellationToken::new(),
             None,
+            quota,
         )
         .await
         .expect("orchestrate.loop should return a report even on max-turns")
@@ -2656,8 +2680,15 @@ async fn orchestrate_loop_inner_emits_progress_events() {
     // `true` exits 0 immediately — goal already held, so 0 turns — but the initial verify
     // may or may not call on_progress depending on implementation. Use `false` + 1 turn
     // to guarantee at least one turn-start event.
+    let quota = flume::quota::QuotaLoopConfig {
+        reader: flume::quota::QuotaReadOptions {
+            codex_home: Some(tempdir.path().join("no-codex")),
+            claude_roots: Vec::new(),
+        },
+        ..flume::quota::QuotaLoopConfig::default()
+    };
     let response = server
-        .orchestrate_loop_inner(
+        .orchestrate_loop_inner_with_quota(
             LoopRequest {
                 goal: "false".to_string(),
                 worker: Some("true".to_string()),
@@ -2668,6 +2699,7 @@ async fn orchestrate_loop_inner_emits_progress_events() {
             },
             CancellationToken::new(),
             on_progress,
+            quota,
         )
         .await
         .expect("should return a report")
@@ -2755,6 +2787,8 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
             task_id: Some("DPT-4477 add dag_id/run_id".to_string()),
             user_id: Some("u1".to_string()),
             project: None,
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("session-scoped memory should store");
@@ -2781,6 +2815,8 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
             task_id: None,
             user_id: None,
             project: None,
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("invariant memory should store");
@@ -3526,6 +3562,8 @@ async fn memory_find_excludes_session_checkpoints_by_default() {
             task_id: None,
             user_id: None,
             project: Some("demo-analytics".to_string()),
+            infer_mode: None,
+            auto_enrich: None,
         }))
         .await
         .expect("durable fact should store");

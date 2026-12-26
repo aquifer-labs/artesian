@@ -195,8 +195,10 @@ mod tests {
         assert!((retrieval_strength(&t3_meta, &config, now) - 1.0).abs() < 1e-6);
 
         let mut immutable = make_record(20, Some(3650.0));
-        let mut ext = V2Ext::default();
-        ext.immutable = Some(true);
+        let ext = V2Ext {
+            immutable: Some(true),
+            ..Default::default()
+        };
         ext.apply_to_metadata(&mut immutable.metadata).unwrap();
         assert!((retrieval_strength(&immutable, &config, now) - 1.0).abs() < 1e-6);
     }
@@ -242,7 +244,7 @@ mod tests {
         ancient.useful_count = 10_000;
         let strength = retrieval_strength(&ancient, &DecayConfig::default(), now);
         assert!(
-            strength >= 0.3 && strength < 0.31,
+            (0.3..0.31).contains(&strength),
             "ancient unused record with u=10000 must stay near 0.3, got {strength}"
         );
     }
@@ -290,7 +292,10 @@ mod tests {
             record_feedback(&mut heavy.metadata, FeedbackKind::Down, None).unwrap();
         }
         let s_heavy = retrieval_strength(&heavy, &config, now);
-        assert!((s_heavy - 0.3).abs() < 1e-6, "floor must hold at 0.3, got {s_heavy}");
+        assert!(
+            (s_heavy - 0.3).abs() < 1e-6,
+            "floor must hold at 0.3, got {s_heavy}"
+        );
     }
 
     #[test]

@@ -912,7 +912,10 @@ impl MemoryBackend for FilesBackend {
                         && query.matches_record_kind(candidate)
                 })
                 .collect();
-            if !eligible.iter().any(|candidate| candidate.node_id == seed_node) {
+            if !eligible
+                .iter()
+                .any(|candidate| candidate.node_id == seed_node)
+            {
                 return Ok(Vec::new());
             }
             let node_ids = neighbor_node_ids(&eligible, &seed_node, hops);
@@ -1717,10 +1720,14 @@ mod r2_tests {
             "foreign bridge node must never influence 2-hop traversal: {neighbors:?}"
         );
 
-        let expanded =
-            crate::graph::expand_scoped_neighbors(&backend, vec![SearchHit::keyword(rec_a, 1.0)], 2, &query)
-                .await
-                .unwrap();
+        let expanded = crate::graph::expand_scoped_neighbors(
+            &backend,
+            vec![SearchHit::keyword(rec_a, 1.0)],
+            2,
+            &query,
+        )
+        .await
+        .unwrap();
         assert_eq!(expanded.len(), 1);
         assert_eq!(expanded[0].record.node_id, "local-a");
     }
@@ -1734,7 +1741,12 @@ mod r2_tests {
         active.node_id = Some("active-node".into());
         active.project = Some("proj".into());
         let active_rec = backend.store(active).await.unwrap();
-        assert!(backend.forget_archived_record(&active_rec.id).await.is_err());
+        assert!(
+            backend
+                .forget_archived_record(&active_rec.id)
+                .await
+                .is_err()
+        );
 
         // Archived node whose node_id equals the active record's storage ID.
         let mut archived = StoreMemory::atom("archived colliding");
@@ -1750,7 +1762,10 @@ mod r2_tests {
             .await
             .unwrap();
         assert!(
-            backend.forget_archived_record(&archived_rec.id).await.is_err(),
+            backend
+                .forget_archived_record(&archived_rec.id)
+                .await
+                .is_err(),
             "must refuse exact archived delete when node_id collides with active storage ID"
         );
         assert!(backend.get_node("active-node").await.unwrap().is_some());
@@ -1838,12 +1853,26 @@ mod r2_tests {
             files.store(m).await.unwrap();
         }
         let query = MemoryQuery::new("").with_project("proj-scan");
-        assert_eq!(files.scan_scoped_records(query.clone(), 4).await.unwrap().len(), 15);
+        assert_eq!(
+            files
+                .scan_scoped_records(query.clone(), 4)
+                .await
+                .unwrap()
+                .len(),
+            15
+        );
 
         let txn = TransactionalMemory::new(std::sync::Arc::new(files.clone()));
-        assert_eq!(txn.scan_scoped_records(query.clone(), 4).await.unwrap().len(), 15);
+        assert_eq!(
+            txn.scan_scoped_records(query.clone(), 4)
+                .await
+                .unwrap()
+                .len(),
+            15
+        );
 
-        let cached = CachingMemoryBackend::new(files.clone(), FixedVec, SemanticCache::new(16, 0.99));
+        let cached =
+            CachingMemoryBackend::new(files.clone(), FixedVec, SemanticCache::new(16, 0.99));
         let scanned = cached.scan_scoped_records(query, 4).await.unwrap();
         assert_eq!(scanned.len(), 15);
         assert!(

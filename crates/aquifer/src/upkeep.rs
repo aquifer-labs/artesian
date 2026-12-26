@@ -667,8 +667,14 @@ mod tests {
             .await
             .expect("get")
             .expect("exists");
-        assert_eq!(after.access_count, 0, "maintenance must not bump access_count");
-        assert_eq!(after.last_access, None, "maintenance must not set last_access");
+        assert_eq!(
+            after.access_count, 0,
+            "maintenance must not bump access_count"
+        );
+        assert_eq!(
+            after.last_access, None,
+            "maintenance must not set last_access"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

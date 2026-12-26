@@ -65,7 +65,10 @@ async fn store_recall_and_graph_keep_tenancy_and_identity() {
 
     // P1 #13: scan_scoped_records returns >10 records without silent default limit 10.
     for i in 0..12 {
-        backend.store(atom(&format!("scan-{i:02}"), "blue")).await.unwrap();
+        backend
+            .store(atom(&format!("scan-{i:02}"), "blue"))
+            .await
+            .unwrap();
     }
     let scan_query = MemoryQuery::new("").with_project("blue");
     let scanned = backend.scan_scoped_records(scan_query, 4).await.unwrap();
@@ -76,7 +79,10 @@ async fn store_recall_and_graph_keep_tenancy_and_identity() {
     // P0 #2: neighbors_scoped excludes foreign nodes before traversal.
     let mut scoped_q = MemoryQuery::new("").with_project("blue");
     scoped_q.user_id = Some("person".into());
-    let scoped_neighbors = backend.neighbors_scoped(&first, 2, &scoped_q).await.unwrap();
+    let scoped_neighbors = backend
+        .neighbors_scoped(&first, 2, &scoped_q)
+        .await
+        .unwrap();
     assert!(
         scoped_neighbors
             .iter()

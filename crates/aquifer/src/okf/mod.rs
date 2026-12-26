@@ -16,9 +16,9 @@ pub mod publication;
 /// Exact predecessor retained alongside a revision's logical `revision_of` relation.
 pub(crate) const REVISION_PARENT_ID: &str = "artesian.okf.revision_parent_id";
 pub use bundle::{
-    ChunkReconstructStats, OkfBundleExportReport, OkfBundleImportReport,
-    OkfBundleValidationReport, OkfConceptVerification, okf_export_bundle, okf_import_bundle,
-    okf_validate_bundle, okf_verify_concept, reconstruct_parent_chunks,
+    ChunkReconstructStats, OkfBundleExportReport, OkfBundleImportReport, OkfBundleValidationReport,
+    OkfConceptVerification, okf_export_bundle, okf_import_bundle, okf_validate_bundle,
+    okf_verify_concept, reconstruct_parent_chunks,
 };
 pub(crate) use codec::same_okf_record;
 pub use codec::{OkfContext, okf_context};

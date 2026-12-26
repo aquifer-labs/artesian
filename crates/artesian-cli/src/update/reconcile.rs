@@ -980,8 +980,8 @@ mod tests {
         assert!(plugin.join("skills/artesian-setup/SKILL.md").is_file());
         let hooks: Value =
             serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap()).unwrap();
-        assert!(hooks.get("hooks").is_some());
-        assert!(hooks.get("artesian-memory").is_none());
+        assert!(hooks.get("artesian-memory").is_some());
+        assert!(hooks.get("hooks").is_none());
     }
 
     #[test]
@@ -990,7 +990,7 @@ mod tests {
         for label in ["Claude Code", "Codex"] {
             let plugin = dir.path().join(label.replace(' ', "-"));
             fs::create_dir_all(&plugin).unwrap();
-            fs::write(plugin.join("hooks.json"), r#"{"artesian-memory":{}}"#).unwrap();
+            fs::write(plugin.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
 
             let report = sync_plugin_assets(label, &plugin, true);
             assert!(
@@ -1009,8 +1009,8 @@ mod tests {
             let hooks: Value =
                 serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap())
                     .unwrap();
-            assert!(hooks.get("hooks").is_some());
-            assert!(hooks.get("artesian-memory").is_none());
+            assert!(hooks.get("artesian-memory").is_some());
+            assert!(hooks.get("hooks").is_none());
             let mode = fs::metadata(plugin.join("bin/artesian-mcp"))
                 .unwrap()
                 .permissions()

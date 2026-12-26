@@ -85,7 +85,7 @@ pub(crate) struct CandidateEntry {
 /// Outcome of attempting to enqueue a candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EnqueueOutcome {
-    Enqueued(CandidateEntry),
+    Enqueued(Box<CandidateEntry>),
     Duplicate,
     DroppedSecret(String),
     DroppedNotSalient,
@@ -167,6 +167,7 @@ fn open_lock_file(queue_dir: &Path, scope: &QueueScope) -> Result<File> {
         .open(&lock_path)
         .with_context(|| format!("open queue lockfile {}", lock_path.display()))?;
     set_file_0600(&lock_path)?;
+    #[allow(clippy::incompatible_msrv)]
     file.lock()
         .with_context(|| format!("acquire exclusive lock on {}", lock_path.display()))?;
     Ok(file)
@@ -179,9 +180,7 @@ fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_dir_0700(dir)?;
     let tmp_name = format!(
         ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("queue"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("queue"),
         uuid_like_nonce()
     );
     let tmp_path = dir.join(tmp_name);
@@ -290,7 +289,11 @@ pub(crate) fn detect_secret_or_uncertain(text: &str) -> Option<&'static str> {
 
     // Token-level prefix and high-entropy checks.
     for raw_tok in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
     }) {
         let tok = raw_tok.trim_matches(|c: char| matches!(c, '.' | '`' | '<' | '>'));
         if tok.is_empty() {
@@ -316,7 +319,9 @@ fn has_url_userinfo(text: &str) -> bool {
         let before = &rest[..idx];
         let scheme_start = before
             .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '.' | '-'))
-            .map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+            .map_or(0, |i| {
+                i + before[i..].chars().next().map_or(1, char::len_utf8)
+            });
         let scheme = &before[scheme_start..];
         let valid_scheme = scheme
             .bytes()
@@ -386,7 +391,11 @@ fn is_uncertain_high_entropy_token(tok: &str) -> bool {
     if tok.starts_with("http://") || tok.starts_with("https://") {
         return false;
     }
-    if tok.contains('.') && tok.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+    if tok.contains('.')
+        && tok
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
         return false;
     }
     if !tok
@@ -450,6 +459,7 @@ fn serialize_capped(entries: &mut Vec<CandidateEntry>, now: DateTime<Utc>) -> Ve
 }
 
 /// Enqueue a candidate if salient, secret-free (fail-closed), and non-duplicate within scope.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enqueue_candidate(
     queue_dir: &Path,
     scope: &QueueScope,
@@ -494,7 +504,12 @@ pub(crate) fn enqueue_candidate(
         return Ok(EnqueueOutcome::Duplicate);
     }
 
-    let next_seq = entries.iter().map(|e| e.seq).max().unwrap_or(0).saturating_add(1);
+    let next_seq = entries
+        .iter()
+        .map(|e| e.seq)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     let entry = CandidateEntry {
         seq: next_seq,
         id: format!("cand-{scope_hash}-{next_seq}"),
@@ -507,14 +522,17 @@ pub(crate) fn enqueue_candidate(
         event: event.to_string(),
         kind: kind.as_str().to_string(),
         content,
-        session_id: session_id.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        session_id: session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
         created_at: now,
     };
     entries.push(entry.clone());
 
     let serialized = serialize_capped(&mut entries, now);
     write_file_atomic_0600(&path, &serialized)?;
-    Ok(EnqueueOutcome::Enqueued(entry))
+    Ok(EnqueueOutcome::Enqueued(Box::new(entry)))
 }
 
 /// Idempotently drain entries with `seq > last_drained_seq` for the given scope.
@@ -623,7 +641,10 @@ mod tests {
         let pad_len = MAX_CANDIDATE_CHARS - prefix.len();
         let long_token = "a".repeat(pad_len);
         let url_userinfo_past_cap = format!("{prefix}{long_token}@github.com/org/repo.git");
-        assert_eq!(url_userinfo_past_cap.chars().nth(MAX_CANDIDATE_CHARS), Some('@'));
+        assert_eq!(
+            url_userinfo_past_cap.chars().nth(MAX_CANDIDATE_CHARS),
+            Some('@')
+        );
         let outcome = enqueue_candidate(
             &qdir,
             &scope,
@@ -838,7 +859,11 @@ mod tests {
         let entries = read_entries_unlocked(&queue_file_path(&qdir, &scope));
         assert_eq!(entries.len(), 80);
         let ids: HashSet<_> = entries.iter().map(|e| e.seq).collect();
-        assert_eq!(ids.len(), 80, "every entry must have a unique monotonic seq");
+        assert_eq!(
+            ids.len(),
+            80,
+            "every entry must have a unique monotonic seq"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

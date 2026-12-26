@@ -10,7 +10,7 @@ use crate::{
     PINNED_FASTEMBED_MODEL, VectorMemoryConfig,
 };
 
-pub const COMPAT_POINT_ID: &str = "__artesian_compat";
+pub use crate::constants::COMPAT_POINT_ID;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CollectionCompat {

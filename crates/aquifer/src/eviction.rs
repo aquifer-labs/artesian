@@ -290,11 +290,12 @@ pub fn is_protected_system_record(record: &MemoryRecord) -> bool {
     {
         return true;
     }
-    if record
-        .tags
-        .iter()
-        .any(|t| matches!(t.as_str(), "revision-head" | "pending-op" | "control" | "compat"))
-    {
+    if record.tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "revision-head" | "pending-op" | "control" | "compat"
+        )
+    }) {
         return true;
     }
     if record
@@ -577,9 +578,10 @@ mod tests {
         compat.node_id = crate::COMPAT_POINT_ID.into();
 
         let mut staged = make_archived("staged-rev");
-        staged
-            .metadata
-            .insert(crate::revision::PHASE.into(), crate::revision::STAGED.into());
+        staged.metadata.insert(
+            crate::revision::PHASE.into(),
+            crate::revision::STAGED.into(),
+        );
 
         let mut control = make_archived("ctrl-archived");
         control
@@ -587,9 +589,7 @@ mod tests {
             .insert("entity_kind".into(), "control".into());
 
         let mut immutable = make_archived("immutable-archived");
-        immutable
-            .metadata
-            .insert("immutable".into(), "true".into());
+        immutable.metadata.insert("immutable".into(), "true".into());
 
         let mut rev_head = make_archived("rev-head-archived");
         rev_head

@@ -17,8 +17,8 @@ use crate::{MemoryError, MemoryId, MemoryRecord, MemoryResult, MemoryState, Memo
 
 mod budget;
 mod context;
-pub use context::{OkfContext, okf_context};
 pub(super) use context::okf_context_at;
+pub use context::{OkfContext, okf_context};
 mod render;
 #[cfg(any(test, feature = "qdrant"))]
 mod revision;

@@ -454,12 +454,16 @@ fn detect_process_dump(trimmed: &str) -> Option<String> {
             && (l.contains("kworker+")
                 || l.contains("[kworker")
                 || l.contains("systemd+")
-                || tokens.iter().any(|t| *t == "agetty" || t.ends_with("/agetty")))
+                || tokens
+                    .iter()
+                    .any(|t| *t == "agetty" || t.ends_with("/agetty")))
         {
             return Some(sample_snippet(l, 64));
         }
         if l.contains("kworker+") || l.contains("systemd+") {
-            let has_digit = tokens.iter().any(|t| t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty());
+            let has_digit = tokens
+                .iter()
+                .any(|t| t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty());
             if has_digit {
                 return Some(sample_snippet(l, 64));
             }
@@ -497,7 +501,8 @@ fn is_ps_numeric_row(tokens: &[&str]) -> bool {
     // Match `USER PID %CPU %MEM ...` or `PID PPID %CPU %MEM ...` or `USER PID PPID ...`.
     let pid_ppid = is_pid(tokens[0]) && is_pid(tokens[1]);
     let user_pid_pcts = is_pid(tokens[1]) && is_pct(tokens[2]) && is_pct(tokens[3]);
-    let pid_ppid_pcts = is_pid(tokens[0]) && is_pid(tokens[1]) && (is_pct(tokens[2]) || is_pct(tokens[3]));
+    let pid_ppid_pcts =
+        is_pid(tokens[0]) && is_pid(tokens[1]) && (is_pct(tokens[2]) || is_pct(tokens[3]));
     let has_two_pcts = tokens.iter().take(6).filter(|t| is_pct(t)).count() >= 2;
     let has_two_pids = tokens.iter().take(4).filter(|t| is_pid(t)).count() >= 2;
     pid_ppid_pcts || user_pid_pcts || (pid_ppid && has_two_pcts) || (has_two_pids && has_two_pcts)
@@ -568,7 +573,10 @@ fn has_log_level_token(line: &str) -> bool {
         if raw.is_empty() {
             continue;
         }
-        if matches!(raw, "INFO" | "WARN" | "WARNING" | "ERROR" | "DEBUG" | "TRACE" | "FATAL") {
+        if matches!(
+            raw,
+            "INFO" | "WARN" | "WARNING" | "ERROR" | "DEBUG" | "TRACE" | "FATAL"
+        ) {
             return true;
         }
         if raw.eq_ignore_ascii_case("accepted") || raw.eq_ignore_ascii_case("rejected") {
@@ -592,7 +600,10 @@ pub(crate) fn is_chat_header_line(line: &str) -> bool {
                 let mut parts = tail.split_whitespace();
                 if let Some(role) = parts.next() {
                     let role_clean = role.trim_end_matches(':').to_ascii_lowercase();
-                    if matches!(role_clean.as_str(), "user" | "assistant" | "system" | "tool") {
+                    if matches!(
+                        role_clean.as_str(),
+                        "user" | "assistant" | "system" | "tool"
+                    ) {
                         return parts.next().is_none_or(has_timestamp_token) || tail.contains(':');
                     }
                 }
@@ -604,7 +615,10 @@ pub(crate) fn is_chat_header_line(line: &str) -> bool {
     if let (Some(num), Some(role)) = (parts.next(), parts.next()) {
         if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
             let role_clean = role.trim_end_matches(':').to_ascii_lowercase();
-            if matches!(role_clean.as_str(), "user" | "assistant" | "system" | "tool") {
+            if matches!(
+                role_clean.as_str(),
+                "user" | "assistant" | "system" | "tool"
+            ) {
                 let lower = rest.to_ascii_lowercase();
                 if lower.contains("timestamp:") || has_timestamp_token(rest) {
                     return true;
@@ -1087,7 +1101,13 @@ mod tests {
             .iter()
             .any(|f| f.kind == HygieneKind::EnvContextWrapper)
         );
-        for filler in ["ok", "thanks!", "User: got it.", "assistant: sure", "спасибо"] {
+        for filler in [
+            "ok",
+            "thanks!",
+            "User: got it.",
+            "assistant: sure",
+            "спасибо",
+        ] {
             assert!(
                 inspect_memory_hygiene(filler)
                     .iter()
@@ -1109,7 +1129,10 @@ mod tests {
             "Мужа Люды зовут Влад.",
             "Qdrant stays on Mac Studio.",
         ] {
-            assert!(inspect_memory_hygiene(ok).is_empty(), "false positive: {ok}");
+            assert!(
+                inspect_memory_hygiene(ok).is_empty(),
+                "false positive: {ok}"
+            );
         }
     }
 }

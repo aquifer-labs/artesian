@@ -554,6 +554,9 @@ fn scoped_record_with_extension_fields_preserves_identity_on_roundtrip() {
             "field {field} must survive scoped transport round-trip"
         );
     }
-    assert_eq!(restored["metadata"][TRANSPORT], "user-owned-transport-value");
+    assert_eq!(
+        restored["metadata"][TRANSPORT],
+        "user-owned-transport-value"
+    );
     assert_eq!(decode(&address, restored).expect("re-decode"), exported);
 }

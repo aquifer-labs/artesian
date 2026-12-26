@@ -30,7 +30,7 @@
 
 Artesian governs what one agent loop holds in force: what enters the context (a qualify-gate), what it costs (a token budget), what survives compaction and disconnects (scoped anchors + committed state), and **why** — every admit/reject decision in an append-only audit log. Memory stays small, boundary-isolated, and survivable — the agent **acts on what it knows** instead of re-reading everything it has ever stored.
 
-> **Release line:** **`v0.8.2`**. Sibling ecosystem: **`arisoo v0.5.1`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
+> **Release line:** **`v0.8.3`**. Sibling ecosystem: **`arisoo v0.5.3`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
 > **Upstream standard pins** ([`crates/aquifer/okf-upstream.lock.toml`](crates/aquifer/okf-upstream.lock.toml)): Open Knowledge Format `v0.3` @ `527e81aff55992be21507e97004286789126f88c` (`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`), Google Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
 
 ---
@@ -125,6 +125,7 @@ One server can expose an allowlist of collections through `[memory.collections.<
 
 - **`ART-22` — `ACTIVATE task_refs INDEX`:** In the `personal` collection (`52,203` points), unindexed secondary-ref scans exceeded the `150 ms` gate (`p95 = 160.81 ms` largest project / `317.45 ms` largest tenant / `750.83 ms` full collection / `850.35 ms` paginated client fallback), and conservative multi-ref detection hit **`16.50%`** (`1,890 / 11,456` linked, above the `10%` threshold). Full numbers: [docs/task-spine.md](docs/task-spine.md#art-22-benchmark-verdict-activate-task_refs-index) and [docs/qdrant-schema.md](docs/qdrant-schema.md#4-benchmark-verdicts).
 - **`ART-23` — `DEFERRED` (embedding switch):** Remains pinned to `intfloat/multilingual-e5-small` (384d). Switching to `Nemotron-3-Embed-1B` or `Qwen3-Embedding-0.6B` is deferred pending separate routing aliases, shadow rebuild, and a golden RU/EN/code Qdrant QA fixture within the 32 GB Mac Studio RAM envelope (measured `6.15 / 7.17 GiB` swap used, `9,837 MiB` available; neither candidate model is cached locally).
+- **`just retrieval` (`gauge-ci-eval`, `v0.8.3`):** 6 fixed cases (`@3`, tolerance `0.020`) — `files`: Recall@3 `1.000`, ROUGE-L F1 `1.000`, task-success `1.000`; `sqlite-vec`: Recall@3 `1.000`, ROUGE-L F1 `1.000`, task-success `1.000`; leak gate & baseline gate passed.
 
 ### Context efficiency
 

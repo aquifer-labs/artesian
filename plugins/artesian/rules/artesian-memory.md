@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: Artesian 7 Laws memory rules and untrusted annotation fencing
+---
+
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Artesian Memory Rules

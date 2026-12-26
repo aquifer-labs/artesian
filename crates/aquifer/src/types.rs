@@ -561,7 +561,13 @@ impl MemoryQuery {
         for key in [crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY, "status"] {
             if let Some(val) = record.metadata.get(key) {
                 let lower = val.trim().to_ascii_lowercase();
-                if matches!(lower.as_str(), "superseded" | "retracted" | "archived") {
+                let blocked = match lower.as_str() {
+                    "superseded" => true,
+                    "archived" => !self.include_archived,
+                    "retracted" => !(self.include_archived || self.include_retracted),
+                    _ => false,
+                };
+                if blocked {
                     return false;
                 }
             }

@@ -70,7 +70,6 @@ impl EnrichmentSummary {
 /// trimmed, lowercased, whitespace-collapsed UTF-8 text hashed with SHA-256.
 pub fn dedup_key(content: &str) -> String {
     let normalized = content
-        .trim()
         .split_whitespace()
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
@@ -165,7 +164,7 @@ fn truncate_title(text: &str, max_chars: usize) -> String {
     if let Some(pos) = slice.rfind(' ') {
         if pos >= max_chars / 2 {
             return slice[..pos]
-                .trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '-' | '—' | '.'))
+                .trim_end_matches([',', ';', ':', '-', '—', '.'])
                 .trim()
                 .to_string();
         }
@@ -189,10 +188,13 @@ pub fn extract_clean_entity_refs(content: &str, tags: &[String]) -> Vec<String> 
 
 fn is_noise_entity_ref(token: &str) -> bool {
     let char_len = token.chars().count();
-    if char_len < 2 || char_len > 128 {
+    if !(2..=128).contains(&char_len) {
         return true;
     }
-    if token.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation()) {
+    if token
+        .chars()
+        .all(|c| c.is_ascii_digit() || c.is_ascii_punctuation())
+    {
         return true;
     }
     let lower = token.to_ascii_lowercase();
@@ -225,7 +227,9 @@ pub fn infer_okf_type(content: &str, title: Option<&str>, tags: &[String]) -> &'
     }
 
     let combined = match title {
-        Some(t) if !t.trim().is_empty() => format!("{} {}", t.to_lowercase(), content.to_lowercase()),
+        Some(t) if !t.trim().is_empty() => {
+            format!("{} {}", t.to_lowercase(), content.to_lowercase())
+        }
         _ => content.to_lowercase(),
     };
 
@@ -386,11 +390,7 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 /// Deterministically infer `RecordKind`.
 ///
 /// Never returns `RecordKind::Record` unless `evidence_ref` is non-empty.
-pub fn infer_record_kind(
-    content: &str,
-    okf_type: &str,
-    evidence_ref: Option<&str>,
-) -> RecordKind {
+pub fn infer_record_kind(content: &str, okf_type: &str, evidence_ref: Option<&str>) -> RecordKind {
     if evidence_ref.is_some_and(|e| !e.trim().is_empty()) {
         return RecordKind::Record;
     }
@@ -425,7 +425,10 @@ pub fn infer_memory_class(okf_type: &str, record_kind: RecordKind, content: &str
     let lower = content.to_lowercase();
     if okf_type == "Runbook"
         || (contains_any(&lower, &["step 1", "step 2", "1. ", "2. "])
-            && contains_any(&lower, &["run ", "execute ", "restart ", "check ", "verify "]))
+            && contains_any(
+                &lower,
+                &["run ", "execute ", "restart ", "check ", "verify "],
+            ))
     {
         return "procedural";
     }
@@ -714,7 +717,9 @@ pub fn auto_link_candidates(
     });
 
     for cand in peers {
-        if added.len() >= max_links || existing_relations.len() + added.len() >= MAX_RELATIONS_PER_RECORD {
+        if added.len() >= max_links
+            || existing_relations.len() + added.len() >= MAX_RELATIONS_PER_RECORD
+        {
             break;
         }
         let shares_context = cand
@@ -762,8 +767,16 @@ fn same_eligible_peer(
     if cand.node_id.trim().is_empty() || cand.node_id == source_node_id {
         return false;
     }
-    let cand_tenant = cand.tenant_partition.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let cand_project = cand.project.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cand_tenant = cand
+        .tenant_partition
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cand_project = cand
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if cand_tenant != src_tenant || cand_project != src_project {
         return false;
     }
@@ -797,7 +810,9 @@ mod tests {
     #[test]
     fn derive_clean_title_skips_chat_headers_and_truncates_on_char_boundary() {
         assert_eq!(
-            derive_clean_title("## [68] assistant 14:22\n## Qdrant Backup Invariant:\nAlways verify snapshots."),
+            derive_clean_title(
+                "## [68] assistant 14:22\n## Qdrant Backup Invariant:\nAlways verify snapshots."
+            ),
             Some("Qdrant Backup Invariant".into())
         );
         assert_eq!(
@@ -808,7 +823,10 @@ mod tests {
         assert!(is_dirty_title("[2026-12-12] Summary: foo"));
         assert!(is_dirty_title("### Heading"));
         assert!(!is_dirty_title("Qdrant Backup Invariant"));
-        let long_ru = format!("# {}", "Очень длинное русское описание архитектурного решения ".repeat(4));
+        let long_ru = format!(
+            "# {}",
+            "Очень длинное русское описание архитектурного решения ".repeat(4)
+        );
         let title = derive_clean_title(&long_ru).unwrap();
         assert!(title.chars().count() <= TITLE_MAX_CHARS);
         assert!(!title.starts_with('#'));
@@ -819,15 +837,21 @@ mod tests {
         let mut metadata = BTreeMap::new();
         let mut kind = None;
         let tags = vec!["Qdrant".into(), "okf_type:decision".into()];
-        let content = "# Storage Choice\nWe decided on 2026-04-12 to keep `Qdrant` as primary store.";
+        let content =
+            "# Storage Choice\nWe decided on 2026-04-12 to keep `Qdrant` as primary store.";
 
-        let summary = enrich_record_metadata(content, &tags, None, &mut kind, &mut metadata).unwrap();
+        let summary =
+            enrich_record_metadata(content, &tags, None, &mut kind, &mut metadata).unwrap();
         assert!(summary.any_changed());
         assert_eq!(metadata["heading"], "Storage Choice");
         assert_eq!(metadata["okf_type"], "Decision");
         assert_eq!(metadata["event_start"], "2026-04-12T00:00:00Z");
         assert_eq!(metadata["trust_tier"], "unverified");
-        assert_eq!(kind, Some(RecordKind::State), "must never set Record without evidence_ref");
+        assert_eq!(
+            kind,
+            Some(RecordKind::State),
+            "must never set Record without evidence_ref"
+        );
 
         let ext = V2Ext::from_metadata(&metadata).unwrap().unwrap();
         assert_eq!(ext.memory_class.as_deref(), Some("semantic"));
@@ -837,7 +861,9 @@ mod tests {
         metadata.insert("heading".into(), "Custom Title".into());
         metadata.insert("okf_type".into(), "Contract".into());
         let mut existing_kind = Some(RecordKind::History);
-        let second = enrich_record_metadata(content, &tags, None, &mut existing_kind, &mut metadata).unwrap();
+        let second =
+            enrich_record_metadata(content, &tags, None, &mut existing_kind, &mut metadata)
+                .unwrap();
         assert!(!second.any_changed());
         assert_eq!(metadata["heading"], "Custom Title");
         assert_eq!(metadata["okf_type"], "Contract");
@@ -849,7 +875,9 @@ mod tests {
         let mut metadata = BTreeMap::new();
         metadata.insert("artesian.v2.ext".into(), "{corrupt".into());
         let mut kind = None;
-        assert!(enrich_record_metadata("Valid note.", &[], None, &mut kind, &mut metadata).is_err());
+        assert!(
+            enrich_record_metadata("Valid note.", &[], None, &mut kind, &mut metadata).is_err()
+        );
     }
 
     #[test]
@@ -935,16 +963,31 @@ mod tests {
             0.80,
             3,
         );
-        assert!(links.iter().any(|r| r.predicate == "part_of" && r.object == "node:doc:a#chunk-1"));
-        assert!(links.iter().any(|r| r.predicate == "extends" && r.object == "node:doc:peer-strong"));
-        assert!(links.iter().any(|r| r.predicate == "complements" && r.object == "node:doc:peer-shared"));
+        assert!(
+            links
+                .iter()
+                .any(|r| r.predicate == "part_of" && r.object == "node:doc:a#chunk-1")
+        );
+        assert!(
+            links
+                .iter()
+                .any(|r| r.predicate == "extends" && r.object == "node:doc:peer-strong")
+        );
+        assert!(
+            links
+                .iter()
+                .any(|r| r.predicate == "complements" && r.object == "node:doc:peer-shared")
+        );
         assert!(!links.iter().any(|r| r.object.contains("other-tenant")));
         assert!(!links.iter().any(|r| r.object.contains("peer-unshared")));
     }
 
     #[test]
     fn extract_event_start_skips_invalid_calendar_dates() {
-        assert_eq!(extract_event_start("Bad date 2025-02-31, real date 2026-01-15.", None), Some("2026-01-15T00:00:00Z".into()));
+        assert_eq!(
+            extract_event_start("Bad date 2025-02-31, real date 2026-01-15.", None),
+            Some("2026-01-15T00:00:00Z".into())
+        );
         assert_eq!(extract_event_start("No date here.", None), None);
     }
 
@@ -953,7 +996,10 @@ mod tests {
         assert_eq!(format_node_endpoint("node:abc123"), "node:abc123");
         assert_eq!(format_node_endpoint("work_item:task-1"), "work_item:task-1");
         assert_eq!(format_node_endpoint("my-node"), "node:my-node");
-        assert_eq!(format_node_endpoint("  doc:a#chunk-1 "), "node:doc:a#chunk-1");
+        assert_eq!(
+            format_node_endpoint("  doc:a#chunk-1 "),
+            "node:doc:a#chunk-1"
+        );
     }
 
     #[test]
