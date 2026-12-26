@@ -429,8 +429,28 @@ impl SessionStore {
 
 pub fn is_session_record(record: &MemoryRecord) -> bool {
     record.source.as_deref() == Some(SESSION_RECORD_SOURCE)
-        || record.tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
+        || record.source.as_deref() == Some("_sessions")
+        || record
+            .tags
+            .iter()
+            .any(|tag| tag == SESSION_RECORD_TAG || tag == "_sessions")
         || record.node_id.starts_with("session:")
+        || record.node_id.starts_with("_sessions:")
+        || record.node_id.starts_with("_sessions/")
+        || record
+            .metadata
+            .get("collection")
+            .is_some_and(|c| c == "_sessions")
+        || is_raw_session_envelope(&record.content)
+}
+
+fn is_raw_session_envelope(content: &str) -> bool {
+    let prefix: String = content
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(24)
+        .collect();
+    prefix.starts_with("{\"key\":{\"user_id\":")
 }
 
 pub fn query_requests_session_records(query: &MemoryQuery) -> bool {

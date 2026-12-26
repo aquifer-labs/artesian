@@ -54,7 +54,8 @@ use flume::{
 use headgate::{
     Headgate, HeadgateConfig, LifecycleEntry, MemoryRecallStore, RecallStore, SnapshotEntry,
     TelemetryV2Rollup, WorkingContextBundle, WorkingContextSnapshot, count_tokens,
-    load_savings_rollup, load_telemetry_v2_rollup, qualify_legacy_checkpoint, record_savings,
+    load_savings_rollup, load_telemetry_v2_rollup, qualify_legacy_checkpoint,
+    record_hook_telemetry, record_savings,
 };
 use headrace::{
     ClaimRequest, CommandVerifier, FilesTaskStore, NewTask, TaskKind, TaskStore, VectorTaskStore,
@@ -75,8 +76,11 @@ const CLAUDE_SESSION_START_COMMAND: &str =
 const CLAUDE_PRE_COMPACT_COMMAND: &str =
     "artesian hooks claude pre-compact --config artesian.toml --root .artesian";
 const HOOK_RECOVERY_MAX_CHARS: usize = 1200;
-const HOOK_PROMPT_RECALL_MAX_TOKENS: usize = 350;
+const HOOK_PROMPT_RECALL_MAX_TOKENS: usize = 400;
 const HOOK_PROMPT_RECALL_TIMEOUT_MS: u64 = 2500;
+const HOOK_STARTUP_MEMORY_MAX_TOKENS: usize = 300;
+const HOOK_STARTUP_MEMORY_TIMEOUT_MS: u64 = 600;
+const HOOK_STOP_MARK_USED_TIMEOUT_MS: u64 = 1000;
 const HOOK_TRANSCRIPT_TAIL_BYTES: u64 = 65_536;
 const HOOK_WORKSPACE_ANCHOR_MAX_AGE_SECS: i64 = 86_400;
 const CLAUDE_ARTESIAN_LOOP_SKILL: &str = r#"---
@@ -3668,6 +3672,7 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
         coordination: Default::default(),
         acc: Default::default(),
         dream_on_compact: false,
+        stop_memory_nudge: false,
     };
     if config.memory.backend == MemoryBackendKind::Qdrant {
         preflight_qdrant_memory(&config.memory).await?;
@@ -6122,8 +6127,34 @@ struct HookInput {
     trigger: Option<String>,
     #[serde(alias = "transcriptPath")]
     transcript_path: Option<String>,
-    #[serde(alias = "lastUserInput")]
+    #[serde(alias = "prompt", alias = "lastUserInput")]
     last_user_input: Option<String>,
+    #[serde(alias = "invocationNum")]
+    invocation_num: Option<u64>,
+    #[serde(alias = "continuationActive")]
+    continuation_active: Option<bool>,
+    #[serde(alias = "terminationReason")]
+    termination_reason: Option<String>,
+    #[allow(dead_code)]
+    #[serde(alias = "artifactDirectoryPath")]
+    artifact_dir: Option<String>,
+}
+
+fn hook_elapsed_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn hook_state_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = env::var_os("ARTESIAN_HOOK_STATE_DIR")
+        && !override_dir.is_empty()
+    {
+        return Some(PathBuf::from(override_dir));
+    }
+    home_dir().ok().map(|h| h.join(".artesian/hook-state"))
+}
+
+fn should_debounce_pre_invocation(harness_name: &str, input: &HookInput) -> bool {
+    harness_name == "antigravity" && input.invocation_num.unwrap_or(0) > 0
 }
 
 fn is_subagent_input(input: &HookInput) -> bool {
@@ -6383,40 +6414,128 @@ async fn resolve_hook_recovery_anchor(
 }
 
 async fn harness_session_start(
-    _harness_name: &str,
+    harness_name: &str,
     config: PathBuf,
     root: PathBuf,
     backend: Option<BackendArg>,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let input = read_hook_input()?;
     let source = input.source.as_deref().unwrap_or("");
-    if source != "compact" && source != "clear" {
+    let is_recovery = source == "compact" || source == "clear";
+    let is_fresh = source.is_empty() || source == "startup";
+    if (!is_recovery && !is_fresh) || is_subagent_input(&input) {
+        record_hook_telemetry(
+            harness_name,
+            "session-start",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     }
-    let has_session_id = input
+    let session_id = input
         .session_id
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if source == "clear" && !has_session_id {
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if source == "clear" && session_id.is_none() {
+        record_hook_telemetry(
+            harness_name,
+            "session-start",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     }
     enter_hook_cwd(&input)?;
     let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
     let memory = memory_config_for_command(&hook_cfg, root, backend)?;
-    let anchor_store = open_anchor_store(&memory);
-    let key = SessionKey::new(None, input.session_id.clone(), None);
+    let project = effective_project(None, &memory);
     let backend_handle = open_memory_backend(&memory).ok();
-    let allow_fallback = source == "compact";
-    let Some(anchor) =
-        resolve_hook_recovery_anchor(&anchor_store, backend_handle.as_ref(), &key, allow_fallback)
-            .await
-    else {
+    if is_recovery {
+        let anchor_store = open_anchor_store(&memory);
+        let key = SessionKey::new(None, input.session_id.clone(), None);
+        let allow_fallback = source == "compact";
+        let Some(anchor) = resolve_hook_recovery_anchor(
+            &anchor_store,
+            backend_handle.as_ref(),
+            &key,
+            allow_fallback,
+        )
+        .await
+        else {
+            record_hook_telemetry(
+                harness_name,
+                "session-start",
+                Some(&project),
+                false,
+                true,
+                hook_elapsed_ms(started),
+            );
+            println!("{{}}");
+            return Ok(());
+        };
+        let context = format_compact_recovery_markdown(&anchor, HOOK_RECOVERY_MAX_CHARS);
+        record_hook_telemetry(
+            harness_name,
+            "session-start",
+            Some(&project),
+            true,
+            false,
+            hook_elapsed_ms(started),
+        );
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": context
+                }
+            }))?
+        );
+        return Ok(());
+    }
+
+    // Fresh startup session: inject up to 5 compact invariant / recent state memories once.
+    let now = chrono::Utc::now().timestamp();
+    let state_dir = hook_state_dir();
+    let mut state = match (state_dir.as_deref(), session_id) {
+        (Some(dir), Some(sid)) => hook_filters::load_hook_session_state(dir, sid, now),
+        _ => hook_filters::HookSessionState::default(),
+    };
+    let baseline = match backend_handle.as_ref() {
+        Some(bh) => fetch_startup_project_memory(bh, &project, &mut state).await,
+        None => None,
+    };
+    let Some(context) = baseline else {
+        record_hook_telemetry(
+            harness_name,
+            "session-start",
+            Some(&project),
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     };
-    let context = format_compact_recovery_markdown(&anchor, HOOK_RECOVERY_MAX_CHARS);
+    if let (Some(dir), Some(sid)) = (state_dir.as_deref(), session_id) {
+        hook_filters::save_hook_session_state(dir, sid, &mut state, now);
+    }
+    record_hook_telemetry(
+        harness_name,
+        "session-start",
+        Some(&project),
+        true,
+        false,
+        hook_elapsed_ms(started),
+    );
     println!(
         "{}",
         serde_json::to_string(&json!({
@@ -6535,15 +6654,25 @@ fn enqueue_hook_candidate(
     );
 }
 
-fn format_bounded_prompt_recall(hits: &[SearchHit], max_tokens: usize) -> Option<String> {
-    if hits.is_empty() || max_tokens == 0 {
+fn format_bounded_recall_with_dedup(
+    header: &str,
+    hits: &[SearchHit],
+    max_items: usize,
+    max_tokens: usize,
+    state: &mut hook_filters::HookSessionState,
+) -> Option<String> {
+    if hits.is_empty() || max_items == 0 || max_tokens == 0 {
         return None;
     }
-    let mut lines = vec!["[Artesian memory context]".to_string()];
-    for hit in hits.iter().take(4) {
-        if hit.record.tags.iter().any(|t| t == "artesian-session")
-            || hit.record.source.as_deref() == Some("artesian-session")
-            || hit.record.node_id.starts_with("session:")
+    let mut lines = vec![header.to_string()];
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for hit in hits {
+        if pending.len() >= max_items {
+            break;
+        }
+        if hook_filters::is_noise_memory_record(&hit.record)
+            || state.injected_node_ids.contains(&hit.record.node_id)
+            || pending.iter().any(|(id, _)| id == &hit.record.node_id)
         {
             continue;
         }
@@ -6551,22 +6680,129 @@ fn format_bounded_prompt_recall(hits: &[SearchHit], max_tokens: usize) -> Option
         if snippet.is_empty() {
             continue;
         }
-        let candidate = format!("- {snippet}");
-        lines.push(candidate);
+        let line = format!("- [{}] {snippet}", hit.record.node_id);
+        lines.push(line);
         if count_tokens(&lines.join("\n")) > max_tokens {
             lines.pop();
-            break;
+            continue;
         }
+        pending.push((hit.record.node_id.clone(), hit.record.content.clone()));
     }
-    if lines.len() <= 1 {
+    if pending.is_empty() {
         return None;
     }
     let joined = lines.join("\n");
-    if count_tokens(&joined) <= max_tokens {
-        Some(joined)
-    } else {
-        None
+    if count_tokens(&joined) > max_tokens {
+        return None;
     }
+    for (node_id, content) in pending {
+        state.record_injected(&node_id, &content);
+    }
+    Some(joined)
+}
+
+#[cfg(test)]
+fn format_bounded_prompt_recall(hits: &[SearchHit], max_tokens: usize) -> Option<String> {
+    let mut ephemeral = hook_filters::HookSessionState::default();
+    format_bounded_recall_with_dedup(
+        "[Artesian memory context]",
+        hits,
+        4,
+        max_tokens,
+        &mut ephemeral,
+    )
+}
+
+async fn fetch_startup_project_memory(
+    backend: &Arc<dyn MemoryBackend>,
+    project: &str,
+    state: &mut hook_filters::HookSessionState,
+) -> Option<String> {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(HOOK_STARTUP_MEMORY_TIMEOUT_MS);
+    let mut merged: Vec<SearchHit> = Vec::new();
+    let mut seen: BTreeSet<String> = state.injected_node_ids.clone();
+
+    let mut inv_query = MemoryQuery::new("invariant").with_limit(5);
+    inv_query.tags = vec!["invariant".to_string()];
+    inv_query.track_access = Some(false);
+    inv_query.latest_only = true;
+    inv_query.sort_by = Some(aquifer::MemorySort::UpdatedDesc);
+    apply_project_scope(&mut inv_query, project);
+    if let Ok(Ok(hits)) = tokio::time::timeout_at(deadline, backend.find(inv_query)).await {
+        for hit in hits {
+            if !hook_filters::is_noise_memory_record(&hit.record)
+                && seen.insert(hit.record.node_id.clone())
+            {
+                merged.push(hit);
+            }
+        }
+    }
+
+    if merged.len() < 5 && tokio::time::Instant::now() < deadline {
+        let mut state_query = MemoryQuery::new("state").with_limit(5);
+        state_query.record_kind = Some(aquifer::RecordKind::State);
+        state_query.track_access = Some(false);
+        state_query.latest_only = true;
+        state_query.sort_by = Some(aquifer::MemorySort::UpdatedDesc);
+        apply_project_scope(&mut state_query, project);
+        if let Ok(Ok(hits)) = tokio::time::timeout_at(deadline, backend.find(state_query)).await {
+            for hit in hits {
+                if merged.len() >= 5 {
+                    break;
+                }
+                if !hook_filters::is_noise_memory_record(&hit.record)
+                    && seen.insert(hit.record.node_id.clone())
+                {
+                    merged.push(hit);
+                }
+            }
+        }
+    }
+
+    format_bounded_recall_with_dedup(
+        "[Artesian project memory]",
+        &merged,
+        5,
+        HOOK_STARTUP_MEMORY_MAX_TOKENS,
+        state,
+    )
+}
+
+async fn passive_mark_used_from_turn(
+    backend: Option<&Arc<dyn MemoryBackend>>,
+    state: &mut hook_filters::HookSessionState,
+    assistant_text: &str,
+) -> bool {
+    let matched = hook_filters::match_recalled_hints(&state.recalled_hints, assistant_text);
+    if matched.is_empty() {
+        return false;
+    }
+    let Some(backend) = backend else {
+        return false;
+    };
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(HOOK_STOP_MARK_USED_TIMEOUT_MS);
+    let mut marked_any = false;
+    for node_id in matched {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        if matches!(
+            tokio::time::timeout_at(deadline, backend.mark_used(&node_id)).await,
+            Ok(Ok(Some(_)))
+        ) {
+            if let Some(hint) = state
+                .recalled_hints
+                .iter_mut()
+                .find(|h| h.node_id == node_id)
+            {
+                hint.used = true;
+            }
+            marked_any = true;
+        }
+    }
+    marked_any
 }
 
 async fn harness_prompt_submit(
@@ -6575,8 +6811,17 @@ async fn harness_prompt_submit(
     root: PathBuf,
     backend: Option<BackendArg>,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let input = read_hook_input().unwrap_or_default();
-    if is_subagent_input(&input) {
+    if should_debounce_pre_invocation(harness_name, &input) || is_subagent_input(&input) {
+        record_hook_telemetry(
+            harness_name,
+            "prompt-submit",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     }
@@ -6586,15 +6831,32 @@ async fn harness_prompt_submit(
         || hook_filters::is_trivial_ack(&cleaned)
         || hook_filters::is_non_anchor_prompt(&cleaned)
     {
+        record_hook_telemetry(
+            harness_name,
+            "prompt-submit",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     }
     let _ = enter_hook_cwd(&input);
     let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
     let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend) else {
+        record_hook_telemetry(
+            harness_name,
+            "prompt-submit",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     };
+    let project = effective_project(None, &memory);
     enqueue_hook_candidate(
         &memory,
         harness_name,
@@ -6603,12 +6865,23 @@ async fn harness_prompt_submit(
         input.session_id.as_deref(),
     );
 
-    // Bounded, empty-suppressed recall; fail open to `{}` on timeout or backend error.
+    let now = chrono::Utc::now().timestamp();
+    let session_id = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let state_dir = hook_state_dir();
+    let mut state = match (state_dir.as_deref(), session_id) {
+        (Some(dir), Some(sid)) => hook_filters::load_hook_session_state(dir, sid, now),
+        _ => hook_filters::HookSessionState::default(),
+    };
+
+    // Bounded, deduped, empty-suppressed recall; fail open to `{}` on timeout or backend error.
     let recall_context = match open_memory_backend(&memory) {
         Ok(backend_handle) => {
-            let mut query = MemoryQuery::new(bound_hook_text(&cleaned, 240)).with_limit(4);
+            let mut query = MemoryQuery::new(bound_hook_text(&cleaned, 240)).with_limit(8);
             query.track_access = Some(false);
-            let project = effective_project(None, &memory);
             apply_project_scope(&mut query, &project);
             match tokio::time::timeout(
                 Duration::from_millis(HOOK_PROMPT_RECALL_TIMEOUT_MS),
@@ -6616,7 +6889,13 @@ async fn harness_prompt_submit(
             )
             .await
             {
-                Ok(Ok(hits)) => format_bounded_prompt_recall(&hits, HOOK_PROMPT_RECALL_MAX_TOKENS),
+                Ok(Ok(hits)) => format_bounded_recall_with_dedup(
+                    "[Artesian memory context]",
+                    &hits,
+                    4,
+                    HOOK_PROMPT_RECALL_MAX_TOKENS,
+                    &mut state,
+                ),
                 _ => None,
             }
         }
@@ -6624,9 +6903,28 @@ async fn harness_prompt_submit(
     };
 
     let Some(context) = recall_context else {
+        record_hook_telemetry(
+            harness_name,
+            "prompt-submit",
+            Some(&project),
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     };
+    if let (Some(dir), Some(sid)) = (state_dir.as_deref(), session_id) {
+        hook_filters::save_hook_session_state(dir, sid, &mut state, now);
+    }
+    record_hook_telemetry(
+        harness_name,
+        "prompt-submit",
+        Some(&project),
+        true,
+        false,
+        hook_elapsed_ms(started),
+    );
     if harness_name == "antigravity" {
         println!(
             "{}",
@@ -6648,30 +6946,148 @@ async fn harness_prompt_submit(
     Ok(())
 }
 
+async fn run_smart_stop(
+    harness_name: &str,
+    config: PathBuf,
+    root: PathBuf,
+    backend: Option<BackendArg>,
+    update_anchor: bool,
+) -> Result<Option<String>> {
+    let started = std::time::Instant::now();
+    let input = read_hook_input().unwrap_or_default();
+    if is_subagent_input(&input) {
+        record_hook_telemetry(
+            harness_name,
+            "stop",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
+        return Ok(None);
+    }
+    let prompt = input.last_user_input.as_deref().unwrap_or("");
+    let _ = enter_hook_cwd(&input);
+    let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
+    let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend) else {
+        record_hook_telemetry(
+            harness_name,
+            "stop",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
+        return Ok(None);
+    };
+    let project = effective_project(None, &memory);
+    let now = chrono::Utc::now().timestamp();
+    let session_id = input
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let state_dir = hook_state_dir();
+    let mut state = match (state_dir.as_deref(), session_id) {
+        (Some(dir), Some(sid)) => hook_filters::load_hook_session_state(dir, sid, now),
+        _ => hook_filters::HookSessionState::default(),
+    };
+    let mut state_dirty = false;
+
+    let (assistant_text, has_memory_write) = input
+        .transcript_path
+        .as_deref()
+        .map(Path::new)
+        .and_then(|p| {
+            hook_filters::read_transcript_tail(p, hook_filters::HOOK_STOP_TRANSCRIPT_TAIL_BYTES)
+        })
+        .map(|tail| hook_filters::extract_assistant_turn_from_transcript_tail(&tail))
+        .unwrap_or_default();
+
+    let backend_handle = if !state.recalled_hints.is_empty() && !assistant_text.trim().is_empty() {
+        open_memory_backend(&memory).ok()
+    } else {
+        None
+    };
+    if passive_mark_used_from_turn(backend_handle.as_ref(), &mut state, &assistant_text).await {
+        state_dirty = true;
+    }
+
+    if update_anchor && !is_non_anchor_prompt(prompt) {
+        let anchor_store = open_anchor_store(&memory);
+        let key = SessionKey::new(None, input.session_id.clone(), None);
+        let mut anchor = anchor_store
+            .get_for_session(&key)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| SessionAnchor::new("", "continue from last user task"));
+        anchor.current_task = bound_hook_text(prompt, 240);
+        let _ = anchor_store.set_for_session(&key, anchor).await;
+    }
+
+    let salience_text = if !assistant_text.trim().is_empty() {
+        assistant_text.as_str()
+    } else {
+        prompt
+    };
+    let salience = hook_filters::detect_salience(salience_text).or_else(|| {
+        (!is_non_anchor_prompt(prompt))
+            .then(|| hook_filters::detect_salience(prompt))
+            .flatten()
+    });
+    if !is_non_anchor_prompt(prompt) || salience.is_some() {
+        enqueue_hook_candidate(
+            &memory,
+            harness_name,
+            "stop",
+            salience_text,
+            input.session_id.as_deref(),
+        );
+    }
+
+    let env_nudge = env::var("ARTESIAN_STOP_MEMORY_NUDGE").ok();
+    let nudge_enabled = stop_memory_nudge_enabled(&hook_cfg, env_nudge.as_deref());
+    let emit_nudge = hook_filters::should_emit_stop_memory_nudge(
+        nudge_enabled,
+        input.continuation_active,
+        input.termination_reason.as_deref(),
+        salience.is_some(),
+        has_memory_write,
+        state.nudge_emitted,
+    );
+    if emit_nudge {
+        state.nudge_emitted = true;
+        state_dirty = true;
+    }
+    if state_dirty && let (Some(dir), Some(sid)) = (state_dir.as_deref(), session_id) {
+        hook_filters::save_hook_session_state(dir, sid, &mut state, now);
+    }
+    record_hook_telemetry(
+        harness_name,
+        "stop",
+        Some(&project),
+        emit_nudge,
+        !emit_nudge,
+        hook_elapsed_ms(started),
+    );
+    Ok(emit_nudge.then(|| hook_filters::HOOK_STOP_NUDGE_REASON.to_string()))
+}
+
 async fn harness_stop(
     harness_name: &str,
     config: PathBuf,
     root: PathBuf,
     backend: Option<BackendArg>,
 ) -> Result<()> {
-    let input = read_hook_input().unwrap_or_default();
-    let prompt = input.last_user_input.as_deref().unwrap_or("");
-    if is_subagent_input(&input) || is_non_anchor_prompt(prompt) {
-        println!("{{}}");
-        return Ok(());
-    }
-    let _ = enter_hook_cwd(&input);
-    let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
-    if let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend) {
-        enqueue_hook_candidate(
-            &memory,
-            harness_name,
-            "stop",
-            prompt,
-            input.session_id.as_deref(),
+    if let Some(reason) = run_smart_stop(harness_name, config, root, backend, false).await? {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({ "decision": "continue", "reason": reason }))?
         );
+    } else {
+        println!("{{}}");
     }
-    println!("{{}}");
     Ok(())
 }
 
@@ -6680,25 +7096,77 @@ async fn antigravity_session_start(
     root: PathBuf,
     backend: Option<BackendArg>,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let input = read_hook_input()?;
-    let has_session_id = input
+    let session_id = input
         .session_id
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if is_subagent_input(&input) || !has_session_id {
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if is_subagent_input(&input) || session_id.is_none() {
+        record_hook_telemetry(
+            "antigravity",
+            "session-start",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     }
+    let sid = session_id.unwrap_or_default();
     enter_hook_cwd(&input)?;
     let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
     let memory = memory_config_for_command(&hook_cfg, root, backend)?;
+    let project = effective_project(None, &memory);
     let anchor_store = open_anchor_store(&memory);
     let key = SessionKey::new(None, input.session_id.clone(), None);
-    let Some(anchor) = resolve_hook_recovery_anchor(&anchor_store, None, &key, false).await else {
+    let message = if let Some(anchor) =
+        resolve_hook_recovery_anchor(&anchor_store, None, &key, false).await
+    {
+        Some(format_compact_recovery_markdown(
+            &anchor,
+            HOOK_RECOVERY_MAX_CHARS,
+        ))
+    } else {
+        let now = chrono::Utc::now().timestamp();
+        let state_dir = hook_state_dir();
+        let mut state = state_dir
+            .as_deref()
+            .map(|dir| hook_filters::load_hook_session_state(dir, sid, now))
+            .unwrap_or_default();
+        let baseline = match open_memory_backend(&memory).ok().as_ref() {
+            Some(bh) => fetch_startup_project_memory(bh, &project, &mut state).await,
+            None => None,
+        };
+        if baseline.is_some()
+            && let Some(dir) = state_dir.as_deref()
+        {
+            hook_filters::save_hook_session_state(dir, sid, &mut state, now);
+        }
+        baseline
+    };
+    let Some(message) = message else {
+        record_hook_telemetry(
+            "antigravity",
+            "session-start",
+            Some(&project),
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
         println!("{{}}");
         return Ok(());
     };
-    let message = format_compact_recovery_markdown(&anchor, HOOK_RECOVERY_MAX_CHARS);
+    record_hook_telemetry(
+        "antigravity",
+        "session-start",
+        Some(&project),
+        true,
+        false,
+        hook_elapsed_ms(started),
+    );
     println!(
         "{}",
         serde_json::to_string(&json!({
@@ -6719,35 +7187,30 @@ async fn antigravity_stop(
     root: PathBuf,
     backend: Option<BackendArg>,
 ) -> Result<()> {
-    let input = read_hook_input().unwrap_or_default();
-    let prompt = input.last_user_input.as_deref().unwrap_or("");
-    if is_subagent_input(&input) || is_non_anchor_prompt(prompt) {
-        println!("{{\"decision\":\"\"}}");
-        return Ok(());
-    }
-    let _ = enter_hook_cwd(&input);
-    let hook_cfg = resolve_hook_config_path_for_cwd(config, input.cwd.as_deref().map(Path::new));
-    if let Ok(memory) = memory_config_for_command(&hook_cfg, root, backend) {
-        let anchor_store = open_anchor_store(&memory);
-        let key = SessionKey::new(None, input.session_id.clone(), None);
-        let mut anchor = anchor_store
-            .get_for_session(&key)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| SessionAnchor::new("", "continue from last user task"));
-        anchor.current_task = bound_hook_text(prompt, 240);
-        let _ = anchor_store.set_for_session(&key, anchor).await;
-        enqueue_hook_candidate(
-            &memory,
-            "antigravity",
-            "stop",
-            prompt,
-            input.session_id.as_deref(),
+    if let Some(reason) = run_smart_stop("antigravity", config, root, backend, true).await? {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({ "decision": "continue", "reason": reason }))?
         );
+    } else {
+        println!("{{\"decision\":\"\"}}");
     }
-    println!("{{\"decision\":\"\"}}");
     Ok(())
+}
+
+fn stop_memory_nudge_enabled(config: &Path, env_override: Option<&str>) -> bool {
+    match env_override {
+        Some("1") | Some("true") | Some("yes") => return true,
+        Some("0") | Some("false") | Some("no") => return false,
+        _ => {}
+    }
+    if config.exists()
+        && let Ok(text) = fs::read_to_string(config)
+        && let Ok(ac) = ArtesianConfig::from_toml(&text)
+    {
+        return ac.stop_memory_nudge;
+    }
+    false
 }
 
 /// Returns `true` when the detached dream should run after the pre-compact checkpoint.
@@ -10340,6 +10803,140 @@ agent = "claude-code"
     }
 
     #[test]
+    fn hook_input_aliases_and_antigravity_debounce() {
+        let codex: HookInput =
+            serde_json::from_str(r#"{"prompt":"Fix codex hook","session_id":"s1"}"#).unwrap();
+        assert_eq!(codex.last_user_input.as_deref(), Some("Fix codex hook"));
+        assert!(!should_debounce_pre_invocation("codex", &codex));
+
+        let agy_first: HookInput = serde_json::from_str(
+            r#"{"lastUserInput":"Run audit","invocationNum":0,"continuationActive":false,"terminationReason":"NO_TOOL_CALL","artifactDirectoryPath":"/tmp/art"}"#,
+        )
+        .unwrap();
+        assert_eq!(agy_first.last_user_input.as_deref(), Some("Run audit"));
+        assert_eq!(agy_first.invocation_num, Some(0));
+        assert_eq!(agy_first.continuation_active, Some(false));
+        assert_eq!(
+            agy_first.termination_reason.as_deref(),
+            Some("NO_TOOL_CALL")
+        );
+        assert_eq!(agy_first.artifact_dir.as_deref(), Some("/tmp/art"));
+        assert!(!should_debounce_pre_invocation("antigravity", &agy_first));
+
+        let agy_follow: HookInput =
+            serde_json::from_str(r#"{"lastUserInput":"Run audit","invocationNum":3}"#).unwrap();
+        assert!(should_debounce_pre_invocation("antigravity", &agy_follow));
+        assert!(!should_debounce_pre_invocation("claude-code", &agy_follow));
+    }
+
+    #[test]
+    fn hook_recall_dedups_and_formats_node_id() {
+        let mut state = hook_filters::HookSessionState::default();
+        let make_hit = |id: &str, content: &str| {
+            SearchHit::keyword(
+                MemoryRecord::new(
+                    aquifer::MemoryId::new(id),
+                    id,
+                    content,
+                    vec![],
+                    BTreeMap::new(),
+                    MemoryTier::L1Atom,
+                ),
+                1.0,
+            )
+        };
+        let hits = vec![
+            make_hit("node:11111111", "Always keep Cargo target dir on t7_ssd."),
+            make_hit("node:22222222", "Use curated 8 predicates for graph edges."),
+        ];
+        let first = format_bounded_recall_with_dedup(
+            "[Artesian memory context]",
+            &hits,
+            4,
+            HOOK_PROMPT_RECALL_MAX_TOKENS,
+            &mut state,
+        )
+        .expect("first recall");
+        assert!(first.contains("- [node:11111111] Always keep Cargo target dir on t7_ssd."));
+        assert!(first.contains("- [node:22222222] Use curated 8 predicates for graph edges."));
+
+        let second = format_bounded_recall_with_dedup(
+            "[Artesian memory context]",
+            &hits,
+            4,
+            HOOK_PROMPT_RECALL_MAX_TOKENS,
+            &mut state,
+        );
+        assert!(second.is_none(), "already-injected IDs must be deduped");
+    }
+
+    #[tokio::test]
+    async fn startup_project_memory_and_passive_stop_mark_used() {
+        let tmp = temp_path("hook-startup-mark-used");
+        let files = Arc::new(aquifer::FilesBackend::new(&tmp));
+        let backend: Arc<dyn MemoryBackend> = files.clone();
+        let mut inv = StoreMemory::atom("Never run cargo build on internal SSD root.")
+            .with_record_kind(aquifer::RecordKind::State);
+        inv.tags = vec!["invariant".to_string()];
+        inv.project = Some("artesian".to_string());
+        let stored_inv = backend.store(inv).await.expect("store invariant");
+
+        let mut st = hook_filters::HookSessionState::default();
+        let baseline = fetch_startup_project_memory(&backend, "artesian", &mut st)
+            .await
+            .expect("startup baseline");
+        assert!(baseline.starts_with("[Artesian project memory]"));
+        assert!(baseline.contains(&stored_inv.node_id));
+        assert!(count_tokens(&baseline) <= HOOK_STARTUP_MEMORY_MAX_TOKENS);
+        assert!(st.injected_node_ids.contains(&stored_inv.node_id));
+
+        let marked = passive_mark_used_from_turn(
+            Some(&backend),
+            &mut st,
+            &format!(
+                "Verified invariant {} kept target dir off internal SSD.",
+                stored_inv.node_id
+            ),
+        )
+        .await;
+        assert!(marked);
+        let updated = backend
+            .get_node(&stored_inv.node_id)
+            .await
+            .expect("get_node")
+            .expect("exists");
+        assert_eq!(updated.useful_count, 1);
+
+        let marked_again = passive_mark_used_from_turn(
+            Some(&backend),
+            &mut st,
+            &format!("Still respecting {}.", stored_inv.node_id),
+        )
+        .await;
+        assert!(!marked_again, "already consumed hint must not double-count");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stop_memory_nudge_defaults_off_and_env_overrides() {
+        let tmp = temp_path("stop-nudge-cfg");
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = tmp.join("artesian.toml");
+        let base = |val: bool| {
+            format!(
+                "mode = \"memory\"\nstop_memory_nudge = {val}\n\n[memory]\nbackend = \"files\"\nroot = \".artesian\"\ncollection = \"artesian-memory\"\n\n[[agents]]\nrole = \"master\"\nagent = \"claude-code\"\n"
+            )
+        };
+        fs::write(&cfg, base(false)).unwrap();
+        assert!(!stop_memory_nudge_enabled(&cfg, None));
+        assert!(stop_memory_nudge_enabled(&cfg, Some("1")));
+        fs::write(&cfg, base(true)).unwrap();
+        assert!(stop_memory_nudge_enabled(&cfg, None));
+        assert!(!stop_memory_nudge_enabled(&cfg, Some("0")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn resolve_hook_config_path_precedence_and_no_shadowing() {
         let tmp = temp_path("hook-cfg-resolve");
         let nested_cwd = tmp.join("repo/packages/app");
@@ -10795,7 +11392,8 @@ agent = "claude-code"
                         .expect("bounded recall text");
                 assert!(
                     count_tokens(&formatted) <= HOOK_PROMPT_RECALL_MAX_TOKENS,
-                    "recall exceeded 350 tokens: {}",
+                    "recall exceeded {} tokens: {}",
+                    HOOK_PROMPT_RECALL_MAX_TOKENS,
                     count_tokens(&formatted)
                 );
 

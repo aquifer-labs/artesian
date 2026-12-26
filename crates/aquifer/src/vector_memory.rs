@@ -751,6 +751,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             SearchSource::Vector,
             query.include_archived,
             query.include_retracted,
+            query_requests_session_records(query),
         )
     }
 
@@ -780,6 +781,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             SearchSource::Keyword,
             query.include_archived,
             query.include_retracted,
+            query_requests_session_records(query),
         )
     }
 
@@ -835,6 +837,7 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 SearchSource::Keyword,
                 query.include_archived,
                 query.include_retracted,
+                query_requests_session_records(query),
             )?;
             if hits.is_empty() {
                 continue;
@@ -1404,6 +1407,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         if !query_requests_session_records(query) {
             hits.retain(|hit| !is_session_record(&hit.record));
         }
+        if !query.include_archived && !query.include_retracted {
+            hits.retain(|hit| !is_retraction_tombstone(&hit.record));
+        }
         hits.retain(|hit| query.record_matches_history(&hit.record));
         if let Some(evidence) = goal {
             hits.retain(|hit| evidence.score(&hit.record.content).is_some());
@@ -1652,7 +1658,31 @@ fn append_with_overlap(acc: &mut String, next: &str, max_overlap: usize) {
         }
     }
     let rest: String = next_chars[best..].iter().collect();
+    if best == 0 && !rest.is_empty() {
+        append_disjoint_separator(acc, &rest);
+    }
     acc.push_str(&rest);
+}
+
+fn append_disjoint_separator(acc: &mut String, rest: &str) {
+    if acc.ends_with(char::is_whitespace) || rest.starts_with(char::is_whitespace) {
+        return;
+    }
+    if rest.starts_with('#') {
+        acc.push_str("\n\n");
+        return;
+    }
+    let last_token = acc.split_whitespace().last().unwrap_or("");
+    if last_token.contains("://") || last_token.contains('/') || last_token.contains('\\') {
+        return;
+    }
+    let prev_joinable = acc.chars().last().is_some_and(|c| {
+        c.is_alphanumeric() || matches!(c, '.' | '!' | '?' | ':' | ';' | ')' | ']')
+    });
+    let next_joinable = rest.chars().next().is_some_and(char::is_alphanumeric);
+    if prev_joinable && next_joinable {
+        acc.push(' ');
+    }
 }
 
 /// Build a parent-section window centered on the **anchor** (the best-scored matched
@@ -1961,6 +1991,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     if !is_staged(&record)
                         && record.is_memory_entity()
                         && query.record_matches_history(&record)
+                        && (query.include_archived
+                            || query.include_retracted
+                            || !is_retraction_tombstone(&record))
                         && (include_sessions || !is_session_record(&record))
                         && crate::files::matches_node_filter(
                             &record,
@@ -2187,6 +2220,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 SearchSource::Keyword,
                 query.include_archived,
                 query.include_retracted,
+                query_requests_session_records(&query),
             )?;
             self.finish_search(hits, &query, Some(&evidence)).await
         }
@@ -2363,6 +2397,7 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     SearchSource::Hybrid,
                     vector_query.include_archived,
                     vector_query.include_retracted,
+                    query_requests_session_records(&vector_query),
                 );
             }
 
@@ -3551,6 +3586,8 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         let record = point_to_record(point)?;
                         if !is_staged(&record)
                             && record.is_memory_entity()
+                            && (query_requests_session_records(&query)
+                                || !is_session_record(&record))
                             && (query.include_archived
                                 || query.include_retracted
                                 || !is_retraction_tombstone(&record))
@@ -4273,8 +4310,10 @@ fn filtered_hit_is_eligible(query: &MemoryQuery, record: &MemoryRecord) -> bool 
         || query.include_archived
         || query.include_retracted
         || !is_retraction_tombstone(record);
+    let session_ok = query_requests_session_records(query) || !is_session_record(record);
     record.is_memory_entity()
         && tombstone_ok
+        && session_ok
         && query.matches_tags(&record.tags)
         && query.matches_record_kind(record)
         && matches_tenancy(record, query)
@@ -4368,6 +4407,14 @@ fn add_session_exclusions(query: &MemoryQuery, filter: &mut Filter) {
         filter.must_not.push(FilterCondition::Eq {
             field: "source".to_string(),
             value: FilterValue::String(SESSION_RECORD_SOURCE.to_string()),
+        });
+        filter.must_not.push(FilterCondition::Eq {
+            field: "tags".to_string(),
+            value: FilterValue::String("_sessions".to_string()),
+        });
+        filter.must_not.push(FilterCondition::Eq {
+            field: "source".to_string(),
+            value: FilterValue::String("_sessions".to_string()),
         });
     }
 }
@@ -4515,12 +4562,14 @@ fn vector_hits_to_memory_hits(
     source: SearchSource,
     include_archived: bool,
     include_retracted: bool,
+    include_sessions: bool,
 ) -> MemoryResult<Vec<SearchHit>> {
     hits.into_iter()
         .filter_map(|hit| match point_to_record(hit.point) {
             Ok(mut record)
                 if !is_staged(&record)
                     && record.is_memory_entity()
+                    && (include_sessions || !is_session_record(&record))
                     && (include_archived
                         || include_retracted
                         || !is_retraction_tombstone(&record))
@@ -4645,10 +4694,18 @@ mod tests {
     }
 
     #[test]
-    fn append_with_overlap_appends_disjoint_text_verbatim() {
+    fn append_with_overlap_separates_disjoint_words_and_preserves_urls() {
         let mut acc = "alpha".to_string();
         append_with_overlap(&mut acc, "beta", 8);
-        assert_eq!(acc, "alphabeta");
+        assert_eq!(acc, "alpha beta");
+
+        let mut heading = "End of section.".to_string();
+        append_with_overlap(&mut heading, "# Next", 8);
+        assert_eq!(heading, "End of section.\n\n# Next");
+
+        let mut url = "https://example.com/long/pa".to_string();
+        append_with_overlap(&mut url, "th", 8);
+        assert_eq!(url, "https://example.com/long/path");
     }
 
     #[cfg(feature = "sqlite-vec")]
@@ -7158,5 +7215,88 @@ mod tests {
         });
         let decoded2: MemoryPayload = serde_json::from_value(with_tier).expect("decode l3-project");
         assert_eq!(decoded2.tier, MemoryTier::L3Project);
+    }
+
+    #[test]
+    fn default_recall_excludes_tombstones_and_raw_session_envelopes() {
+        let make_hit = |id: &str, node_id: &str, content: &str, state: &str| VectorSearchHit {
+            point: VectorPoint {
+                id: id.into(),
+                vector: Vec::new(),
+                payload: serde_json::json!({
+                    "id": id,
+                    "node_id": node_id,
+                    "content": content,
+                    "tags": [],
+                    "tier": "l1-atom",
+                    "entity_kind": "memory",
+                    "metadata": {},
+                    "created_at": Utc::now(),
+                    "relations": [],
+                    "access_count": 0,
+                    "useful_count": 0,
+                    "state": state
+                }),
+            },
+            score: 1.0,
+        };
+
+        let normal = make_hit("h1", "node:ok", "Durable team decision.", "active");
+        let retracted_state = make_hit("h2", "node:old", "Old text.", "retracted");
+        let mut retracted_meta = make_hit("h3", "node:audit", "Audit entry.", "active");
+        retracted_meta.point.payload["metadata"]["retracted_node_id"] =
+            serde_json::json!("node:target");
+        let retracted_text = make_hit(
+            "h4",
+            "node:tomb",
+            "Memory node:a95274dd8 was retracted.",
+            "active",
+        );
+        let raw_session = make_hit(
+            "h5",
+            "node:sess",
+            r#"{"key": {"user_id": "alice", "session_id": "s1", "task_id": "t1"}}"#,
+            "active",
+        );
+        let mut sessions_src = make_hit("h6", "node:s2", "Checkpoint body.", "active");
+        sessions_src.point.payload["source"] = serde_json::json!("_sessions");
+
+        let all = vec![
+            normal,
+            retracted_state,
+            retracted_meta,
+            retracted_text,
+            raw_session,
+            sessions_src,
+        ];
+
+        // Default recall excludes every tombstone and session record.
+        let default_hits =
+            vector_hits_to_memory_hits(all.clone(), SearchSource::Keyword, false, false, false)
+                .unwrap();
+        assert_eq!(default_hits.len(), 1);
+        assert_eq!(default_hits[0].record.node_id, "node:ok");
+
+        // Opting into include_retracted surfaces retracted_state (and tombstones).
+        let with_retracted =
+            vector_hits_to_memory_hits(all.clone(), SearchSource::Keyword, false, true, false)
+                .unwrap();
+        let retracted_ids: Vec<&str> = with_retracted
+            .iter()
+            .map(|h| h.record.node_id.as_str())
+            .collect();
+        assert_eq!(
+            retracted_ids,
+            vec!["node:ok", "node:old", "node:audit", "node:tomb"]
+        );
+
+        // Opting into session records surfaces raw session envelope and _sessions source.
+        let with_sessions =
+            vector_hits_to_memory_hits(all, SearchSource::Keyword, false, false, true).unwrap();
+        let session_ids: Vec<&str> = with_sessions
+            .iter()
+            .map(|h| h.record.node_id.as_str())
+            .collect();
+        assert_eq!(session_ids, vec!["node:ok", "node:sess", "node:s2"]);
     }
 }

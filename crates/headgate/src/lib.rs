@@ -76,8 +76,8 @@ pub use savings::{
     TelemetryEventKind, TelemetryV2Entry, TelemetryV2Rollup, TokenSavingsEntry,
     TokenSavingsMetadata, TokenSavingsRollup, XDG_STATE_HOME_ENV, compute_recall_to_use_ratio,
     hash_session_id, load_savings_rollup, load_savings_rollup_for_collection,
-    load_telemetry_v2_rollup, normalize_harness_name, record_savings, record_savings_with_metadata,
-    record_telemetry_v2, stats_dir,
+    load_telemetry_v2_rollup, normalize_harness_name, record_hook_telemetry, record_savings,
+    record_savings_with_metadata, record_telemetry_v2, stats_dir,
 };
 pub use tier::{JudgeTier, JudgeTierConfig, TieredQualifyGate};
 pub use transition::{MemoryTransition, TransitionConfig, TransitionDecision, evaluate_transition};

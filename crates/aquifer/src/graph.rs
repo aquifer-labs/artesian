@@ -582,7 +582,21 @@ pub fn records_by_node_ids(records: &[MemoryRecord], node_ids: Vec<String>) -> V
 }
 
 pub fn is_retraction_tombstone(record: &MemoryRecord) -> bool {
-    record.node_id.starts_with("retract:") || record.source.as_deref() == Some("artesian.retract")
+    record.node_id.starts_with("retract:")
+        || record.source.as_deref() == Some("artesian.retract")
+        || record.metadata.contains_key("retracted_node_id")
+        || is_retraction_tombstone_content(&record.content)
+}
+
+fn is_retraction_tombstone_content(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    if trimmed.starts_with("retract:") {
+        return true;
+    }
+    trimmed.strip_prefix("Memory node:").is_some_and(|rest| {
+        rest.split_once(' ')
+            .is_some_and(|(_, tail)| tail.starts_with("was retracted"))
+    })
 }
 
 /// Qualified identity + revision generation key for graph traversal deduplication.

@@ -6,7 +6,7 @@ mod constants;
 mod governed_session;
 mod mcplog;
 
-pub use constants::CORE_EAGER_TOOLS;
+pub use constants::{CORE_EAGER_TOOLS, CORE_TOOLSET_TOOLS};
 use constants::{
     DEFAULT_CONTEXT_INDEX_CHARS, DEFAULT_FIND_LIMIT, DEFAULT_INDEX_LINE_MAX_CHARS,
     EXPOSURE_CORE_EAGER, EXPOSURE_SECONDARY_LAZY, GOAL_INVARIANT_LIMIT, INVARIANT_TAG,
@@ -719,20 +719,60 @@ impl MemoryServer {
             .read()
             .ok()
             .and_then(|guard| guard.as_ref().map(|(name, _)| name.clone()));
-        normalize_harness_name(client_name.as_deref())
+        let from_client = normalize_harness_name(client_name.as_deref());
+        if from_client != "unknown" {
+            return from_client;
+        }
+        detect_harness_from_env()
+    }
+
+    fn known_harness_for_write(&self) -> Option<String> {
+        let harness = self.resolved_harness();
+        is_known_harness(&harness).then_some(harness)
+    }
+
+    fn infer_agent_id(&self, explicit: Option<String>) -> Option<String> {
+        non_empty_string(explicit)
+            .or_else(|| non_empty_env("ARTESIAN_AGENT_ID"))
+            .or_else(|| non_empty_env("ORCA_BOT_NAME"))
+            .or_else(|| self.known_harness_for_write())
+    }
+
+    fn infer_author_id(&self, explicit: Option<String>) -> Option<String> {
+        non_empty_string(explicit)
+            .or_else(|| non_empty_env("ARTESIAN_AUTHOR_ID"))
+            .or_else(|| {
+                let active_harness = self.known_harness_for_write().is_some()
+                    || non_empty_env("ORCA_BOT_NAME").is_some();
+                active_harness
+                    .then(|| non_empty_env("USER").or_else(|| non_empty_env("LOGNAME")))
+                    .flatten()
+            })
     }
 
     fn telemetry_metadata(
         &self,
         session_id: Option<&str>,
+        project: Option<&str>,
         hits: Option<usize>,
+        latency_ms: Option<u64>,
+        baseline_kind: Option<&str>,
     ) -> TokenSavingsMetadata {
         let mut meta = TokenSavingsMetadata::default().with_harness(self.resolved_harness());
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
             meta.session_id = Some(hash_session_id(sid));
         }
+        if let Some(proj) = project {
+            meta = meta.with_project(proj);
+        }
         if let Some(h) = hits {
             meta.hits = Some(h);
+        }
+        if let Some(ms) = latency_ms {
+            meta = meta.with_latency_ms(ms);
+        }
+        if let Some(kind) = baseline_kind {
+            meta = meta.with_baseline_kind(kind);
         }
         meta
     }
@@ -742,39 +782,104 @@ impl MemoryServer {
         slot: &CollectionSlot,
         op: &str,
         session_id: Option<&str>,
+        project: Option<&str>,
         baseline_tokens: usize,
+        latency_ms: Option<u64>,
     ) {
         if !slot.track_savings {
             return;
         }
-        let meta = self.telemetry_metadata(session_id, None);
+        let meta = self.telemetry_metadata(session_id, project, None, latency_ms, None);
         record_savings_with_metadata(op, &slot.name, 0, baseline_tokens, meta, true);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_recall_savings(
         &self,
         slot: &CollectionSlot,
         op: &str,
-        hits: &[FindHit],
+        returned_contents: &[&str],
+        full_contents: &[&str],
         index: Option<(&str, &str)>,
         session_id: Option<&str>,
+        project: Option<&str>,
+        latency_ms: Option<u64>,
+        baseline_kind: Option<&str>,
     ) {
         if !slot.track_savings {
             return;
         }
-        // find_hit preserves the full body, so its baseline and returned counts are identical.
-        let mut texts: Vec<_> = hits.iter().map(|hit| hit.content.as_str()).collect();
+        let mut texts: Vec<&str> = Vec::with_capacity(
+            returned_contents.len() + full_contents.len() + usize::from(index.is_some()) * 2,
+        );
+        texts.extend_from_slice(returned_contents);
+        texts.extend_from_slice(full_contents);
         if let Some((full, truncated)) = index {
             texts.extend([full, truncated]);
         }
         let counts = self.recall_token_counts(&texts);
-        let body_tokens: usize = counts[..hits.len()].iter().sum();
-        let (baseline, returned) = match &counts[hits.len()..] {
-            [full, truncated] => (body_tokens + full, body_tokens + truncated),
-            _ => (body_tokens, body_tokens),
+        let ret_end = returned_contents.len();
+        let full_end = ret_end + full_contents.len();
+        let returned_body: usize = counts[..ret_end].iter().sum();
+        let full_body: usize = counts[ret_end..full_end].iter().sum();
+        let (baseline, returned) = match &counts[full_end..] {
+            [full_idx, ret_idx] => (
+                full_body.max(returned_body) + full_idx,
+                returned_body + ret_idx,
+            ),
+            _ => (full_body.max(returned_body), returned_body),
         };
-        let meta = self.telemetry_metadata(session_id, Some(hits.len()));
+        let meta = self.telemetry_metadata(
+            session_id,
+            project,
+            Some(returned_contents.len()),
+            latency_ms,
+            baseline_kind,
+        );
         record_savings_with_metadata(op, &slot.name, returned, baseline, meta, true);
+    }
+
+    async fn apply_piggyback_used_ids(
+        &self,
+        slot: &CollectionSlot,
+        used_ids: Option<&[String]>,
+        project: Option<&str>,
+        user_id: Option<&str>,
+        session_id: Option<&str>,
+    ) {
+        let Some(ids) = used_ids.filter(|ids| !ids.is_empty()) else {
+            return;
+        };
+        if slot.access == CollectionAccess::ReadOnly {
+            return;
+        }
+        let req_project = project.map(str::trim).filter(|s| !s.is_empty());
+        let req_user = user_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut seen = BTreeSet::new();
+        for raw in ids {
+            let id = raw.trim();
+            if id.is_empty() || !seen.insert(id) {
+                continue;
+            }
+            let Ok(Some(existing)) = slot.backend.get_node(id).await else {
+                continue;
+            };
+            if enforce_record_tenancy(slot, &existing, req_project, req_user, "memory.mark_used")
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(Some(record)) = slot.backend.mark_used(id).await {
+                self.record_op_telemetry(
+                    slot,
+                    "memory.mark_used",
+                    session_id.or(record.session_id.as_deref()),
+                    req_project.or(record.project.as_deref()),
+                    0,
+                    None,
+                );
+            }
+        }
     }
 
     fn default_slot(&self) -> &CollectionSlot {
@@ -1181,6 +1286,15 @@ pub struct FindRequest {
     /// GraphRAG retrieval mode: `hybrid` (default), `local`, `global`, or `drift`.
     #[serde(default)]
     pub mode: Option<aquifer::SearchMode>,
+    /// When `true`, truncate returned hit content to `max_chars` (default 240). Default `false`.
+    #[serde(default)]
+    pub compact: Option<bool>,
+    /// Optional per-hit content character cap; enables snippet truncation when set.
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    /// Optional node IDs recalled earlier that proved useful; records `mark_used` without an extra call.
+    #[serde(default)]
+    pub used_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1343,6 +1457,9 @@ pub struct ContextRequest {
     /// GraphRAG retrieval mode: `hybrid` (default), `local`, `global`, or `drift`.
     #[serde(default)]
     pub mode: Option<aquifer::SearchMode>,
+    /// Optional node IDs recalled earlier that proved useful; records `mark_used` without an extra call.
+    #[serde(default)]
+    pub used_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -1462,6 +1579,9 @@ pub struct StoreRequest {
     /// `title`, `record_kind`, `memory_class`, `event_start`, `trust_tier`, `entity_refs`).
     #[serde(default)]
     pub auto_enrich: Option<bool>,
+    /// Optional node IDs recalled earlier that proved useful; records `mark_used` without an extra call.
+    #[serde(default)]
+    pub used_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1986,6 +2106,9 @@ pub struct ReviseMemoryRequest {
     /// Optional evidence reference update.
     #[serde(default)]
     pub evidence_ref: Option<String>,
+    /// Optional node IDs recalled earlier that proved useful; records `mark_used` without an extra call.
+    #[serde(default)]
+    pub used_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2743,7 +2866,7 @@ async fn run_scoped_find(
     search_mode: aquifer::SearchMode,
     expand: bool,
     limit: usize,
-) -> Result<Vec<SearchHit>, ErrorData> {
+) -> Result<(Vec<SearchHit>, Vec<String>), ErrorData> {
     let expansion_filter =
         (expand && search_mode == aquifer::SearchMode::Hybrid).then(|| query.clone());
     let mut hits = aquifer::find_with_mode(slot.backend.as_ref(), query, search_mode)
@@ -2766,10 +2889,12 @@ async fn run_scoped_find(
             hit.record.evidence_ref.as_deref(),
         )
     });
-    if expanded {
-        sort_and_cap_expanded_hits(&mut hits, limit);
-    }
-    Ok(hits)
+    let dropped_contents = if expanded {
+        sort_and_cap_expanded_hits(&mut hits, limit)
+    } else {
+        Vec::new()
+    };
+    Ok((hits, dropped_contents))
 }
 
 fn scope_applied(project: &str, user_id: Option<String>, collection: &str) -> ScopeApplied {
@@ -4395,6 +4520,7 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<FindRequest>,
     ) -> Result<Json<FindResponse>, ErrorData> {
+        let started = Instant::now();
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
@@ -4437,18 +4563,64 @@ impl MemoryServer {
             ));
         }
         let requested_limit = query.limit;
-        let hits = run_scoped_find(&slot, query, search_mode, expand, requested_limit).await?;
+        let (hits, dropped_contents) =
+            run_scoped_find(&slot, query, search_mode, expand, requested_limit).await?;
+        let snippet_max_chars = request
+            .max_chars
+            .or_else(|| (request.compact == Some(true)).then_some(DEFAULT_INDEX_LINE_MAX_CHARS));
+        let mut full_contents: Vec<String> = if snippet_max_chars.is_some() {
+            hits.iter().map(|hit| hit.record.content.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut any_truncated = false;
         let hits: Vec<FindHit> = hits
             .into_iter()
-            .map(|hit| find_hit_with_options(hit, slot.native_okf, with_annotations))
+            .map(|hit| {
+                let mut found = find_hit_with_options(hit, slot.native_okf, with_annotations);
+                if let Some(max_chars) = snippet_max_chars {
+                    let (snippet, truncated) = truncate_snippet(&found.content, max_chars);
+                    if truncated {
+                        any_truncated = true;
+                        found.content = snippet;
+                    }
+                }
+                found
+            })
             .collect();
+        let latency_ms = elapsed_ms(started);
         if request.track_access != Some(false) {
+            self.apply_piggyback_used_ids(
+                &slot,
+                request.used_ids.as_deref(),
+                Some(&project),
+                user_id_for_scope.as_deref(),
+                query_session_id.as_deref(),
+            )
+            .await;
+            let returned_refs: Vec<&str> = hits.iter().map(|hit| hit.content.as_str()).collect();
+            let baseline_kind = if any_truncated {
+                Some("snippet_truncation")
+            } else if !dropped_contents.is_empty() {
+                Some("scoped_candidates")
+            } else {
+                None
+            };
+            if full_contents.is_empty() {
+                full_contents.extend(hits.iter().map(|hit| hit.content.clone()));
+            }
+            full_contents.extend(dropped_contents);
+            let full_refs: Vec<&str> = full_contents.iter().map(String::as_str).collect();
             self.record_recall_savings(
                 &slot,
                 "memory.find",
-                &hits,
+                &returned_refs,
+                &full_refs,
                 None,
                 query_session_id.as_deref(),
+                Some(&project),
+                Some(latency_ms),
+                baseline_kind,
             );
         }
         Ok(Json(FindResponse {
@@ -4606,7 +4778,9 @@ impl MemoryServer {
                 &slot,
                 "qualify.reject",
                 None,
+                slot.default_project.as_deref(),
                 count_tokens(&request.candidate),
+                None,
             );
         }
         Ok(Json(response))
@@ -4621,6 +4795,7 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<ContextRequest>,
     ) -> Result<Json<ContextResponse>, ErrorData> {
+        let started = Instant::now();
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
@@ -4657,7 +4832,9 @@ impl MemoryServer {
             query.tags.push("invariant".into());
             query
         });
-        let hits = run_scoped_find(&slot, query, search_mode, expand, hit_limit).await?;
+        let (hits, dropped_contents) =
+            run_scoped_find(&slot, query, search_mode, expand, hit_limit).await?;
+        let mut full_index = String::new();
         let mut index = String::new();
         let mut seen = std::collections::BTreeSet::new();
         let mut remaining = index_budget;
@@ -4680,24 +4857,51 @@ impl MemoryServer {
                     .take(DEFAULT_INDEX_LINE_MAX_CHARS)
                     .collect::<String>()
             );
+            full_index.push_str(&line);
             if let Some(next) = remaining.checked_sub(line.chars().count()) {
                 index.push_str(&line);
                 remaining = next;
             }
         }
+        let index_truncated = full_index.len() > index.len();
         let index = (!index.is_empty()).then_some(index);
         let hits: Vec<FindHit> = hits
             .into_iter()
             .take(hit_limit)
             .map(|hit| find_hit(hit, slot.native_okf))
             .collect();
+        let latency_ms = elapsed_ms(started);
         if request.track_access != Some(false) {
+            self.apply_piggyback_used_ids(
+                &slot,
+                request.used_ids.as_deref(),
+                Some(&project),
+                user_id_for_scope.as_deref(),
+                query_session_id.as_deref(),
+            )
+            .await;
+            let returned_refs: Vec<&str> = hits.iter().map(|hit| hit.content.as_str()).collect();
+            let mut full_refs: Vec<&str> = returned_refs.clone();
+            full_refs.extend(dropped_contents.iter().map(String::as_str));
+            let index_pair = index_truncated
+                .then_some((full_index.as_str(), index.as_deref().unwrap_or_default()));
+            let baseline_kind = if index_truncated {
+                Some("index_truncation")
+            } else if !dropped_contents.is_empty() {
+                Some("scoped_candidates")
+            } else {
+                None
+            };
             self.record_recall_savings(
                 &slot,
                 "memory.context",
-                &hits,
-                None,
+                &returned_refs,
+                &full_refs,
+                index_pair,
                 query_session_id.as_deref(),
+                Some(&project),
+                Some(latency_ms),
+                baseline_kind,
             );
         }
 
@@ -4740,6 +4944,7 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<StoreRequest>,
     ) -> Result<Json<StoreResponse>, ErrorData> {
+        let started = Instant::now();
         let slot = self
             .resolve_collection(request.collection.as_deref(), true)
             .await?;
@@ -4763,8 +4968,9 @@ impl MemoryServer {
             )
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         }
+        let is_session_scope = matches!(request.scope, Some(ScopeRequest::Session));
         let mut metadata = std::collections::BTreeMap::new();
-        self.stamp_server_provenance("mcp:memory.store", &mut metadata);
+        self.stamp_server_provenance("mcp:memory.store", &mut metadata, !is_session_scope);
         if let Some(mode) = request.infer_mode {
             let mut ext = aquifer::V2Ext::from_metadata(&metadata)
                 .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?
@@ -4794,6 +5000,17 @@ impl MemoryServer {
             )
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         }
+        let (agent_id, author_id) = if is_session_scope {
+            (
+                non_empty_string(request.agent_id).or_else(|| non_empty_env("ARTESIAN_AGENT_ID")),
+                non_empty_string(request.author_id).or_else(|| non_empty_env("ARTESIAN_AUTHOR_ID")),
+            )
+        } else {
+            (
+                self.infer_agent_id(request.agent_id),
+                self.infer_author_id(request.author_id),
+            )
+        };
         let memory = StoreMemory {
             content: request.content,
             tags,
@@ -4802,13 +5019,13 @@ impl MemoryServer {
             node_id: request.node_id,
             created_at: None,
             scope: request.scope.map(Into::into),
-            agent_id: request.agent_id,
+            agent_id,
             session_id: request.session_id,
             task_id: request.task_id,
             user_id: request.user_id,
             project: Some(project),
             source: request.source,
-            author_id: request.author_id,
+            author_id,
             confidence,
             relations: request
                 .relations
@@ -4843,7 +5060,23 @@ impl MemoryServer {
         let record = aquifer::revision::store_canonical(slot.backend.as_ref(), memory)
             .await
             .map_err(revision_error)?;
-        self.record_op_telemetry(&slot, "memory.store", record.session_id.as_deref(), 0);
+        let latency_ms = elapsed_ms(started);
+        self.apply_piggyback_used_ids(
+            &slot,
+            request.used_ids.as_deref(),
+            record.project.as_deref(),
+            record.user_id.as_deref(),
+            record.session_id.as_deref(),
+        )
+        .await;
+        self.record_op_telemetry(
+            &slot,
+            "memory.store",
+            record.session_id.as_deref(),
+            record.project.as_deref(),
+            0,
+            Some(latency_ms),
+        );
         Ok(Json(StoreResponse {
             id: record.id.to_string(),
             node_id: record.node_id,
@@ -4864,6 +5097,7 @@ impl MemoryServer {
         &self,
         Parameters(request): Parameters<ReviseMemoryRequest>,
     ) -> Result<Json<ReviseMemoryResponse>, ErrorData> {
+        let started = Instant::now();
         let slot = self
             .resolve_collection(request.collection.as_deref(), true)
             .await?;
@@ -4872,7 +5106,11 @@ impl MemoryServer {
             .as_ref()
             .map(|guard| guard.tags_all.as_slice())
             .unwrap_or(&[]);
-        let node = request.node.resolve(slot.default_project.as_deref());
+        let node = resolve_revision_node_agent(
+            slot.backend.as_ref(),
+            request.node.resolve(slot.default_project.as_deref()),
+        )
+        .await;
         enforce_isolation(
             &slot,
             node.project.as_deref(),
@@ -4952,13 +5190,26 @@ impl MemoryServer {
         .await
         .map_err(revision_error)?;
         let session_id_for_telemetry = receipt.node.session_id.clone();
+        let project_for_telemetry = receipt.node.project.clone();
+        let user_id_for_piggyback = receipt.node.user_id.clone();
         let node = serde_json::to_value(receipt.node)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let latency_ms = elapsed_ms(started);
+        self.apply_piggyback_used_ids(
+            &slot,
+            request.used_ids.as_deref(),
+            project_for_telemetry.as_deref(),
+            user_id_for_piggyback.as_deref(),
+            session_id_for_telemetry.as_deref(),
+        )
+        .await;
         self.record_op_telemetry(
             &slot,
             "memory.revise",
             session_id_for_telemetry.as_deref(),
+            project_for_telemetry.as_deref(),
             0,
+            Some(latency_ms),
         );
         Ok(Json(ReviseMemoryResponse {
             request_id: receipt.request_id,
@@ -4986,7 +5237,11 @@ impl MemoryServer {
             .as_ref()
             .map(|guard| guard.tags_all.as_slice())
             .unwrap_or(&[]);
-        let node = request.node.resolve(slot.default_project.as_deref());
+        let node = resolve_revision_node_agent(
+            slot.backend.as_ref(),
+            request.node.resolve(slot.default_project.as_deref()),
+        )
+        .await;
         enforce_isolation(
             &slot,
             node.project.as_deref(),
@@ -5362,7 +5617,13 @@ impl MemoryServer {
             &slot.name,
             packet_tokens,
             packet_tokens,
-            self.telemetry_metadata(Some(&key.session_id), Some(1)),
+            self.telemetry_metadata(
+                Some(&key.session_id),
+                slot.default_project.as_deref(),
+                Some(1),
+                None,
+                None,
+            ),
             slot.track_savings,
         );
         Ok(Json(SessionResumeResponse { packet }))
@@ -5444,7 +5705,13 @@ impl MemoryServer {
             &slot.name,
             packet_tokens,
             packet_tokens,
-            self.telemetry_metadata(Some(&matched.session.key.session_id), Some(1)),
+            self.telemetry_metadata(
+                Some(&matched.session.key.session_id),
+                slot.default_project.as_deref(),
+                Some(1),
+                None,
+                None,
+            ),
             slot.track_savings,
         );
         Ok(Json(SessionResumeByTaskResponse {
@@ -7381,7 +7648,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         if sources.len() > 1 {
             metadata.insert("sources".to_string(), sources.join(", "));
         }
-        self.stamp_server_provenance("mcp:memory.learn", &mut metadata);
+        self.stamp_server_provenance("mcp:memory.learn", &mut metadata, true);
         let mut warnings = self.check_text_quality(&body)?;
         insert_skill_procedure_metadata(&mut metadata, &procedure)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
@@ -7683,7 +7950,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     None,
                 )
             })?;
-        self.record_op_telemetry(&slot, "memory.retract", existing.session_id.as_deref(), 0);
+        self.record_op_telemetry(
+            &slot,
+            "memory.retract",
+            existing.session_id.as_deref(),
+            existing.project.as_deref(),
+            0,
+            None,
+        );
         Ok(Json(RetractResponse {
             retracted_node_id: report.retracted.node_id,
             supersede_node_id: report.supersede.node_id,
@@ -7811,7 +8085,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     None,
                 )
             })?;
-        self.record_op_telemetry(&slot, "memory.mark_used", record.session_id.as_deref(), 0);
+        self.record_op_telemetry(
+            &slot,
+            "memory.mark_used",
+            record.session_id.as_deref(),
+            record.project.as_deref(),
+            0,
+            None,
+        );
         Ok(Json(MarkUsedResponse {
             node_id: record.node_id,
             useful_count: record.useful_count,
@@ -7860,7 +8141,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let annotation = update_record_v2_ext_on_files(&slot, existing.id.as_str(), |metadata| {
             aquifer::v2_ext::record_annotation(metadata, request.body, request.author)
         })?;
-        self.record_op_telemetry(&slot, "memory.annotate", existing.session_id.as_deref(), 0);
+        self.record_op_telemetry(
+            &slot,
+            "memory.annotate",
+            existing.session_id.as_deref(),
+            existing.project.as_deref(),
+            0,
+            None,
+        );
         let fenced_xml =
             aquifer::v2_ext::format_untrusted_annotations(std::slice::from_ref(&annotation));
         Ok(Json(AnnotateResponse {
@@ -7913,7 +8201,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let ext = update_record_v2_ext_on_files(&slot, existing.id.as_str(), |metadata| {
             aquifer::v2_ext::record_feedback(metadata, request.kind, request.reason)
         })?;
-        self.record_op_telemetry(&slot, "memory.feedback", existing.session_id.as_deref(), 0);
+        self.record_op_telemetry(
+            &slot,
+            "memory.feedback",
+            existing.session_id.as_deref(),
+            existing.project.as_deref(),
+            0,
+            None,
+        );
         Ok(Json(FeedbackResponse {
             node_id: existing.node_id,
             feedback_up: ext.feedback_up.unwrap_or(0),
@@ -7973,7 +8268,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             aquifer::okf_export_bundle(std::path::Path::new(&request.root), &records, dry_run)
                 .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         if !dry_run {
-            self.record_op_telemetry(&slot, "okf.export", None, 0);
+            self.record_op_telemetry(
+                &slot,
+                "okf.export",
+                None,
+                slot.default_project.as_deref(),
+                0,
+                None,
+            );
         }
         Ok(Json(report))
     }
@@ -8041,7 +8343,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     .await
                     .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
             }
-            self.record_op_telemetry(&slot, "okf.import", None, 0);
+            self.record_op_telemetry(&slot, "okf.import", None, Some(&project), 0, None);
         }
         Ok(Json(report))
     }
@@ -8632,6 +8934,7 @@ impl MemoryServer {
         &self,
         entrypoint: &str,
         metadata: &mut std::collections::BTreeMap<String, String>,
+        stamp_harness: bool,
     ) {
         let (client_name, client_version) = self
             .client_info
@@ -8642,6 +8945,9 @@ impl MemoryServer {
             .unwrap_or((None, None));
         let provenance = aquifer::WriteProvenance::new(entrypoint, client_name, client_version);
         aquifer::stamp_provenance(metadata, provenance);
+        if stamp_harness && let Some(harness) = self.known_harness_for_write() {
+            metadata.entry("harness".to_string()).or_insert(harness);
+        }
     }
 
     fn apply_effective_tag_schema(
@@ -9096,6 +9402,21 @@ async fn plugin_server(
             let mut server = MemoryServer::from_config(&config.memory)?;
             for name in server.visible_tool_names() {
                 if !matches!(name.as_str(), "memory.find" | "memory.store") {
+                    server.tool_router.remove_route(&name);
+                }
+            }
+            server
+        }
+        PluginToolset::Core => {
+            let mut memory_config = config.clone();
+            memory_config.mode = Mode::Memory;
+            memory_config.agents.clear();
+            let mut server = MemoryServer::from_config(&memory_config.memory)?
+                .with_runtime_config(&memory_config)
+                .with_routing_config(routing)
+                .with_router_enabled(false);
+            for name in server.visible_tool_names() {
+                if !CORE_TOOLSET_TOOLS.contains(&name.as_str()) {
                     server.tool_router.remove_route(&name);
                 }
             }
@@ -10236,7 +10557,7 @@ fn first_line_or_default(input: &str) -> String {
         .to_string()
 }
 
-fn sort_and_cap_expanded_hits(hits: &mut Vec<aquifer::SearchHit>, limit: usize) {
+fn sort_and_cap_expanded_hits(hits: &mut Vec<aquifer::SearchHit>, limit: usize) -> Vec<String> {
     hits.sort_by(|left, right| {
         right
             .score
@@ -10244,7 +10565,90 @@ fn sort_and_cap_expanded_hits(hits: &mut Vec<aquifer::SearchHit>, limit: usize) 
             .then_with(|| right.record.created_at.cmp(&left.record.created_at))
             .then_with(|| left.record.node_id.cmp(&right.record.node_id))
     });
-    hits.truncate(limit);
+    if hits.len() > limit {
+        hits.drain(limit..).map(|hit| hit.record.content).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+async fn resolve_revision_node_agent(
+    backend: &dyn MemoryBackend,
+    mut node: aquifer::revision::QualifiedNode,
+) -> aquifer::revision::QualifiedNode {
+    if node.agent_id.is_some() || matches!(node.scope, Some(MemoryScope::Agent)) {
+        return node;
+    }
+    if let Ok(Some(existing)) = backend.get_node(&node.node_id).await {
+        if existing.project == node.project
+            && existing.scope == node.scope
+            && existing.session_id == node.session_id
+            && existing.task_id == node.task_id
+            && existing.user_id == node.user_id
+        {
+            node.agent_id = existing.agent_id;
+        }
+    }
+    node
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn non_empty_string(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    non_empty_string(std::env::var(key).ok())
+}
+
+fn is_known_harness(name: &str) -> bool {
+    matches!(
+        name,
+        "agy" | "claude-code" | "codex" | "pi" | "openbot" | "zed" | "cursor"
+    )
+}
+
+fn detect_harness_from_env() -> String {
+    if non_empty_env("CODEX_THREAD_ID").is_some() {
+        return "codex".to_string();
+    }
+    if non_empty_env("ANTIGRAVITY_LS_ADDRESS").is_some() {
+        return "agy".to_string();
+    }
+    if non_empty_env("CLAUDE_PROJECT_DIR").is_some() {
+        return "claude-code".to_string();
+    }
+    if non_empty_env("PI_SESSION_ID").is_some() {
+        return "pi".to_string();
+    }
+    if std::env::vars_os().any(|(key, val)| {
+        !val.is_empty()
+            && key
+                .to_str()
+                .is_some_and(|name| name.starts_with("OPENBOT_"))
+    }) {
+        return "openbot".to_string();
+    }
+    "unknown".to_string()
+}
+
+fn truncate_snippet(content: &str, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 {
+        return (String::new(), !content.is_empty());
+    }
+    let count = content.chars().count();
+    if count <= max_chars {
+        return (content.to_string(), false);
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = content.chars().take(keep).collect();
+    let trimmed = prefix.trim_end();
+    (format!("{trimmed}…"), true)
 }
 
 #[cfg(test)]
@@ -10316,6 +10720,7 @@ mod tests {
                 false,
                 AccConfig::default().budget_tokens,
             ),
+            (PluginToolset::Core, false, 3000),
             (PluginToolset::Memory, false, 3000),
             (PluginToolset::Full, true, 3000),
         ] {
@@ -10325,6 +10730,16 @@ mod tests {
             assert_eq!(server.router_enabled, router_enabled);
             assert_eq!(server.acc.budget_tokens, budget_tokens);
             assert!(!server.allow_skill_execution);
+            if toolset == PluginToolset::Core {
+                let mut names = server.visible_tool_names();
+                names.sort();
+                let mut expected: Vec<String> = CORE_TOOLSET_TOOLS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                expected.sort();
+                assert_eq!(names, expected);
+            }
         }
     }
 
@@ -10985,6 +11400,9 @@ mod tests {
                 include_retracted: None,
                 track_access: None,
                 with_annotations: None,
+                compact: None,
+                max_chars: None,
+                used_ids: None,
             }))
             .await
             .unwrap()
@@ -11030,6 +11448,7 @@ mod tests {
                 supersedes_id: None,
                 infer_mode: None,
                 auto_enrich: None,
+                used_ids: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -11073,6 +11492,7 @@ mod tests {
                 supersedes_id: None,
                 infer_mode: None,
                 auto_enrich: None,
+                used_ids: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -11107,6 +11527,9 @@ mod tests {
                 include_retracted: None,
                 track_access: None,
                 with_annotations: None,
+                compact: None,
+                max_chars: None,
+                used_ids: None,
             }))
             .await
             .err()
@@ -11136,6 +11559,9 @@ mod tests {
                 include_retracted: None,
                 track_access: None,
                 with_annotations: None,
+                compact: None,
+                max_chars: None,
+                used_ids: None,
             }))
             .await
             .err()
@@ -11245,6 +11671,7 @@ mod tests {
                 supersedes_id: None,
                 infer_mode: None,
                 auto_enrich: None,
+                used_ids: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -11275,6 +11702,7 @@ mod tests {
                 supersedes_id: None,
                 infer_mode: None,
                 auto_enrich: None,
+                used_ids: None,
                 scope: None,
                 agent_id: None,
                 session_id: None,
@@ -11359,6 +11787,7 @@ mod tests {
                     supersedes_id: None,
                     infer_mode: None,
                     auto_enrich: None,
+                    used_ids: None,
                     scope: None,
                     agent_id: None,
                     session_id: None,
@@ -11386,6 +11815,9 @@ mod tests {
                 include_retracted: None,
                 track_access: Some(false),
                 with_annotations: None,
+                compact: None,
+                max_chars: None,
+                used_ids: None,
                 expand: Some(true),
                 scope: None,
                 agent_id: None,
@@ -11426,6 +11858,7 @@ mod tests {
                 task_id: None,
                 user_id: None,
                 project: None,
+                used_ids: None,
             }))
             .await
             .unwrap()
@@ -11466,6 +11899,7 @@ mod tests {
                 supersedes_id: None,
                 infer_mode: None,
                 auto_enrich: None,
+                used_ids: None,
                 concept_type: None,
                 title: None,
             }))
@@ -11515,6 +11949,9 @@ mod tests {
                 include_retracted: None,
                 track_access: Some(false),
                 with_annotations: None,
+                compact: None,
+                max_chars: None,
+                used_ids: None,
                 expand: None,
                 scope: None,
                 agent_id: None,
@@ -11546,6 +11983,9 @@ mod tests {
                 include_retracted: None,
                 track_access: Some(false),
                 with_annotations: Some(true),
+                compact: None,
+                max_chars: None,
+                used_ids: None,
                 expand: None,
                 scope: None,
                 agent_id: None,
@@ -11597,6 +12037,14 @@ mod tests {
         assert_eq!(fb2.feedback_up, 1);
         assert_eq!(fb2.feedback_down, 1);
         assert_eq!(fb2.feedback_reasons.get("outdated"), Some(&1));
+        assert_eq!(
+            truncate_snippet("hello world", 50),
+            ("hello world".to_string(), false)
+        );
+        let (short, truncated) = truncate_snippet("alpha beta gamma delta", 12);
+        assert!(truncated);
+        assert!(short.ends_with('…'));
+        assert!(short.chars().count() <= 12);
     }
 
     #[test]

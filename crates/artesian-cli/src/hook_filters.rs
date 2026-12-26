@@ -6,7 +6,27 @@
 //! `strip_host_prompt_wrappers`, `is_ephemeral_compaction_path`) plus a zero-LLM
 //! salience detector for candidate queueing.
 
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use aquifer::{MemoryRecord, MemoryState};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(crate) const HOOK_STATE_TTL_SECS: i64 = 86_400;
+pub(crate) const HOOK_STOP_TRANSCRIPT_TAIL_BYTES: u64 = 32_768;
+pub(crate) const HOOK_STOP_NUDGE_REASON: &str = "High-signal decision/fix detected with no memory write. Briefly call memory_store or memory_revise now (or skip if nothing durable).";
+
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "then", "than", "your",
+    "have", "will", "must", "only", "also", "been", "were", "what", "which", "about", "after",
+    "before", "using", "used", "use", "are", "was", "not", "but", "all", "can", "may", "should",
+    "would", "could", "does", "did", "has", "had", "its", "our", "out", "over", "under", "each",
+    "more", "most", "very", "just", "like", "make", "made", "need", "needs", "keep", "both",
+];
 
 const TRIVIAL_ACK_WORDS: &[&str] = &[
     "ok",
@@ -531,6 +551,388 @@ pub(crate) fn detect_salience(raw: &str) -> Option<SalienceHit> {
     })
 }
 
+/// Hint recorded for each memory injected into a hook turn so `Stop` can passively mark it used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecalledHint {
+    pub(crate) node_id: String,
+    #[serde(default)]
+    pub(crate) title_tokens: Vec<String>,
+    #[serde(default)]
+    pub(crate) used: bool,
+}
+
+/// Per-session hook state stored at `~/.artesian/hook-state/<session_hash>.json` (TTL 24h).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HookSessionState {
+    #[serde(default)]
+    pub(crate) updated_at: i64,
+    #[serde(default)]
+    pub(crate) injected_node_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) recalled_hints: Vec<RecalledHint>,
+    #[serde(default)]
+    pub(crate) nudge_emitted: bool,
+}
+
+impl HookSessionState {
+    pub(crate) fn record_injected(&mut self, node_id: &str, content: &str) {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.injected_node_ids.insert(trimmed.to_string()) {
+            self.recalled_hints.push(RecalledHint {
+                node_id: trimmed.to_string(),
+                title_tokens: extract_title_tokens(content),
+                used: false,
+            });
+        }
+    }
+}
+
+pub(crate) fn hook_state_path(dir: &Path, session_id: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(session_id.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    dir.join(format!("{hex}.json"))
+}
+
+pub(crate) fn load_hook_session_state(
+    dir: &Path,
+    session_id: &str,
+    now_secs: i64,
+) -> HookSessionState {
+    let path = hook_state_path(dir, session_id);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return HookSessionState {
+            updated_at: now_secs,
+            ..HookSessionState::default()
+        };
+    };
+    let Ok(state) = serde_json::from_str::<HookSessionState>(&text) else {
+        return HookSessionState {
+            updated_at: now_secs,
+            ..HookSessionState::default()
+        };
+    };
+    if state.updated_at > 0 && now_secs.saturating_sub(state.updated_at) > HOOK_STATE_TTL_SECS {
+        let _ = fs::remove_file(&path);
+        return HookSessionState {
+            updated_at: now_secs,
+            ..HookSessionState::default()
+        };
+    }
+    state
+}
+
+pub(crate) fn prune_stale_hook_state_files(dir: &Path, now_secs: i64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if let Ok(modified) = meta.modified()
+            && let Ok(elapsed) = modified.elapsed()
+            && elapsed.as_secs() > HOOK_STATE_TTL_SECS as u64
+        {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        // Fallback for synthetic timestamps in tests where mtime is fresh.
+        if let Ok(text) = fs::read_to_string(&path)
+            && let Ok(state) = serde_json::from_str::<HookSessionState>(&text)
+            && state.updated_at > 0
+            && now_secs.saturating_sub(state.updated_at) > HOOK_STATE_TTL_SECS
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(crate) fn save_hook_session_state(
+    dir: &Path,
+    session_id: &str,
+    state: &mut HookSessionState,
+    now_secs: i64,
+) {
+    if session_id.trim().is_empty() {
+        return;
+    }
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    prune_stale_hook_state_files(dir, now_secs);
+    state.updated_at = now_secs;
+    let Ok(bytes) = serde_json::to_vec(state) else {
+        return;
+    };
+    let path = hook_state_path(dir, session_id);
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+        std::process::id()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&tmp)
+        && file.write_all(&bytes).is_ok()
+        && file.sync_all().is_ok()
+    {
+        let _ = fs::rename(&tmp, &path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Filter out retraction tombstones, raw session envelopes, and `_sessions` noise from hooks.
+pub(crate) fn is_noise_memory_record(record: &MemoryRecord) -> bool {
+    if record.state == MemoryState::Retracted
+        || record.metadata.contains_key("retracted_node_id")
+        || record.node_id.starts_with("retract:")
+        || record.node_id.starts_with("session:")
+        || record.tags.iter().any(|t| t == "artesian-session")
+        || record.source.as_deref() == Some("artesian-session")
+    {
+        return true;
+    }
+    let trimmed = record.content.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("{\"key\":{\"user_id\":")
+        || (trimmed.starts_with("Memory node:") && trimmed.contains("was retracted"))
+}
+
+/// Extract up to 8 distinctive lowercase anchor tokens from the leading line/title of a memory.
+pub(crate) fn extract_title_tokens(content: &str) -> Vec<String> {
+    let first_line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in first_line
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .take(32)
+    {
+        let tok = raw.trim_matches(|c| c == '-' || c == '_').to_lowercase();
+        if tok.chars().count() < 4 || STOPWORDS.contains(&tok.as_str()) {
+            continue;
+        }
+        if tok.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if seen.insert(tok.clone()) {
+            out.push(tok);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Return unused `node_id`s explicitly cited OR matching distinctive anchor tokens in `assistant_text`.
+pub(crate) fn match_recalled_hints(hints: &[RecalledHint], assistant_text: &str) -> Vec<String> {
+    let lower = assistant_text.to_lowercase();
+    if lower.trim().is_empty() {
+        return Vec::new();
+    }
+    let text_tokens: BTreeSet<String> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|s| s.trim_matches(|c| c == '-' || c == '_').to_string())
+        .filter(|s| s.chars().count() >= 4)
+        .collect();
+    let mut matched = Vec::new();
+    for hint in hints {
+        if hint.used {
+            continue;
+        }
+        let id_lower = hint.node_id.to_lowercase();
+        let bare = id_lower.strip_prefix("node:").unwrap_or(&id_lower);
+        let explicit_cite = (!id_lower.is_empty() && lower.contains(&id_lower))
+            || (bare.len() >= 8 && lower.contains(bare));
+        if explicit_cite {
+            matched.push(hint.node_id.clone());
+            continue;
+        }
+        if hint.title_tokens.len() >= 2 {
+            let needed = if hint.title_tokens.len() >= 4 { 3 } else { 2 };
+            let hits = hint
+                .title_tokens
+                .iter()
+                .filter(|tok| text_tokens.contains(*tok))
+                .count();
+            if hits >= needed {
+                matched.push(hint.node_id.clone());
+            }
+        }
+    }
+    matched
+}
+
+pub(crate) fn read_transcript_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn is_memory_write_tool_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with("memory_store")
+        || lower.ends_with("memory_revise")
+        || lower.ends_with("memory.store")
+        || lower.ends_with("memory.revise")
+}
+
+fn collect_assistant_content(content: &Value, text_out: &mut Vec<String>, wrote: &mut bool) {
+    if let Some(s) = content.as_str() {
+        if !s.trim().is_empty() {
+            text_out.push(s.to_string());
+        }
+        return;
+    }
+    let Some(blocks) = content.as_array() else {
+        return;
+    };
+    for block in blocks {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "tool_use" | "function_call" | "tool_call") {
+            if let Some(name) = block
+                .get("name")
+                .or_else(|| block.get("tool_name"))
+                .and_then(Value::as_str)
+                && is_memory_write_tool_name(name)
+            {
+                *wrote = true;
+            }
+            continue;
+        }
+        if matches!(kind, "" | "text" | "output_text")
+            && let Some(t) = block.get("text").and_then(Value::as_str)
+            && !t.trim().is_empty()
+        {
+            text_out.push(t.to_string());
+        }
+    }
+}
+
+/// Extract concatenated text from the latest assistant turn in a bounded JSONL transcript tail,
+/// plus whether that turn invoked `memory_store` or `memory_revise`.
+pub(crate) fn extract_assistant_turn_from_transcript_tail(tail: &str) -> (String, bool) {
+    let mut text_parts = Vec::new();
+    let mut has_memory_write = false;
+    let mut seen_assistant = false;
+
+    for line in tail.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let role = value.get("role").and_then(Value::as_str).or_else(|| {
+            value
+                .get("message")
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+        });
+        let entry_type = value.get("type").and_then(Value::as_str);
+        if role == Some("user") || matches!(entry_type, Some("user" | "userMessage")) {
+            if seen_assistant {
+                break;
+            }
+            continue;
+        }
+        let is_tool_event = matches!(entry_type, Some("tool_use" | "function_call" | "tool_call"));
+        if is_tool_event {
+            if let Some(name) = value
+                .get("name")
+                .or_else(|| value.get("tool_name"))
+                .and_then(Value::as_str)
+                && is_memory_write_tool_name(name)
+            {
+                has_memory_write = true;
+            }
+            seen_assistant = true;
+            continue;
+        }
+        let is_assistant = role == Some("assistant")
+            || matches!(entry_type, Some("assistant" | "assistantMessage"));
+        if !is_assistant {
+            continue;
+        }
+        seen_assistant = true;
+        if let Some(calls) = value
+            .get("toolCalls")
+            .or_else(|| value.get("tool_calls"))
+            .and_then(Value::as_array)
+        {
+            for call in calls {
+                if let Some(name) = call
+                    .get("name")
+                    .or_else(|| call.get("function").and_then(|f| f.get("name")))
+                    .and_then(Value::as_str)
+                    && is_memory_write_tool_name(name)
+                {
+                    has_memory_write = true;
+                }
+            }
+        }
+        if let Some(content) = value
+            .get("content")
+            .or_else(|| value.get("message").and_then(|m| m.get("content")))
+            .or_else(|| value.get("text"))
+        {
+            collect_assistant_content(content, &mut text_parts, &mut has_memory_write);
+        }
+    }
+    text_parts.reverse();
+    (text_parts.join("\n"), has_memory_write)
+}
+
+/// Guard for optional one-shot Stop write nudge (`stop_memory_nudge` / `ARTESIAN_STOP_MEMORY_NUDGE=1`).
+pub(crate) fn should_emit_stop_memory_nudge(
+    enabled: bool,
+    continuation_active: Option<bool>,
+    termination_reason: Option<&str>,
+    has_salience: bool,
+    has_memory_write: bool,
+    nudge_emitted: bool,
+) -> bool {
+    enabled
+        && !continuation_active.unwrap_or(false)
+        && termination_reason == Some("NO_TOOL_CALL")
+        && has_salience
+        && !has_memory_write
+        && !nudge_emitted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,5 +1011,162 @@ mod tests {
             detect_salience("Root cause was missing frontmatter detection; fixed by scanner.")
                 .expect("salient fix");
         assert_eq!(fix.kind, SalienceKind::Fix);
+    }
+
+    #[test]
+    fn hook_session_state_persists_dedup_and_prunes_stale_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = 1_800_000_000i64;
+        let stale_id = "stale-session";
+        let mut stale = HookSessionState::default();
+        stale.record_injected("node:old", "Old stale invariant record");
+        save_hook_session_state(
+            dir.path(),
+            stale_id,
+            &mut stale,
+            now - HOOK_STATE_TTL_SECS - 5,
+        );
+        assert!(hook_state_path(dir.path(), stale_id).exists());
+
+        let mut active = load_hook_session_state(dir.path(), "active-session", now);
+        active.record_injected("node:abc12345", "Qdrant alias swap race fix");
+        active.record_injected("node:abc12345", "Duplicate ignored");
+        assert_eq!(active.injected_node_ids.len(), 1);
+        assert_eq!(active.recalled_hints.len(), 1);
+        save_hook_session_state(dir.path(), "active-session", &mut active, now);
+        assert!(!hook_state_path(dir.path(), stale_id).exists());
+
+        let reloaded = load_hook_session_state(dir.path(), "active-session", now + 10);
+        assert!(reloaded.injected_node_ids.contains("node:abc12345"));
+    }
+
+    #[test]
+    fn passive_stop_hint_matching_handles_citations_and_tokens() {
+        let hints = vec![
+            RecalledHint {
+                node_id: "node:deadbeef1234".to_string(),
+                title_tokens: extract_title_tokens("Unrelated header note"),
+                used: false,
+            },
+            RecalledHint {
+                node_id: "node:tokenmatch".to_string(),
+                title_tokens: extract_title_tokens("Qdrant alias swap race mitigation"),
+                used: false,
+            },
+            RecalledHint {
+                node_id: "node:alreadyused".to_string(),
+                title_tokens: extract_title_tokens("Qdrant alias swap race"),
+                used: true,
+            },
+        ];
+        let assistant =
+            "Applied the Qdrant alias swap mitigation and cited deadbeef1234 in the summary.";
+        let hits = match_recalled_hints(&hints, assistant);
+        assert_eq!(hits, vec!["node:deadbeef1234", "node:tokenmatch"]);
+    }
+
+    #[test]
+    fn noise_memory_record_filters_tombstones_and_session_envelopes() {
+        let mut retracted = MemoryRecord::new(
+            aquifer::MemoryId::new("r1"),
+            "node:r1",
+            "Valid text",
+            vec![],
+            std::collections::BTreeMap::new(),
+            aquifer::MemoryTier::L1Atom,
+        );
+        retracted.state = MemoryState::Retracted;
+        assert!(is_noise_memory_record(&retracted));
+
+        let tombstone = MemoryRecord::new(
+            aquifer::MemoryId::new("r2"),
+            "retract:node:abc",
+            "Memory node:abc was retracted.",
+            vec![],
+            std::collections::BTreeMap::new(),
+            aquifer::MemoryTier::L1Atom,
+        );
+        assert!(is_noise_memory_record(&tombstone));
+
+        let raw_session = MemoryRecord::new(
+            aquifer::MemoryId::new("r3"),
+            "node:r3",
+            "{\"key\":{\"user_id\":\"u1\",\"session_id\":\"s1\"}}",
+            vec![],
+            std::collections::BTreeMap::new(),
+            aquifer::MemoryTier::L1Atom,
+        );
+        assert!(is_noise_memory_record(&raw_session));
+
+        let clean = MemoryRecord::new(
+            aquifer::MemoryId::new("r4"),
+            "node:r4",
+            "Always run cargo test with CARGO_TARGET_DIR on t7_ssd.",
+            vec!["invariant".to_string()],
+            std::collections::BTreeMap::new(),
+            aquifer::MemoryTier::L1Atom,
+        );
+        assert!(!is_noise_memory_record(&clean));
+    }
+
+    #[test]
+    fn stop_nudge_guard_and_transcript_turn_extractor() {
+        let tail = [
+            r#"{"role":"user","content":"fix the bug"}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"Root cause was stale cache."},{"type":"tool_use","name":"artesian_artesian-memory_memory_store"}]}"#,
+        ]
+        .join("\n");
+        let (text, wrote) = extract_assistant_turn_from_transcript_tail(&tail);
+        assert!(text.contains("Root cause was stale cache."));
+        assert!(wrote);
+
+        assert!(should_emit_stop_memory_nudge(
+            true,
+            Some(false),
+            Some("NO_TOOL_CALL"),
+            true,
+            false,
+            false
+        ));
+        assert!(!should_emit_stop_memory_nudge(
+            true,
+            Some(true),
+            Some("NO_TOOL_CALL"),
+            true,
+            false,
+            false
+        ));
+        assert!(!should_emit_stop_memory_nudge(
+            true,
+            Some(false),
+            Some("NO_TOOL_CALL"),
+            true,
+            true,
+            false
+        ));
+        assert!(!should_emit_stop_memory_nudge(
+            true,
+            Some(false),
+            Some("NO_TOOL_CALL"),
+            true,
+            false,
+            true
+        ));
+        assert!(!should_emit_stop_memory_nudge(
+            false,
+            Some(false),
+            Some("NO_TOOL_CALL"),
+            true,
+            false,
+            false
+        ));
+        assert!(!should_emit_stop_memory_nudge(
+            true,
+            Some(false),
+            Some("TOOL_CALL"),
+            true,
+            false,
+            false
+        ));
     }
 }

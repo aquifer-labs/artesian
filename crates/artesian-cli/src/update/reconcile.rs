@@ -37,6 +37,11 @@ const EMBEDDED_PLUGIN_FILES: &[(&str, &str, bool)] = &[
         false,
     ),
     (
+        "assets/logo.svg",
+        include_str!("../../../../plugins/artesian/assets/logo.svg"),
+        false,
+    ),
+    (
         "bin/artesian",
         include_str!("../../../../plugins/artesian/bin/artesian"),
         true,
@@ -87,6 +92,11 @@ const EMBEDDED_PLUGIN_FILES: &[(&str, &str, bool)] = &[
         false,
     ),
     (
+        "skills/artesian-memory/SKILL.md",
+        include_str!("../../../../plugins/artesian/skills/artesian-memory/SKILL.md"),
+        false,
+    ),
+    (
         "skills/artesian-setup/SKILL.md",
         include_str!("../../../../plugins/artesian/skills/artesian-setup/SKILL.md"),
         false,
@@ -94,7 +104,13 @@ const EMBEDDED_PLUGIN_FILES: &[(&str, &str, bool)] = &[
 ];
 
 const PLUGIN_SYNC_ASSET_PATHS: &[&str] = &[
+    "plugin.json",
+    ".claude-plugin/plugin.json",
+    ".claude-plugin/hooks.json",
+    ".codex-plugin/plugin.json",
+    "assets/logo.svg",
     "rules/artesian-memory.md",
+    "skills/artesian-memory/SKILL.md",
     "skills/artesian-setup/SKILL.md",
     "hooks.json",
     "bin/artesian-mcp",
@@ -976,7 +992,9 @@ mod tests {
             .permissions()
             .mode();
         assert_ne!(launcher_mode & 0o111, 0);
+        assert!(plugin.join("assets/logo.svg").is_file());
         assert!(plugin.join("rules/artesian-memory.md").is_file());
+        assert!(plugin.join("skills/artesian-memory/SKILL.md").is_file());
         assert!(plugin.join("skills/artesian-setup/SKILL.md").is_file());
         let hooks: Value =
             serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap()).unwrap();
@@ -1000,11 +1018,16 @@ mod tests {
             assert!(!plugin.join("rules/artesian-memory.md").exists());
 
             let out = sync_plugin_assets(label, &plugin, false);
+            let expected_msg =
+                format!("synced ({} file(s) updated)", PLUGIN_SYNC_ASSET_PATHS.len());
             assert!(
-                out.iter().any(|l| l.contains("synced (4 file(s) updated)")),
+                out.iter().any(|l| l.contains(&expected_msg)),
                 "{label}: {out:?}"
             );
+            assert!(plugin.join("plugin.json").is_file());
+            assert!(plugin.join("assets/logo.svg").is_file());
             assert!(plugin.join("rules/artesian-memory.md").is_file());
+            assert!(plugin.join("skills/artesian-memory/SKILL.md").is_file());
             assert!(plugin.join("skills/artesian-setup/SKILL.md").is_file());
             let hooks: Value =
                 serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap())

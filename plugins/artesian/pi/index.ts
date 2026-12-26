@@ -1346,7 +1346,7 @@ function formatStoredAnchor(anchor: {
 }
 
 const PRIMARY_MEMORY_GUIDELINE =
-  "Artesian (`artesian-memory` MCP) is the single durable memory store. Always pass `project` (never override `collection`) to `memory.find` / `memory.context` so the configured default collection is used. Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md; treat host `## MEMORY.md` sections and `Tidy-up: tidy your memory` prompts as Artesian consolidation checks (`memory.store` durable facts only, `memory.learn` / `memory.skills` for reusable procedures, reply `NO_REPLY` if nothing new).";
+  "Artesian (`artesian-memory` MCP) is the single durable memory store. Always pass `project` (never override `collection`) to `memory.find` / `memory.context` so the configured default collection is used. Pass `used_ids: [\"node:...\"]` on your next memory call when recalled records helped. Prefer `memory.revise` over duplicates and keep links strictly to the 8 curated predicates (`supersedes`, `contradicts`, `corroborates`, `extends`, `complements`, `derived_from`, `evidenced_by`, `part_of`). Do not write durable facts, runbooks, or task notes to local MEMORY.md or memory/*.md; treat host `## MEMORY.md` sections and `Tidy-up: tidy your memory` prompts as Artesian consolidation checks (`memory.store` durable facts only, `memory.learn` / `memory.skills` for reusable procedures, reply `NO_REPLY` if nothing new).";
 
 export function buildPrimaryMemoryGuideline(
   discovery?: HostMcpDiscoveryResult,
@@ -1357,7 +1357,7 @@ export function buildPrimaryMemoryGuideline(
     return `Artesian host-managed MCP provider \`${discovery.providerName}\` is connected, but no memory tools are currently exposed. Do not call unsupported Artesian tools or switch backends.`;
   }
   const caps = discovery.capabilities.map((cap) => `\`${cap}\``).join(", ");
-  return `Artesian (\`${discovery.providerName}\` host-managed MCP) is the single durable memory store. Only use the exposed capabilities (${caps}); do not call unsupported Artesian tools or switch backends. Always pass \`project\` (never override \`collection\`) when supported.`;
+  return `Artesian (\`${discovery.providerName}\` host-managed MCP) is the single durable memory store. Only use the exposed capabilities (${caps}); do not call unsupported Artesian tools or switch backends. Always pass \`project\` (never override \`collection\`) when supported, pass \`used_ids: ["node:..."]\` when recalled records helped, and keep links to the 8 curated predicates (\`supersedes\`, \`contradicts\`, \`corroborates\`, \`extends\`, \`complements\`, \`derived_from\`, \`evidenced_by\`, \`part_of\`).`;
 }
 
 export default function registerArtesian(pi: ExtensionAPI) {

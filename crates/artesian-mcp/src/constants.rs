@@ -17,6 +17,18 @@ pub const CORE_EAGER_TOOLS: &[&str] = &[
     "memory.find",
 ];
 
+/// Exact 8-tool surface for `PluginToolset::Core`: daily read/write/graph/lifecycle essentials.
+pub const CORE_TOOLSET_TOOLS: &[&str] = &[
+    "memory.context",
+    "memory.find",
+    "memory.store",
+    "memory.revise",
+    "memory.link",
+    "memory.history",
+    "memory.retract",
+    "memory.mark_used",
+];
+
 pub const INVARIANT_TAG: &str = "invariant";
 pub const GOAL_INVARIANT_LIMIT: usize = 8;
 pub const DEFAULT_FIND_LIMIT: usize = 10;

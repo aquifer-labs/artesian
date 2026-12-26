@@ -746,6 +746,20 @@ fn sql_filter_parts(filter: &Filter) -> Vec<String> {
     {
         parts.push(format!("({})", projects.join(" OR ")));
     }
+    for condition in &filter.must {
+        if let FilterCondition::Nested(nested) = condition
+            && nested.must.is_empty()
+            && nested.must_not.is_empty()
+            && !nested.should.is_empty()
+            && let Some(projects) = nested
+                .should
+                .iter()
+                .map(tagged_scope_condition)
+                .collect::<Option<Vec<_>>>()
+        {
+            parts.push(format!("({})", projects.join(" OR ")));
+        }
+    }
     for excluded in filter.must_not.iter().filter_map(tagged_scope_condition) {
         parts.push(format!("NOT COALESCE(({excluded}), FALSE)"));
     }
@@ -816,6 +830,34 @@ fn filter_and_clause(filter: &Filter) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_filter_parts_pushes_nested_project_union_for_tag_queries() {
+        let mut filter = Filter::project_union("selected");
+        filter.must_eq("user_id", "operator");
+        filter.must_eq("tags", "synthetic");
+        filter.must_not.push(FilterCondition::In {
+            field: "state".into(),
+            values: vec![
+                FilterValue::String("archived".into()),
+                FilterValue::String("retracted".into()),
+            ],
+        });
+        let sql = filter_where_clause(&filter);
+        assert!(
+            sql.contains("payload->>'project' = E'selected'"),
+            "missing nested project pushdown in: {sql}"
+        );
+        assert!(
+            sql.contains("payload->>'project' = E'shared'")
+                && sql.contains("payload->'project' IS NULL"),
+            "missing shared/null arms in: {sql}"
+        );
+        assert!(
+            sql.contains("NOT COALESCE((payload->>'state' = ANY("),
+            "missing state exclusion in: {sql}"
+        );
+    }
 
     /// Full integration test — requires a PostgreSQL instance with pgvector installed.
     ///

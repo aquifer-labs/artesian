@@ -706,9 +706,11 @@ fn full_plugin_lists_orchestration_and_denies_skill_execution() {
 fn plugin_toolset_uses_flag_env_config_preference_then_default() {
     for (flag, env, config, preference, expected) in [
         (Some("minimal"), Some("full"), Some("memory"), "full", 2),
+        (None, Some("core"), Some("minimal"), "memory", 8),
         (None, Some("full"), Some("minimal"), "memory", 61),
         (None, None, Some("memory"), "minimal", 41),
         (None, None, None, "  minimal\n", 2),
+        (None, None, None, "  core\n", 8),
         (None, None, None, " \n", 41),
     ] {
         let temp = TempDir::new("mcp-plugin-precedence");
@@ -757,7 +759,7 @@ fn plugin_preference_falls_back_to_home_and_reports_invalid_values() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains(&preference.display().to_string()), "{error}");
     assert!(
-        error.contains("expected minimal, memory, or full"),
+        error.contains("expected minimal, core, memory, or full"),
         "{error}"
     );
 
@@ -1119,6 +1121,54 @@ fn core_eager_exposure_and_directive_descriptions_hold_across_toolsets() {
     let tools = list["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
     assert_exposure_and_descriptions(tools, '.', &["memory.find", "memory.store"]);
+
+    let mut core = Mcp::start(&["--plugin-memory", "--plugin-toolset", "core"], None);
+    core.initialize("codex");
+    let list = core.call("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 8);
+    let mut names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec![
+            "memory.context",
+            "memory.find",
+            "memory.history",
+            "memory.link",
+            "memory.mark_used",
+            "memory.retract",
+            "memory.revise",
+            "memory.store",
+        ]
+    );
+}
+
+#[test]
+fn pre_init_stdin_eof_exits_zero_and_logs_clean_reason() {
+    let temp = TempDir::new("mcp-pre-init-eof");
+    let log_path = temp.join("mcp.log");
+    let output = Mcp::command(&temp)
+        .env("ARTESIAN_MCP_LOG", &log_path)
+        .args(["--plugin-memory", "--plugin-toolset", "core"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "expected exit 0 on pre-init stdin EOF, got {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = fs::read_to_string(&log_path).expect("mcp.log should exist");
+    assert!(
+        log.contains("shutdown reason=stdin-eof-before-init"),
+        "{log}"
+    );
+    assert!(!log.contains("error transport/serve failed:"), "{log}");
 }
 
 #[test]

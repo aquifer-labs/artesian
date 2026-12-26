@@ -29,10 +29,13 @@ pub enum Mode {
 pub enum PluginToolset {
     /// Expose only `memory.find` and `memory.store` (2 tools).
     Minimal,
-    /// Expose all local memory tools (25 tools; plugin default).
+    /// Expose the 8 essential daily memory tools (`context`, `find`, `store`, `revise`,
+    /// `link`, `history`, `retract`, `mark_used`).
+    Core,
+    /// Expose all local memory tools (plugin default).
     #[default]
     Memory,
-    /// Expose all memory and orchestration/team tools (45 tools).
+    /// Expose all memory and orchestration/team tools.
     Full,
 }
 
@@ -1682,6 +1685,11 @@ pub struct ArtesianConfig {
     /// without changing the config file.
     #[serde(default)]
     pub dream_on_compact: bool,
+    /// When `true`, the `Stop` hook may emit a single continuation nudge if a high-signal
+    /// turn ended with no memory write. Default `false`; can also be enabled via
+    /// `ARTESIAN_STOP_MEMORY_NUDGE=1`.
+    #[serde(default)]
+    pub stop_memory_nudge: bool,
 }
 
 impl ArtesianConfig {
@@ -1726,6 +1734,7 @@ impl ArtesianConfig {
             acc: AccConfig::default(),
             projects: BTreeMap::new(),
             dream_on_compact: false,
+            stop_memory_nudge: false,
         }
     }
 
@@ -1939,6 +1948,7 @@ project = "shared"
         );
         for (name, toolset) in [
             ("minimal", PluginToolset::Minimal),
+            ("core", PluginToolset::Core),
             ("memory", PluginToolset::Memory),
             ("full", PluginToolset::Full),
         ] {

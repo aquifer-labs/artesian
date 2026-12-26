@@ -90,6 +90,7 @@ async fn sigterm_to_orchestrator_kills_tracked_worker_process_group() {
         },
         acc: Default::default(),
         dream_on_compact: false,
+        stop_memory_nudge: false,
     };
     let config_path = tempdir.join("artesian.toml");
     fs::write(

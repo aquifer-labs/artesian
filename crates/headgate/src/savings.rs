@@ -92,6 +92,15 @@ pub struct TokenSavingsEntry {
     /// Estimated per-judge prompt/completion tokens when the operation ran a judge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub judge_costs: Vec<JudgeTokenCost>,
+    /// Optional project label for per-project accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Optional operation latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// Optional baseline kind (e.g. `"scoped_candidates"`, `"snippet_truncation"`, `"index_truncation"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_kind: Option<String>,
 }
 
 impl TokenSavingsEntry {
@@ -122,6 +131,9 @@ impl TokenSavingsEntry {
             saved_tokens,
             session_id: metadata.session_id,
             judge_costs: metadata.judge_costs,
+            project: metadata.project,
+            latency_ms: metadata.latency_ms,
+            baseline_kind: metadata.baseline_kind,
         }
     }
 }
@@ -136,6 +148,9 @@ pub struct TokenSavingsMetadata {
     pub corpus_baseline_tokens: Option<usize>,
     pub hook_latency_ms: Option<u64>,
     pub event_kind: Option<TelemetryEventKind>,
+    pub project: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub baseline_kind: Option<String>,
 }
 
 impl TokenSavingsMetadata {
@@ -173,6 +188,29 @@ impl TokenSavingsMetadata {
 
     pub fn with_event_kind(mut self, kind: TelemetryEventKind) -> Self {
         self.event_kind = Some(kind);
+        self
+    }
+
+    pub fn with_project(mut self, project: impl Into<String>) -> Self {
+        let project = project.into();
+        let trimmed = project.trim();
+        if !trimmed.is_empty() {
+            self.project = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    pub fn with_latency_ms(mut self, latency_ms: u64) -> Self {
+        self.latency_ms = Some(latency_ms);
+        self
+    }
+
+    pub fn with_baseline_kind(mut self, baseline_kind: impl Into<String>) -> Self {
+        let baseline_kind = baseline_kind.into();
+        let trimmed = baseline_kind.trim();
+        if !trimmed.is_empty() {
+            self.baseline_kind = Some(trimmed.to_owned());
+        }
         self
     }
 }
@@ -346,6 +384,12 @@ pub struct TelemetryV2Entry {
     pub saved_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_kind: Option<String>,
 }
 
 /// Per-harness aggregate inside `telemetry_v2.json`.
@@ -556,6 +600,9 @@ pub(crate) fn record_savings_to_dir_with_metadata(
         saved_tokens: baseline_tokens.saturating_sub(returned_tokens),
         session_id: metadata.session_id,
         judge_costs: metadata.judge_costs,
+        project: metadata.project,
+        latency_ms: metadata.latency_ms,
+        baseline_kind: metadata.baseline_kind,
     };
     let _ = try_write_savings(dir, &legacy_entry);
     let _ = try_write_telemetry_v2(dir, &v2_entry);
@@ -594,6 +641,9 @@ fn build_telemetry_v2_entry(
         corpus_baseline_tokens: corpus_baseline,
         saved_tokens: saved,
         hook_latency_ms: metadata.hook_latency_ms,
+        project: metadata.project.clone(),
+        latency_ms: metadata.latency_ms,
+        baseline_kind: metadata.baseline_kind.clone(),
     }
 }
 
@@ -820,6 +870,67 @@ pub fn record_telemetry_v2(
         &metadata,
     );
     let _ = try_write_telemetry_v2(&dir, &entry);
+}
+
+pub(crate) fn record_hook_telemetry_to_dir(
+    dir: &Path,
+    harness: &str,
+    event: &str,
+    project: Option<&str>,
+    injected: bool,
+    skipped: bool,
+    latency_ms: u64,
+) {
+    let trimmed = event.trim();
+    let op = if trimmed.is_empty() {
+        if skipped {
+            "hook.skipped".to_owned()
+        } else {
+            "hook.invoke".to_owned()
+        }
+    } else if trimmed.starts_with("hook.") {
+        trimmed.to_owned()
+    } else {
+        format!("hook.{trimmed}")
+    };
+    let kind = if skipped {
+        TelemetryEventKind::HookSkipped
+    } else {
+        TelemetryEventKind::Hook
+    };
+    let mut metadata = TokenSavingsMetadata::default()
+        .with_harness(harness)
+        .with_event_kind(kind)
+        .with_hits(usize::from(injected))
+        .with_hook_latency_ms(latency_ms)
+        .with_latency_ms(latency_ms);
+    if let Some(proj) = project {
+        metadata = metadata.with_project(proj);
+    }
+    let entry = build_telemetry_v2_entry(dir, Utc::now(), &op, "hooks", 0, 0, &metadata);
+    let _ = try_write_telemetry_v2(dir, &entry);
+}
+
+/// Record one hook invocation directly in `telemetry_v2.jsonl` and `telemetry_v2.json`.
+///
+/// Best-effort: I/O errors are silently swallowed so telemetry never slows or fails a hook.
+pub fn record_hook_telemetry(
+    harness: &str,
+    event: &str,
+    project: Option<&str>,
+    injected: bool,
+    skipped: bool,
+    latency_ms: u64,
+) {
+    record_hook_telemetry_to_dir(
+        &stats_dir(),
+        harness,
+        event,
+        project,
+        injected,
+        skipped,
+        latency_ms,
+    );
 }
 
 /// Load the compacted `telemetry_v2.json` rollup from `dir`.
@@ -1291,6 +1402,9 @@ mod tests {
             saved_tokens: 90,
             session_id: None,
             judge_costs: Vec::new(),
+            project: None,
+            latency_ms: None,
+            baseline_kind: None,
         };
         let log_path = dir.join(SAVINGS_LOG);
         std::fs::write(
@@ -1548,5 +1662,77 @@ mod tests {
         assert_eq!(normalize_harness_name(Some("piaduct")), "pi");
         assert_eq!(normalize_harness_name(Some("OpenBot")), "openbot");
         assert_eq!(normalize_harness_name(None), "unknown");
+    }
+
+    #[test]
+    fn record_hook_telemetry_and_optional_fields_roundtrip() {
+        let dir = make_temp_dir();
+        record_savings_to_dir_with_metadata(
+            &dir,
+            "memory.find",
+            "col",
+            40,
+            200,
+            TokenSavingsMetadata::default()
+                .with_project("artesian")
+                .with_latency_ms(17)
+                .with_baseline_kind("scoped_candidates"),
+        );
+        let savings_line = fs::read_to_string(dir.join(SAVINGS_LOG)).unwrap();
+        let savings_json: serde_json::Value = serde_json::from_str(savings_line.trim()).unwrap();
+        assert_eq!(savings_json["project"], "artesian");
+        assert_eq!(savings_json["latency_ms"], 17);
+        assert_eq!(savings_json["baseline_kind"], "scoped_candidates");
+
+        // Legacy entries without optional fields deserialize cleanly.
+        let legacy: TokenSavingsEntry = serde_json::from_str(
+            r#"{"ts":"2026-01-01T00:00:00Z","op":"memory.find","collection":"col","returned_tokens":1,"baseline_tokens":2,"saved_tokens":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.project, None);
+        assert_eq!(legacy.latency_ms, None);
+        assert_eq!(legacy.baseline_kind, None);
+
+        record_hook_telemetry_to_dir(
+            &dir,
+            "Antigravity",
+            "pre_invocation",
+            Some("artesian"),
+            true,
+            false,
+            9,
+        );
+        record_hook_telemetry_to_dir(
+            &dir,
+            "Antigravity",
+            "pre_invocation",
+            Some("artesian"),
+            false,
+            true,
+            1,
+        );
+        let v2_lines = fs::read_to_string(dir.join(TELEMETRY_V2_LOG)).unwrap();
+        let parsed: Vec<serde_json::Value> = v2_lines
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0]["project"], "artesian");
+        assert_eq!(parsed[0]["latency_ms"], 17);
+        assert_eq!(parsed[0]["baseline_kind"], "scoped_candidates");
+        assert_eq!(parsed[1]["op"], "hook.pre_invocation");
+        assert_eq!(parsed[1]["kind"], "hook");
+        assert_eq!(parsed[1]["hits_count"], 1);
+        assert_eq!(parsed[1]["hook_latency_ms"], 9);
+        assert_eq!(parsed[2]["kind"], "hook_skipped");
+        assert_eq!(parsed[2]["hits_count"], 0);
+        assert_eq!(parsed[2]["hook_latency_ms"], 1);
+
+        let rollup = load_telemetry_v2_from_dir(&dir);
+        assert_eq!(rollup.hook_invocations, 2);
+        assert_eq!(rollup.hook_skipped, 1);
+        assert_eq!(rollup.by_harness["agy"].hook_invocations, 2);
+        assert_eq!(rollup.by_harness["agy"].hook_skipped, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

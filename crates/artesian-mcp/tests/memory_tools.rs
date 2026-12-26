@@ -415,6 +415,7 @@ async fn memory_tools_store_and_find_with_files_backend() {
             project: None,
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("store should succeed")
@@ -436,6 +437,9 @@ async fn memory_tools_store_and_find_with_files_backend() {
             include_retracted: None,
             track_access: None,
             with_annotations: None,
+            compact: None,
+            max_chars: None,
+            used_ids: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -504,6 +508,7 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
                 project: Some(project.to_string()),
                 infer_mode: None,
                 auto_enrich: None,
+                used_ids: None,
             }))
             .await
             .expect("store should succeed");
@@ -525,6 +530,9 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
             include_retracted: None,
             track_access: None,
             with_annotations: None,
+            compact: None,
+            max_chars: None,
+            used_ids: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -592,6 +600,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
             project: None,
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("store anchor should succeed");
@@ -623,6 +632,7 @@ async fn memory_find_expand_includes_relation_neighbor() {
             project: None,
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("store neighbor should succeed");
@@ -643,6 +653,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             include_retracted: None,
             track_access: None,
             with_annotations: None,
+            compact: None,
+            max_chars: None,
+            used_ids: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -673,6 +686,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             include_retracted: None,
             track_access: None,
             with_annotations: None,
+            compact: None,
+            max_chars: None,
+            used_ids: None,
             expand: Some(true),
             scope: None,
             agent_id: None,
@@ -703,6 +719,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             include_retracted: None,
             track_access: None,
             with_annotations: None,
+            compact: None,
+            max_chars: None,
+            used_ids: None,
             expand: Some(true),
             scope: None,
             agent_id: None,
@@ -756,6 +775,7 @@ async fn memory_commit_runs_acc_cycle_with_files_backend() {
                 project: None,
                 infer_mode: None,
                 auto_enrich: None,
+                used_ids: None,
             }))
             .await
             .expect("store should succeed");
@@ -812,6 +832,7 @@ async fn memory_qualify_returns_audited_admit_and_reject_decisions() {
             project: None,
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("store should succeed");
@@ -905,6 +926,7 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
             project: None,
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("session memory should store");
@@ -2276,6 +2298,7 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
             project: None,
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("store should succeed");
@@ -2296,6 +2319,9 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
             include_retracted: None,
             track_access: None,
             with_annotations: None,
+            compact: None,
+            max_chars: None,
+            used_ids: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -2789,6 +2815,7 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
             project: None,
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("session-scoped memory should store");
@@ -2817,6 +2844,7 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
             project: None,
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("invariant memory should store");
@@ -3083,6 +3111,9 @@ async fn memory_learn_and_skills_list() {
             include_retracted: None,
             track_access: None,
             with_annotations: None,
+            compact: None,
+            max_chars: None,
+            used_ids: None,
             expand: None,
             scope: None,
             agent_id: None,
@@ -3564,6 +3595,7 @@ async fn memory_find_excludes_session_checkpoints_by_default() {
             project: Some("demo-analytics".to_string()),
             infer_mode: None,
             auto_enrich: None,
+            used_ids: None,
         }))
         .await
         .expect("durable fact should store");
@@ -4056,4 +4088,214 @@ async fn v06_mcp_tenant_isolation_and_timeline_bounds() {
         .0;
     assert_eq!(tl.hits.len(), 1);
     assert_eq!(tl.hits[0].node_id, "alice-note");
+}
+
+#[test]
+fn piggyback_used_ids_compact_find_and_attribution_update_telemetry_v2() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let temp = TempDir::new("mcp-piggyback-telemetry");
+    let stats_dir = temp.join("stats");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_artesian-mcp"))
+        .current_dir(temp.path())
+        .env("ARTESIAN_STATS_DIR", &stats_dir)
+        .env("ARTESIAN_MCP_LOG", temp.join("mcp.log"))
+        .env_remove("ARTESIAN_HARNESS")
+        .env_remove("ARTESIAN_AGENT_ID")
+        .env_remove("ARTESIAN_AUTHOR_ID")
+        .env_remove("ORCA_BOT_NAME")
+        .env("CODEX_THREAD_ID", "thread-test-123")
+        .env("USER", "tester")
+        .args([
+            "--plugin-memory",
+            "--plugin-toolset",
+            "core",
+            "--root",
+            "memory",
+            "--project",
+            "proj-alpha",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn artesian-mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut next_id = 0u64;
+    // Omit client name to verify CODEX_THREAD_ID fallback populates harness & agent_id.
+    let mut send = |method: &str, params: serde_json::Value| -> serde_json::Value {
+        next_id += 1;
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": next_id,
+            "method": method,
+            "params": params,
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("jsonrpc response")
+    };
+    send(
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "", "version": "0.1" }
+        }),
+    );
+    drop(send);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut call_tool = |name: &str, args: serde_json::Value| -> serde_json::Value {
+        next_id += 1;
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": next_id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args },
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&line).expect("jsonrpc response");
+        assert!(resp.get("error").is_none(), "{name} error: {resp}");
+        let result = &resp["result"];
+        assert_ne!(
+            result["isError"].as_bool(),
+            Some(true),
+            "{name} tool error: {result}"
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).expect("tool json payload")
+    };
+
+    // 1. Store seed node with long content; verify agent_id/author_id inferred.
+    let long_body = "Durable architecture decision: ".repeat(16) + "keep core toolset at 8 tools.";
+    let stored = call_tool(
+        "memory.store",
+        serde_json::json!({
+            "node_id": "node:seed-used",
+            "content": long_body,
+            "project": "proj-alpha",
+        }),
+    );
+    assert_eq!(stored["node_id"], "node:seed-used");
+
+    // 2. Store second node piggybacking used_ids (incl. a missing id that must not fail).
+    call_tool(
+        "memory.store",
+        serde_json::json!({
+            "node_id": "node:other",
+            "content": "Second durable decision for proj-alpha.",
+            "project": "proj-alpha",
+            "used_ids": ["node:seed-used", "node:does-not-exist"],
+        }),
+    );
+
+    // 3. Find with compact=true, max_chars=80, and piggyback used_ids.
+    let found = call_tool(
+        "memory.find",
+        serde_json::json!({
+            "node_id": "node:seed-used",
+            "project": "proj-alpha",
+            "max_chars": 80,
+            "used_ids": ["node:seed-used"],
+        }),
+    );
+    let hit = &found["hits"][0];
+    assert_eq!(hit["author_id"], "tester");
+    assert_eq!(hit["ownership"]["agent_id"], "codex");
+    assert!(hit["content"].as_str().unwrap().ends_with('…'));
+    assert!(hit["content"].as_str().unwrap().chars().count() <= 80);
+    // useful_count returned by find #3 reflects store #2's increment; find #3's piggyback runs after recall.
+    assert_eq!(hit["useful_count"].as_u64(), Some(1), "{hit}");
+
+    // 4. Context piggybacking used_ids increments useful_count to 3.
+    call_tool(
+        "memory.context",
+        serde_json::json!({
+            "query": "core toolset",
+            "project": "proj-alpha",
+            "used_ids": ["node:seed-used"],
+        }),
+    );
+
+    let before_revise = call_tool(
+        "memory.find",
+        serde_json::json!({
+            "node_id": "node:seed-used",
+            "project": "proj-alpha",
+            "track_access": false,
+        }),
+    );
+    assert_eq!(before_revise["hits"][0]["useful_count"].as_u64(), Some(3));
+
+    // 5. Revise piggybacking used_ids records a 4th mark_used call on the new generation.
+    call_tool(
+        "memory.revise",
+        serde_json::json!({
+            "node_id": "node:seed-used",
+            "project": "proj-alpha",
+            "expected_generation_id": hit["generation_id"],
+            "request_id": "rev-used-1",
+            "title": "Updated decision",
+            "used_ids": ["node:seed-used"],
+        }),
+    );
+
+    let after = call_tool(
+        "memory.find",
+        serde_json::json!({
+            "node_id": "node:seed-used",
+            "project": "proj-alpha",
+            "track_access": false,
+        }),
+    );
+    assert!(after["hits"][0]["useful_count"].as_u64().unwrap() >= 1);
+
+    drop(stdin);
+    let status = child.wait().expect("wait artesian-mcp");
+    assert!(status.success(), "exit status: {status}");
+
+    let v2_summary: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(stats_dir.join("telemetry_v2.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        v2_summary["mark_used_calls"].as_u64(),
+        Some(4),
+        "{v2_summary}"
+    );
+
+    let v2_lines: Vec<serde_json::Value> = fs::read_to_string(stats_dir.join("telemetry_v2.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compact_find = v2_lines
+        .iter()
+        .find(|row| row["op"] == "memory.find" && row["baseline_kind"] == "snippet_truncation")
+        .expect("snippet_truncation row");
+    assert_eq!(compact_find["project"], "proj-alpha");
+    assert_eq!(compact_find["harness"], "codex");
+    assert!(compact_find["latency_ms"].is_u64());
+    assert!(
+        compact_find["corpus_baseline_tokens"].as_u64().unwrap()
+            > compact_find["returned_tokens"].as_u64().unwrap(),
+        "{compact_find}"
+    );
+    assert!(
+        compact_find["saved_tokens"].as_u64().unwrap() > 0,
+        "{compact_find}"
+    );
 }

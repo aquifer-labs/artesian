@@ -72,6 +72,7 @@ enum TransportArg {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PluginToolsetArg {
     Minimal,
+    Core,
     Memory,
     Full,
 }
@@ -80,6 +81,7 @@ impl From<PluginToolsetArg> for PluginToolset {
     fn from(value: PluginToolsetArg) -> Self {
         match value {
             PluginToolsetArg::Minimal => Self::Minimal,
+            PluginToolsetArg::Core => Self::Core,
             PluginToolsetArg::Memory => Self::Memory,
             PluginToolsetArg::Full => Self::Full,
         }
@@ -159,13 +161,26 @@ pub async fn run() -> anyhow::Result<()> {
             run_http_transport(config, routing, &args.bind, args.tool_names).await
         }
     };
-    if let Some(log) = &log {
-        match &result {
-            Ok(()) => log.shutdown_clean(),
-            Err(error) => log.transport_error(error),
+    match &result {
+        Ok(()) => {
+            if let Some(log) = &log {
+                log.shutdown_clean();
+            }
+            Ok(())
+        }
+        Err(error) if crate::mcplog::is_pre_init_eof(error) => {
+            if let Some(log) = &log {
+                log.shutdown_before_init();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(log) = &log {
+                log.transport_error(error);
+            }
+            result
         }
     }
-    result
 }
 
 fn resolve_plugin_toolset(
@@ -183,7 +198,12 @@ fn resolve_plugin_toolset(
         return Ok(PluginToolset::default());
     };
     let path = config_home.join("artesian/plugin-toolset");
-    let expected = || format!("expected minimal, memory, or full in {}", path.display());
+    let expected = || {
+        format!(
+            "expected minimal, core, memory, or full in {}",
+            path.display()
+        )
+    };
     let value = match fs::read_to_string(&path) {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -307,6 +327,7 @@ fn load_runtime_config(args: &Args) -> anyhow::Result<(ArtesianConfig, flume::Ro
             acc: Default::default(),
             projects: Default::default(),
             dream_on_compact: false,
+            stop_memory_nudge: false,
         },
         flume::RoutingConfig::default(),
     ))

@@ -160,7 +160,31 @@ fn append_with_overlap(acc: &mut String, next: &str, max_overlap: usize) {
         }
     }
     let rest: String = next_chars[best..].iter().collect();
+    if best == 0 && !rest.is_empty() {
+        append_disjoint_separator(acc, &rest);
+    }
     acc.push_str(&rest);
+}
+
+fn append_disjoint_separator(acc: &mut String, rest: &str) {
+    if acc.ends_with(char::is_whitespace) || rest.starts_with(char::is_whitespace) {
+        return;
+    }
+    if rest.starts_with('#') {
+        acc.push_str("\n\n");
+        return;
+    }
+    let last_token = acc.split_whitespace().last().unwrap_or("");
+    if last_token.contains("://") || last_token.contains('/') || last_token.contains('\\') {
+        return;
+    }
+    let prev_joinable = acc.chars().last().is_some_and(|c| {
+        c.is_alphanumeric() || matches!(c, '.' | '!' | '?' | ':' | ';' | ')' | ']')
+    });
+    let next_joinable = rest.chars().next().is_some_and(char::is_alphanumeric);
+    if prev_joinable && next_joinable {
+        acc.push(' ');
+    }
 }
 
 fn assemble_parent_record(

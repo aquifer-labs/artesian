@@ -68,6 +68,10 @@ impl McpLog {
         self.append("shutdown reason=stdin-eof");
     }
 
+    pub(crate) fn shutdown_before_init(&self) {
+        self.append("shutdown reason=stdin-eof-before-init");
+    }
+
     pub(crate) fn transport_error(&self, error: &dyn std::fmt::Display) {
         self.append(&format!("error transport/serve failed: {error}"));
     }
@@ -84,6 +88,29 @@ impl McpLog {
             let _ = file.write_all(line.as_bytes());
         }
     }
+}
+
+/// Returns `true` when `serve_stdio` ended because the client closed stdin before completing the
+/// MCP `initialize` handshake (clean EOF, not a mid-session transport or protocol failure).
+pub(crate) fn is_pre_init_eof(error: &anyhow::Error) -> bool {
+    let mut has_unexpected_eof = false;
+    let mut mentions_initialize = false;
+    for cause in error.chain() {
+        let text = cause.to_string().to_ascii_lowercase();
+        if text.contains("connection closed: initialize request") {
+            return true;
+        }
+        if text.contains("initialize") {
+            mentions_initialize = true;
+        }
+        if cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
+        {
+            has_unexpected_eof = true;
+        }
+    }
+    has_unexpected_eof && mentions_initialize
 }
 
 fn default_log_path() -> Option<PathBuf> {
@@ -137,10 +164,38 @@ mod tests {
         let path = dir.join("mcp.log");
         let log = McpLog::open(&path).expect("open should succeed");
         log.shutdown_clean();
+        log.shutdown_before_init();
         log.transport_error(&anyhow::anyhow!("boom"));
         let contents = fs::read_to_string(&path).unwrap();
-        assert!(contents.contains("shutdown reason=stdin-eof"));
+        assert!(contents.contains("shutdown reason=stdin-eof\n"));
+        assert!(contents.contains("shutdown reason=stdin-eof-before-init\n"));
         assert!(contents.contains("error transport/serve failed: boom"));
+    }
+
+    #[test]
+    fn classifies_pre_init_stdin_eof_without_masking_real_errors() {
+        let closed = anyhow::anyhow!("connection closed: initialize request");
+        assert!(is_pre_init_eof(&closed));
+
+        let wrapped = closed.context("stdio transport exited");
+        assert!(is_pre_init_eof(&wrapped));
+
+        let unexpected_eof = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof",
+        ))
+        .context("initialize request");
+        assert!(is_pre_init_eof(&unexpected_eof));
+
+        let mid_session_eof = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "broken pipe",
+        ));
+        assert!(!is_pre_init_eof(&mid_session_eof));
+
+        let protocol_err =
+            anyhow::anyhow!("expect initialized request, but received: Some(Request(ping))");
+        assert!(!is_pre_init_eof(&protocol_err));
     }
 
     #[test]
