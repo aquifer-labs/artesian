@@ -20,7 +20,7 @@ description: Artesian memory rules, 4-tool quick ref, 7 Laws, annotation fencing
 
 - `memory_context(query, project, mode?, limit?, used_ids?)` — compact packet (`mode`: `hybrid`|`local`|`global`|`drift`).
 - `memory_find(query, project, compact?, max_chars?, record_kind?, task_id?, mode?, used_ids?)` — ranked recall (`latest_only=true`).
-- `memory_store(content, project, record_kind, evidence_ref?, task_id?, tags?, okf_type?, used_ids?)` — atomic claim (`state`|`history`|`record`; `record` requires `evidence_ref`).
+- `memory_store(content, project, record_kind, evidence_ref?, task_id?, tags?, concept_type?, used_ids?)` — atomic claim (`state`|`history`|`record`; `record` requires `evidence_ref`; `okf_type` alias accepted).
 - `memory_revise(node_id, content, project, record_kind?, evidence_ref?, task_id?, used_ids?)` — ADD-only revision (`supersedes_id`).
 
 Load skill `artesian-memory` for `memory_link`, `memory_history`, `memory_retract`, `memory_timeline`, `okf_*`, `global`/`drift`, and work-item spine recipes.
@@ -29,7 +29,7 @@ Load skill `artesian-memory` for `memory_link`, `memory_history`, `memory_retrac
 
 1. **Atomic claims**: One concise fact/decision/invariant per record; no transcripts.
 2. **8 predicates**: `supersedes`, `contradicts`, `corroborates`, `extends`, `complements`, `derived_from`, `evidenced_by`, `part_of`.
-3. **Structured scoping**: Explicit `project` (or `shared`), `record_kind`, `task_id`/`WorkItemKey`, `okf_type`. `record` requires `evidence_ref`.
+3. **Structured scoping**: Explicit `project` (or `shared`), `record_kind`, `task_id`/`WorkItemKey`, `concept_type` (`okf_type` alias). `record` requires `evidence_ref`.
 4. **No fake human verification**: Never mark inferred claims confirmed/approved without explicit confirmation.
 5. **ADD-only history**: Never overwrite/delete; revise via `supersedes_id`/`superseded_by`.
 6. **Current view default**: `latest_only=true` skips archived/retracted/superseded rows.

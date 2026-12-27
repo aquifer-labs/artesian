@@ -107,17 +107,28 @@ impl From<BackendArg> for MemoryBackendKind {
     }
 }
 
-/// Parse `artesian-mcp` arguments and serve the configured transport.
+/// Parse `artesian-mcp` arguments from the process environment and serve the configured transport.
 pub async fn run() -> anyhow::Result<()> {
+    run_with_args(env::args_os()).await
+}
+
+/// Parse `artesian-mcp` arguments from `raw_args` (including `argv[0]`) and serve the configured transport.
+pub async fn run_with_args<I, T>(raw_args: I) -> anyhow::Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let raw_args: Vec<std::ffi::OsString> = raw_args.into_iter().map(Into::into).collect();
     #[cfg(unix)]
-    if std::env::args_os()
+    if raw_args
+        .iter()
         .skip(1)
-        .eq([std::ffi::OsString::from(aquifer::INFERENCE_WORKER_ARG)])
+        .eq([&std::ffi::OsString::from(aquifer::INFERENCE_WORKER_ARG)])
     {
         return Ok(aquifer::run_inference_worker(headgate::count_tokens)?);
     }
     aquifer::enable_shared_inference();
-    let args = Args::parse();
+    let args = Args::parse_from(raw_args);
     anyhow::ensure!(
         !args.allow_skill_execution || matches!(args.transport, TransportArg::Stdio),
         "--allow-skill-execution requires stdio"
@@ -171,6 +182,12 @@ pub async fn run() -> anyhow::Result<()> {
         Err(error) if crate::mcplog::is_pre_init_eof(error) => {
             if let Some(log) = &log {
                 log.shutdown_before_init();
+            }
+            Ok(())
+        }
+        Err(error) if crate::mcplog::is_pre_init_notification(error) => {
+            if let Some(log) = &log {
+                log.shutdown_before_init_notification();
             }
             Ok(())
         }

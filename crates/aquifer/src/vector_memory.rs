@@ -541,6 +541,19 @@ impl VectorMemoryConfig {
     }
 }
 
+/// Wall-clock phase timings captured during the most recent `VectorMemoryBackend::find` call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindPhaseTimings {
+    pub embed_ms: u64,
+    pub search_ms: u64,
+    pub rerank_ms: Option<u64>,
+    pub rerank_fallback: bool,
+}
+
+fn elapsed_ms_u64(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 pub struct VectorMemoryBackend<V: VectorStore> {
     store: V,
     config: VectorMemoryConfig,
@@ -551,6 +564,7 @@ pub struct VectorMemoryBackend<V: VectorStore> {
     entity_index: Arc<Mutex<EntityIndex>>,
     episode_index: Arc<Mutex<EpisodeIndex>>,
     parent_samples: Arc<Mutex<ParentSizeSamples>>,
+    last_find_timings: Arc<Mutex<Option<FindPhaseTimings>>>,
 }
 
 impl<V: VectorStore> VectorMemoryBackend<V> {
@@ -573,7 +587,23 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             entity_index: Arc::new(Mutex::new(EntityIndex::new())),
             episode_index: Arc::new(Mutex::new(EpisodeIndex::new())),
             parent_samples: Arc::new(Mutex::new(ParentSizeSamples::default())),
+            last_find_timings: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Return wall-clock phase timings from the most recent `find` call on this backend instance.
+    pub fn last_find_timings(&self) -> Option<FindPhaseTimings> {
+        *self
+            .last_find_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record_find_timings(&self, timings: FindPhaseTimings) {
+        *self
+            .last_find_timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timings);
     }
 
     /// Scope `SessionLaneLock` files to a rooted directory instead of user cache.
@@ -732,7 +762,19 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         query: &MemoryQuery,
         filter: Filter,
     ) -> MemoryResult<Vec<SearchHit>> {
+        let mut embed_ms = 0u64;
+        self.vector_hits_timed(query, filter, &mut embed_ms).await
+    }
+
+    async fn vector_hits_timed(
+        &self,
+        query: &MemoryQuery,
+        filter: Filter,
+        embed_ms: &mut u64,
+    ) -> MemoryResult<Vec<SearchHit>> {
+        let embed_started = Instant::now();
         let vector = self.embedder.embed_query(&query.text)?;
+        *embed_ms = embed_ms.saturating_add(elapsed_ms_u64(embed_started));
         let hits = self
             .store
             .search(
@@ -753,6 +795,54 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             query.include_retracted,
             query_requests_session_records(query),
         )
+    }
+
+    async fn hybrid_rrf_timed(
+        &self,
+        keyword_query: MemoryQuery,
+        vector_query: MemoryQuery,
+        options: RrfOptions,
+        embed_ms: &mut u64,
+    ) -> MemoryResult<Vec<SearchHit>> {
+        if !self
+            .prepare_read_for(vector_query.track_access.or(keyword_query.track_access))
+            .await?
+        {
+            return Ok(Vec::new());
+        }
+        if self.store.capabilities().supports_server_side_hybrid {
+            let embed_started = Instant::now();
+            let vector = self.embedder.embed_query(&vector_query.text)?;
+            *embed_ms = embed_ms.saturating_add(elapsed_ms_u64(embed_started));
+            let hits = self
+                .store
+                .search(
+                    &self.config.collection,
+                    VectorSearch {
+                        vector: Some(vector),
+                        text: Some(keyword_query.text),
+                        filter: filter_from_query(&vector_query),
+                        limit: options.limit,
+                        source: VectorSearchSource::Hybrid,
+                    },
+                )
+                .await?;
+            return vector_hits_to_memory_hits(
+                hits,
+                SearchSource::Hybrid,
+                vector_query.include_archived,
+                vector_query.include_retracted,
+                query_requests_session_records(&vector_query),
+            );
+        }
+
+        let keyword_hits = self
+            .keyword_hits(&keyword_query, filter_from_query(&keyword_query))
+            .await?;
+        let vector_hits = self
+            .vector_hits_timed(&vector_query, filter_from_query(&vector_query), embed_ms)
+            .await?;
+        Ok(self.fuse_hits(&[keyword_hits, vector_hits], options, &keyword_query.text))
     }
 
     async fn keyword_hits(
@@ -2048,6 +2138,8 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 || self.config.knowledge_update_supersession
                 || self.config.episode_context_window > 0;
 
+            let mut embed_ms = 0u64;
+            let search_started = Instant::now();
             let mut raw_hits = if !query.node_ids.is_empty() {
                 self.find_node_ids_hits(&pool_query, options).await?
             } else if let Some(node_id) = &query.node_id {
@@ -2060,8 +2152,13 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 self.find_filter_only_hits(&pool_query).await?
             } else if !signals_active {
                 // Fast path: existing 2-channel hybrid RRF (uses server-side if available).
-                self.hybrid_rrf(pool_query.clone(), pool_query.clone(), options)
-                    .await?
+                self.hybrid_rrf_timed(
+                    pool_query.clone(),
+                    pool_query.clone(),
+                    options,
+                    &mut embed_ms,
+                )
+                .await?
             } else {
                 // Signal path: client-side multi-channel RRF + post-processing.
                 if !self.prepare_read_for(pool_query.track_access).await? {
@@ -2070,7 +2167,8 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 let filter = filter_from_query(&pool_query);
                 let mut channels: Vec<Vec<SearchHit>> = vec![
                     self.keyword_hits(&pool_query, filter.clone()).await?,
-                    self.vector_hits(&pool_query, filter).await?,
+                    self.vector_hits_timed(&pool_query, filter, &mut embed_ms)
+                        .await?,
                 ];
 
                 let filtered = query.has_tag_filter() || query.record_kind.is_some();
@@ -2152,12 +2250,37 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                 hits
             };
 
+            let search_ms = elapsed_ms_u64(search_started).saturating_sub(embed_ms);
+            let mut rerank_ms = None;
+            let mut rerank_fallback = false;
             if rerank_active {
                 if let Some(reranker) = &self.reranker {
                     let rerank_limit = if mmr_active { pool_limit } else { query.limit };
-                    raw_hits = reranker.rerank(&query.text, raw_hits, rerank_limit)?;
+                    let fallback_hits = raw_hits.clone();
+                    let rerank_started = Instant::now();
+                    match reranker.rerank(&query.text, raw_hits, rerank_limit) {
+                        Ok(reranked) => {
+                            rerank_ms = Some(elapsed_ms_u64(rerank_started));
+                            raw_hits = reranked;
+                        }
+                        Err(error) => {
+                            rerank_ms = Some(elapsed_ms_u64(rerank_started));
+                            rerank_fallback = true;
+                            eprintln!(
+                                "artesian: reranker failed ({error}); falling back to hybrid RRF top-{rerank_limit} hits"
+                            );
+                            raw_hits = fallback_hits;
+                            raw_hits.truncate(rerank_limit);
+                        }
+                    }
                 }
             }
+            self.record_find_timings(FindPhaseTimings {
+                embed_ms,
+                search_ms,
+                rerank_ms,
+                rerank_fallback,
+            });
 
             if mmr_active {
                 raw_hits = crate::mmr_diversify_when_large(
@@ -2371,43 +2494,9 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
         options: RrfOptions,
     ) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
         async move {
-            if !self
-                .prepare_read_for(vector_query.track_access.or(keyword_query.track_access))
-                .await?
-            {
-                return Ok(Vec::new());
-            }
-            if self.store.capabilities().supports_server_side_hybrid {
-                let vector = self.embedder.embed_query(&vector_query.text)?;
-                let hits = self
-                    .store
-                    .search(
-                        &self.config.collection,
-                        VectorSearch {
-                            vector: Some(vector),
-                            text: Some(keyword_query.text),
-                            filter: filter_from_query(&vector_query),
-                            limit: options.limit,
-                            source: VectorSearchSource::Hybrid,
-                        },
-                    )
-                    .await?;
-                return vector_hits_to_memory_hits(
-                    hits,
-                    SearchSource::Hybrid,
-                    vector_query.include_archived,
-                    vector_query.include_retracted,
-                    query_requests_session_records(&vector_query),
-                );
-            }
-
-            let keyword_hits = self
-                .keyword_hits(&keyword_query, filter_from_query(&keyword_query))
-                .await?;
-            let vector_hits = self
-                .vector_hits(&vector_query, filter_from_query(&vector_query))
-                .await?;
-            Ok(self.fuse_hits(&[keyword_hits, vector_hits], options, &keyword_query.text))
+            let mut embed_ms = 0u64;
+            self.hybrid_rrf_timed(keyword_query, vector_query, options, &mut embed_ms)
+                .await
         }
         .boxed()
     }
@@ -7298,5 +7387,171 @@ mod tests {
             .map(|h| h.record.node_id.as_str())
             .collect();
         assert_eq!(session_ids, vec!["node:ok", "node:sess", "node:s2"]);
+    }
+
+    #[tokio::test]
+    async fn find_fails_open_on_reranker_error_and_records_timings() {
+        struct ConstEmbedder;
+        impl TextEmbedder for ConstEmbedder {
+            fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+            fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0])
+            }
+        }
+        #[derive(Clone, Default)]
+        struct SimpleStore(Arc<Mutex<std::collections::BTreeMap<String, VectorPoint>>>);
+        impl VectorStore for SimpleStore {
+            fn ensure_collection(&self, _: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_index(
+                &self,
+                _: &str,
+                _: PayloadIndex,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn upsert(&self, _: &str, points: Vec<VectorPoint>) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut map = self.0.lock().expect("lock");
+                for point in points {
+                    map.insert(point.id.clone(), point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn get(
+                &self,
+                _: &str,
+                point_id: &str,
+            ) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+                let v = self.0.lock().expect("lock").get(point_id).cloned();
+                async move { Ok(v) }.boxed()
+            }
+            fn search(
+                &self,
+                _: &str,
+                search: VectorSearch,
+            ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+                let hits = self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &search.filter))
+                    .take(search.limit)
+                    .map(|p| VectorSearchHit {
+                        point: p.clone(),
+                        score: 1.0,
+                    })
+                    .collect();
+                async move { Ok(hits) }.boxed()
+            }
+            fn visit_payloads<'a>(
+                &'a self,
+                _: &str,
+                filter: Filter,
+                visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                let points: Vec<_> = self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &filter))
+                    .cloned()
+                    .collect();
+                for point in points {
+                    if let Err(err) = visit(point) {
+                        return async move { Err(err) }.boxed();
+                    }
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                crate::VectorStoreCapabilities::default()
+            }
+            fn delete_points(&self, _: &str, ids: &[String]) -> BoxFuture<'_, MemoryResult<usize>> {
+                let mut map = self.0.lock().expect("lock");
+                let mut n = 0;
+                for id in ids {
+                    if map.remove(id).is_some() {
+                        n += 1;
+                    }
+                }
+                async move { Ok(n) }.boxed()
+            }
+        }
+        struct FailingReranker;
+        impl crate::Reranker for FailingReranker {
+            fn rerank(
+                &self,
+                _query: &str,
+                _hits: Vec<SearchHit>,
+                _limit: usize,
+            ) -> MemoryResult<Vec<SearchHit>> {
+                Err(MemoryError::BackendUnavailable("rerank timeout".into()))
+            }
+        }
+        struct OkReranker;
+        impl crate::Reranker for OkReranker {
+            fn rerank(
+                &self,
+                _query: &str,
+                mut hits: Vec<SearchHit>,
+                limit: usize,
+            ) -> MemoryResult<Vec<SearchHit>> {
+                hits.truncate(limit);
+                Ok(hits)
+            }
+        }
+
+        let store = SimpleStore::default();
+        let mut cfg = VectorMemoryConfig::new("rerank-fallback")
+            .with_rerank(true)
+            .with_rerank_candidates(5);
+        cfg.dimensions = 3;
+        cfg.embedding_model = "fixed".into();
+
+        let backend =
+            VectorMemoryBackend::with_embedder(store.clone(), cfg.clone(), Arc::new(ConstEmbedder))
+                .unwrap()
+                .with_reranker(Arc::new(FailingReranker));
+
+        for idx in 0..4 {
+            let mut memory = StoreMemory::atom(format!("rerank fallback item {idx}"));
+            memory.node_id = Some(format!("rf-{idx}"));
+            memory.project = Some("proj-rf".into());
+            backend.store(memory).await.unwrap();
+        }
+
+        let hits = backend
+            .find(
+                MemoryQuery::new("rerank fallback")
+                    .with_project("proj-rf")
+                    .with_limit(2),
+            )
+            .await
+            .expect("find must fail open when reranker errors");
+        assert_eq!(hits.len(), 2);
+        let timings = backend.last_find_timings().expect("timings recorded");
+        assert!(timings.rerank_fallback);
+        assert!(timings.rerank_ms.is_some());
+
+        let ok_backend = VectorMemoryBackend::with_embedder(store, cfg, Arc::new(ConstEmbedder))
+            .unwrap()
+            .with_reranker(Arc::new(OkReranker));
+        let ok_hits = ok_backend
+            .find(
+                MemoryQuery::new("rerank fallback")
+                    .with_project("proj-rf")
+                    .with_limit(2),
+            )
+            .await
+            .expect("find with healthy reranker should succeed");
+        assert_eq!(ok_hits.len(), 2);
+        let ok_timings = ok_backend.last_find_timings().expect("ok timings recorded");
+        assert!(!ok_timings.rerank_fallback);
+        assert!(ok_timings.rerank_ms.is_some());
     }
 }

@@ -9,6 +9,13 @@ by default (**4 Core Eager**: `memory.context`, `memory.store`, `memory.revise`,
 scope-bound candidate queue). It runs on Apple silicon macOS and x86-64 Linux (glibc 2.39 or later)
 and needs Python 3.9 or later for its shared release launcher. [Pi installation](pi.md).
 
+> **Use the built-in MCP server — never write a custom wrapper.** Artesian already ships an
+> official stdio/HTTP MCP server inside the unified `artesian` binary (`artesian-mcp` symlink or
+> **`artesian mcp`** subcommand). Do not build a custom Python, Node, or shell MCP wrapper around
+> the CLI. **Do NOT build a proxy MCP gateway or duplicate SQLite catalog on top of `artesian-mcp`
+> for multi-project access control — per-project scoping (`project`), `[memory.collections.<name>]`,
+> and `access = "read-only" | "read-write"` are built directly into `artesian.toml`.**
+
 ## Install
 
 Install the plugin in Antigravity with the CLI.
@@ -65,6 +72,7 @@ location. [Backend configuration](onboarding.md).
 | Toolset | Tools |
 | --- | --- |
 | `minimal` | `memory.find` and `memory.store` (**2** tools) |
+| `core` *(recommended daily)* | `memory.context`, `memory.find`, `memory.store`, `memory.revise`, `memory.link`, `memory.history`, `memory.retract`, `memory.mark_used` (**8** tools) |
 | `memory` (default) | All **41** local memory/OKF tools — **4 Core Eager** (`memory.context`, `memory.store`, `memory.revise`, `memory.find`) + **37 Secondary Lazy** |
 | `full` | All **61** tools (`41` memory/OKF + `20` orchestration & team tools) |
 

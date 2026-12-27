@@ -10,6 +10,15 @@ memory and unrelated configuration.
 
 ## 1. Repository Map (14 Workspace Crates)
 
+> **Built-in MCP server:** Artesian ships its MCP server directly inside `crates/artesian-mcp` and
+> the unified `artesian` binary (`artesian-mcp` symlink or **`artesian mcp`** subcommand). Do
+> **not** write a custom MCP wrapper around the CLI. **Do NOT build a proxy MCP gateway or duplicate
+> SQLite catalog on top of `artesian-mcp` for multi-project access control — per-project scoping
+> (`project`), `[memory.collections.<name>]`, and `access = "read-only" | "read-write"` are built
+> directly into `artesian.toml`.** If the user did not specify defaults, ask at
+> most 3 short multiple-choice questions (storage, harness + `core`/`memory` toolset, rules +
+> tracker) before running `--dry-run`.
+
 | Crate | Role |
 | --- | --- |
 | `crates/artesian` | Umbrella facade crate |
@@ -21,8 +30,8 @@ memory and unrelated configuration.
 | `crates/flume` | Multi-agent teams over shared scoped memory |
 | `crates/gauge` | Recall and agentic (`memory-guides-action`) eval harness |
 | `crates/sandbox` | Optional Docker isolation |
-| `crates/artesian-mcp` | MCP server (`Minimal = 2`, `Memory = 41`, `Full = 61`) |
-| `crates/artesian-cli` | `artesian` CLI (`init`, `onboard`, `memory`, `hooks`, `tokens`, `doctor`, `update`) |
+| `crates/artesian-mcp` | Built-in MCP server (`Minimal = 2`, `Core = 8`, `Memory = 41`, `Full = 61`) |
+| `crates/artesian-cli` | `artesian` CLI (`init`, `onboard`, `mcp`, `memory`, `hooks`, `tokens`, `doctor`, `update`) |
 | `crates/artesian-bench` | Benchmark runners |
 | `crates/artesian-process-agent` | Subprocess agent bridge |
 | `crates/artesian-test-support` | Shared test fixtures |
@@ -117,14 +126,16 @@ Brownfield onboarding splices a **profile-specific** Artesian block between HTML
 
 ---
 
-## 5. Shipped MCP Tool Registry: `4` Core Eager / `37` Secondary Lazy
+## 5. Shipped MCP Tool Registry (`minimal` / `core` / `memory` / `full`)
 
-Derived directly from `crates/artesian-mcp/src/lib.rs` (`CORE_EAGER_TOOLS` and `ORCHESTRATION_TOOLS`):
+Derived directly from `crates/artesian-mcp/src/lib.rs` (`CORE_TOOLSET_TOOLS`, `CORE_EAGER_TOOLS`,
+and `ORCHESTRATION_TOOLS`):
 
 | Toolset (`plugin_toolset`) | Total | Exposure Split |
 | --- | ---: | --- |
 | `minimal` | **2** | `memory.find`, `memory.store` |
-| `memory` *(default)* | **41** | **4 Core Eager** (`memory.context`, `memory.store`, `memory.revise`, `memory.find`) + **37 Secondary Lazy** (`tools.find` discovers them) |
+| `core` *(recommended daily)* | **8** | `memory.context`, `memory.find`, `memory.store`, `memory.revise`, `memory.link`, `memory.history`, `memory.retract`, `memory.mark_used` |
+| `memory` *(plugin default)* | **41** | **4 Core Eager** (`memory.context`, `memory.store`, `memory.revise`, `memory.find`) + **37 Secondary Lazy** (`tools.find` discovers them) |
 | `full` | **61** | All `41` memory/OKF tools + `20` orchestration & team tools |
 
 Keeping only 4 core tools eager avoids ~6,000 tokens of per-session schema overhead while still

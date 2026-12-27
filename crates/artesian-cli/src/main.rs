@@ -53,9 +53,10 @@ use flume::{
 };
 use headgate::{
     Headgate, HeadgateConfig, LifecycleEntry, MemoryRecallStore, RecallStore, SnapshotEntry,
-    TelemetryV2Rollup, WorkingContextBundle, WorkingContextSnapshot, count_tokens,
-    load_savings_rollup, load_telemetry_v2_rollup, qualify_legacy_checkpoint,
-    record_hook_telemetry, record_savings,
+    TelemetryV2Rollup, TokenSavingsMetadata, WorkingContextBundle, WorkingContextSnapshot,
+    count_tokens, load_savings_rollup, load_telemetry_v2_rollup, qualify_legacy_checkpoint,
+    record_hook_telemetry, record_hook_telemetry_with_tokens, record_mark_used_telemetry,
+    record_savings, record_savings_with_metadata,
 };
 use headrace::{
     ClaimRequest, CommandVerifier, FilesTaskStore, NewTask, TaskKind, TaskStore, VectorTaskStore,
@@ -623,6 +624,13 @@ enum Command {
         /// Internal flag used after Homebrew upgrades to run reconciliation from the new binary.
         #[arg(long, hide = true)]
         skip_brew: bool,
+    },
+    /// Run the built-in Artesian MCP server (stdio or HTTP; alias for `artesian-mcp`).
+    #[command(disable_help_flag = true)]
+    Mcp {
+        /// Arguments forwarded verbatim to `artesian-mcp` (run `artesian mcp --help`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
     },
 }
 
@@ -2422,6 +2430,12 @@ async fn main() -> Result<()> {
             report_only,
             skip_brew,
         } => update::update(!no_restart_stale, report_only, skip_brew),
+        Command::Mcp { args } => {
+            artesian_mcp::cli::run_with_args(
+                std::iter::once(OsString::from("artesian-mcp")).chain(args),
+            )
+            .await
+        }
     }
 }
 
@@ -5341,11 +5355,15 @@ async fn memory(command: MemoryCommand, raw_args: &[OsString]) -> Result<()> {
                 );
             }
             if !no_track_access {
-                record_savings(
+                let metadata = TokenSavingsMetadata::default()
+                    .with_project(&project)
+                    .with_hits(hits.len());
+                record_savings_with_metadata(
                     "memory.context",
                     &memory_config.collection,
                     index_returned_tokens + hits_baseline,
                     index_baseline_tokens + hits_baseline,
+                    metadata,
                     memory_config.track_savings,
                 );
             }
@@ -6129,6 +6147,11 @@ struct HookInput {
     transcript_path: Option<String>,
     #[serde(alias = "prompt", alias = "lastUserInput")]
     last_user_input: Option<String>,
+    #[serde(alias = "assistantMessage")]
+    assistant_message: Option<serde_json::Value>,
+    #[serde(alias = "lastAssistantMessage")]
+    last_assistant_message: Option<serde_json::Value>,
+    response: Option<serde_json::Value>,
     #[serde(alias = "invocationNum")]
     invocation_num: Option<u64>,
     #[serde(alias = "continuationActive")]
@@ -6138,6 +6161,20 @@ struct HookInput {
     #[allow(dead_code)]
     #[serde(alias = "artifactDirectoryPath")]
     artifact_dir: Option<String>,
+}
+
+impl HookInput {
+    fn assistant_message_text(&self) -> Option<&str> {
+        [
+            self.assistant_message.as_ref(),
+            self.last_assistant_message.as_ref(),
+            self.response.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .find(|text| !text.trim().is_empty())
+    }
 }
 
 fn hook_elapsed_ms(started: std::time::Instant) -> u64 {
@@ -6482,13 +6519,14 @@ async fn harness_session_start(
             return Ok(());
         };
         let context = format_compact_recovery_markdown(&anchor, HOOK_RECOVERY_MAX_CHARS);
-        record_hook_telemetry(
+        record_hook_telemetry_with_tokens(
             harness_name,
             "session-start",
             Some(&project),
             true,
             false,
             hook_elapsed_ms(started),
+            count_tokens(&context),
         );
         println!(
             "{}",
@@ -6528,13 +6566,14 @@ async fn harness_session_start(
     if let (Some(dir), Some(sid)) = (state_dir.as_deref(), session_id) {
         hook_filters::save_hook_session_state(dir, sid, &mut state, now);
     }
-    record_hook_telemetry(
+    record_hook_telemetry_with_tokens(
         harness_name,
         "session-start",
         Some(&project),
         true,
         false,
         hook_elapsed_ms(started),
+        count_tokens(&context),
     );
     println!(
         "{}",
@@ -6773,17 +6812,17 @@ async fn passive_mark_used_from_turn(
     backend: Option<&Arc<dyn MemoryBackend>>,
     state: &mut hook_filters::HookSessionState,
     assistant_text: &str,
-) -> bool {
+) -> usize {
     let matched = hook_filters::match_recalled_hints(&state.recalled_hints, assistant_text);
     if matched.is_empty() {
-        return false;
+        return 0;
     }
     let Some(backend) = backend else {
-        return false;
+        return 0;
     };
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(HOOK_STOP_MARK_USED_TIMEOUT_MS);
-    let mut marked_any = false;
+    let mut marked_count = 0usize;
     for node_id in matched {
         if tokio::time::Instant::now() >= deadline {
             break;
@@ -6799,10 +6838,10 @@ async fn passive_mark_used_from_turn(
             {
                 hint.used = true;
             }
-            marked_any = true;
+            marked_count += 1;
         }
     }
-    marked_any
+    marked_count
 }
 
 async fn harness_prompt_submit(
@@ -6917,13 +6956,14 @@ async fn harness_prompt_submit(
     if let (Some(dir), Some(sid)) = (state_dir.as_deref(), session_id) {
         hook_filters::save_hook_session_state(dir, sid, &mut state, now);
     }
-    record_hook_telemetry(
+    record_hook_telemetry_with_tokens(
         harness_name,
         "prompt-submit",
         Some(&project),
         true,
         false,
         hook_elapsed_ms(started),
+        count_tokens(&context),
     );
     if harness_name == "antigravity" {
         println!(
@@ -6994,7 +7034,7 @@ async fn run_smart_stop(
     };
     let mut state_dirty = false;
 
-    let (assistant_text, has_memory_write) = input
+    let (transcript_assistant_text, has_memory_write) = input
         .transcript_path
         .as_deref()
         .map(Path::new)
@@ -7003,14 +7043,27 @@ async fn run_smart_stop(
         })
         .map(|tail| hook_filters::extract_assistant_turn_from_transcript_tail(&tail))
         .unwrap_or_default();
+    let assistant_text = if transcript_assistant_text.trim().is_empty() {
+        input.assistant_message_text().unwrap_or("").to_string()
+    } else {
+        transcript_assistant_text
+    };
 
     let backend_handle = if !state.recalled_hints.is_empty() && !assistant_text.trim().is_empty() {
         open_memory_backend(&memory).ok()
     } else {
         None
     };
-    if passive_mark_used_from_turn(backend_handle.as_ref(), &mut state, &assistant_text).await {
+    let marked_count =
+        passive_mark_used_from_turn(backend_handle.as_ref(), &mut state, &assistant_text).await;
+    if marked_count > 0 {
         state_dirty = true;
+        record_mark_used_telemetry(
+            harness_name,
+            "memory.mark_used",
+            Some(&project),
+            marked_count,
+        );
     }
 
     if update_anchor && !is_non_anchor_prompt(prompt) {
@@ -7063,13 +7116,20 @@ async fn run_smart_stop(
     if state_dirty && let (Some(dir), Some(sid)) = (state_dir.as_deref(), session_id) {
         hook_filters::save_hook_session_state(dir, sid, &mut state, now);
     }
-    record_hook_telemetry(
+    let acted = emit_nudge || marked_count > 0;
+    let nudge_tokens = if emit_nudge {
+        count_tokens(hook_filters::HOOK_STOP_NUDGE_REASON)
+    } else {
+        0
+    };
+    record_hook_telemetry_with_tokens(
         harness_name,
         "stop",
         Some(&project),
-        emit_nudge,
-        !emit_nudge,
+        acted,
+        !acted,
         hook_elapsed_ms(started),
+        nudge_tokens,
     );
     Ok(emit_nudge.then(|| hook_filters::HOOK_STOP_NUDGE_REASON.to_string()))
 }
@@ -7159,13 +7219,14 @@ async fn antigravity_session_start(
         println!("{{}}");
         return Ok(());
     };
-    record_hook_telemetry(
+    record_hook_telemetry_with_tokens(
         "antigravity",
         "session-start",
         Some(&project),
         true,
         false,
         hook_elapsed_ms(started),
+        count_tokens(&message),
     );
     println!(
         "{}",
@@ -10899,7 +10960,7 @@ agent = "claude-code"
             ),
         )
         .await;
-        assert!(marked);
+        assert_eq!(marked, 1);
         let updated = backend
             .get_node(&stored_inv.node_id)
             .await
@@ -10913,8 +10974,30 @@ agent = "claude-code"
             &format!("Still respecting {}.", stored_inv.node_id),
         )
         .await;
-        assert!(!marked_again, "already consumed hint must not double-count");
+        assert_eq!(
+            marked_again, 0,
+            "already consumed hint must not double-count"
+        );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hook_input_handles_structured_response_and_duplicate_assistant_fields() {
+        let structured: HookInput = serde_json::from_str(
+            r#"{"session_id":"s1","rootConversationId":"r1","cwd":"/work","response":{"text":"ignored"}}"#,
+        )
+        .expect("structured response object must not drop HookInput");
+        assert_eq!(structured.session_id.as_deref(), Some("s1"));
+        assert_eq!(structured.root_session_id.as_deref(), Some("r1"));
+        assert_eq!(structured.cwd.as_deref(), Some("/work"));
+        assert_eq!(structured.assistant_message_text(), None);
+
+        let dup: HookInput = serde_json::from_str(
+            r#"{"session_id":"s2","assistantMessage":"inline text","response":"fallback text"}"#,
+        )
+        .expect("duplicate assistant aliases must not drop HookInput");
+        assert_eq!(dup.session_id.as_deref(), Some("s2"));
+        assert_eq!(dup.assistant_message_text(), Some("inline text"));
     }
 
     #[test]

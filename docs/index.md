@@ -12,7 +12,7 @@ hide:
   <p class="art-tagline">
     An open, portable, governed memory control plane for AI agents.
   </p>
-  <p class="art-sub">Spillway Profile · 7 Laws · OKF v0.3 &amp; OCF v0.2.1 · Release v0.8.4</p>
+  <p class="art-sub">Spillway Profile · 7 Laws · OKF v0.3 &amp; OCF v0.2.1 · Release v0.8.5</p>
   <div class="art-actions">
     <a href="onboarding/" class="md-button md-button--primary">Get started</a>
     <a href="memory-constitution/" class="md-button">7 Laws</a>
@@ -39,20 +39,21 @@ hide:
 
 === "MCP drop-in"
 
-    Add to `claude_desktop_config.json` or your MCP settings:
+    Artesian ships a built-in MCP server (`artesian-mcp` or `artesian mcp`) — do **not** write a
+    custom wrapper around the CLI. Add to your MCP settings:
 
     ```jsonc
     {
       "artesian-memory": {
-        "command": "artesian-mcp",
-        "args": ["--config", "artesian.toml"]
+        "command": "artesian",
+        "args": ["mcp", "--config", "artesian.toml", "--plugin-memory", "--plugin-toolset", "core"]
       }
     }
     ```
 
-    Shipped `crates/artesian-mcp/src/lib.rs` registry: **`minimal` = 2**, **`memory` = 41**
-    (**4 Core Eager**: `memory.context`, `memory.store`, `memory.revise`, `memory.find` +
-    **37 Secondary Lazy**), **`full` = 61**.
+    Shipped `crates/artesian-mcp/src/lib.rs` registry: **`minimal` = 2**, **`core` = 8**
+    *(recommended daily)*, **`memory` = 41** (**4 Core Eager** + **37 Secondary Lazy**),
+    **`full` = 61**.
 
 ---
 
@@ -123,8 +124,8 @@ hide:
 
 | Component | Target Version | Role |
 | --- | --- | --- |
-| `artesian` | **`v0.8.4`** | Context governor & memory engine (`14` crates) |
-| `arisoo` | **`v0.5.1`** | Lakehouse & read-only Memory Observatory |
+| `artesian` | **`v0.8.5`** | Context governor & memory engine (`14` crates) |
+| `arisoo` | **`v0.5.3`** | Lakehouse & read-only Memory Observatory |
 | `ocf` | **`v0.2.1`** | Open Committed-state Format specification |
 | `piaduct` | **`v0.0.7`** | Pi integration bridge |
 | `artesian-langchain` | **`v0.2.0`** | LangChain / LangGraph adapter |

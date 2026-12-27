@@ -30,8 +30,60 @@
 
 Artesian governs what one agent loop holds in force: what enters the context (a qualify-gate), what it costs (a token budget), what survives compaction and disconnects (scoped anchors + committed state), and **why** — every admit/reject decision in an append-only audit log. Memory stays small, boundary-isolated, and survivable — the agent **acts on what it knows** instead of re-reading everything it has ever stored.
 
-> **Release line:** **`v0.8.4`**. Sibling ecosystem: **`arisoo v0.5.3`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
+> **Release line:** **`v0.8.5`**. Sibling ecosystem: **`arisoo v0.5.3`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
 > **Upstream standard pins** ([`crates/aquifer/okf-upstream.lock.toml`](crates/aquifer/okf-upstream.lock.toml)): Open Knowledge Format `v0.3` @ `527e81aff55992be21507e97004286789126f88c` (`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`), Google Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
+
+---
+
+## Quick Start & Built-in MCP (For Humans & AI Agents)
+
+> **Built-in MCP server — do NOT write a custom wrapper.**  
+> Artesian ships a **native MCP server** inside the unified `artesian` binary — invoked as **`artesian-mcp`** (Homebrew/release symlink) or **`artesian mcp`** (always available, including `cargo install`). Official plugins are included for Antigravity, Codex, Claude Code, and Pi. **Never build a custom Python, Node, or shell MCP wrapper around the `artesian` CLI.** **Do NOT build a proxy MCP gateway or duplicate SQLite catalog on top of `artesian-mcp` for multi-project access control — per-project scoping (`project`), `[memory.collections.<name>]`, and `access = "read-only" | "read-write"` are built directly into `artesian.toml`.**
+
+Install via the native plugin for your harness (or Homebrew / source):
+
+```shell
+# Native plugins (recommended — bundles MCP, hooks, rules, and /artesian-setup skill):
+agy plugin install https://github.com/aquifer-labs/artesian/tree/main/plugins/artesian
+codex plugin marketplace add aquifer-labs/artesian && codex plugin add artesian@aquifer-labs
+claude plugin marketplace add aquifer-labs/artesian && claude plugin install artesian@aquifer-labs
+# Pi extension: see docs/pi.md
+
+# Or install the CLI + built-in MCP server directly (macOS + Linux):
+brew install aquifer-labs/tap/artesian       # installs `artesian` + `artesian-mcp`
+# Source: cargo install --git https://github.com/aquifer-labs/artesian artesian-cli  (use `artesian mcp`)
+```
+
+Generic MCP client (`stdio`):
+
+```jsonc
+{
+  "artesian-memory": {
+    "command": "artesian",
+    "args": ["mcp", "--config", "artesian.toml", "--plugin-memory", "--plugin-toolset", "core"]
+  }
+}
+```
+
+### MCP Toolsets (Shipped `crates/artesian-mcp/src/lib.rs`)
+
+| Toolset (`plugin_toolset`) | Total Tools | Exposure Split |
+| --- | ---: | --- |
+| `minimal` | **2** | `memory.find`, `memory.store` |
+| `core` *(recommended daily)* | **8** | `memory.context`, `memory.find`, `memory.store`, `memory.revise`, `memory.link`, `memory.history`, `memory.retract`, `memory.mark_used` |
+| `memory` *(default)* | **41** | **4 Core Eager** (`memory.context`, `memory.store`, `memory.revise`, `memory.find`) + **37 Secondary Lazy** (discovered via `tools.find`) |
+| `full` | **61** | All `41` memory/OKF tools + `20` orchestration & team tools |
+
+### AI Agent Installation Contract
+
+When installing or configuring Artesian for a user who did not specify defaults:
+
+1. **Use the built-in MCP / native plugin** (`artesian-mcp` / `artesian mcp` / plugin above) — never write a custom MCP wrapper.
+2. **Ask at most 3 short multiple-choice questions** (skip anything already specified):
+   - **Storage:** embedded Qdrant Edge *(recommended, zero server)* | local Markdown files | Docker/remote Qdrant URL
+   - **Harness & toolset:** host(s) (`antigravity`, `claude`, `codex`, `pi`, generic MCP) + `core` *(8 tools, recommended)* vs `memory` *(41 tools)*
+   - **Rules & tracker:** native plugin rules vs brownfield `--dry-run` splice (`AGENTS.md`/`CLAUDE.md`/`MEMORY.md`) + tracker (`none|local|github|jira|asana|notion|linear|trello|obsidian`)
+3. **Preview first** with `artesian onboard --dry-run` (or `artesian onboard --guided`), never delete existing memories, and verify with `artesian doctor --mcp` plus one `memory.store` / `memory.find` round-trip.
 
 ---
 
@@ -84,14 +136,11 @@ Full specification and copy-paste agent rules: [docs/memory-constitution.md](doc
 ## Get Started
 
 ```shell
-# Install — pre-built binary, no Rust toolchain (macOS + Linux):
-brew install aquifer-labs/tap/artesian
-# (or build from source: cargo install --git https://github.com/aquifer-labs/artesian artesian-cli)
-
-# True CLI defaults:
+# Standalone CLI quick start (after Homebrew or cargo install above):
 artesian init                             # default backend = Files (headwater markdown)
 artesian init --backend qdrant            # embedded Qdrant Edge; no QDRANT_URL
 artesian onboard --guided                 # default backend = Qdrant; 5-branch wizard
+artesian mcp --help                       # built-in MCP server (alias for `artesian-mcp`)
 
 artesian memory store "chose Rust+tokio" --tag decision --record-kind state
 artesian memory find "which language"
@@ -99,23 +148,9 @@ artesian memory check-okf-upstream        # verify OKF v0.3 lockfile digest
 artesian tokens                           # measure recall token savings
 ```
 
-MCP drop-in (Antigravity, Claude Code, Codex, Pi, opencode — any MCP client):
-
-```jsonc
-{ "artesian-memory": { "command": "artesian-mcp", "args": ["--config", "artesian.toml"] } }
-```
-
-### MCP Tool Registry (Shipped `crates/artesian-mcp/src/lib.rs`)
-
-Install Artesian as a [plugin for Antigravity, Codex, or Claude Code](docs/plugins.md) or a [Pi package](docs/pi.md). Tool counts come directly from the shipped `MemoryServer` registry:
-
-| Toolset (`plugin_toolset`) | Total Tools | Exposure Split |
-| --- | ---: | --- |
-| `minimal` | **2** | `memory.find`, `memory.store` |
-| `memory` *(default)* | **41** | **4 Core Eager** (`memory.context`, `memory.store`, `memory.revise`, `memory.find`) + **37 Secondary Lazy** |
-| `full` | **61** | All `41` memory/OKF tools + `20` orchestration & team tools |
-
 One server can expose an allowlist of collections through `[memory.collections.<name>]` and optional Qdrant auto-discovery through `[memory.collections_discovery]`. Set `access = "read-only"` or `"read-write"` per entry.
+
+See [docs/plugins.md](docs/plugins.md) for Antigravity, Codex, and Claude Code setup and [docs/pi.md](docs/pi.md) for the Pi extension.
 
 ---
 

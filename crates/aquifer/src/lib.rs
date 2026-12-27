@@ -222,7 +222,7 @@ pub use vector::{
 };
 #[cfg(feature = "vector")]
 pub use vector_memory::{
-    CollectionCompatibility, FastembedTextEmbedder, PINNED_FASTEMBED_DIMENSIONS,
+    CollectionCompatibility, FastembedTextEmbedder, FindPhaseTimings, PINNED_FASTEMBED_DIMENSIONS,
     PINNED_FASTEMBED_MODEL, REQUIRED_PAYLOAD_INDEXES, TextEmbedder, VectorMemoryBackend,
     VectorMemoryConfig, inspect_collection_compatibility,
 };

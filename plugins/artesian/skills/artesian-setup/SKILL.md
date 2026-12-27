@@ -8,6 +8,30 @@ description: Configure, validate, and troubleshoot Artesian memory via the 5-bra
 
 Use this skill when onboarding a repository, updating Artesian configuration, or verifying MCP/hook wiring.
 
+## Step 0 — Use the Built-in MCP Server (Hard Rule)
+
+Artesian **already ships a built-in MCP server** inside the unified `artesian` binary (`artesian-mcp`
+via Homebrew/release tarball, or **`artesian mcp`** from any build including `cargo install`) plus
+official native plugins for Antigravity, Codex, Claude Code, and Pi.
+
+- **NEVER** write a custom Python, Node, or shell MCP wrapper around the `artesian` CLI.
+- **Do NOT** build a proxy MCP gateway or duplicate SQLite catalog on top of `artesian-mcp` for
+  multi-project access control — per-project scoping (`project`), `[memory.collections.<name>]`,
+  and `access = "read-only" | "read-write"` are built directly into `artesian.toml`.
+- If a custom hand-rolled MCP wrapper around `artesian` is already registered, report its path and
+  config entry clearly, migrate to the native plugin or built-in `artesian-mcp` / `artesian mcp`,
+  and ask explicit confirmation before disabling or removing the custom wrapper. Never delete
+  existing memories.
+
+## 3-Question Fast-Start Interview
+
+When the user did not specify defaults, ask **at most 3 short multiple-choice questions** (skip
+anything already given; bold the recommended choice):
+
+1. **Storage:** **`edge`** embedded Qdrant *(recommended, zero server)* | `local` markdown files | `docker`/`server` Qdrant URL
+2. **Harness & MCP toolset:** host(s) (`antigravity`, `claude`, `codex`, `pi`, generic MCP) + **`core`** *(8 tools, recommended)* vs `memory` *(41 tools)*
+3. **Rules & tracker:** native plugin rules vs brownfield `--dry-run` splice (`AGENTS.md`/`CLAUDE.md`/`MEMORY.md`) + tracker (`none|local|github|jira|asana|notion|linear|trello|obsidian`)
+
 ## Mandatory Preview-First Workflow
 
 Always preview onboarding changes with `--dry-run` **before** applying any file or config writes:

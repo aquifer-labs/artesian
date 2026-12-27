@@ -1550,6 +1550,7 @@ pub struct StoreRequest {
     pub collection: Option<String>,
     pub content: String,
     /// Optional kind of knowledge, e.g. Decision, Reference or Runbook.
+    #[serde(alias = "okf_type")]
     pub concept_type: Option<String>,
     /// Optional human-readable concept title.
     pub title: Option<String>,
@@ -12662,6 +12663,34 @@ mod tests {
         assert_eq!(
             resp.admitted, 0,
             "contradiction blocker must prevent admission even at admit_threshold = 0.0"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_request_accepts_okf_type_alias_and_persists_metadata() {
+        let request: StoreRequest = serde_json::from_value(serde_json::json!({
+            "content": "We selected PostgreSQL 17 for durable vector metadata storage.",
+            "project": "test",
+            "okf_type": "Decision"
+        }))
+        .expect("okf_type alias should deserialize into concept_type");
+        assert_eq!(request.concept_type.as_deref(), Some("Decision"));
+
+        let dir = artesian_test_support::TempDir::new("mcp-okf-type-alias");
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let server = MemoryServer::with_backend(backend.clone());
+        let Json(stored) = server
+            .memory_store(Parameters(request))
+            .await
+            .expect("memory_store should succeed");
+        let record = backend
+            .get_node(&stored.node_id)
+            .await
+            .expect("get_node should succeed")
+            .expect("stored record should exist");
+        assert_eq!(
+            record.metadata.get("okf_type").map(String::as_str),
+            Some("Decision")
         );
     }
 }

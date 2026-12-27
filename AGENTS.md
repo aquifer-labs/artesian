@@ -21,12 +21,22 @@ Preserve a regression test that fails for the original reason and passes with th
 
 ## Memory tool (MCP)
 
-The memory MCP server is **`artesian-memory`**. Shipped tool counts from
-`crates/artesian-mcp/src/lib.rs`:
+The memory MCP server is **`artesian-memory`**, built directly into the unified `artesian` binary
+as **`artesian-mcp`** (Homebrew/release symlink) or **`artesian mcp`** (always available, including
+`cargo install`). **Never write a custom MCP wrapper around the CLI.** **Do NOT build a proxy MCP
+gateway or duplicate SQLite catalog on top of `artesian-mcp` for multi-project access control —
+per-project scoping (`project`), `[memory.collections.<name>]`, and `access = "read-only" |
+"read-write"` are built directly into `artesian.toml`.**
+
+Shipped tool counts from `crates/artesian-mcp/src/lib.rs`:
 
 - **`minimal`:** **2** tools (`memory.find`, `memory.store`)
-- **`memory` *(default)*:** **41** tools — **4 Core Eager** (`memory.context`, `memory.store`,
-  `memory.revise`, `memory.find`) + **37 Secondary Lazy** (discovered via `tools.find`)
+- **`core` *(recommended daily profile)*:** **8** tools (`memory.context`, `memory.find`,
+  `memory.store`, `memory.revise`, `memory.link`, `memory.history`, `memory.retract`,
+  `memory.mark_used`)
+- **`memory` *(plugin default)*:** **41** tools — **4 Core Eager** (`memory.context`,
+  `memory.store`, `memory.revise`, `memory.find`) + **37 Secondary Lazy** (discovered via
+  `tools.find`)
 - **`full`:** **61** tools (`41` memory/OKF + `20` orchestration & team tools)
 
 Do **not** call `qdrant-find` / `qdrant-store` — those belong to a removed Python server, not

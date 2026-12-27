@@ -151,6 +151,9 @@ pub struct TokenSavingsMetadata {
     pub project: Option<String>,
     pub latency_ms: Option<u64>,
     pub baseline_kind: Option<String>,
+    pub embed_ms: Option<u64>,
+    pub search_ms: Option<u64>,
+    pub rerank_ms: Option<u64>,
 }
 
 impl TokenSavingsMetadata {
@@ -211,6 +214,21 @@ impl TokenSavingsMetadata {
         if !trimmed.is_empty() {
             self.baseline_kind = Some(trimmed.to_owned());
         }
+        self
+    }
+
+    pub fn with_embed_ms(mut self, embed_ms: u64) -> Self {
+        self.embed_ms = Some(embed_ms);
+        self
+    }
+
+    pub fn with_search_ms(mut self, search_ms: u64) -> Self {
+        self.search_ms = Some(search_ms);
+        self
+    }
+
+    pub fn with_rerank_ms(mut self, rerank_ms: u64) -> Self {
+        self.rerank_ms = Some(rerank_ms);
         self
     }
 }
@@ -274,6 +292,53 @@ pub fn normalize_harness_name(raw: Option<&str>) -> String {
             sanitized
         }
     }
+}
+
+fn detect_harness_from<F, P>(get_env: F, has_non_empty_prefix: P) -> String
+where
+    F: Fn(&str) -> Option<String>,
+    P: Fn(&str) -> bool,
+{
+    let non_empty = |key: &str| {
+        get_env(key).and_then(|val| {
+            let trimmed = val.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+    };
+    if let Some(explicit) = non_empty("ARTESIAN_HARNESS") {
+        return normalize_harness_name(Some(&explicit));
+    }
+    if non_empty("CODEX_THREAD_ID").is_some() {
+        return "codex".to_string();
+    }
+    if non_empty("ANTIGRAVITY_LS_ADDRESS").is_some() {
+        return "agy".to_string();
+    }
+    if non_empty("CLAUDE_PROJECT_DIR").is_some() {
+        return "claude-code".to_string();
+    }
+    if non_empty("PI_SESSION_ID").is_some() {
+        return "pi".to_string();
+    }
+    if has_non_empty_prefix("OPENBOT_") {
+        return "openbot".to_string();
+    }
+    "unknown".to_string()
+}
+
+/// Detect the active harness from process environment variables.
+///
+/// Explicit `ARTESIAN_HARNESS` (trimmed, normalized, non-empty) always takes precedence
+/// before sniffing harness-specific environment variables.
+pub fn detect_harness() -> String {
+    detect_harness_from(
+        |key| std::env::var(key).ok(),
+        |prefix| {
+            std::env::vars_os().any(|(key, val)| {
+                !val.is_empty() && key.to_str().is_some_and(|name| name.starts_with(prefix))
+            })
+        },
+    )
 }
 
 /// Exact `recall_to_use_ratio = mark_used_calls / read_calls_with_hits`.
@@ -390,6 +455,12 @@ pub struct TelemetryV2Entry {
     pub latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_ms: Option<u64>,
 }
 
 /// Per-harness aggregate inside `telemetry_v2.json`.
@@ -627,8 +698,15 @@ fn build_telemetry_v2_entry(
     let corpus_baseline = metadata.corpus_baseline_tokens.unwrap_or(baseline_tokens) as u64;
     let returned = returned_tokens as u64;
     let saved = corpus_baseline.saturating_sub(returned);
-    let env_harness = std::env::var("ARTESIAN_HARNESS").ok();
-    let harness = normalize_harness_name(metadata.harness.as_deref().or(env_harness.as_deref()));
+    let explicit_harness = metadata
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let harness = match explicit_harness {
+        Some(raw) => normalize_harness_name(Some(raw)),
+        None => detect_harness(),
+    };
     TelemetryV2Entry {
         ts,
         op: op.to_owned(),
@@ -644,6 +722,9 @@ fn build_telemetry_v2_entry(
         project: metadata.project.clone(),
         latency_ms: metadata.latency_ms,
         baseline_kind: metadata.baseline_kind.clone(),
+        embed_ms: metadata.embed_ms,
+        search_ms: metadata.search_ms,
+        rerank_ms: metadata.rerank_ms,
     }
 }
 
@@ -872,7 +953,8 @@ pub fn record_telemetry_v2(
     let _ = try_write_telemetry_v2(&dir, &entry);
 }
 
-pub(crate) fn record_hook_telemetry_to_dir(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_hook_telemetry_with_tokens_to_dir(
     dir: &Path,
     harness: &str,
     event: &str,
@@ -880,6 +962,7 @@ pub(crate) fn record_hook_telemetry_to_dir(
     injected: bool,
     skipped: bool,
     latency_ms: u64,
+    returned_tokens: usize,
 ) {
     let trimmed = event.trim();
     let op = if trimmed.is_empty() {
@@ -907,8 +990,53 @@ pub(crate) fn record_hook_telemetry_to_dir(
     if let Some(proj) = project {
         metadata = metadata.with_project(proj);
     }
-    let entry = build_telemetry_v2_entry(dir, Utc::now(), &op, "hooks", 0, 0, &metadata);
+    let entry =
+        build_telemetry_v2_entry(dir, Utc::now(), &op, "hooks", returned_tokens, 0, &metadata);
     let _ = try_write_telemetry_v2(dir, &entry);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_hook_telemetry_to_dir(
+    dir: &Path,
+    harness: &str,
+    event: &str,
+    project: Option<&str>,
+    injected: bool,
+    skipped: bool,
+    latency_ms: u64,
+) {
+    record_hook_telemetry_with_tokens_to_dir(
+        dir, harness, event, project, injected, skipped, latency_ms, 0,
+    );
+}
+
+/// Record one hook invocation with returned token cost directly in `telemetry_v2.jsonl` and
+/// `telemetry_v2.json`.
+///
+/// Passes `baseline = 0` so hook token cost is logged in `tokens_returned` without inflating
+/// `tokens_saved`. Best-effort: I/O errors are silently swallowed so telemetry never slows or
+/// fails a hook.
+#[allow(clippy::too_many_arguments)]
+pub fn record_hook_telemetry_with_tokens(
+    harness: &str,
+    event: &str,
+    project: Option<&str>,
+    injected: bool,
+    skipped: bool,
+    latency_ms: u64,
+    returned_tokens: usize,
+) {
+    record_hook_telemetry_with_tokens_to_dir(
+        &stats_dir(),
+        harness,
+        event,
+        project,
+        injected,
+        skipped,
+        latency_ms,
+        returned_tokens,
+    );
 }
 
 /// Record one hook invocation directly in `telemetry_v2.jsonl` and `telemetry_v2.json`.
@@ -922,15 +1050,33 @@ pub fn record_hook_telemetry(
     skipped: bool,
     latency_ms: u64,
 ) {
-    record_hook_telemetry_to_dir(
-        &stats_dir(),
-        harness,
-        event,
-        project,
-        injected,
-        skipped,
-        latency_ms,
-    );
+    record_hook_telemetry_with_tokens(harness, event, project, injected, skipped, latency_ms, 0);
+}
+
+pub(crate) fn record_mark_used_telemetry_to_dir(
+    dir: &Path,
+    harness: &str,
+    op: &str,
+    project: Option<&str>,
+    count: usize,
+) {
+    let mut metadata = TokenSavingsMetadata::default()
+        .with_harness(harness)
+        .with_event_kind(TelemetryEventKind::MarkUsed)
+        .with_hits(count);
+    if let Some(proj) = project {
+        metadata = metadata.with_project(proj);
+    }
+    let entry = build_telemetry_v2_entry(dir, Utc::now(), op, "hooks", 0, 0, &metadata);
+    let _ = try_write_telemetry_v2(dir, &entry);
+}
+
+/// Record a `mark_used` telemetry event directly in `telemetry_v2.jsonl` and
+/// `telemetry_v2.json` without inflating `tokens_saved`.
+///
+/// Best-effort: I/O errors are silently swallowed so telemetry never slows or fails a hook.
+pub fn record_mark_used_telemetry(harness: &str, op: &str, project: Option<&str>, count: usize) {
+    record_mark_used_telemetry_to_dir(&stats_dir(), harness, op, project, count);
 }
 
 /// Load the compacted `telemetry_v2.json` rollup from `dir`.
@@ -1734,5 +1880,124 @@ mod tests {
         assert_eq!(rollup.by_harness["agy"].hook_invocations, 2);
         assert_eq!(rollup.by_harness["agy"].hook_skipped, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_hook_telemetry_with_tokens_logs_returned_without_saving() {
+        let dir = make_temp_dir();
+        record_hook_telemetry_with_tokens_to_dir(
+            &dir,
+            "claude-code",
+            "prompt-submit",
+            Some("demo-project"),
+            true,
+            false,
+            14,
+            185,
+        );
+        let log_line = fs::read_to_string(dir.join(TELEMETRY_V2_LOG)).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(log_line.trim()).unwrap();
+        assert_eq!(entry["op"], "hook.prompt-submit");
+        assert_eq!(entry["kind"], "hook");
+        assert_eq!(entry["project"], "demo-project");
+        assert_eq!(entry["returned_tokens"], 185);
+        assert_eq!(entry["corpus_baseline_tokens"], 0);
+        assert_eq!(entry["saved_tokens"], 0);
+        assert!(entry.get("embed_ms").is_none());
+        assert!(entry.get("search_ms").is_none());
+        assert!(entry.get("rerank_ms").is_none());
+
+        let rollup = load_telemetry_v2_from_dir(&dir);
+        assert_eq!(rollup.tokens_returned, 185);
+        assert_eq!(rollup.tokens_corpus_baseline, 0);
+        assert_eq!(rollup.tokens_saved_vs_baseline, 0);
+        assert_eq!(rollup.hook_invocations, 1);
+        assert_eq!(rollup.hook_skipped, 0);
+
+        let meta = TokenSavingsMetadata::default()
+            .with_harness("pi")
+            .with_embed_ms(4)
+            .with_search_ms(11)
+            .with_rerank_ms(6);
+        let timed = build_telemetry_v2_entry(&dir, Utc::now(), "memory.find", "col", 50, 50, &meta);
+        let timed_json = serde_json::to_value(&timed).unwrap();
+        assert_eq!(timed_json["embed_ms"], 4);
+        assert_eq!(timed_json["search_ms"], 11);
+        assert_eq!(timed_json["rerank_ms"], 6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_mark_used_telemetry_tracks_without_inflating_savings() {
+        let dir = make_temp_dir();
+        record_mark_used_telemetry_to_dir(
+            &dir,
+            "claude-code",
+            "memory.mark_used",
+            Some("demo-project"),
+            2,
+        );
+        let log_line = fs::read_to_string(dir.join(TELEMETRY_V2_LOG)).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(log_line.trim()).unwrap();
+        assert_eq!(entry["kind"], "mark_used");
+        assert_eq!(entry["op"], "memory.mark_used");
+        assert_eq!(entry["project"], "demo-project");
+        assert_eq!(entry["hits_count"], 2);
+        assert_eq!(entry["saved_tokens"], 0);
+
+        let rollup = load_telemetry_v2_from_dir(&dir);
+        assert_eq!(rollup.mark_used_calls, 1);
+        assert_eq!(rollup.tokens_saved_vs_baseline, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_harness_prefers_artesian_harness_over_env_sniffing() {
+        let overridden = detect_harness_from(
+            |key| match key {
+                "ARTESIAN_HARNESS" => Some("  PI  ".to_string()),
+                "CODEX_THREAD_ID" => Some("thread-1".to_string()),
+                "ANTIGRAVITY_LS_ADDRESS" => Some("127.0.0.1:9999".to_string()),
+                "CLAUDE_PROJECT_DIR" => Some("/tmp/project".to_string()),
+                _ => None,
+            },
+            |prefix| prefix == "OPENBOT_",
+        );
+        assert_eq!(overridden, "pi");
+
+        let blank_override = detect_harness_from(
+            |key| match key {
+                "ARTESIAN_HARNESS" => Some("   ".to_string()),
+                "CLAUDE_PROJECT_DIR" => Some("/tmp/project".to_string()),
+                _ => None,
+            },
+            |_| false,
+        );
+        assert_eq!(blank_override, "claude-code");
+
+        let custom = detect_harness_from(
+            |key| match key {
+                "ARTESIAN_HARNESS" => Some(" My-Tool ".to_string()),
+                _ => None,
+            },
+            |_| false,
+        );
+        assert_eq!(custom, "my-tool");
+
+        let pi_session = detect_harness_from(
+            |key| match key {
+                "PI_SESSION_ID" => Some("pi-123".to_string()),
+                _ => None,
+            },
+            |_| false,
+        );
+        assert_eq!(pi_session, "pi");
+
+        let openbot = detect_harness_from(|_| None, |prefix| prefix == "OPENBOT_");
+        assert_eq!(openbot, "openbot");
+
+        let fallback = detect_harness_from(|_| None, |_| false);
+        assert_eq!(fallback, "unknown");
     }
 }

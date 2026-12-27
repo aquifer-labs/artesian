@@ -45,9 +45,37 @@ const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_DOCUMENTS: usize = 4096;
 const STARTUP: Duration = Duration::from_secs(10);
 const REQUEST_IO: Duration = Duration::from_secs(10);
+const TOKEN_COUNT_TIMEOUT: Duration = Duration::from_secs(2);
 const INFERENCE: Duration = Duration::from_secs(180);
 const COLD_MODEL: Duration = Duration::from_secs(30 * 60);
 const IDLE: Duration = Duration::from_secs(300);
+const MAX_RERANK_PASSAGE_CHARS: usize = 1_500;
+const DEFAULT_RERANK_TIMEOUT_MS: u64 = 5_000;
+const MIN_RERANK_TIMEOUT_MS: u64 = 500;
+const MAX_RERANK_TIMEOUT_MS: u64 = 180_000;
+
+/// Truncate a passage sent to the cross-encoder reranker on a UTF-8 char boundary.
+/// BGE cross-encoders cap sequence length at 512 tokens; ~1,500 chars keeps typical
+/// passages near ~350-450 tokens without losing leading signal.
+fn truncate_rerank_passage(text: &str) -> &str {
+    match text.char_indices().nth(MAX_RERANK_PASSAGE_CHARS) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn parse_rerank_timeout_ms(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RERANK_TIMEOUT_MS)
+        .clamp(MIN_RERANK_TIMEOUT_MS, MAX_RERANK_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+fn rerank_timeout() -> Duration {
+    let raw = env::var("ARTESIAN_RERANK_TIMEOUT_MS").ok();
+    parse_rerank_timeout_ms(raw.as_deref())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,11 +104,18 @@ pub struct SharedInferenceClient;
 
 impl SharedInferenceClient {
     fn request(request: &Request<'_>) -> MemoryResult<Response> {
+        Self::request_with_timeout(request, INFERENCE)
+    }
+
+    fn request_with_timeout(
+        request: &Request<'_>,
+        read_timeout: Duration,
+    ) -> MemoryResult<Response> {
         let dir = runtime_dir()?;
         let exchange = || {
             let mut stream = connect_or_start(&dir, STARTUP, || spawn_worker(&dir))?;
             write_frame(&mut stream, request, REQUEST_IO)?;
-            read_frame::<Response>(&mut stream, INFERENCE)
+            read_frame::<Response>(&mut stream, read_timeout)
         };
         // Re-running inference is idempotent if an idle exit or crash races this request.
         let response = match exchange() {
@@ -109,7 +144,7 @@ impl SharedInferenceClient {
             return Err(invalid("too many token-count inputs").into());
         }
         let documents = texts.iter().map(|text| Cow::Borrowed(*text)).collect();
-        match Self::request(&Request::TokenCounts(documents))? {
+        match Self::request_with_timeout(&Request::TokenCounts(documents), TOKEN_COUNT_TIMEOUT)? {
             Response::TokenCounts(counts)
                 if counts.len() == texts.len()
                     && counts
@@ -160,13 +195,16 @@ impl Reranker for SharedInferenceClient {
         }
         let documents = hits
             .iter()
-            .map(|hit| Cow::Borrowed(hit.record.content.as_str()))
+            .map(|hit| Cow::Borrowed(truncate_rerank_passage(hit.record.content.as_str())))
             .collect();
-        let reply = Self::request(&Request::Rank {
-            query: query.into(),
-            documents,
-            limit,
-        })?;
+        let reply = Self::request_with_timeout(
+            &Request::Rank {
+                query: query.into(),
+                documents,
+                limit,
+            },
+            rerank_timeout(),
+        )?;
         let Response::Ranked(ranked) = reply else {
             return Err(invalid("invalid rerank response").into());
         };
@@ -937,6 +975,53 @@ mod tests {
                 .unwrap()
                 .kind(),
             ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn truncate_rerank_passage_respects_utf8_boundaries() {
+        assert_eq!(truncate_rerank_passage(""), "");
+        let short_ascii = "short passage";
+        assert_eq!(truncate_rerank_passage(short_ascii), short_ascii);
+
+        let long_ascii = "a".repeat(MAX_RERANK_PASSAGE_CHARS + 250);
+        let truncated_ascii = truncate_rerank_passage(&long_ascii);
+        assert_eq!(truncated_ascii.chars().count(), MAX_RERANK_PASSAGE_CHARS);
+        assert_eq!(truncated_ascii.len(), MAX_RERANK_PASSAGE_CHARS);
+
+        let cyrillic = "д".repeat(MAX_RERANK_PASSAGE_CHARS + 120);
+        let truncated_cyrillic = truncate_rerank_passage(&cyrillic);
+        assert_eq!(truncated_cyrillic.chars().count(), MAX_RERANK_PASSAGE_CHARS);
+        assert_eq!(truncated_cyrillic.len(), MAX_RERANK_PASSAGE_CHARS * 2);
+
+        let mut mixed = "x".repeat(MAX_RERANK_PASSAGE_CHARS - 2);
+        mixed.push_str("🚀🎉🔥");
+        let truncated_mixed = truncate_rerank_passage(&mixed);
+        assert_eq!(truncated_mixed.chars().count(), MAX_RERANK_PASSAGE_CHARS);
+        assert!(truncated_mixed.ends_with("🚀🎉"));
+    }
+
+    #[test]
+    fn rerank_timeout_defaults_and_clamps() {
+        assert_eq!(
+            parse_rerank_timeout_ms(None),
+            Duration::from_millis(DEFAULT_RERANK_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_rerank_timeout_ms(Some("invalid")),
+            Duration::from_millis(DEFAULT_RERANK_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_rerank_timeout_ms(Some("10")),
+            Duration::from_millis(MIN_RERANK_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_rerank_timeout_ms(Some("999999")),
+            Duration::from_millis(MAX_RERANK_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_rerank_timeout_ms(Some(" 7500 ")),
+            Duration::from_millis(7_500)
         );
     }
 }

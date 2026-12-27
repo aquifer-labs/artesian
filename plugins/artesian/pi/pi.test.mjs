@@ -1538,3 +1538,124 @@ test("P1 #17: candidate queue resolves active artesian.toml or skips when scope 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("B2: runArtesianCli injects ARTESIAN_HARNESS=pi and preserves PI_SESSION_ID", async () => {
+  const script =
+    "console.log(JSON.stringify({ harness: process.env.ARTESIAN_HARNESS, session: process.env.PI_SESSION_ID ?? null }))";
+
+  await withEnv({ ARTESIAN_HARNESS: undefined, PI_SESSION_ID: undefined }, async () => {
+    const res = await runArtesianCli(process.execPath, ["-e", script], 1000);
+    assert.equal(res.ok, true);
+    assert.deepEqual(JSON.parse(res.stdout), { harness: "pi", session: null });
+  });
+
+  await withEnv({ ARTESIAN_HARNESS: "custom-harness", PI_SESSION_ID: "env-sess-1" }, async () => {
+    const res = await runArtesianCli(process.execPath, ["-e", script], 1000);
+    assert.equal(res.ok, true);
+    assert.deepEqual(JSON.parse(res.stdout), { harness: "custom-harness", session: "env-sess-1" });
+  });
+
+  await withEnv({ ARTESIAN_HARNESS: "  ", PI_SESSION_ID: "env-sess-1" }, async () => {
+    const res = await runArtesianCli(process.execPath, ["-e", script], 1000, { sessionId: "opt-sess-2" });
+    assert.equal(res.ok, true);
+    assert.deepEqual(JSON.parse(res.stdout), { harness: "pi", session: "opt-sess-2" });
+  });
+});
+
+test("B2: before_agent_start falls back to queueScope.project and attributes harness and session", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "artesian-pi-b2-"));
+  const statsDir = path.join(dir, "stats");
+  const logFile = path.join(dir, "cli-env.jsonl");
+  const fakeBin = path.join(dir, "fake-artesian.mjs");
+  const cfgPath = path.join(dir, "artesian.toml");
+
+  await writeFile(
+    cfgPath,
+    `[memory]\ncollection = "demo-col"\nproject = "demo-proj"\n`,
+    "utf8",
+  );
+  await writeFile(
+    fakeBin,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({
+  args: process.argv.slice(2),
+  harness: process.env.ARTESIAN_HARNESS ?? null,
+  session: process.env.PI_SESSION_ID ?? null,
+}) + "\\n");
+console.log("Invariant: scope recall to project.");
+`,
+    "utf8",
+  );
+  await chmod(fakeBin, 0o755);
+
+  try {
+    await withEnv(
+      {
+        ARTESIAN_BIN: fakeBin,
+        ARTESIAN_CONFIG: cfgPath,
+        ARTESIAN_PROJECT: undefined,
+        ARTESIAN_COLLECTION: undefined,
+        ARTESIAN_BOUNDARY_ID: undefined,
+        ARTESIAN_HARNESS: undefined,
+        PI_SESSION_ID: undefined,
+        ARTESIAN_STATS_DIR: statsDir,
+        ARTESIAN_PI_NO_MCP: "1",
+        ARTESIAN_PI_LIFECYCLE: "1",
+        ARTESIAN_PI_PRIMARY_MEMORY: "1",
+        PIADUCT_SUBAGENT: undefined,
+      },
+      async () => {
+        const { pi, handlers, messages } = createMockPi();
+        register(pi);
+        const [onBeforeAgentStart] = handlers.get("before_agent_start");
+        const promptGuidelines = [];
+        await onBeforeAgentStart(
+          {
+            prompt: "Verify project attribution and harness env on recall.",
+            systemPromptOptions: { promptGuidelines },
+          },
+          { sessionManager: { getSessionId: () => "pi-sess-b2" } },
+        );
+
+        assert.equal(messages.length, 1);
+        assert.equal(messages[0].customType, "artesian-prompt-recall");
+        assert.equal(promptGuidelines.length, 1);
+        assert.match(promptGuidelines[0], /used_ids: \["node:\.\.\."\]/);
+        assert.match(promptGuidelines[0], /follow-up `memory\.\*` calls/);
+
+        const calls = (await readFile(logFile, "utf8"))
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l));
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].harness, "pi");
+        assert.equal(calls[0].session, "pi-sess-b2");
+        const projIdx = calls[0].args.indexOf("--project");
+        assert.ok(projIdx >= 0, "expected --project from queueScope fallback");
+        assert.equal(calls[0].args[projIdx + 1], "demo-proj");
+      },
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("B2: buildPrimaryMemoryGuideline includes used_ids in default and host-managed variants", () => {
+  const defaultGuideline = buildPrimaryMemoryGuideline();
+  assert.ok(defaultGuideline);
+  assert.match(defaultGuideline, /used_ids: \["node:\.\.\."\]/);
+  assert.match(defaultGuideline, /follow-up `memory\.\*` calls/);
+
+  const hostGuideline = buildPrimaryMemoryGuideline({
+    providerName: "corp-artesian",
+    available: true,
+    registeredInHost: true,
+    discoveredServers: ["corp-artesian"],
+    tools: [{ toolName: "mcp__corp_artesian__memory_find", capability: "memory.find" }],
+    capabilities: ["memory.find"],
+  });
+  assert.ok(hostGuideline);
+  assert.match(hostGuideline, /used_ids: \["node:\.\.\."\]/);
+  assert.match(hostGuideline, /follow-up `memory\.\*` calls/);
+});

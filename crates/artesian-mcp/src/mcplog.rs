@@ -72,6 +72,10 @@ impl McpLog {
         self.append("shutdown reason=stdin-eof-before-init");
     }
 
+    pub(crate) fn shutdown_before_init_notification(&self) {
+        self.append("shutdown reason=pre-init-notification");
+    }
+
     pub(crate) fn transport_error(&self, error: &dyn std::fmt::Display) {
         self.append(&format!("error transport/serve failed: {error}"));
     }
@@ -111,6 +115,26 @@ pub(crate) fn is_pre_init_eof(error: &anyhow::Error) -> bool {
         }
     }
     has_unexpected_eof && mentions_initialize
+}
+
+/// Returns `true` when `serve_stdio` ended because the client sent a JSON-RPC `Notification`
+/// before completing the MCP `initialize` handshake instead of the expected `initialize` message.
+/// Matches the typed `rmcp` error variant so an unexpected `Request(...)` frame whose payload
+/// mentions `"Notification("` is never misclassified as a clean shutdown.
+pub(crate) fn is_pre_init_notification(error: &anyhow::Error) -> bool {
+    use rmcp::{model::ClientJsonRpcMessage, service::ServerInitializeError};
+
+    for cause in error.chain() {
+        if let Some(init_err) = cause.downcast_ref::<ServerInitializeError>() {
+            return matches!(
+                init_err,
+                ServerInitializeError::ExpectedInitializeRequest(Some(
+                    ClientJsonRpcMessage::Notification(_),
+                ))
+            );
+        }
+    }
+    false
 }
 
 fn default_log_path() -> Option<PathBuf> {
@@ -165,10 +189,12 @@ mod tests {
         let log = McpLog::open(&path).expect("open should succeed");
         log.shutdown_clean();
         log.shutdown_before_init();
+        log.shutdown_before_init_notification();
         log.transport_error(&anyhow::anyhow!("boom"));
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.contains("shutdown reason=stdin-eof\n"));
         assert!(contents.contains("shutdown reason=stdin-eof-before-init\n"));
+        assert!(contents.contains("shutdown reason=pre-init-notification\n"));
         assert!(contents.contains("error transport/serve failed: boom"));
     }
 
@@ -196,6 +222,53 @@ mod tests {
         let protocol_err =
             anyhow::anyhow!("expect initialized request, but received: Some(Request(ping))");
         assert!(!is_pre_init_eof(&protocol_err));
+    }
+
+    #[test]
+    fn classifies_pre_init_notification_without_masking_requests_or_mid_session_errors() {
+        use rmcp::{model::ClientJsonRpcMessage, service::ServerInitializeError};
+
+        let cancelled_msg: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 1 }
+        }))
+        .expect("valid cancelled notification");
+        let cancelled = anyhow::Error::new(ServerInitializeError::ExpectedInitializeRequest(Some(
+            cancelled_msg,
+        )));
+        assert!(is_pre_init_notification(&cancelled));
+
+        let wrapped = cancelled.context("stdio transport exited");
+        assert!(is_pre_init_notification(&wrapped));
+
+        let ping_msg: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping"
+        }))
+        .expect("valid ping request");
+        let unexpected_request = anyhow::Error::new(
+            ServerInitializeError::ExpectedInitializeRequest(Some(ping_msg)),
+        );
+        assert!(!is_pre_init_notification(&unexpected_request));
+
+        // Regression: a Request whose payload mentions `Some(Notification(` must never be
+        // misclassified as a pre-init notification.
+        let spoofed_msg: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping",
+            "params": { "note": "but received: Some(Notification(" }
+        }))
+        .expect("valid spoofed ping request");
+        let spoofed_request = anyhow::Error::new(ServerInitializeError::ExpectedInitializeRequest(
+            Some(spoofed_msg),
+        ));
+        assert!(!is_pre_init_notification(&spoofed_request));
+
+        let mid_session_error = anyhow::anyhow!("transport closed mid-session after notification");
+        assert!(!is_pre_init_notification(&mid_session_error));
     }
 
     #[test]

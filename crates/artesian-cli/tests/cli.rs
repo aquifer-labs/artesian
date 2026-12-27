@@ -2086,6 +2086,187 @@ fn memory_context_records_savings_entry() {
     );
 }
 
+#[test]
+fn memory_context_logs_config_project_and_artesian_harness_override() {
+    let tempdir = TempDir::new("cli-context-project-harness");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "context-project-harness");
+    let stats_dir = tempdir.join("stats");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+
+    let init = isolated
+        .command(binary)
+        .args(["init", "--project", "demo-proj", "--no-register-mcp"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("init should run");
+    assert!(init.status.success(), "{}", stderr(&init));
+
+    let store = isolated
+        .command(binary)
+        .args(["memory", "store", "Use scoped projects for telemetry"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("store should run");
+    assert!(store.status.success(), "{}", stderr(&store));
+
+    // Omit --project so effective_project comes from artesian.toml, and set a competing
+    // CODEX_THREAD_ID to verify ARTESIAN_HARNESS wins over env sniffing.
+    let context = isolated
+        .command(binary)
+        .args(["memory", "context", "telemetry"])
+        .env("ARTESIAN_STATS_DIR", &stats_dir)
+        .env("ARTESIAN_HARNESS", "pi")
+        .env("CODEX_THREAD_ID", "thread-should-lose")
+        .current_dir(tempdir.path())
+        .output()
+        .expect("memory context should run");
+    assert!(context.status.success(), "{}", stderr(&context));
+
+    let savings_line = std::fs::read_to_string(stats_dir.join("token_savings.jsonl"))
+        .expect("token_savings.jsonl should exist");
+    let savings_entry: serde_json::Value =
+        serde_json::from_str(savings_line.lines().last().expect("savings line"))
+            .expect("valid savings JSON");
+    assert_eq!(savings_entry["op"], "memory.context");
+    assert_eq!(savings_entry["project"], "demo-proj");
+
+    let v2_line = std::fs::read_to_string(stats_dir.join("telemetry_v2.jsonl"))
+        .expect("telemetry_v2.jsonl should exist");
+    let v2_entry: serde_json::Value =
+        serde_json::from_str(v2_line.lines().last().expect("v2 line"))
+            .expect("valid telemetry_v2 JSON");
+    assert_eq!(v2_entry["op"], "memory.context");
+    assert_eq!(v2_entry["project"], "demo-proj");
+    assert_eq!(v2_entry["harness"], "pi");
+}
+
+#[test]
+fn hook_stop_inline_assistant_message_marks_used_and_records_telemetry() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tempdir = TempDir::new("cli-hook-stop-inline");
+    let isolated = IsolatedRegistrationEnv::new(&tempdir, "hook-stop-inline");
+    let stats_dir = tempdir.join("stats");
+    let state_dir = tempdir.join("hook-state");
+    let binary = env!("CARGO_BIN_EXE_artesian");
+
+    let init = isolated
+        .command(binary)
+        .args(["init", "--project", "stop-proj", "--no-register-mcp"])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("init should run");
+    assert!(init.status.success(), "{}", stderr(&init));
+
+    let store = isolated
+        .command(binary)
+        .args([
+            "memory",
+            "store",
+            "Always verify inline stop telemetry without transcripts.",
+            "--node-id",
+            "node:inline-stop-1",
+            "--tag",
+            "invariant",
+            "--record-kind",
+            "state",
+        ])
+        .current_dir(tempdir.path())
+        .output()
+        .expect("store should run");
+    assert!(store.status.success(), "{}", stderr(&store));
+
+    // Seed session hook state via session-start so the invariant is in recalled_hints.
+    let mut start_child = isolated
+        .command(binary)
+        .args(["hooks", "claude", "session-start"])
+        .env("ARTESIAN_STATS_DIR", &stats_dir)
+        .env("ARTESIAN_HOOK_STATE_DIR", &state_dir)
+        .current_dir(tempdir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn session-start");
+    let start_payload = serde_json::json!({
+        "session_id": "s-inline-stop",
+        "cwd": tempdir.path().to_string_lossy(),
+    });
+    start_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(start_payload.to_string().as_bytes())
+        .unwrap();
+    let start_out = start_child.wait_with_output().expect("session-start exit");
+    assert!(start_out.status.success(), "{}", stderr(&start_out));
+
+    // Invoke stop with inline assistantMessage citing the node and NO transcript_path.
+    let mut stop_child = isolated
+        .command(binary)
+        .args(["hooks", "claude", "stop"])
+        .env("ARTESIAN_STATS_DIR", &stats_dir)
+        .env("ARTESIAN_HOOK_STATE_DIR", &state_dir)
+        .current_dir(tempdir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stop");
+    let stop_payload = serde_json::json!({
+        "session_id": "s-inline-stop",
+        "cwd": tempdir.path().to_string_lossy(),
+        "assistantMessage": "Applied [node:inline-stop-1] during verification.",
+    });
+    stop_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stop_payload.to_string().as_bytes())
+        .unwrap();
+    let stop_out = stop_child.wait_with_output().expect("stop exit");
+    assert!(stop_out.status.success(), "{}", stderr(&stop_out));
+
+    let v2_text = std::fs::read_to_string(stats_dir.join("telemetry_v2.jsonl"))
+        .expect("telemetry_v2.jsonl should exist");
+    let entries: Vec<serde_json::Value> = v2_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid telemetry JSON"))
+        .collect();
+
+    let start_entry = entries
+        .iter()
+        .find(|e| e["op"] == "hook.session-start")
+        .expect("hook.session-start entry");
+    assert_eq!(start_entry["kind"], "hook");
+    assert!(
+        start_entry["returned_tokens"].as_u64().unwrap_or(0) > 0,
+        "session-start must log injected tokens: {start_entry}"
+    );
+    assert_eq!(start_entry["saved_tokens"], 0);
+
+    let mark_used_entry = entries
+        .iter()
+        .find(|e| e["kind"] == "mark_used")
+        .expect("mark_used entry from inline stop");
+    assert_eq!(mark_used_entry["hits_count"], 1);
+    assert_eq!(mark_used_entry["saved_tokens"], 0);
+    assert_eq!(mark_used_entry["project"], "stop-proj");
+
+    let stop_entry = entries
+        .iter()
+        .find(|e| e["op"] == "hook.stop")
+        .expect("hook.stop entry");
+    assert_eq!(
+        stop_entry["kind"], "hook",
+        "stop must not be skipped: {stop_entry}"
+    );
+    assert_eq!(stop_entry["hits_count"], 1);
+    assert_eq!(stop_entry["project"], "stop-proj");
+}
+
 /// `memory find` with `track_savings = false` in the config writes no savings entry.
 #[test]
 fn memory_find_track_savings_false_writes_nothing() {
@@ -2135,5 +2316,105 @@ fn memory_find_track_savings_false_writes_nothing() {
     assert!(
         !log_path.exists(),
         "no savings log when track_savings=false"
+    );
+}
+
+#[test]
+fn cli_mcp_subcommand_is_discoverable_and_serves_core_toolset_over_stdio() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let binary = env!("CARGO_BIN_EXE_artesian");
+
+    let top_help = Command::new(binary)
+        .arg("--help")
+        .output()
+        .expect("artesian --help should run");
+    assert!(top_help.status.success(), "{}", stderr(&top_help));
+    let top_help_text = stdout(&top_help);
+    assert!(
+        top_help_text.contains("mcp") && top_help_text.contains("built-in Artesian MCP server"),
+        "expected mcp subcommand in help:\n{top_help_text}"
+    );
+
+    let mcp_help = Command::new(binary)
+        .args(["mcp", "--help"])
+        .output()
+        .expect("artesian mcp --help should run");
+    assert!(mcp_help.status.success(), "{}", stderr(&mcp_help));
+    let mcp_help_text = stdout(&mcp_help);
+    assert!(
+        mcp_help_text.contains("--plugin-memory") && mcp_help_text.contains("--plugin-toolset"),
+        "expected plugin flags in artesian mcp --help:\n{mcp_help_text}"
+    );
+
+    let temp = TempDir::new("cli-mcp-subcommand-stdio");
+    let mut child = Command::new(binary)
+        .args([
+            "mcp",
+            "--plugin-memory",
+            "--plugin-toolset",
+            "core",
+            "--backend",
+            "files",
+            "--root",
+        ])
+        .arg(temp.path())
+        .env("HOME", temp.path())
+        .env("ARTESIAN_HOME", temp.path())
+        .env("ARTESIAN_MCP_LOG", temp.path().join("mcp.log"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("artesian mcp should spawn");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin piped");
+        stdin
+            .write_all(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli-test\",\"version\":\"1.0\"}}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write JSON-RPC requests");
+        stdin.flush().expect("flush stdin");
+    }
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().expect("artesian mcp should exit");
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let out_text = stdout(&output);
+    let mut listed_names: Option<Vec<String>> = None;
+    for line in out_text.lines().filter(|l| !l.trim().is_empty()) {
+        let parsed: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("non-JSON stdout line `{line}`: {e}"));
+        if parsed.get("id").and_then(serde_json::Value::as_i64) == Some(2) {
+            let mut names: Vec<String> = parsed["result"]["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .map(|t| t["name"].as_str().expect("tool name").to_string())
+                .collect();
+            names.sort();
+            listed_names = Some(names);
+        }
+    }
+    assert_eq!(
+        listed_names,
+        Some(vec![
+            "memory.context".to_string(),
+            "memory.find".to_string(),
+            "memory.history".to_string(),
+            "memory.link".to_string(),
+            "memory.mark_used".to_string(),
+            "memory.retract".to_string(),
+            "memory.revise".to_string(),
+            "memory.store".to_string(),
+        ])
     );
 }
