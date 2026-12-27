@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Launch a single verified Artesian binary (system/Homebrew first, then shared cache)."""
 
-import fcntl
 import hashlib
 from http.client import HTTPException
 import json
@@ -19,6 +18,14 @@ import tarfile
 import tempfile
 import time
 from urllib.request import urlopen
+import zipfile
+
+if os.name == "nt":
+    fcntl = None
+    import msvcrt
+else:
+    import fcntl
+    msvcrt = None
 
 
 VERSION = "0.8.6"
@@ -28,6 +35,8 @@ API = f"https://api.github.com/repos/{REPO}/releases"
 TARGETS = {
     ("Darwin", "arm64"): "aarch64-apple-darwin",
     ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+    ("Windows", "AMD64"): "x86_64-pc-windows-msvc",
+    ("Windows", "x86_64"): "x86_64-pc-windows-msvc",
 }
 SYSTEM_CANDIDATES = (
     "/opt/homebrew/opt/artesian/bin/artesian",
@@ -46,8 +55,54 @@ RELEASE_ERRORS = (
     ValueError,
     KeyError,
     tarfile.TarError,
+    zipfile.BadZipFile,
     subprocess.SubprocessError,
 )
+
+
+def is_windows():
+    return os.name == "nt"
+
+
+def is_windows_target(target):
+    return "windows" in target
+
+
+def exe_name(windows=None):
+    return "artesian.exe" if (is_windows() if windows is None else windows) else "artesian"
+
+
+def archive_name(version, target):
+    ext = "zip" if is_windows_target(target) else "tar.gz"
+    return f"artesian-{version}-{target}.{ext}"
+
+
+def default_cache_home(home=None, env=None):
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else home
+    xdg = env.get("XDG_CACHE_HOME")
+    if xdg:
+        return Path(xdg)
+    if is_windows():
+        local_app_data = env.get("LOCALAPPDATA")
+        return Path(local_app_data) if local_app_data else home / "AppData" / "Local"
+    return home / ".cache"
+
+
+def default_config_home(home=None, env=None):
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else home
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg)
+    if is_windows():
+        app_data = env.get("APPDATA")
+        if app_data and (Path(app_data) / "artesian").exists():
+            return Path(app_data)
+        if (home / ".config" / "artesian").exists():
+            return home / ".config"
+        return Path(app_data) if app_data else home / ".config"
+    return home / ".config"
 
 
 class StartupDeadline(Exception):
@@ -74,10 +129,14 @@ def version_number(value):
 
 
 def safe_entry(info, kind):
+    if is_windows():
+        return kind(info.st_mode)
     return kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
 
 
 def trusted_executable(info):
+    if is_windows():
+        return stat.S_ISREG(info.st_mode)
     return (
         stat.S_ISREG(info.st_mode)
         and info.st_uid in (os.getuid(), 0)
@@ -133,10 +192,11 @@ def system_runtime(minimum):
         return None
 
     seen = set()
-    candidates = [Path(p) for p in SYSTEM_CANDIDATES]
+    candidates = [] if is_windows() else [Path(p) for p in SYSTEM_CANDIDATES]
+    binary_name = exe_name()
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         if directory:
-            candidates.append(Path(directory) / "artesian")
+            candidates.append(Path(directory) / binary_name)
     for candidate in candidates:
         try:
             resolved = candidate.resolve(strict=True)
@@ -173,8 +233,32 @@ def release_info(endpoint):
     return release
 
 
+def extract_release_binary(packed, target, binary):
+    if is_windows_target(target):
+        with zipfile.ZipFile(packed, "r") as zf:
+            try:
+                member = zf.getinfo("artesian.exe")
+            except KeyError as error:
+                raise ValueError("release archive missing artesian.exe") from error
+            if member.is_dir() or not 0 < member.file_size <= MAX_ARCHIVE:
+                raise ValueError("invalid release executable")
+            # Reject symlinks embedded in zip archives (Unix mode bits stored in upper 16 bits).
+            if stat.S_ISLNK(member.external_attr >> 16):
+                raise ValueError("invalid release executable")
+            with zf.open(member, "r") as src, binary.open("wb") as dest:
+                shutil.copyfileobj(src, dest)
+        return
+    with tarfile.open(packed, "r:gz") as tar:
+        member = tar.getmember("artesian")
+        if not member.isfile() or not 0 < member.size <= MAX_ARCHIVE:
+            raise ValueError("invalid release executable")
+        with tar.extractfile(member) as src, binary.open("wb") as dest:
+            shutil.copyfileobj(src, dest)
+
+
 def install(root, release, version, target):
-    archive = f"artesian-{version}-{target}.tar.gz"
+    win_target = is_windows_target(target)
+    archive = archive_name(version, target)
     asset = next((a for a in release["assets"] if isinstance(a, dict) and a.get("name") == archive), None)
     if not asset or not isinstance(asset.get("digest"), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", asset["digest"]):
         raise ValueError(f"release has no verified digest for {archive}")
@@ -185,7 +269,7 @@ def install(root, release, version, target):
         stage = Path(stage)
         digest = hashlib.sha256()
         size = 0
-        packed = stage / "release.tgz"
+        packed = stage / ("release.zip" if win_target else "release.tgz")
         with urlopen(url, timeout=15) as response, packed.open("wb") as stream:
             for chunk in iter(lambda: response.read(128 * 1024), b""):
                 size += len(chunk)
@@ -197,29 +281,27 @@ def install(root, release, version, target):
             raise ValueError("release archive digest mismatch")
         ready = stage / "ready"
         ready.mkdir()
-        binary = ready / "artesian"
-        with tarfile.open(packed, "r:gz") as tar:
-            member = tar.getmember("artesian")
-            if not member.isfile() or not 0 < member.size <= MAX_ARCHIVE:
-                raise ValueError("invalid release executable")
-            with tar.extractfile(member) as src, binary.open("wb") as dest:
-                shutil.copyfileobj(src, dest)
-        binary.chmod(0o700)
-        if subprocess.check_output([binary, "--version"], timeout=10).decode().strip() != f"artesian {version}":
+        binary = ready / exe_name(win_target)
+        extract_release_binary(packed, target, binary)
+        if not win_target:
+            binary.chmod(0o700)
+        if subprocess.check_output([str(binary), "--version"], timeout=10).decode().strip() != f"artesian {version}":
             raise ValueError("binary version differs from release tag")
-        (ready / "artesian-mcp").symlink_to("artesian")
+        if not win_target:
+            (ready / "artesian-mcp").symlink_to("artesian")
         destination = root / version
         if os.path.lexists(destination):
             # A damaged entry may still contain useful diagnostics. Move it only after verification.
             quarantine = Path(tempfile.mkdtemp(prefix=".invalid-", dir=root))
             destination.rename(quarantine / version)
         ready.rename(destination)
-        return destination / "artesian-mcp"
+        return destination / ("artesian.exe" if win_target else "artesian-mcp")
 
 
 def cached_runtime(root, auto):
     candidates = []
     minimum = version_number(VERSION)
+    win = is_windows()
     for directory in root.iterdir():
         if not auto and directory.name != VERSION:
             continue
@@ -227,26 +309,65 @@ def cached_runtime(root, auto):
             number = version_number(directory.name)
             if number < minimum:
                 continue
-            alias = directory / "artesian-mcp"
-            binary = directory / "artesian"
-            if (
-                safe_entry(directory.lstat(), stat.S_ISDIR)
-                and safe_entry(binary.lstat(), stat.S_ISREG)
-                and alias.readlink() == Path("artesian")
-                and os.access(binary, os.X_OK)
-            ):
-                candidates.append((number, alias))
+            binary = directory / exe_name(win)
+            if win:
+                if safe_entry(directory.lstat(), stat.S_ISDIR) and safe_entry(binary.lstat(), stat.S_ISREG):
+                    candidates.append((number, binary))
+            else:
+                alias = directory / "artesian-mcp"
+                if (
+                    safe_entry(directory.lstat(), stat.S_ISDIR)
+                    and safe_entry(binary.lstat(), stat.S_ISREG)
+                    and alias.readlink() == Path("artesian")
+                    and os.access(binary, os.X_OK)
+                ):
+                    candidates.append((number, alias))
         except (OSError, ValueError):
             continue
     return max(candidates)[1] if candidates else None
 
 
 def cache_file(path):
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
+    if is_windows():
+        fd = os.open(path, os.O_CREAT | os.O_RDWR)
+    else:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
     if not safe_entry(os.fstat(fd), stat.S_ISREG):
         os.close(fd)
         raise ValueError(f"unsafe cache file: {path.name}")
     return os.fdopen(fd, "r+b", buffering=0)
+
+
+def _acquire_lock(lock, nonblocking):
+    if is_windows():
+        lock.seek(0)
+        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+        try:
+            msvcrt.locking(lock.fileno(), mode, 1)
+        except OSError as error:
+            if nonblocking:
+                raise BlockingIOError("cache update lock busy") from error
+            raise
+    else:
+        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+
+
+def _release_lock(lock):
+    if is_windows():
+        try:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+
+
+def _write_stamp(stamp):
+    if hasattr(os, "pwrite") and not is_windows():
+        os.pwrite(stamp.fileno(), b"1", 0)
+    else:
+        stamp.seek(0)
+        stamp.write(b"1")
+        stamp.flush()
 
 
 def fetch_runtime(root, target, endpoint, current):
@@ -275,37 +396,43 @@ def runtime(root, auto, target, prepare):
     current = cached_runtime(root, auto)
     if current and not auto:
         return current
-    signal.signal(signal.SIGALRM, deadline_expired)
+    has_alarm = not is_windows() and hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
     warm_start = current is not None and not prepare
-    signal.setitimer(signal.ITIMER_REAL, WARM_UPDATE_TIMEOUT if warm_start else STARTUP_TIMEOUT)
+    if has_alarm:
+        signal.signal(signal.SIGALRM, deadline_expired)
+        signal.setitimer(signal.ITIMER_REAL, WARM_UPDATE_TIMEOUT if warm_start else STARTUP_TIMEOUT)
     try:
         with cache_file(root / "update.lock") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if warm_start else 0))
+                _acquire_lock(lock, warm_start)
             except BlockingIOError:
                 return current
-            current = cached_runtime(root, auto)
-            with cache_file(root / "last-check") as stamp:
-                age = time.time() - os.fstat(stamp.fileno()).st_mtime
-                if current and (not auto or (not prepare and stamp.read(1) and 0 <= age < CHECK_INTERVAL)):
-                    return current
-                os.pwrite(stamp.fileno(), b"1", 0)
-                pin = f"tags/v{VERSION}"
-                try:
-                    binary = fetch_runtime(root, target, "latest" if auto else pin, current)
-                except RELEASE_ERRORS as error:
-                    if current or not auto:
-                        raise
-                    print(f"artesian: latest runtime unavailable ({error}); checking {pin}", file=sys.stderr)
-                    binary = fetch_runtime(root, target, pin, None)
-                return binary
+            try:
+                current = cached_runtime(root, auto)
+                with cache_file(root / "last-check") as stamp:
+                    age = time.time() - os.fstat(stamp.fileno()).st_mtime
+                    if current and (not auto or (not prepare and stamp.read(1) and 0 <= age < CHECK_INTERVAL)):
+                        return current
+                    _write_stamp(stamp)
+                    pin = f"tags/v{VERSION}"
+                    try:
+                        binary = fetch_runtime(root, target, "latest" if auto else pin, current)
+                    except RELEASE_ERRORS as error:
+                        if current or not auto:
+                            raise
+                        print(f"artesian: latest runtime unavailable ({error}); checking {pin}", file=sys.stderr)
+                        binary = fetch_runtime(root, target, pin, None)
+                    return binary
+            finally:
+                _release_lock(lock)
     except PREPARATION_ERRORS as error:
         if current is None:
             raise
         print(f"artesian: update deferred ({error}); using {current.parent.name}", file=sys.stderr)
         return current
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        if has_alarm:
+            signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def resolve_binary(prepare=False):
@@ -317,8 +444,8 @@ def resolve_binary(prepare=False):
     if target is None:
         raise ValueError("no release for this operating system and architecture")
     home = Path.home()
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache")
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    cache = default_cache_home(home)
+    config_home = default_config_home(home)
     if not cache.is_absolute() or not config_home.is_absolute():
         raise ValueError("cache and config paths must be absolute")
     auto = os.environ.get("ARTESIAN_PLUGIN_AUTO_UPDATE") != "0" and not (
@@ -328,13 +455,30 @@ def resolve_binary(prepare=False):
     return alias, alias.parent.name, "cache"
 
 
+def mcp_command(binary, source, settings):
+    """Return (executable, argv) for launching the native MCP server on this OS."""
+    if is_windows():
+        if source == "system":
+            sibling = binary.parent / "artesian-mcp.exe"
+            if sibling.is_file():
+                return sibling, [str(sibling), "--plugin-memory", *settings]
+        return binary, [str(binary), "mcp", "--plugin-memory", *settings]
+    if source == "system":
+        sibling = binary.parent / "artesian-mcp"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return sibling, [str(sibling), "--plugin-memory", *settings]
+        return binary, ["artesian-mcp", "--plugin-memory", *settings]
+    return binary, [str(binary), "--plugin-memory", *settings]
+
+
 def main(args=()):
-    os.umask(0o077)
+    if not is_windows():
+        os.umask(0o077)
     prepare = list(args) == ["--prepare"]
     if args and not prepare:
         raise ValueError("usage: artesian-mcp [--prepare]")
     home = Path.home()
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    config_home = default_config_home(home)
     explicit = os.environ.get("ARTESIAN_CONFIG")
     config = Path(explicit) if explicit else config_home / "artesian/artesian.toml"
     if not config_home.is_absolute() or not config.is_absolute():
@@ -348,17 +492,18 @@ def main(args=()):
     if prepare:
         print(f"artesian plugin runtime ready: {version}")
         return
-    if source == "system":
-        sibling = binary.parent / "artesian-mcp"
-        if sibling.is_file() and os.access(sibling, os.X_OK):
-            os.execv(str(sibling), [str(sibling), "--plugin-memory", *settings])
-        os.execv(str(binary), ["artesian-mcp", "--plugin-memory", *settings])
-    os.execv(str(binary), [str(binary), "--plugin-memory", *settings])
+    exe, argv = mcp_command(binary, source, settings)
+    if is_windows():
+        sys.exit(subprocess.call(argv))
+    os.execv(str(exe), argv)
 
 
 def exec_cli(args=()):
-    os.umask(0o077)
+    if not is_windows():
+        os.umask(0o077)
     binary, _version, source = resolve_binary(prepare=False)
+    if is_windows():
+        sys.exit(subprocess.call([str(binary), *args]))
     target = binary.parent / "artesian" if source == "cache" else binary
     os.execv(str(target), ["artesian", *args])
 

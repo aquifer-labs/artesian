@@ -526,6 +526,17 @@ export function resolveHostMcpProvider(
   return value || undefined;
 }
 
+export function resolvePluginMcpCommand(
+  platform: NodeJS.Platform = process.platform,
+  launcherPath: string = fileURLToPath(new URL("../bin/artesian-mcp", import.meta.url)),
+  _env: Record<string, string | undefined> = process.env,
+): { command: string; args?: string[] } {
+  if (platform === "win32") {
+    return { command: "python", args: [launcherPath] };
+  }
+  return { command: launcherPath };
+}
+
 export function shouldRegisterMcp(
   env: Record<string, string | undefined> = process.env,
   argv: readonly string[] = process.argv,
@@ -1474,8 +1485,9 @@ export default function registerArtesian(pi: ExtensionAPI) {
       throw new Error("Artesian requires Pi with native MCP support. Upgrade Pi and reload the package.");
     }
 
+    const launcherPath = fileURLToPath(new URL("../bin/artesian-mcp", import.meta.url));
     pi.registerMcpServer("artesian-memory", {
-      command: fileURLToPath(new URL("../bin/artesian-mcp", import.meta.url)),
+      ...resolvePluginMcpCommand(process.platform, launcherPath, process.env),
       description: "Manage project memory with Artesian.",
       exposure: "deferred",
       toolExposure: {

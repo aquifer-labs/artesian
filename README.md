@@ -35,6 +35,16 @@ Artesian governs what one agent loop holds in force: what enters the context (a 
 
 ---
 
+## Deployment Selector
+
+| Topology | Best For | Binary & Transport | Storage & Config |
+| --- | --- | --- | --- |
+| **Local desktop** *(macOS / Linux / Windows)* | Single developer workstation, zero infra | Native `artesian` / `artesian.exe` (`x86_64-pc-windows-msvc.zip` on Windows) over local stdio | Embedded Qdrant Edge (default for `onboard`) or `Files` (default for `init`) |
+| **Remote Qdrant Server** | Shared LAN or team memory across machines | Local `artesian mcp` / plugin connecting to gRPC `:6334` + REST `:6333` | Qdrant Server with `qdrant_api_key_file` (`0600`) |
+| **Restricted SSH stdio** | Single Linux host with Qdrant bound to `127.0.0.1` | Host invokes `ssh <SERVER_HOST> artesian mcp --config ...` over stdio (no exposed DB port) | Loopback Qdrant on `127.0.0.1` (`100.x.y.z` / Tailscale/VPN SSH transport) |
+
+---
+
 ## Quick Start & Built-in MCP (For Humans & AI Agents)
 
 > **Built-in MCP server — do NOT write a custom wrapper.**  
@@ -49,8 +59,9 @@ codex plugin marketplace add aquifer-labs/artesian && codex plugin add artesian@
 claude plugin marketplace add aquifer-labs/artesian && claude plugin install artesian@aquifer-labs
 # Pi extension: see docs/pi.md
 
-# Or install the CLI + built-in MCP server directly (macOS + Linux):
+# Or install the CLI + built-in MCP server directly (macOS + Linux; Windows uses x86_64-pc-windows-msvc.zip):
 brew install aquifer-labs/tap/artesian       # installs `artesian` + `artesian-mcp`
+# Windows: download `artesian-v0.8.5-x86_64-pc-windows-msvc.zip` from GitHub Releases -> `artesian.exe`
 # Source: cargo install --git https://github.com/aquifer-labs/artesian artesian-cli  (use `artesian mcp`)
 ```
 
@@ -127,7 +138,7 @@ Full specification and copy-paste agent rules: [docs/memory-constitution.md](doc
 
 - **Bounded Committed Context (ACC)** — Qualify-gate (drift / novelty / relevance) decides what enters; controller evicts under saturation and logs every decision to `qualify.jsonl`.
 - **Boundary-Isolated Multi-Collection Scope (`ResolvedScope`)** — Isolates `homelab`, `personal`, and `bots` with hierarchical namespaces (`personal/<owner>/work/<org>/<project>`) indexed via `tenant_partition` (`is_tenant: true`).
-- **Fingerprint-Safe `v2` Schema** — Rich extension data rides in `metadata["artesian.v2.ext"]` with minimal `skip_serializing_if` indexed top-level projections (`27` unconditional payload indexes, explicit `datetime` types on `created_at`, `event_start`, `stale_after`, `expires_at`). See [docs/qdrant-schema.md](docs/qdrant-schema.md).
+- **Fingerprint-Safe `v2` Schema** — Rich extension data rides in `metadata["artesian.v2.ext"]` with minimal `skip_serializing_if` indexed top-level projections (`28` unconditional payload indexes including `metadata.artesian_revision_group`, explicit `datetime` types on `created_at`, `event_start`, `stale_after`, `expires_at`). See [docs/qdrant-schema.md](docs/qdrant-schema.md).
 - **Universal Work-Item / Task-Key Spine (`task_ref`)** — 9 built-in providers (`jira`, `asana`, `notion`, `linear`, `trello`, `gh`, `gh-pr`, `obs`, `local`), qualified `WorkItemKey`, final-parsed-URL validation, Two-Layer Graph (`part_of` vs external `evidenced_by`, Layer 2 edges on `work_item` nodes only), and single-host POSIX `headrace` mode. See [docs/task-spine.md](docs/task-spine.md).
 - **Native OKF v0.3 & Upstream Lockfile** — Lossless concept-metadata exchange (`okf.validate`, `okf.export`, `okf.import`, `okf.verify`), `artesian memory check-okf-upstream`, and curated `deliver-okf` / `publish-okf` workflows. See [docs/okf.md](docs/okf.md).
 - **Hybrid `dense` + `lexical_v1` Vectors** — 384-dimensional cosine `intfloat/multilingual-e5-small` plus scoped sparse IDF (`lexical_v1`) on Qdrant `1.19+`, fused via RRF (`k = 60`).

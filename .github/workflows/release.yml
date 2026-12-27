@@ -33,6 +33,8 @@ jobs:
           # Keep the Linux ABI at the Ubuntu 24.04 baseline used by the pinned ONNX runtime.
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +53,11 @@ jobs:
         run: |
           set -uo pipefail
           version="${TAG#v}"
-          asset="artesian-${version}-${{ matrix.target }}.tar.gz"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            asset="artesian-${version}-${{ matrix.target }}.zip"
+          else
+            asset="artesian-${version}-${{ matrix.target }}.tar.gz"
+          fi
           if gh release view "$TAG" --repo "${{ github.repository }}" \
                --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$asset"; then
             echo "$asset is already published; leaving it untouched"
@@ -71,7 +77,7 @@ jobs:
         if: runner.os == 'macOS' && steps.published.outputs.skip != 'true'
         run: cargo test --release --locked --target ${{ matrix.target }} -p aquifer --features qdrant --lib inference_worker
       - name: Package + checksum
-        if: steps.published.outputs.skip != 'true'
+        if: runner.os != 'Windows' && steps.published.outputs.skip != 'true'
         shell: bash
         run: |
           tag="${{ inputs.tag || github.ref_name }}"
@@ -83,6 +89,92 @@ jobs:
           strip "$name/artesian" || true
           tar -czf "${name}.tar.gz" -C "$name" artesian
           shasum -a 256 "${name}.tar.gz" | tee "${name}.tar.gz.sha256"
+      - name: Package + checksum (Windows)
+        if: runner.os == 'Windows' && steps.published.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $version = $tag -replace '^v', ''
+          $name = "artesian-$version-${{ matrix.target }}"
+          $bin = "target/${{ matrix.target }}/release/artesian.exe"
+          New-Item -ItemType Directory -Force -Path $name | Out-Null
+          Copy-Item $bin "$name/artesian.exe"
+          Compress-Archive -Path "$name/artesian.exe" -DestinationPath "$name.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "$name.zip").Hash.ToLowerInvariant()
+          $line = "$hash  $name.zip"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$name.zip.sha256"), "$line`n")
+          Write-Output $line
+      - name: Smoke test packaged Windows CLI and MCP server
+        if: runner.os == 'Windows' && steps.published.outputs.skip != 'true'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import hashlib, json, os, shutil, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+
+          version = os.environ["TAG"].removeprefix("v")
+          target = os.environ["TARGET"]
+          archive = Path(f"artesian-{version}-{target}.zip").resolve()
+          sha_file = Path(f"{archive}.sha256")
+          expected_sha = sha_file.read_text(encoding="utf-8").split()[0].lower()
+          actual_sha = hashlib.sha256(archive.read_bytes()).hexdigest().lower()
+          if actual_sha != expected_sha:
+              raise RuntimeError(f"SHA-256 mismatch: {actual_sha} != {expected_sha}")
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_path = Path(tmp)
+              with zipfile.ZipFile(archive, "r") as zf:
+                  zf.extractall(tmp_path)
+              exe = tmp_path / "artesian.exe"
+              ver = subprocess.check_output([str(exe), "--version"], timeout=15, text=True).strip()
+              if ver != f"artesian {version}":
+                  raise RuntimeError(f"Unexpected version: {ver}")
+              subprocess.check_call([str(exe), "mcp", "--help"], timeout=15, stdout=subprocess.DEVNULL)
+
+              mem_root = tmp_path / "test-memory"
+              cmd = [
+                  str(exe), "mcp", "--plugin-memory", "--plugin-toolset", "core",
+                  "--backend", "files", "--root", str(mem_root),
+              ]
+              with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
+                  def send(method, params, request_id=None):
+                      msg = {"jsonrpc": "2.0", "method": method, "params": params}
+                      if request_id is not None:
+                          msg["id"] = request_id
+                      server.stdin.write(json.dumps(msg) + "\n")
+                      server.stdin.flush()
+                      if request_id is not None:
+                          for line in server.stdout:
+                              reply = json.loads(line)
+                              if reply.get("id") == request_id:
+                                  return reply["result"]
+                          raise RuntimeError(f"MCP closed before replying to {method}")
+
+                  send("initialize", {
+                      "protocolVersion": "2025-03-26",
+                      "capabilities": {},
+                      "clientInfo": {"name": "release-smoke-win", "version": "1"},
+                  }, 1)
+                  send("notifications/initialized", {})
+                  tools = send("tools/list", {}, 2)["tools"]
+                  if len(tools) != 8:
+                      raise RuntimeError(f"Expected 8 core tools, got {len(tools)}: {[t['name'] for t in tools]}")
+                  server.stdin.close()
+                  if server.wait(timeout=15) != 0:
+                      raise RuntimeError("Windows MCP server exited with an error")
+
+              mcp_exe = tmp_path / "artesian-mcp.exe"
+              shutil.copy2(exe, mcp_exe)
+              mcp_ver = subprocess.check_output([str(mcp_exe), "--version"], timeout=15, text=True).strip()
+              if mcp_ver != f"artesian {version}":
+                  raise RuntimeError(f"Unexpected artesian-mcp.exe version: {mcp_ver}")
+          print(f"Windows smoke test passed for artesian {version}")
+          '@ | python -
       - name: Run the packaged Linux CLI and MCP server on LTS distributions
         if: runner.os == 'Linux' && steps.published.outputs.skip != 'true'
         env:
@@ -148,6 +240,8 @@ jobs:
           files: |
             artesian-*.tar.gz
             artesian-*.tar.gz.sha256
+            artesian-*.zip
+            artesian-*.zip.sha256
 
   # Point the Homebrew tap at the release that was just published, so `brew upgrade` reaches users
   # without a second manual step. Runs after every platform artifact is uploaded, because the

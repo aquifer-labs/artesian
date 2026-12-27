@@ -94,3 +94,21 @@ If you have only a headwater backup, restore the files and run
 `artesian memory rebuild --from <restored-headwater-dir>` against a separate collection. This
 recovers the records present in that source. Keep the old collection until you have verified the
 recovery in normal use.
+
+## Release & Scheduling Checklist
+
+After upgrading Artesian or updating installed plugins, walk through these four checks so no host
+keeps talking to a stale binary or runs duplicate indexers:
+
+1. **Verify plugin files & `package.json` version parity:** Confirm `artesian --version`,
+   `package.json`, `plugins/artesian/plugin.json`, and each host's installed plugin manifest match
+   the release version (`artesian doctor --mcp` checks binary/config/MCP alignment).
+2. **Detect stale `artesian-mcp` processes:** Run `artesian update --report-only` to inspect
+   running MCP processes on older binary images; use `artesian update --restart-stale` (or
+   `pgrep -fl artesian-mcp` / PowerShell `Get-Process artesian*` on Windows) to clear orphans.
+3. **Reconnect MCP clients:** Open a new session or run `/reload` (Pi) / `/reload-plugins`
+   (Claude Code) in every active host so clients re-handshake against the updated binary and tool
+   schemas.
+4. **Disable redundant external Git/Markdown indexing timers:** Once native Artesian hooks and
+   `artesian backfill` own a collection, disable any legacy cron/systemd/launchd jobs that re-index
+   the same Git/Markdown files into Qdrant directly, preventing duplicate points and schema drift.

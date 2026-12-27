@@ -194,3 +194,15 @@ jobs:
         run: >-
           cargo test --locked -p artesian-cli --bin artesian
           update::identity_tests::owned_homebrew_mcp_restarts_only_verified_old_image -- --ignored --exact
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Windows CLI build
+        run: cargo check --locked -p artesian-cli --features "qdrant,llm,http"
+      - name: Test Windows plugin launcher
+        run: python -m unittest plugins/tests/test_windows_launcher.py

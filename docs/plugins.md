@@ -6,8 +6,12 @@ The Artesian plugin gives Antigravity, Codex, Claude Code, and Pi **41 local MCP
 by default (**4 Core Eager**: `memory.context`, `memory.store`, `memory.revise`, `memory.find` +
 **37 Secondary Lazy** discovered via `tools.find`), plus the bundled `/artesian-setup` skill and
 4-hook parity (`SessionStart`, `UserPromptSubmit`, `PreCompact`, `Stop` writing a redacted `0600`
-scope-bound candidate queue). It runs on Apple silicon macOS and x86-64 Linux (glibc 2.39 or later)
-and needs Python 3.9 or later for its shared release launcher. [Pi installation](pi.md).
+scope-bound candidate queue). It runs on Apple silicon macOS, x86-64 Linux (glibc 2.39 or later), and Windows x86-64
+(`x86_64-pc-windows-msvc.zip` / `artesian.exe`, no symlinks required) and needs Python 3.9 or later
+for its shared release launcher. On Windows, the launcher caches runtimes under
+`%LOCALAPPDATA%\artesian\plugin` (or `XDG_CACHE_HOME` if set), reads config from
+`%APPDATA%\artesian\artesian.toml` or `%USERPROFILE%\.config\artesian\artesian.toml`, and runs
+`artesian.exe mcp --plugin-memory ...` as a child process instead of POSIX `execv`. [Pi installation](pi.md).
 
 > **Use the built-in MCP server — never write a custom wrapper.** Artesian already ships an
 > official stdio/HTTP MCP server inside the unified `artesian` binary (`artesian-mcp` symlink or
@@ -147,3 +151,45 @@ To update immediately, run `claude plugin marketplace update aquifer-labs`,
 then `claude plugin update artesian@aquifer-labs`. Use `/reload-plugins` or
 start a new session to pick up the updated package.
 [Claude Code update settings](https://code.claude.com/docs/en/plugins/install#keep-plugins-updated).
+
+## Cross-Client MCP Protocol Example
+
+When smoke-testing `artesian mcp --plugin-memory --plugin-toolset core` directly over stdio, **keep
+`stdin` open until the JSON-RPC reply arrives** (closing `stdin` immediately after writing causes
+EOF before the server responds).
+
+| Concept | Codex / Native JSON-RPC | Claude Code / Antigravity / Pi |
+| --- | --- | --- |
+| Tool name separators | Dotted (`memory.find`, `memory.revise`) | Underscore (`memory_find`, `memory_revise`, prefixed by host) |
+| `core` toolset (`8` tools) | `memory.context`, `memory.find`, `memory.store`, `memory.revise`, `memory.link`, `memory.history`, `memory.retract`, `memory.mark_used` | Same 8 tools with host prefix/underscore naming |
+| `used_ids` format | Accepts `"node:<id>"` or bare `"<id>"` | Same (`used_ids: ["node:..."]` recommended) |
+
+Example `tools/call` sequence for optimistic-concurrency revision (`memory.revise` requires both
+`expected_generation_id` from the latest hit's `generation_id` and a stable `request_id`):
+
+```jsonc
+// 1. Initialize (keep stdin open for every reply)
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+
+// 2. Find the record and pass feedback for previously helpful hits
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory.find","arguments":{"project":"my-project","query":"retention limit","used_ids":["node:abc123"]}}}
+
+// 3. Revise using generation_id returned by step 2 + a stable request_id
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory.revise","arguments":{"project":"my-project","node_id":"abc123","expected_generation_id":"<generation_id_from_find>","request_id":"rev-retention-001","content":"Retention limit is 30 days.","reason":"Updated policy"}}}
+```
+
+- **Idempotency & stale-generation errors:** Replaying the same `request_id` with identical inputs
+  is safe and returns the committed revision. If another writer advanced the node first (or a
+  different `request_id` reuses an old `expected_generation_id`), the server rejects the call with a
+  stale-generation error — re-run `memory.find`, reconcile your edit against the latest content, and
+  retry with the new `generation_id` and a new `request_id`.
+
+## Pi with an External SSH MCP Provider
+
+On Windows, the Pi extension (`plugins/artesian/pi/index.ts`) runs the bundled launcher via
+`python <launcherPath>` instead of passing a Unix shebang path directly. To keep Qdrant bound to
+`127.0.0.1` on a single remote Linux host (`<SERVER_HOST>`), register an SSH stdio MCP server in
+Pi (e.g. `ssh <SERVER_HOST> artesian mcp --config /path/to/artesian.toml --plugin-memory --plugin-toolset core`)
+and set `ARTESIAN_PI_MCP_PROVIDER` to that server's name. Pi then binds to the host-managed SSH
+provider instead of spawning a local launcher or falling back to a local database.

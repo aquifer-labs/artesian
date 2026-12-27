@@ -453,6 +453,7 @@ class RepoHygieneLintTests(unittest.TestCase):
         ws_version = cargo["workspace"]["package"]["version"]
 
         plugin_json = json.loads((ROOT / "plugins/artesian/plugin.json").read_text(encoding="utf-8"))
+        package_json = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
         claude_plugin_json = json.loads(
             (ROOT / "plugins/artesian/.claude-plugin/plugin.json").read_text(encoding="utf-8")
         )
@@ -460,6 +461,7 @@ class RepoHygieneLintTests(unittest.TestCase):
             (ROOT / "plugins/artesian/.codex-plugin/plugin.json").read_text(encoding="utf-8")
         )
 
+        self.assertEqual(package_json["version"], ws_version, "L5 package.json version drift")
         self.assertEqual(plugin_json["version"], ws_version, "L5 plugin.json version drift")
         self.assertEqual(
             claude_plugin_json["version"], ws_version, "L5 .claude-plugin/plugin.json version drift"

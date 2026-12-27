@@ -41,21 +41,37 @@ Artesian keeps `artesian.control.v1` journal heads, revision generations, pendin
 - `work_item` nodes (`entity_kind = "work_item"`) are excluded from semantic expansion unless
   `include_work_items = true`.
 - Control heads, generations, pending ops, and compatibility sentinels carry **zero TTL**.
+- **`__artesian_compat`** stores the collection's pinned Artesian version, `headwater_version`
+  (accepting legacy `okf_version` as a read alias), embedding model ID, vector dimensions (`384`),
+  and distance metric. `VectorMemoryBackend` fails closed on mismatch so incompatible embeddings are
+  never mixed silently.
+
+### Flat Single-Owner vs Hierarchical Namespaces
+
+Choose one namespace convention per collection and keep it consistent across writes and backfill:
+
+| Mode | Example `project` / Namespace | `tenant_partition` | When to Use |
+| --- | --- | --- | --- |
+| **Flat single-owner** | `my-project`, `work`, `docs` | Derived per collection/project | Single-user desktop or team collection with simple project scoping |
+| **Hierarchical multi-owner** | `collection/owner/personal/<leaf>` or `collection/owner/work/<org>/<project>` | Indexed keyword with `is_tenant: true` | Multi-user or personal+work shared collections requiring strict owner/boundary isolation |
+
+Never mix flat legacy records and hierarchical paths inside the same `project` without inspecting
+ambiguous `tenant_partition` values via `artesian memory migrate-v2 --dry-run`.
 
 ---
 
 ## 3. Unconditional Payload Indexes (`REQUIRED_PAYLOAD_INDEXES`)
 
-`ensure_ready()` in `crates/aquifer/src/vector_memory.rs` provisions **27 unconditional payload
+`ensure_ready()` in `crates/aquifer/src/vector_memory.rs` provisions **28 unconditional payload
 indexes**, with explicit Qdrant field types mapped in `crates/aquifer/src/qdrant.rs`:
 
 | Group | Indexed Payload Fields | Qdrant Type |
 | --- | --- | --- |
-| Identity & Scope | `node_id`, `scope`, `agent_id`, `session_id`, `task_id`, `user_id`, `author_id`, `project`, `namespace_path`, `tenant_partition` (`is_tenant: true`) | `keyword` |
+| Identity & Scope | `node_id`, `scope`, `agent_id`, `session_id`, `task_id`, `task_refs`, `user_id`, `author_id`, `project`, `namespace_path`, `tenant_partition` (`is_tenant: true`) | `keyword` |
 | Plane & Lifecycle | `entity_kind`, `state`, `record_kind`, `lifecycle_state`, `supersedes_id`, `state_key` | `keyword` |
 | OKF & Discovery | `tags`, `okf_type`, `trust_tier`, `entity_refs` | `keyword` |
 | Temporal Clocks | `created_at`, `event_start`, `stale_after`, `expires_at` | **`datetime`** *(explicitly mapped — never default `keyword`)* |
-| Hierarchy & Graph | `metadata.parent_node`, `relations.subject`, `relations.object` | `keyword` |
+| Hierarchy & Graph | `metadata.parent_node`, `metadata.artesian_revision_group`, `relations.subject`, `relations.object` | `keyword` |
 
 **Filter rule:** Tenant/project disjunction and `relations[]` edge disjunction always run in
 **separate ANDed `must` groups** — never merged into one `should` clause — and graph expansion
@@ -109,11 +125,77 @@ rebuild, and a golden RU/EN/code Qdrant QA fixture exist within the 32 GB RAM en
 3. **Snapshot + shadow restore rehearsal:** Snapshot each collection, restore onto an isolated
    shadow Qdrant, and verify checksums and scoped counts.
 4. **Writer fencing + resumable `--dry-run` → `--apply`:**
+   - Pass `--strict` (`artesian memory migrate-v2 --strict ...`) in CI or pre-release gates so any
+     ambiguous `tenant_partition`, invalid `artesian.v2.ext` JSON, or missing required index fails
+     non-zero instead of only warning.
    - Repair missing `tenant_partition` individually by verified schema (quarantine ambiguous points).
    - Move bare-literal `mentions` edges into `entity_refs[]` while preserving legacy predicate metadata.
    - Never auto-convert `revision_of` → `supersedes`.
    - Never auto-archive solely by character length or `chunk_index`.
 5. **Verify `payload_schema` types directly** (status `"green"` alone does not prove index types)
    and run mixed-version `store → revise → link → retract → restart → replay` before lifting the fence.
+
+---
+
+## 6. Reproducible 3-Document `artesian backfill` Walkthrough
+
+Always import Markdown corpora through `artesian backfill` rather than writing points directly to
+Qdrant via HTTP `PUT`. This example imports three documents — including one multi-chunk document —
+and verifies idempotency and required payload fields:
+
+```shell
+mkdir -p ./sample-docs
+
+cat > ./sample-docs/01-decision.md <<'EOF'
+# Storage Decision
+We chose Qdrant Server bound to 127.0.0.1 for single-host deployments.
+EOF
+
+cat > ./sample-docs/02-runbook.md <<'EOF'
+# Auth Key Rotation
+Rotate the Qdrant API key file atomically and keep mode 0600 on disk.
+EOF
+
+python3 - <<'PY' > ./sample-docs/03-chunked-architecture.md
+print("# Service Architecture\n")
+for i in range(1, 22):
+    print(f"## Section {i}\n")
+    print(
+        f"Component {i} documents retention limits, scope isolation invariants, "
+        f"revision generation checks, and deterministic parent_node linkage for "
+        f"small-to-big retrieval across repeated queries in my-project.\n"
+    )
+PY
+
+# 1. First import (chunks 03-chunked-architecture.md and sets parent_node linkage)
+artesian backfill ./sample-docs --config artesian.toml --project my-project
+
+# 2. Idempotent rerun (re-uses content hashes and skips unchanged chunks)
+artesian backfill ./sample-docs --config artesian.toml --project my-project
+
+# 3. Verify retrieval and payload fields through Artesian
+artesian memory find "Auth Key Rotation" --config artesian.toml --project my-project
+```
+
+Inspect stored payloads via Qdrant REST scroll to confirm `node_id`, `project`, `record_kind`, and
+`tenant_partition` are populated (and `metadata.parent_node` connects chunks from
+`03-chunked-architecture.md`):
+
+```shell
+curl -sf -X POST "http://127.0.0.1:6333/collections/my-project/points/scroll" \
+  -H "Content-Type: application/json" \
+  -H "api-key: $(cat ~/.config/artesian/qdrant.key)" \
+  -d '{"limit": 10, "with_payload": ["node_id", "project", "record_kind", "tenant_partition", "metadata.parent_node"], "with_vector": false}'
+```
+
+### Why Direct Qdrant `PUT /collections/<name>/points` Breaks Artesian
+
+- Missing `node_id`, `project`, `record_kind`, or `tenant_partition` causes records to vanish from
+  scoped queries or fail tenancy checks.
+- Wrong vector names or dimensions (or unnormalized embeddings) silently degrade recall or trip
+  `__artesian_compat` validation.
+- Skipping chunk-on-store and `metadata.parent_node` breaks small-to-big parent-window assembly.
+- Missing `metadata["artesian.v2.ext"]` or wrong payload index types (`keyword` instead of
+  `datetime` on clock fields) breaks temporal filtering and `migrate-v2 --strict`.
 
 See [upgrades.md](upgrades.md) and [backends.md](backends.md) for snapshot and backend details.

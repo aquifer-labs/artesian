@@ -130,7 +130,7 @@ Storage:
 - `quantization: "int8"` is applied at the collection level as Qdrant scalar quantization
   (`quantile=0.99`, `always_ram=true`): 4×-smaller vectors stay in RAM for fast scoring while the
   full-precision originals on disk back rescoring. Float32 stays the default.
-- Payload indexes: `ensure_ready()` provisions **27 unconditional payload indexes** (`REQUIRED_PAYLOAD_INDEXES` in `crates/aquifer/src/vector_memory.rs`), including `tenant_partition` (`is_tenant: true`), `state`, `record_kind`, `tags`, `okf_type`, `trust_tier`, `lifecycle_state`, `state_key`, `supersedes_id`, `entity_refs`, `metadata.parent_node`, `relations.subject`, `relations.object`, and explicit **`datetime`** types for `created_at`, `event_start`, `stale_after`, and `expires_at`. Rich v2 metadata rides in `metadata["artesian.v2.ext"]`. See [qdrant-schema.md](qdrant-schema.md).
+- Payload indexes: `ensure_ready()` provisions **28 unconditional payload indexes** (`REQUIRED_PAYLOAD_INDEXES` in `crates/aquifer/src/vector_memory.rs`), including `tenant_partition` (`is_tenant: true`), `state`, `record_kind`, `tags`, `okf_type`, `trust_tier`, `lifecycle_state`, `state_key`, `supersedes_id`, `entity_refs`, `task_refs`, `metadata.parent_node`, `metadata.artesian_revision_group`, `relations.subject`, `relations.object`, and explicit **`datetime`** types for `created_at`, `event_start`, `stale_after`, and `expires_at`. Rich v2 metadata rides in `metadata["artesian.v2.ext"]`. See [qdrant-schema.md](qdrant-schema.md).
 - Inline control isolation: `artesian.control.v1` and `__artesian_compat` stay inline per collection (**no** `_artesian_control` collection) and are excluded from all memory reads, facets, counts, and graphs.
 - Benchmark verdicts (`v1.19.2`, `58,907` points): **`ART-22` = `ACTIVATE task_refs INDEX`** (heuristic multi-ref `16.50%`, unindexed `personal` scans `p95 = 160.81 ms`–`850.35 ms`); **`ART-23` = `DEFERRED`** (embedding stays pinned to `intfloat/multilingual-e5-small` 384d).
 - The first shared embedding default is pinned to `intfloat/multilingual-e5-small` with 384
@@ -171,6 +171,90 @@ error such as "collection not found" is never retried). If it still fails, set
 to the same server's stable LAN IP — e.g. `qdrant_fallback_url = "http://192.168.1.50:6334"`. The
 fallback client is built lazily and only tried once, after the same-endpoint retry has already
 failed. Both keys are optional and additive; existing configs without them keep working unchanged.
+
+### Side-by-Side `artesian.toml` Layouts (Shared vs Isolated)
+
+One MCP server can either serve a shared multi-collection allowlist or isolate a single project in
+its own config file.
+
+| Layout | Shared Allowlist Config (`[memory.collections.<name>]`) | Isolated Per-Project Config |
+| --- | --- | --- |
+| **Use when** | One host/agent needs multiple collections with per-entry ACLs | One repository or agent must only ever reach one collection/project |
+| **Collection override** | Tool callers may pass `collection = "work"` or `collection = "docs"` | Omit other entries; callers stay pinned to the default `[memory].collection` |
+| **Write control** | Per-collection `access = "read-only"` or `"read-write"` | Single `access` policy for the whole config (or read-only Qdrant key) |
+
+**Option A — Shared `[memory]` + `[memory.collections.<name>]`:**
+
+```toml
+plugin_toolset = "core"
+
+[memory]
+backend = "qdrant"
+collection = "work"
+project = "my-project"
+qdrant_url = "http://<SERVER_HOST>:6334"
+qdrant_api_key_file = "~/.config/artesian/qdrant.key"
+
+[memory.collections.work]
+project = "my-project"
+access = "read-write"
+
+[memory.collections.docs]
+project = "docs"
+access = "read-only"
+```
+
+**Option B — Isolated per-project config:**
+
+```toml
+plugin_toolset = "core"
+
+[memory]
+backend = "qdrant"
+collection = "my-project"
+project = "my-project"
+qdrant_url = "http://127.0.0.1:6334"
+qdrant_api_key_file = "~/.config/artesian/qdrant.key"
+```
+
+**How `project` override and `access` interact:**
+
+- **`project` override:** When a caller passes `project` on `memory.find`, `memory.context`, or
+  `memory.store`, recall/write scoping uses that `project` (within the selected collection's
+  boundary — recall returns `project ∪ shared` inside that collection). When omitted, `[memory].project`
+  (or the selected `[memory.collections.<name>].project`) applies. Always pass `project` explicitly
+  and avoid overriding `collection` unless you intentionally switch between allowlisted entries.
+- **`access = "read-only" | "read-write"`:** Enforced inside `artesian-mcp` before touching the
+  backend. Entries set to `"read-only"` block `memory.store`, `memory.revise`, `memory.link`,
+  `memory.retract`, and `used_ids` / `memory.mark_used` updates. Default is `"read-write"` for
+  explicit entries and `"read-only"` for newly auto-discovered collections under
+  `[memory.collections_discovery]`.
+
+### `qdrant_api_key_file` (`0600`) & Auth Troubleshooting
+
+Keep Qdrant API keys out of git and config files. Artesian resolves the key in strict precedence
+order (`resolve_qdrant_api_key` in `crates/artesian-core/src/config.rs`):
+
+1. **`qdrant_api_key_env`** — if configured and that environment variable is set and non-empty,
+   its value wins immediately.
+2. **`qdrant_api_key_file`** — supports `~/...` and `$HOME/...` expansion. Accepts either a plain
+   single-line key file or an env-assignment file containing `<VAR_NAME>=<key>` matching
+   `qdrant_api_key_env`.
+
+```shell
+mkdir -p ~/.config/artesian
+chmod 700 ~/.config/artesian
+printf '%s\n' '<YOUR_QDRANT_API_KEY>' > ~/.config/artesian/qdrant.key
+chmod 600 ~/.config/artesian/qdrant.key
+```
+
+Common failure modes:
+
+| Symptom | Likely Cause | Fix |
+| --- | --- | --- |
+| HTTP `401` / gRPC `UNAUTHENTICATED` | Missing, empty, or stale key; wrong file path; or read-only key used on a write | Check `chmod 600` ownership/readability, verify env var isn't overriding the file with a stale value, and confirm write endpoints use a read-write key |
+| Connection refused / timeout | Wrong port (`:6333` REST vs `:6334` gRPC), firewall, or Qdrant bound only to `127.0.0.1` | Verify `qdrant_url` matches the gRPC port (`:6334`) and `qdrant_rest_url` matches `:6333`; for loopback-only servers, connect over SSH stdio (`ssh <SERVER_HOST> artesian mcp ...`) |
+| `artesian doctor` reports REST failure separately from gRPC | One endpoint is reachable while the sibling port is blocked or unauthenticated | Pass `--qdrant-rest-url` explicitly when REST is not the default sibling of gRPC |
 
 ## PgVectorBackend
 

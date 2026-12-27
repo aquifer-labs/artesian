@@ -30,6 +30,7 @@ const {
   boundPreviousSummary,
   sanitizeCompactionPreparation,
   resolveHostMcpProvider,
+  resolvePluginMcpCommand,
   canonicalizeArtesianCapability,
   isArtesianCliAvailable,
   discoverHostMcpProvider,
@@ -1658,4 +1659,21 @@ test("B2: buildPrimaryMemoryGuideline includes used_ids in default and host-mana
   assert.ok(hostGuideline);
   assert.match(hostGuideline, /used_ids: \["node:\.\.\."\]/);
   assert.match(hostGuideline, /follow-up `memory\.\*` calls/);
+});
+
+test("resolvePluginMcpCommand invokes python launcher on win32 and direct executable on POSIX", () => {
+  const winLauncher = "C:\\plugins\\artesian\\bin\\artesian-mcp";
+  assert.deepEqual(resolvePluginMcpCommand("win32", winLauncher, {}), {
+    command: "python",
+    args: [winLauncher],
+  });
+
+  const posixLauncher = "/opt/plugins/artesian/bin/artesian-mcp";
+  const posixResult = resolvePluginMcpCommand("darwin", posixLauncher, {});
+  assert.deepEqual(posixResult, { command: posixLauncher });
+  assert.equal("args" in posixResult, false);
+
+  const linuxResult = resolvePluginMcpCommand("linux", posixLauncher, {});
+  assert.deepEqual(linuxResult, { command: posixLauncher });
+  assert.equal("args" in linuxResult, false);
 });
