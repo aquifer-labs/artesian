@@ -4,12 +4,15 @@ use std::{
     env, fmt,
     fs::{self, File},
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+#[cfg(unix)]
 use nix::unistd::geteuid;
 use sha2::{Digest, Sha256};
 
@@ -81,7 +84,11 @@ impl Executable {
 
     fn from_file(file: File, runtime: RuntimeRelease) -> io::Result<Self> {
         let metadata = file.metadata()?;
-        if !trusted_file(&metadata) || metadata.mode() & 0o111 == 0 {
+        #[cfg(unix)]
+        let executable = metadata.mode() & 0o111 != 0;
+        #[cfg(not(unix))]
+        let executable = true;
+        if !trusted_file(&metadata) || !executable {
             return Err(io::Error::other("executable is not owned and protected"));
         }
         Ok(Self {
@@ -120,8 +127,16 @@ fn trusted_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file() && trusted_owner(metadata)
 }
 
-fn trusted_owner(metadata: &fs::Metadata) -> bool {
-    (metadata.uid() == geteuid().as_raw() || metadata.uid() == 0) && metadata.mode() & 0o022 == 0
+fn trusted_owner(#[cfg_attr(not(unix), allow(unused_variables))] metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        (metadata.uid() == geteuid().as_raw() || metadata.uid() == 0)
+            && metadata.mode() & 0o022 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -224,7 +239,11 @@ impl ReleaseCatalog {
                 _ => path.clone(),
             };
             let before = self.binaries.len();
-            for name in ["artesian", "artesian-mcp"] {
+            #[cfg(windows)]
+            const BIN_NAMES: &[&str] = &["artesian.exe", "artesian-mcp.exe"];
+            #[cfg(not(windows))]
+            const BIN_NAMES: &[&str] = &["artesian", "artesian-mcp"];
+            for name in BIN_NAMES {
                 let path = bin.join(name);
                 let Some(target) = path
                     .canonicalize()
@@ -329,8 +348,17 @@ impl ReleaseCatalog {
     }
 }
 
-fn owned_by_current_user(metadata: &fs::Metadata) -> bool {
-    metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o022 == 0
+fn owned_by_current_user(
+    #[cfg_attr(not(unix), allow(unused_variables))] metadata: &fs::Metadata,
+) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.uid() == geteuid().as_raw() && metadata.mode() & 0o022 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn official_brew_receipt(keg: &Path, release: Release) -> bool {

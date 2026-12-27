@@ -23,7 +23,6 @@ serde_json.workspace = true
 headrace = { path = "../headrace" }
 headgate = { path = "../headgate" }
 jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
-nix = { workspace = true, features = ["user"] }
 sha2.workspace = true
 serde_yaml.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -49,6 +48,9 @@ http = ["artesian-mcp/http"]
 [[bin]]
 name = "artesian"
 path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["process"] }

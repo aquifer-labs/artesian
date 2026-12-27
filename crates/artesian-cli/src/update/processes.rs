@@ -3,27 +3,46 @@
 use std::{
     fs::{self, File},
     io,
-    os::unix::fs::MetadataExt,
     path::PathBuf,
     time::Duration,
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
+#[cfg(unix)]
 use nix::unistd::geteuid;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct ImageId {
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
 }
 
 impl ImageId {
     pub(super) fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
+        #[cfg(unix)]
+        {
+            Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
         }
     }
 }
@@ -57,7 +76,7 @@ impl ProcessImage {
     pub(super) fn open_image(&self) -> io::Result<File> {
         #[cfg(target_os = "linux")]
         let path = PathBuf::from(format!("/proc/{}/exe", self.pid));
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         let path = &self.path;
         let file = File::open(path)?;
         if ImageId::from_metadata(&file.metadata()?) != self.id {
@@ -72,11 +91,13 @@ fn stdio_mcp(argv: &[String]) -> bool {
     let Some(executable) = argv.first() else {
         return false;
     };
-    if std::path::Path::new(executable)
+    let name = std::path::Path::new(executable)
         .file_name()
-        .and_then(|name| name.to_str())
-        != Some("artesian-mcp")
-    {
+        .and_then(|name| name.to_str());
+    let is_mcp = name.is_some_and(|n| {
+        n.eq_ignore_ascii_case("artesian-mcp") || n.eq_ignore_ascii_case("artesian-mcp.exe")
+    });
+    if !is_mcp {
         return false;
     }
     for (index, arg) in argv.iter().enumerate().skip(1) {
@@ -440,4 +461,17 @@ pub(super) fn terminate(expected: &ProcessImage, grace: Duration) -> io::Result<
         Ok(1) if events[0].fflags().contains(FilterFlag::NOTE_EXIT) => Ok(Termination::Exited),
         _ => Ok(Termination::ExitUnconfirmed),
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn observe(_pid: u32, _previous: Option<&ProcessImage>) -> io::Result<ProcessImage> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process inspection is not supported on this platform",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn terminate(_expected: &ProcessImage, _grace: Duration) -> io::Result<Termination> {
+    Ok(Termination::ExitUnconfirmed)
 }

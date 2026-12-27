@@ -28,6 +28,59 @@ mod headwater_coverage;
 mod identity;
 #[cfg(all(unix, feature = "vector"))]
 mod inference_worker;
+#[cfg(all(not(unix), feature = "vector"))]
+mod inference_worker {
+    use crate::{
+        FastembedReranker, FastembedTextEmbedder, MemoryError, MemoryResult, Reranker, SearchHit,
+        TextEmbedder,
+    };
+
+    /// Internal executable entry point used by both the multicall binary and standalone MCP.
+    pub const INFERENCE_WORKER_ARG: &str = "--inference-worker";
+
+    /// Non-Unix fallback that executes inference in-process instead of over a Unix socket.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct SharedInferenceClient;
+
+    impl SharedInferenceClient {
+        pub fn token_counts(_texts: &[&str]) -> MemoryResult<Vec<usize>> {
+            Err(MemoryError::BackendUnavailable(
+                "shared inference worker is only supported on Unix".to_string(),
+            ))
+        }
+    }
+
+    impl TextEmbedder for SharedInferenceClient {
+        fn embed_query(&self, text: &str) -> MemoryResult<Vec<f32>> {
+            FastembedTextEmbedder::shared().embed_query(text)
+        }
+
+        fn embed_passage(&self, text: &str) -> MemoryResult<Vec<f32>> {
+            FastembedTextEmbedder::shared().embed_passage(text)
+        }
+
+        fn embed_passages(&self, texts: &[&str]) -> MemoryResult<Vec<Vec<f32>>> {
+            FastembedTextEmbedder::shared().embed_passages(texts)
+        }
+    }
+
+    impl Reranker for SharedInferenceClient {
+        fn rerank(
+            &self,
+            query: &str,
+            hits: Vec<SearchHit>,
+            limit: usize,
+        ) -> MemoryResult<Vec<SearchHit>> {
+            FastembedReranker::shared().rerank(query, hits, limit)
+        }
+    }
+
+    pub fn run_inference_worker(_count_tokens: fn(&str) -> usize) -> MemoryResult<()> {
+        Err(MemoryError::BackendUnavailable(
+            "shared inference worker is only supported on Unix".to_string(),
+        ))
+    }
+}
 mod lane_lock;
 mod mmr;
 mod okf;
@@ -126,7 +179,7 @@ pub use harness_import::{
 #[cfg(feature = "vector")]
 pub use headwater_coverage::{HeadwaterCoverage, check_headwater_coverage};
 pub use identity::stable_memory_id;
-#[cfg(all(unix, feature = "vector"))]
+#[cfg(feature = "vector")]
 pub use inference_worker::{INFERENCE_WORKER_ARG, SharedInferenceClient, run_inference_worker};
 pub use lane_lock::{SessionLaneGuard, SessionLaneLock};
 pub use mmr::{MMR_DEFAULT_LAMBDA, MMR_MIN_CANDIDATES, mmr_diversify, mmr_diversify_when_large};
@@ -254,9 +307,16 @@ pub fn enable_shared_inference() {
 #[cfg(all(unix, feature = "vector"))]
 static SHARED_INFERENCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(all(unix, feature = "vector"))]
+#[cfg(feature = "vector")]
 pub fn shared_inference_enabled() -> bool {
-    SHARED_INFERENCE.load(std::sync::atomic::Ordering::Acquire)
+    #[cfg(unix)]
+    {
+        SHARED_INFERENCE.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 #[cfg(feature = "vector")]

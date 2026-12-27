@@ -254,12 +254,24 @@ fn resolve_lock_dir_with(
     {
         return xdg.join("artesian").join("locks");
     }
-    if let Some(home) = env_var("HOME")
+    #[cfg(not(unix))]
+    if let Some(local) = env_var("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(home_dir)
         .filter(|path| path.is_absolute())
     {
+        return local.join("artesian").join("locks");
+    }
+    let home = env_var("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(unix))]
+    let home = home.or_else(|| {
+        env_var("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(home) = home.or_else(home_dir).filter(|path| path.is_absolute()) {
         return home.join(".cache").join("artesian").join("locks");
     }
     temp_dir().join(user_scoped_temp_locks_dir())

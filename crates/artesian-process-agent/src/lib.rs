@@ -567,7 +567,19 @@ async fn discover_models_from_env_command(config: &ProcessAgentConfig) -> Option
     );
     let command = std::env::var(env_name).ok()?;
     let output = time::timeout(Duration::from_secs(2), async {
-        Command::new("sh").arg("-c").arg(command).output().await
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(command);
+            cmd
+        };
+        #[cfg(not(unix))]
+        let mut cmd = {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(command);
+            cmd
+        };
+        cmd.output().await
     })
     .await
     .ok()?
@@ -1177,12 +1189,16 @@ async fn run_process(
     let status = match time::timeout(deadline, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
+            #[cfg(not(unix))]
+            let _ = child.start_kill();
             guard
                 .cleanup()
                 .map_err(|cleanup| AgentError::Session(cleanup.to_string()))?;
             return Err(AgentError::Session(error.to_string()));
         }
         Err(_) => {
+            #[cfg(not(unix))]
+            let _ = child.start_kill();
             guard
                 .cleanup()
                 .map_err(|error| AgentError::Session(error.to_string()))?;

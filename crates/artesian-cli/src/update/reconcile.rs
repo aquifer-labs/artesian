@@ -4,12 +4,15 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+#[cfg(unix)]
 use nix::unistd::geteuid;
 use serde_json::Value;
 
@@ -173,7 +176,11 @@ fn ensure_no_symlink_under(root: &Path, rel: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn atomic_write_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+fn atomic_write_file(
+    path: &Path,
+    content: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
+) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -191,6 +198,7 @@ fn atomic_write_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    #[cfg(unix)]
     if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
@@ -209,7 +217,14 @@ fn atomic_replace_symlink(path: &Path, target: &Path) -> std::io::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let tmp = unique_tmp_path(path);
+    #[cfg(unix)]
     symlink(target, &tmp)?;
+    #[cfg(not(unix))]
+    {
+        if fs::hard_link(target, &tmp).is_err() {
+            fs::copy(target, &tmp)?;
+        }
+    }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
@@ -243,8 +258,12 @@ pub(super) fn reconcile_shadowed_binaries_in(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     let canonical_real = fs::canonicalize(canonical_bin).ok();
+    #[cfg(windows)]
+    const BIN_NAMES: &[&str] = &["artesian.exe", "artesian-mcp.exe", "artesiand.exe"];
+    #[cfg(not(windows))]
+    const BIN_NAMES: &[&str] = &["artesian", "artesian-mcp", "artesiand"];
     for dir in dirs {
-        for name in ["artesian", "artesian-mcp", "artesiand"] {
+        for name in BIN_NAMES {
             let candidate = dir.join(name);
             let Ok(meta) = fs::symlink_metadata(&candidate) else {
                 continue;
@@ -782,9 +801,12 @@ fn deduplicate_json_mcp_servers(
     for k in &found {
         servers.remove(k);
     }
+    #[cfg(unix)]
     let mode = fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o777)
         .unwrap_or(0o600);
+    #[cfg(not(unix))]
+    let mode = 0o600;
     let Ok(mut out) = serde_json::to_vec_pretty(&root) else {
         return lines;
     };
@@ -839,9 +861,12 @@ fn deduplicate_codex_toml(path: &Path, keys: &[&str], report_only: bool) -> Vec<
     for k in &found {
         servers.remove(k);
     }
+    #[cfg(unix)]
     let mode = fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o777)
         .unwrap_or(0o600);
+    #[cfg(not(unix))]
+    let mode = 0o600;
     match atomic_write_file(path, doc.to_string().as_bytes(), mode) {
         Ok(()) => lines.push(format!(
             "  Codex: removed duplicate manual [mcp_servers] entry ({}) from {}",
@@ -986,13 +1011,18 @@ fn prune_stale_plugin_cache_with_live(
     let Ok(entries) = fs::read_dir(plugin_dir) else {
         return lines;
     };
+    #[cfg(unix)]
     let my_uid = geteuid().as_raw();
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_dir() || meta.uid() != my_uid {
+        if !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        if meta.uid() != my_uid {
             continue;
         }
         let Some(ver) = entry.file_name().to_str().and_then(Release::parse) else {
