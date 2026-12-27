@@ -65,32 +65,6 @@ const TRIVIAL_ACK_WORDS: &[&str] = &[
     "++",
 ];
 
-#[allow(dead_code)]
-const EPHEMERAL_PATH_MARKERS: &[&str] = &[
-    "/tmp/",
-    "/private/tmp/",
-    "/var/folders/",
-    "/chat-scratch/",
-    "/agent-session-attachments/",
-    "/piaduct/scratch/",
-    "/artesian/anchors/",
-    "/artesian/dreams/",
-    "/.artesian/anchors/",
-    "/.artesian/dreams/",
-];
-
-#[allow(dead_code)]
-const EPHEMERAL_PATH_PREFIXES: &[&str] = &[
-    "tmp/",
-    "chat-scratch/",
-    "agent-session-attachments/",
-    "piaduct/scratch/",
-    "artesian/anchors/",
-    "artesian/dreams/",
-    ".artesian/anchors/",
-    ".artesian/dreams/",
-];
-
 const NON_ANCHOR_PREFIXES: &[&str] = &[
     "tidy-up: tidy your memory",
     "look around: find what is waiting on your owner",
@@ -214,16 +188,18 @@ fn strip_prefix_until_bracket(s: &str, allowed_prefixes: &[&str]) -> Option<Stri
     let close = s.find(']')?;
     let mut rest = s[close + 1..].trim_start();
     // Optional inline `<<<...>>>` block right after a host header.
-    if let Some(after_open) = rest.strip_prefix("<<<") {
-        if let Some(close_block) = after_open.find(">>>") {
-            rest = after_open[close_block + 3..].trim_start();
-        }
+    if let Some(after_open) = rest.strip_prefix("<<<")
+        && let Some(close_block) = after_open.find(">>>")
+    {
+        rest = after_open[close_block + 3..].trim_start();
     }
     Some(rest.to_string())
 }
 
 fn strip_context_carryover(s: &str) -> Option<String> {
-    let lower = s.to_lowercase();
+    // Use ASCII lowercasing so byte offsets remain aligned with `s` on Unicode
+    // case-expanding characters such as U+0130 ('İ').
+    let lower = s.to_ascii_lowercase();
     if !lower.starts_with("[conversation context carried over from") {
         return None;
     }
@@ -240,25 +216,26 @@ fn strip_orca_first_run(s: &str) -> Option<String> {
     }
     let close = s.find(']')?;
     let mut rest = s[close + 1..].trim_start();
-    if rest.starts_with("## First run") {
-        if let Some(nl) = rest.find('\n') {
-            rest = &rest[nl + 1..];
-            while let Some(next) = rest.strip_prefix("- ") {
-                if let Some(line_end) = next.find('\n') {
-                    rest = &next[line_end + 1..];
-                } else {
-                    rest = "";
-                    break;
-                }
+    if rest.starts_with("## First run")
+        && let Some(nl) = rest.find('\n')
+    {
+        rest = &rest[nl + 1..];
+        while let Some(next) = rest.strip_prefix("- ") {
+            if let Some(line_end) = next.find('\n') {
+                rest = &next[line_end + 1..];
+            } else {
+                rest = "";
+                break;
             }
-            rest = rest.trim_start();
         }
+        rest = rest.trim_start();
     }
     Some(rest.to_string())
 }
 
 fn strip_file_change_notice(s: &str) -> Option<String> {
-    let lower = s.to_lowercase();
+    // Use ASCII lowercasing so `close` from `s.find(']')` stays byte-aligned.
+    let lower = s.to_ascii_lowercase();
     if !lower.starts_with("[your ") {
         return None;
     }
@@ -271,13 +248,12 @@ fn strip_file_change_notice(s: &str) -> Option<String> {
         let matched = ["Added:\n", "Removed:\n", "Changed:\n", "Updated:\n"]
             .iter()
             .find_map(|lbl| rest.strip_prefix(lbl));
-        if let Some(body) = matched {
-            if let Some(after_open) = body.strip_prefix("<<<") {
-                if let Some(end) = after_open.find(">>>") {
-                    rest = after_open[end + 3..].trim_start();
-                    continue;
-                }
-            }
+        if let Some(body) = matched
+            && let Some(after_open) = body.strip_prefix("<<<")
+            && let Some(end) = after_open.find(">>>")
+        {
+            rest = after_open[end + 3..].trim_start();
+            continue;
         }
         let line_matched = ["New:", "Changed:", "Removed:", "Updated:"]
             .iter()
@@ -329,7 +305,10 @@ fn strip_mail_header(s: &str) -> Option<String> {
     let mut rest = &after_ws[first_nl + 1..];
     let mut subject = String::new();
     let rest_trim = rest.trim_start_matches([' ', '\t']);
-    if rest_trim.len() >= 8 && rest_trim[..8].eq_ignore_ascii_case("subject:") {
+    if rest_trim
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("subject:"))
+    {
         let after_subj = &rest_trim[8..];
         if let Some(nl) = after_subj.find('\n') {
             subject = after_subj[..nl].trim().to_string();
@@ -388,27 +367,6 @@ pub(crate) fn strip_host_prompt_wrappers(raw: &str) -> String {
     } else {
         final_out.to_string()
     }
-}
-
-/// True for throwaway scratch/temp/attachment paths that should not snowball across compactions.
-#[allow(dead_code)]
-pub(crate) fn is_ephemeral_compaction_path(file_path: &str) -> bool {
-    let normalized = file_path.replace('\\', "/").trim().to_lowercase();
-    if normalized.is_empty() {
-        return true;
-    }
-    if normalized.ends_with(".tmp") || normalized.ends_with(".bak") {
-        return true;
-    }
-    if EPHEMERAL_PATH_PREFIXES
-        .iter()
-        .any(|prefix| normalized.starts_with(prefix))
-    {
-        return true;
-    }
-    EPHEMERAL_PATH_MARKERS
-        .iter()
-        .any(|marker| normalized.contains(marker))
 }
 
 /// Deterministic zero-LLM salience detector for candidate queueing.
@@ -937,6 +895,49 @@ pub(crate) fn should_emit_stop_memory_nudge(
 mod tests {
     use super::*;
 
+    const EPHEMERAL_PATH_MARKERS: &[&str] = &[
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+        "/chat-scratch/",
+        "/agent-session-attachments/",
+        "/piaduct/scratch/",
+        "/artesian/anchors/",
+        "/artesian/dreams/",
+        "/.artesian/anchors/",
+        "/.artesian/dreams/",
+    ];
+
+    const EPHEMERAL_PATH_PREFIXES: &[&str] = &[
+        "tmp/",
+        "chat-scratch/",
+        "agent-session-attachments/",
+        "piaduct/scratch/",
+        "artesian/anchors/",
+        "artesian/dreams/",
+        ".artesian/anchors/",
+        ".artesian/dreams/",
+    ];
+
+    fn is_ephemeral_compaction_path(file_path: &str) -> bool {
+        let normalized = file_path.replace('\\', "/").trim().to_lowercase();
+        if normalized.is_empty() {
+            return true;
+        }
+        if normalized.ends_with(".tmp") || normalized.ends_with(".bak") {
+            return true;
+        }
+        if EPHEMERAL_PATH_PREFIXES
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+        {
+            return true;
+        }
+        EPHEMERAL_PATH_MARKERS
+            .iter()
+            .any(|marker| normalized.contains(marker))
+    }
+
     #[test]
     fn trivial_ack_matches_en_ru_and_emoji() {
         for ack in ["", "ok", "Yes!", "да", "ок, спасибо", "👍", "++", "done."] {
@@ -1168,5 +1169,51 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn strip_context_carryover_and_file_notice_handle_unicode_case_expansion() {
+        // CX-1 witness: U+0130 ('İ') is 2 UTF-8 bytes and lowercases to 3 bytes ("i\u{0307}").
+        let carryover = "[conversation context carried over from İİ] x [end of prior conversation context. y] body";
+        assert_eq!(strip_context_carryover(carryover).as_deref(), Some("body"));
+
+        let file_notice = "[Your İİ changed outside this chat] real task";
+        assert_eq!(
+            strip_file_change_notice(file_notice).as_deref(),
+            Some("real task")
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn hook_filters_never_panic_on_arbitrary_unicode(
+            prefix in "[İıßﬁΩД中😀\\]\\[a-zA-Z0-9 ._-]{0,40}",
+            body in "[İıßﬁΩД中😀\\]\\[a-zA-Z0-9 ._\n-]{0,80}",
+        ) {
+            let carryover = format!("[conversation context carried over from {prefix}] x [end of prior conversation context. {prefix}] {body}");
+            let _ = strip_context_carryover(&carryover);
+
+            let notice = format!("[Your {prefix} changed outside this chat] {body}");
+            let _ = strip_file_change_notice(&notice);
+
+            let combined = format!("{prefix}{body}");
+            let _ = strip_host_prompt_wrappers(&combined);
+            let _ = is_trivial_ack(&combined);
+            let _ = is_non_anchor_prompt(&combined);
+            let _ = detect_salience(&combined);
+            let tokens = extract_title_tokens(&combined);
+            let hint = RecalledHint {
+                node_id: "node:abc12345".into(),
+                title_tokens: tokens,
+                used: false,
+            };
+            let _ = match_recalled_hints(&[hint], &combined);
+        }
+    }
+
+    #[test]
+    fn strip_mail_header_handles_multibyte_char_at_byte_8() {
+        let input = "--- From: x\n1234567é";
+        assert_eq!(strip_host_prompt_wrappers(input), "1234567é");
     }
 }

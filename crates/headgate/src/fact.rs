@@ -24,10 +24,11 @@ fn strip_marker(line: &str) -> &str {
     let line = line.trim();
     let line = line.trim_start_matches(['-', '*', '•']).trim_start();
     // Drop a leading "N." / "N)" enumerator if the model numbered the output anyway.
-    if let Some((head, rest)) = line.split_once(['.', ')']) {
-        if !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) {
-            return rest.trim_start();
-        }
+    if let Some((head, rest)) = line.split_once(['.', ')'])
+        && !head.is_empty()
+        && head.chars().all(|c| c.is_ascii_digit())
+    {
+        return rest.trim_start();
     }
     line
 }

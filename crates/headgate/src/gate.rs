@@ -182,6 +182,10 @@ impl QualifyAudit {
         }
     }
 
+    #[deprecated(
+        since = "0.8.6",
+        note = "position bias is computed by the pairwise judge audit pipeline"
+    )]
     pub fn with_position_bias(mut self, bias: f32, threshold: f32) -> Self {
         self.position_bias = Some(bias);
         self.position_bias_threshold = Some(threshold);
@@ -279,7 +283,10 @@ impl DefaultQualifyGate {
         }
     }
 
-    /// Override the keyword → slot routing table.
+    #[deprecated(
+        since = "0.8.6",
+        note = "slot keyword overrides are legacy; prefer the default schema routing"
+    )]
     pub fn with_slot_keywords(mut self, slot_keywords: Vec<(String, Vec<String>)>) -> Self {
         self.slot_keywords = slot_keywords;
         self

@@ -229,6 +229,120 @@ fn causal_order_uses_predecessors_before_dates() {
     );
 }
 
+#[test]
+fn content_revision_is_invariant_across_lifecycle_metadata_transitions() {
+    // CX-5 witness: archive_reason, consolidated_into, and v2_ext.lifecycle_state must not
+    // cause false "source changed without an additive revision" conflicts.
+    let base = fixture("rev-1", "Stable policy content.");
+    let base_digest = content_revision(&base).unwrap();
+
+    for state in [
+        MemoryState::Active,
+        MemoryState::Archived,
+        MemoryState::Retracted,
+    ] {
+        let mut mutated = base.clone();
+        mutated.state = state;
+        mutated.access_count = 42;
+        mutated.useful_count = 17;
+        mutated.last_access = Some(chrono::Utc::now());
+        mutated.metadata.insert(
+            crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(),
+            "cold_archive".into(),
+        );
+        mutated.metadata.insert(
+            crate::constants::ARCHIVE_REASON_KEY.into(),
+            "near_duplicate".into(),
+        );
+        mutated.metadata.insert(
+            crate::constants::CONSOLIDATED_INTO_KEY.into(),
+            "node:canonical".into(),
+        );
+        mutated.metadata.insert(
+            crate::v2_ext::V2_EXT_METADATA_KEY.into(),
+            json!({ "v": 2, "lifecycle_state": "archived" }).to_string(),
+        );
+        if state == MemoryState::Retracted {
+            mutated
+                .metadata
+                .insert("retracted_at".into(), "2026-12-27T00:00:00Z".into());
+            mutated.relations.push(crate::Relation::new(
+                mutated.node_id.clone(),
+                "superseded_by",
+                format!("retract:{}", mutated.node_id),
+                mutated.node_id.clone(),
+            ));
+        }
+        assert_eq!(
+            content_revision(&mutated).unwrap(),
+            base_digest,
+            "content_revision drifted for state={state:?}"
+        );
+    }
+
+    // Mutating actual body content must still change the digest.
+    let mut changed = base;
+    changed.content = "Changed policy content.".into();
+    assert_ne!(content_revision(&changed).unwrap(), base_digest);
+}
+
+#[test]
+fn causal_detects_all_bounded_cycles_and_orders_all_dags() {
+    // Exhaustive bounded model check over n=3 labeled graphs (at most one predecessor each).
+    let ids = ["a", "b", "c"];
+    for p0 in 0..=3usize {
+        for p1 in 0..=3usize {
+            for p2 in 0..=3usize {
+                let preds = [p0, p1, p2];
+                let mut records = BTreeMap::new();
+                for (i, id) in ids.iter().enumerate() {
+                    let mut rec = fixture(id, "body");
+                    if preds[i] < 3 {
+                        rec.metadata
+                            .insert(REVISION_PARENT_ID.into(), ids[preds[i]].into());
+                    }
+                    records.insert(rec.id.clone(), summary(&rec));
+                }
+                // Detect cycle independently by following predecessor pointers.
+                let mut has_cycle = false;
+                for start in 0..3 {
+                    let mut cur = start;
+                    for _ in 0..4 {
+                        if preds[cur] == 3 {
+                            break;
+                        }
+                        cur = preds[cur];
+                    }
+                    if preds[cur] != 3 {
+                        has_cycle = true;
+                        break;
+                    }
+                }
+                let result = causal(&records);
+                if has_cycle {
+                    assert!(
+                        result.is_err(),
+                        "cycle in {preds:?} must fail causal ordering"
+                    );
+                } else {
+                    let ordered = result.expect("acyclic graph must order");
+                    assert_eq!(ordered.len(), 3);
+                    let pos: BTreeMap<_, _> = ordered
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, r)| (r.id.as_str(), idx))
+                        .collect();
+                    for (i, id) in ids.iter().enumerate() {
+                        if preds[i] < 3 {
+                            assert!(pos[ids[preds[i]]] < pos[id]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct TestEmbedder;
 
 impl TextEmbedder for TestEmbedder {
@@ -499,4 +613,133 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
     assert_eq!(receipts[&new.id].state, MemoryState::Active);
     assert_eq!(archive(true).await.unwrap().pending, 0);
     store.delete_collection(&collection).await.unwrap();
+}
+
+#[test]
+fn content_revision_ignores_retraction_reason_and_custom_successor() {
+    let mut active = MemoryRecord::new(
+        MemoryId::new("rec-1"),
+        "node:rec-1",
+        "durable fact",
+        vec!["decision".into()],
+        BTreeMap::new(),
+        crate::MemoryTier::L1Atom,
+    );
+    let baseline = content_revision(&active).unwrap();
+
+    active.state = MemoryState::Retracted;
+    active
+        .metadata
+        .insert("retracted_at".into(), "2026-12-27T00:00:00Z".into());
+    active
+        .metadata
+        .insert("retracted_reason".into(), "replaced by v2".into());
+    active
+        .metadata
+        .insert("superseded_by".into(), "node:rec-2".into());
+    active.relations.push(crate::Relation::new(
+        "node:rec-1",
+        "superseded_by",
+        "node:rec-2",
+        "node:rec-2",
+    ));
+    assert_eq!(content_revision(&active).unwrap(), baseline);
+
+    // An unrelated relation change must still be detected as a content conflict.
+    active.relations.push(crate::Relation::new(
+        "node:rec-1",
+        "extends",
+        "node:other",
+        "node:other",
+    ));
+    assert_ne!(content_revision(&active).unwrap(), baseline);
+}
+
+#[test]
+fn m11_m12_long_retract_endpoint_and_legacy_archive_then_retract_receipt_match() {
+    let long_node = format!("node:{}", "n".repeat(121));
+    let mut rec = MemoryRecord::new(
+        MemoryId::new("rec-long"),
+        long_node.clone(),
+        "body",
+        vec![],
+        BTreeMap::from([(crate::constants::ARCHIVE_REASON_KEY.into(), "aged".into())]),
+        crate::MemoryTier::L1Atom,
+    );
+    // Receipt recorded while active under legacy checksum algorithm (includes archive_reason).
+    let old_active_receipt = legacy_content_revision_transition(&rec).unwrap();
+
+    // Subsequently retract with reason, custom successor, and bounded default retract: endpoint.
+    rec.state = MemoryState::Retracted;
+    rec.metadata
+        .insert("retracted_at".into(), "2026-01-01T00:00:00Z".into());
+    rec.metadata
+        .insert("retracted_reason".into(), "superseded".into());
+    let bounded_default = bounded_endpoint(&format!("retract:{long_node}"));
+    assert_eq!(
+        bounded_default.chars().count(),
+        crate::graph::MAX_ENTITY_CHARS
+    );
+    rec.relations.push(crate::Relation::new(
+        long_node.clone(),
+        "superseded_by",
+        bounded_default.clone(),
+        bounded_default,
+    ));
+
+    assert_eq!(
+        legacy_content_revision_transition(&rec).unwrap(),
+        old_active_receipt,
+        "transition-normalized legacy checksum must stay compatible after archive -> retract transition"
+    );
+}
+
+#[test]
+fn m12_pre_branch_703baa2_retracted_with_reason_and_custom_successor_receipt_matches() {
+    let node_id = "node:hist-retracted";
+    let mut rec = MemoryRecord::new(
+        MemoryId::new("rec-hist-retracted"),
+        node_id,
+        "historical retracted body",
+        vec![],
+        BTreeMap::from([
+            ("retracted_at".into(), "2026-01-01T00:00:00Z".into()),
+            ("retracted_reason".into(), "wrong claim".into()),
+            ("superseded_by".into(), "node:better-claim".into()),
+        ]),
+        crate::MemoryTier::L1Atom,
+    );
+    rec.state = MemoryState::Retracted;
+    rec.relations.push(crate::Relation::new(
+        node_id,
+        "superseded_by",
+        "node:better-claim",
+        "node:better-claim",
+    ));
+
+    // Exact pre-branch 703baa2 checksum keeps retracted_reason, custom superseded_by metadata,
+    // and custom superseded_by edge verbatim.
+    let mut expected_703baa2 = normalized(&rec);
+    expected_703baa2.state = MemoryState::Active;
+    expected_703baa2.metadata.remove("retracted_at");
+    let expected_checksum = disk::revision(&serde_json::to_string(&expected_703baa2).unwrap());
+
+    let source = SourceRecord::new(Address::Number(1), &rec).unwrap();
+    assert!(
+        source.matches_content(expected_checksum),
+        "SourceRecord must accept exact pre-branch 703baa2 retracted-with-reason receipt checksum"
+    );
+    assert_eq!(legacy_content_revision_v0(&rec).unwrap(), expected_checksum);
+
+    // Transition-normalized receipt computed while active (no retracted_reason or superseded_by)
+    // must also be accepted after retracting with reason + custom successor.
+    let mut active = rec.clone();
+    active.state = MemoryState::Active;
+    active.metadata.clear();
+    active.relations.clear();
+    let active_receipt = legacy_content_revision_transition(&active).unwrap();
+    assert!(
+        source.matches_content(active_receipt),
+        "SourceRecord must also accept active -> retracted transition receipt checksum"
+    );
 }

@@ -53,16 +53,46 @@ impl Compressor for ExtractiveCompressor {
                 return Ok(content);
             }
             let mut kept = String::new();
+            let mut kept_lengths: Vec<usize> = Vec::new();
+            let mut running_tokens = 0usize;
             for sentence in split_sentences(&content) {
-                let candidate = if kept.is_empty() {
-                    sentence.to_string()
-                } else {
-                    format!("{kept} {sentence}")
-                };
-                if count_tokens(&candidate) > target_tokens {
+                let sent_tokens = count_tokens(sentence);
+                let prev_len = kept.len();
+                let sep_len = usize::from(!kept.is_empty());
+                if running_tokens
+                    .saturating_add(sent_tokens)
+                    .saturating_add(sep_len)
+                    <= target_tokens
+                {
+                    if !kept.is_empty() {
+                        kept.push(' ');
+                    }
+                    kept.push_str(sentence);
+                    kept_lengths.push(prev_len);
+                    running_tokens = running_tokens
+                        .saturating_add(sent_tokens)
+                        .saturating_add(sep_len);
+                    continue;
+                }
+                if !kept.is_empty() {
+                    kept.push(' ');
+                }
+                kept.push_str(sentence);
+                let exact = count_tokens(&kept);
+                if exact > target_tokens {
+                    kept.truncate(prev_len);
                     break;
                 }
-                kept = candidate;
+                kept_lengths.push(prev_len);
+                running_tokens = exact;
+            }
+            // Final exact guard in case rare BPE merges across spaces exceeded the additive bound.
+            while !kept.is_empty() && count_tokens(&kept) > target_tokens {
+                if let Some(prev_len) = kept_lengths.pop() {
+                    kept.truncate(prev_len);
+                } else {
+                    kept.clear();
+                }
             }
             if kept.is_empty() {
                 // A single oversized sentence: hard-truncate by characters as a last resort.
@@ -136,24 +166,46 @@ fn split_sentences(text: &str) -> Vec<&str> {
         .collect()
 }
 
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
 fn truncate_to_tokens(text: &str, target_tokens: usize) -> String {
-    if target_tokens == 0 {
+    if target_tokens == 0 || text.is_empty() {
         return String::new();
     }
-    // Approximate 1 token ~ 4 chars, then tighten until the token count fits.
-    let mut end = (target_tokens * 4).min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    if count_tokens(text) <= target_tokens {
+        return text.to_string();
     }
-    let mut slice = text[..end].to_string();
-    while count_tokens(&slice) > target_tokens && !slice.is_empty() {
-        let mut shorter = slice.len().saturating_sub(8);
-        while shorter > 0 && !slice.is_char_boundary(shorter) {
-            shorter -= 1;
+    let mut lo = 0usize;
+    let mut hi = text.len();
+    // Narrow upper bound gently when text is huge (tokens rarely average > 16 bytes).
+    let rough_hi = floor_char_boundary(text, target_tokens.saturating_mul(16).min(text.len()));
+    if rough_hi < hi && count_tokens(&text[..rough_hi]) > target_tokens {
+        hi = rough_hi;
+    }
+    while lo < hi {
+        let raw_mid = lo + (hi - lo).div_ceil(2);
+        let mid = floor_char_boundary(text, raw_mid);
+        if mid == lo {
+            let next = text[lo..].chars().next().map_or(hi, |c| lo + c.len_utf8());
+            if next <= hi && count_tokens(&text[..next]) <= target_tokens {
+                lo = next;
+            }
+            break;
         }
-        slice.truncate(shorter);
+        if count_tokens(&text[..mid]) <= target_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
     }
-    slice
+    let end = floor_char_boundary(text, lo);
+    text[..end].to_string()
 }
 
 #[cfg(test)]

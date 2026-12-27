@@ -844,11 +844,11 @@ fn scrub_secret_line(line: &str) -> (String, bool) {
     if let Some(output) = scrub_bearer_token(line, &lower) {
         return (output, true);
     }
-    if is_secret_assignment(&lower) {
-        if let Some(index) = line.find('=').or_else(|| line.find(':')) {
-            let prefix = line[..=index].trim_end();
-            return (format!("{prefix} [REDACTED_SECRET]"), true);
-        }
+    if is_secret_assignment(&lower)
+        && let Some(index) = line.find('=').or_else(|| line.find(':'))
+    {
+        let prefix = line[..=index].trim_end();
+        return (format!("{prefix} [REDACTED_SECRET]"), true);
     }
 
     let mut changed = false;

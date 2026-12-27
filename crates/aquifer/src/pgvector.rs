@@ -529,11 +529,7 @@ impl PgVectorStore {
         let collection = collection.to_string();
         async move {
             let (records, vectors) = collection_names(&collection);
-            let conflict = if insert_only {
-                "DO NOTHING"
-            } else {
-                "DO UPDATE SET node_id = EXCLUDED.node_id, payload = EXCLUDED.payload"
-            };
+            let conflict = crate::sql_common::upsert_conflict_clause(insert_only, "EXCLUDED");
             // Write the payload and embedding atomically for each point.
             let sql = format!(
                 "WITH stored_record AS (
@@ -547,11 +543,7 @@ impl PgVectorStore {
                  ON CONFLICT(id) DO UPDATE SET embedding = EXCLUDED.embedding"
             );
             for point in points {
-                let node_id = point
-                    .payload
-                    .get("node_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let node_id = crate::sql_common::point_node_id(&point.payload);
                 let vector = Vector::from(point.vector);
                 self.client
                     .execute(&sql, &[&point.id, &node_id, &point.payload, &vector])
@@ -598,7 +590,7 @@ impl PgVectorStore {
                 let distance: f64 = row.get(2);
                 Some(Ok(VectorSearchHit {
                     point,
-                    score: (1.0 / (1.0 + distance.max(0.0))) as f32,
+                    score: crate::sql_common::distance_to_score(distance),
                 }))
             })
             .collect()
@@ -810,21 +802,11 @@ fn sql_text(text: &str) -> Option<String> {
 }
 
 fn filter_where_clause(filter: &Filter) -> String {
-    let parts = sql_filter_parts(filter);
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", parts.join(" AND "))
-    }
+    crate::sql_common::filter_where_clause(&sql_filter_parts(filter))
 }
 
 fn filter_and_clause(filter: &Filter) -> String {
-    let parts = sql_filter_parts(filter);
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("AND {}", parts.join(" AND "))
-    }
+    crate::sql_common::filter_and_clause(&sql_filter_parts(filter))
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ pub const EXPIRES_AT_METADATA_KEY: &str = "expires_at";
 pub const GENERATED_BY_METADATA_KEY: &str = "generated.by";
 
 /// Historical soft limit kept for compatibility; `entity_refs` is preserved losslessly.
+#[deprecated(note = "entity_refs is now preserved losslessly without a 64-item cap")]
 pub const MAX_ENTITY_REFS_PER_RECORD: usize = 64;
 pub const MAX_SECONDARY_REFS_PER_RECORD: usize = 256;
 pub const INDEXED_TASK_REFS_LIMIT: usize = 16;
@@ -292,13 +293,13 @@ impl WorkItemRef {
                 self.provider, primary.provider
             )));
         }
-        if let Some(tid) = task_id {
-            if tid.trim() != self.primary_ref {
-                return Err(MemoryError::InvalidFile(format!(
-                    "MemoryRecord.task_id {tid:?} must equal work_item.primary_ref {:?}",
-                    self.primary_ref
-                )));
-            }
+        if let Some(tid) = task_id
+            && tid.trim() != self.primary_ref
+        {
+            return Err(MemoryError::InvalidFile(format!(
+                "MemoryRecord.task_id {tid:?} must equal work_item.primary_ref {:?}",
+                self.primary_ref
+            )));
         }
         if self.secondary_refs.len() > MAX_SECONDARY_REFS_PER_RECORD {
             return Err(MemoryError::InvalidFile(format!(
@@ -315,20 +316,20 @@ impl WorkItemRef {
                 )));
             }
         }
-        if let Some(ref status) = self.status {
-            if !WORK_ITEM_STATUSES.contains(&status.as_str()) {
-                return Err(MemoryError::InvalidFile(format!(
-                    "invalid work_item.status {status:?}; expected one of {}",
-                    WORK_ITEM_STATUSES.join(", ")
-                )));
-            }
+        if let Some(ref status) = self.status
+            && !WORK_ITEM_STATUSES.contains(&status.as_str())
+        {
+            return Err(MemoryError::InvalidFile(format!(
+                "invalid work_item.status {status:?}; expected one of {}",
+                WORK_ITEM_STATUSES.join(", ")
+            )));
         }
-        if let Some(ref title) = self.title {
-            if title.chars().count() > MAX_WORK_ITEM_TITLE_CHARS {
-                return Err(MemoryError::InvalidFile(format!(
-                    "work_item.title exceeds {MAX_WORK_ITEM_TITLE_CHARS} chars"
-                )));
-            }
+        if let Some(ref title) = self.title
+            && title.chars().count() > MAX_WORK_ITEM_TITLE_CHARS
+        {
+            return Err(MemoryError::InvalidFile(format!(
+                "work_item.title exceeds {MAX_WORK_ITEM_TITLE_CHARS} chars"
+            )));
         }
         if let Some(ref parent) = self.parent_ref {
             let parsed = TaskRef::parse(parent)?;
@@ -591,41 +592,151 @@ pub fn indexed_task_refs_from_metadata(metadata: &mut BTreeMap<String, String>) 
     try_indexed_task_refs_from_metadata(metadata).unwrap_or_default()
 }
 
+fn parse_v2_ext_object(
+    metadata: &BTreeMap<String, String>,
+) -> MemoryResult<serde_json::Map<String, serde_json::Value>> {
+    let Some(raw) = metadata.get(V2_EXT_METADATA_KEY) else {
+        let mut obj = serde_json::Map::new();
+        obj.insert("v".to_string(), serde_json::Value::from(V2_EXT_VERSION));
+        return Ok(obj);
+    };
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let serde_json::Value::Object(obj) = value else {
+        return Err(MemoryError::InvalidFile(format!(
+            "invalid {V2_EXT_METADATA_KEY}: expected JSON object"
+        )));
+    };
+    match obj.get("v") {
+        Some(v) if v.as_u64() == Some(u64::from(V2_EXT_VERSION)) => {}
+        Some(v) => {
+            return Err(MemoryError::InvalidFile(format!(
+                "unsupported {V2_EXT_METADATA_KEY} version {v}; expected {V2_EXT_VERSION}"
+            )));
+        }
+        None => {
+            return Err(MemoryError::InvalidFile(format!(
+                "missing {V2_EXT_METADATA_KEY} version; expected {V2_EXT_VERSION}"
+            )));
+        }
+    }
+    Ok(obj)
+}
+
 /// Append an untrusted local annotation into `metadata["artesian.v2.ext"]`.
+/// Merges only `"annotations"` (and `"v": 2` if absent) into the raw JSON object so all
+/// top-level and nested unknown forward-compatible properties are preserved verbatim.
 pub fn record_annotation(
     metadata: &mut BTreeMap<String, String>,
     body: impl Into<String>,
     author: Option<String>,
 ) -> MemoryResult<LocalAnnotation> {
-    let mut ext = V2Ext::from_metadata(metadata)?.unwrap_or_default();
-    let annotation = ext.add_annotation(body, author)?;
-    ext.apply_to_metadata(metadata)?;
+    let mut obj = parse_v2_ext_object(metadata)?;
+    if let Some(existing) = obj.get("annotations") {
+        let _: Vec<LocalAnnotation> = serde_json::from_value(existing.clone()).map_err(|err| {
+            MemoryError::InvalidFile(format!("invalid {V2_EXT_METADATA_KEY}.annotations: {err}"))
+        })?;
+    }
+    let mut scratch = V2Ext::default();
+    let annotation = scratch.add_annotation(body, author)?;
+    let entry = serde_json::to_value(&annotation)?;
+    let annotations = obj
+        .entry("annotations".to_string())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let list = annotations.as_array_mut().ok_or_else(|| {
+        MemoryError::InvalidFile(format!(
+            "invalid {V2_EXT_METADATA_KEY}.annotations: expected JSON array"
+        ))
+    })?;
+    list.push(entry);
+    obj.entry("v".to_string())
+        .or_insert_with(|| serde_json::Value::from(V2_EXT_VERSION));
+    metadata.insert(
+        V2_EXT_METADATA_KEY.to_string(),
+        serde_json::to_string(&serde_json::Value::Object(obj))?,
+    );
     Ok(annotation)
 }
 
 /// Record a feedback counter + optional reason label inside `metadata["artesian.v2.ext"]`.
+/// Merges only `"feedback_up"`, `"feedback_down"`, and `"feedback_reasons"` (plus `"v": 2`
+/// if absent) into the raw JSON object so all top-level and nested unknown properties (such as
+/// future fields inside `work_item`) are preserved verbatim.
 pub fn record_feedback(
     metadata: &mut BTreeMap<String, String>,
     kind: FeedbackKind,
     reason: Option<FeedbackReason>,
 ) -> MemoryResult<V2Ext> {
+    let mut obj = parse_v2_ext_object(metadata)?;
     let mut ext = V2Ext::from_metadata(metadata)?.unwrap_or_default();
     ext.record_feedback(kind, reason);
-    ext.apply_to_metadata(metadata)?;
+    if let Some(up) = ext.feedback_up {
+        obj.insert("feedback_up".to_string(), serde_json::Value::from(up));
+    }
+    if let Some(down) = ext.feedback_down {
+        obj.insert("feedback_down".to_string(), serde_json::Value::from(down));
+    }
+    if !ext.feedback_reasons.is_empty() {
+        obj.insert(
+            "feedback_reasons".to_string(),
+            serde_json::to_value(&ext.feedback_reasons)?,
+        );
+    }
+    obj.entry("v".to_string())
+        .or_insert_with(|| serde_json::Value::from(V2_EXT_VERSION));
+    metadata.insert(
+        V2_EXT_METADATA_KEY.to_string(),
+        serde_json::to_string(&serde_json::Value::Object(obj))?,
+    );
     Ok(ext)
 }
 
 /// Remove untrusted local annotations from `metadata["artesian.v2.ext"]` for default recall.
-/// If `artesian.v2.ext` becomes empty, removes the key completely.
+/// Operates structurally on generic JSON so unknown fields are preserved. If the value is
+/// malformed JSON or not a JSON object, removes the key completely (fail-closed). If the object
+/// becomes empty or contains only `"v"`, removes the key completely.
 pub fn strip_annotations_from_metadata(metadata: &mut BTreeMap<String, String>) {
-    let Ok(Some(mut ext)) = V2Ext::from_metadata(metadata) else {
+    let Some(raw) = metadata.get(V2_EXT_METADATA_KEY) else {
         return;
     };
-    if ext.annotations.is_empty() {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        metadata.remove(V2_EXT_METADATA_KEY);
+        return;
+    };
+    let Some(obj) = value.as_object_mut() else {
+        metadata.remove(V2_EXT_METADATA_KEY);
+        return;
+    };
+    if obj.remove("annotations").is_none() {
         return;
     }
-    ext.annotations.clear();
-    let _ = ext.apply_to_metadata(metadata);
+    if obj.is_empty() || (obj.len() == 1 && obj.contains_key("v")) {
+        metadata.remove(V2_EXT_METADATA_KEY);
+    } else if let Ok(encoded) = serde_json::to_string(&value) {
+        metadata.insert(V2_EXT_METADATA_KEY.to_string(), encoded);
+    }
+}
+
+/// Reject malformed, non-object, or still-annotated `artesian.v2.ext` payloads before export.
+pub fn validate_v2_ext_for_export(metadata: &BTreeMap<String, String>) -> MemoryResult<()> {
+    let Some(raw) = metadata.get(V2_EXT_METADATA_KEY) else {
+        return Ok(());
+    };
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
+        MemoryError::InvalidFile(format!(
+            "refusing to export malformed {V2_EXT_METADATA_KEY}: {error}"
+        ))
+    })?;
+    let obj = value.as_object().ok_or_else(|| {
+        MemoryError::InvalidFile(format!(
+            "refusing to export non-object {V2_EXT_METADATA_KEY}"
+        ))
+    })?;
+    if obj.contains_key("annotations") {
+        return Err(MemoryError::InvalidFile(format!(
+            "refusing to export {V2_EXT_METADATA_KEY} containing untrusted annotations"
+        )));
+    }
+    Ok(())
 }
 
 /// Fence untrusted local annotations so downstream LLMs treat them strictly as data.
@@ -754,17 +865,16 @@ pub fn validate_write_hygiene(
             "write hygiene: generated.by is required".into(),
         ));
     }
-    if let Some(ref actor) = generated_by {
-        if actor.is_empty()
+    if let Some(ref actor) = generated_by
+        && (actor.is_empty()
             || matches!(
                 actor.to_ascii_lowercase().as_str(),
                 "unknown" | "n/a" | "none" | "tbd"
-            )
-        {
-            return Err(MemoryError::InvalidFile(format!(
-                "write hygiene: generated.by must be an honest non-placeholder identity, got {actor:?}"
-            )));
-        }
+            ))
+    {
+        return Err(MemoryError::InvalidFile(format!(
+            "write hygiene: generated.by must be an honest non-placeholder identity, got {actor:?}"
+        )));
     }
 
     // Law 4: record_kind="record" requires non-blank evidence_ref.
@@ -828,20 +938,19 @@ pub fn validate_write_hygiene(
         .get(STATE_KEY_METADATA_KEY)
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
+        && let Some(current_head) = options.current_state_key_head
     {
-        if let Some(current_head) = options.current_state_key_head {
-            match options.expected_head {
-                Some(expected) if expected == current_head => {}
-                Some(expected) => {
-                    return Err(MemoryError::InvalidFile(format!(
-                        "write hygiene: state_key {state_key:?} head mismatch (expected {expected:?}, current {current_head:?})"
-                    )));
-                }
-                None => {
-                    return Err(MemoryError::InvalidFile(format!(
-                        "write hygiene: superseding state_key {state_key:?} requires expected_head {current_head:?}"
-                    )));
-                }
+        match options.expected_head {
+            Some(expected) if expected == current_head => {}
+            Some(expected) => {
+                return Err(MemoryError::InvalidFile(format!(
+                    "write hygiene: state_key {state_key:?} head mismatch (expected {expected:?}, current {current_head:?})"
+                )));
+            }
+            None => {
+                return Err(MemoryError::InvalidFile(format!(
+                    "write hygiene: superseding state_key {state_key:?} requires expected_head {current_head:?}"
+                )));
             }
         }
     }
@@ -1085,5 +1194,146 @@ mod tests {
         assert_eq!(indexed[0], "local:T-001");
         let parsed = V2Ext::from_metadata(&wi_meta).unwrap().unwrap();
         assert!(parsed.work_item.unwrap().has_overflow_refs);
+    }
+
+    #[test]
+    fn strip_annotations_removes_only_annotations_from_v2_ext() {
+        let mut ext = V2Ext {
+            verified: Some(true),
+            ..Default::default()
+        };
+        ext.annotations.push(LocalAnnotation {
+            id: "ann-1".into(),
+            body: "untrusted note".into(),
+            author: None,
+            created_at: Utc::now(),
+            trusted: false,
+        });
+        let mut meta = BTreeMap::new();
+        ext.apply_to_metadata(&mut meta).unwrap();
+        strip_annotations_from_metadata(&mut meta);
+        let cleaned = V2Ext::from_metadata(&meta).unwrap().unwrap();
+        assert!(cleaned.annotations.is_empty());
+        assert_eq!(cleaned.verified, Some(true));
+
+        let mut only_ann = V2Ext::default();
+        only_ann.annotations.push(LocalAnnotation {
+            id: "ann-2".into(),
+            body: "only note".into(),
+            author: None,
+            created_at: Utc::now(),
+            trusted: false,
+        });
+        let mut meta2 = BTreeMap::new();
+        only_ann.apply_to_metadata(&mut meta2).unwrap();
+        strip_annotations_from_metadata(&mut meta2);
+        assert!(!meta2.contains_key(V2_EXT_METADATA_KEY));
+    }
+
+    #[test]
+    fn m5_strip_preserves_unknown_fields_and_export_rejects_malformed_or_annotated() {
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            V2_EXT_METADATA_KEY.into(),
+            r#"{"v":99,"custom_keep":"ok","annotations":[{"body":"secret"}]}"#.into(),
+        );
+        // Must refuse before stripping.
+        assert!(validate_v2_ext_for_export(&meta).is_err());
+
+        strip_annotations_from_metadata(&mut meta);
+        let stripped: serde_json::Value =
+            serde_json::from_str(meta.get(V2_EXT_METADATA_KEY).unwrap()).unwrap();
+        assert_eq!(stripped["v"], 99);
+        assert_eq!(stripped["custom_keep"], "ok");
+        assert!(stripped.get("annotations").is_none());
+        assert!(validate_v2_ext_for_export(&meta).is_ok());
+
+        // Malformed and non-object v2_ext payloads must fail export validation.
+        let mut bad_json = BTreeMap::new();
+        bad_json.insert(V2_EXT_METADATA_KEY.into(), "{not-json".into());
+        assert!(validate_v2_ext_for_export(&bad_json).is_err());
+
+        let mut non_obj = BTreeMap::new();
+        non_obj.insert(V2_EXT_METADATA_KEY.into(), "[1,2,3]".into());
+        assert!(validate_v2_ext_for_export(&non_obj).is_err());
+    }
+
+    #[test]
+    fn m5_typed_updates_preserve_unknown_forward_compatible_fields() {
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            V2_EXT_METADATA_KEY.into(),
+            r#"{"v":2,"future_flag":true,"future_obj":{"nested":42},"work_item":{"provider":"github","primary_ref":"org/repo#123","future_wi_field":"keep-me"}}"#.into(),
+        );
+        let _ = record_feedback(&mut meta, FeedbackKind::Up, None).unwrap();
+        let _ = record_annotation(&mut meta, "note", None).unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(meta.get(V2_EXT_METADATA_KEY).unwrap()).unwrap();
+        assert_eq!(value["future_flag"], true);
+        assert_eq!(value["future_obj"]["nested"], 42);
+        assert_eq!(value["work_item"]["future_wi_field"], "keep-me");
+        assert_eq!(value["feedback_up"], 1);
+        assert_eq!(value["annotations"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn m15_exhaustive_v2_ext_struct_literal_compiles_without_extra() {
+        let ext = V2Ext {
+            v: V2_EXT_VERSION,
+            sources: Vec::new(),
+            verified: None,
+            event_precision: None,
+            infer_mode: None,
+            immutable: None,
+            exclude_from_dream: None,
+            feedback_up: None,
+            feedback_down: None,
+            feedback_reasons: BTreeMap::new(),
+            entity_refs: Vec::new(),
+            memory_class: None,
+            annotations: Vec::new(),
+            work_item: None,
+        };
+        assert!(ext.is_empty());
+    }
+
+    #[test]
+    fn m8_strip_annotations_removes_malformed_or_non_object_v2_ext() {
+        let mut bad = BTreeMap::new();
+        bad.insert(
+            V2_EXT_METADATA_KEY.into(),
+            r#"{"v":2,"annotations":[{"body":"leak"}] "#.into(),
+        );
+        strip_annotations_from_metadata(&mut bad);
+        assert!(
+            !bad.contains_key(V2_EXT_METADATA_KEY),
+            "malformed v2_ext JSON must be stripped fail-closed"
+        );
+
+        let mut non_obj = BTreeMap::new();
+        non_obj.insert(V2_EXT_METADATA_KEY.into(), r#"["secret"]"#.into());
+        strip_annotations_from_metadata(&mut non_obj);
+        assert!(
+            !non_obj.contains_key(V2_EXT_METADATA_KEY),
+            "non-object v2_ext JSON must be stripped fail-closed"
+        );
+    }
+
+    #[test]
+    fn n02_record_annotation_rejects_malformed_existing_elements() {
+        let mut meta = BTreeMap::new();
+        let raw = r#"{"v":2,"annotations":[{}]}"#;
+        meta.insert(V2_EXT_METADATA_KEY.into(), raw.into());
+        let err = record_annotation(&mut meta, "new note", None).unwrap_err();
+        assert!(
+            err.to_string().contains("annotations"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            meta.get(V2_EXT_METADATA_KEY).map(String::as_str),
+            Some(raw),
+            "malformed metadata must not be mutated on rejection"
+        );
     }
 }

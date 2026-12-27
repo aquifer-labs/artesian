@@ -38,6 +38,10 @@ path = "src/bin/gauge_agent.rs"
 name = "gauge-ci-eval"
 path = "src/bin/gauge_ci_eval.rs"
 
+[[bin]]
+name = "gauge-pareto"
+path = "src/bin/gauge_pareto.rs"
+
 [dev-dependencies]
 futures-util.workspace = true
 

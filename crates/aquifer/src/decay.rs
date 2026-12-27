@@ -86,19 +86,23 @@ pub fn is_decay_exempt(record: &MemoryRecord) -> bool {
 
 /// Returns the §6.2 half-life in days for active T1/T2 records.
 pub fn half_life_days_for(record: &MemoryRecord, config: &DecayConfig) -> f64 {
+    let t2_half_life = if config.half_life_days.is_finite() {
+        (config.half_life_days as f64).max(1.0)
+    } else {
+        T2_HALF_LIFE_DAYS
+    };
     if let Some(tier) = record.metadata.get(crate::v2_ext::TRUST_TIER_METADATA_KEY) {
         let trimmed = tier.trim();
         if trimmed.eq_ignore_ascii_case("t1") {
             return T1_HALF_LIFE_DAYS;
         }
         if trimmed.eq_ignore_ascii_case("t2") {
-            return (config.half_life_days as f64).max(1.0);
+            return t2_half_life;
         }
     }
     match record.tier {
         MemoryTier::L0Raw | MemoryTier::L1Atom => T1_HALF_LIFE_DAYS,
-        MemoryTier::L2Scenario => (config.half_life_days as f64).max(1.0),
-        MemoryTier::L3Project => (config.half_life_days as f64).max(1.0),
+        MemoryTier::L2Scenario | MemoryTier::L3Project => t2_half_life,
     }
 }
 
@@ -146,10 +150,25 @@ pub fn retrieval_strength(record: &MemoryRecord, config: &DecayConfig, now: Date
     let u = (0.05 * (1.0 + record.useful_count as f64).ln()).min(0.25);
     let f = (0.05 * feedback_down_count(record) as f64).min(0.25);
 
-    let floor = (config.floor as f64).clamp(DECAY_FLOOR, 1.0);
-    let ceil = (config.access_boost as f64).clamp(1.0, DECAY_CEIL);
+    let raw_floor = if config.floor.is_finite() {
+        config.floor as f64
+    } else {
+        DECAY_FLOOR
+    };
+    let raw_ceil = if config.access_boost.is_finite() {
+        config.access_boost as f64
+    } else {
+        DECAY_CEIL
+    };
+    let floor = raw_floor.clamp(DECAY_FLOOR, 1.0);
+    let ceil = raw_ceil.clamp(1.0, DECAY_CEIL);
     let raw = 0.3 + 1.2 * r * (1.0 + u) - f;
-    raw.clamp(floor, ceil) as f32
+    let clamped = if raw.is_finite() {
+        raw.clamp(floor, ceil)
+    } else {
+        1.0_f64.clamp(floor, ceil)
+    };
+    clamped as f32
 }
 
 #[cfg(test)]

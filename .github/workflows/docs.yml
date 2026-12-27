@@ -7,7 +7,6 @@ on:
     paths:
       - "docs/**"
       - "mkdocs.yml"
-      - "llms.txt"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -35,15 +34,12 @@ jobs:
         run: pip install mkdocs-material
 
       - name: Build site
-        run: mkdocs build --site-dir site
+        run: mkdocs build --strict --site-dir site
 
-      # Place llms.txt and a freshly generated llms-full.txt at the site root.
-      # llms-full.txt is regenerated from docs/*.md on every deploy so it stays
-      # in sync without committing a large generated file to the repo.
-      - name: Add llms files to site root
+      # Freshly generate llms-full.txt at the site root from docs/*.md on every deploy
+      # so it stays in sync without committing a large generated file to the repo.
+      - name: Add llms-full.txt to site root
         run: |
-          cp llms.txt site/
-
           {
             echo "# Artesian — Full Documentation"
             echo "# Source: https://aquifer-labs.github.io/artesian/"

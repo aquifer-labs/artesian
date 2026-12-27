@@ -823,11 +823,11 @@ fn parse_ps_mcp_processes(text: &str, include_workers: bool) -> Vec<RunningMcpPr
 
 #[cfg(unix)]
 fn is_artesian_mcp_process(comm: &str, argv: &[String], include_workers: bool) -> bool {
-    if let [executable, flag] = argv {
-        if flag == aquifer::INFERENCE_WORKER_ARG {
-            return include_workers
-                && matches!(path_basename(executable), Some("artesian" | "artesian-mcp"));
-        }
+    if let [executable, flag] = argv
+        && flag == aquifer::INFERENCE_WORKER_ARG
+    {
+        return include_workers
+            && matches!(path_basename(executable), Some("artesian" | "artesian-mcp"));
     }
     path_basename(comm) == Some("artesian-mcp")
         || argv

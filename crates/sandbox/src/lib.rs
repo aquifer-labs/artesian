@@ -11,6 +11,7 @@ use futures_util::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[deprecated(note = "unused compatibility placeholder; configure sandbox options directly")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxProfile {
     pub enabled: bool,

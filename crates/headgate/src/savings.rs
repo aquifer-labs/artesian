@@ -179,6 +179,10 @@ impl TokenSavingsMetadata {
         self
     }
 
+    #[deprecated(
+        since = "0.8.6",
+        note = "corpus_baseline_tokens is now populated from the telemetry baseline measurement"
+    )]
     pub fn with_corpus_baseline_tokens(mut self, tokens: usize) -> Self {
         self.corpus_baseline_tokens = Some(tokens);
         self
@@ -354,10 +358,10 @@ pub fn compute_recall_to_use_ratio(mark_used_calls: u64, read_calls_with_hits: u
 
 fn generate_local_salt() -> String {
     let mut bytes = [0u8; 32];
-    if let Ok(mut file) = fs::File::open("/dev/urandom") {
-        if file.read_exact(&mut bytes).is_ok() {
-            return hex_encode(&bytes);
-        }
+    if let Ok(mut file) = fs::File::open("/dev/urandom")
+        && file.read_exact(&mut bytes).is_ok()
+    {
+        return hex_encode(&bytes);
     }
     let mut hasher = Sha256::new();
     hasher.update(Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
@@ -559,6 +563,8 @@ struct TelemetryV2Snapshot {
     rollup: TelemetryV2Rollup,
     #[serde(default)]
     log_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hook_latency_samples: Vec<u64>,
 }
 
 /// Estimated token cost for one judge invocation.
@@ -844,7 +850,7 @@ fn read_v2_snapshot(path: &Path) -> io::Result<TelemetryV2Snapshot> {
     serde_json::from_slice(&data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn rebuild_v2_rollup(path: &Path) -> io::Result<TelemetryV2Rollup> {
+fn rebuild_v2_rollup(path: &Path) -> io::Result<(TelemetryV2Rollup, Vec<u64>)> {
     let mut rollup = TelemetryV2Rollup::default();
     let mut latencies = std::collections::VecDeque::new();
     for line in BufReader::new(fs::File::open(path)?).lines() {
@@ -863,10 +869,11 @@ fn rebuild_v2_rollup(path: &Path) -> io::Result<TelemetryV2Rollup> {
             latencies.push_back(ms);
         }
     }
-    let mut samples: Vec<u64> = latencies.into_iter().collect();
-    rollup.hook_latency_ms_p50 = percentile_ms(&mut samples, 0.50);
-    rollup.hook_latency_ms_p95 = percentile_ms(&mut samples, 0.95);
-    Ok(rollup)
+    let samples: Vec<u64> = latencies.into_iter().collect();
+    let mut sorted = samples.clone();
+    rollup.hook_latency_ms_p50 = percentile_ms(&mut sorted, 0.50);
+    rollup.hook_latency_ms_p95 = percentile_ms(&mut sorted, 0.95);
+    Ok((rollup, samples))
 }
 
 fn try_write_telemetry_v2(dir: &Path, entry: &TelemetryV2Entry) -> io::Result<()> {
@@ -899,16 +906,30 @@ fn try_write_telemetry_v2(dir: &Path, entry: &TelemetryV2Entry) -> io::Result<()
     log.write_all(&line)?;
 
     let rollup_path = dir.join(TELEMETRY_V2_ROLLUP);
-    let mut snapshot = match read_v2_snapshot(&rollup_path) {
+    let (mut snapshot, hook_latency_samples) = match read_v2_snapshot(&rollup_path) {
         Ok(existing) if existing.log_bytes.is_none_or(|bytes| bytes >= before) => {
             let mut rollup = existing.rollup;
+            let mut samples = existing.hook_latency_samples;
             apply_v2_entry_to_rollup(&mut rollup, entry);
-            if entry.hook_latency_ms.is_some() {
-                let mut samples = collect_recent_latencies(&log_path);
-                rollup.hook_latency_ms_p50 = percentile_ms(&mut samples, 0.50);
-                rollup.hook_latency_ms_p95 = percentile_ms(&mut samples, 0.95);
+            if let Some(ms) = entry.hook_latency_ms {
+                if samples.is_empty()
+                    && (rollup.hook_latency_ms_p50.is_some()
+                        || rollup.hook_latency_ms_p95.is_some())
+                {
+                    // One-time migration for snapshots created before bounded samples were persisted.
+                    samples = collect_recent_latencies(&log_path);
+                } else {
+                    if samples.len() >= MAX_LATENCY_SAMPLES {
+                        let excess = samples.len() + 1 - MAX_LATENCY_SAMPLES;
+                        samples.drain(..excess);
+                    }
+                    samples.push(ms);
+                }
+                let mut sorted = samples.clone();
+                rollup.hook_latency_ms_p50 = percentile_ms(&mut sorted, 0.50);
+                rollup.hook_latency_ms_p95 = percentile_ms(&mut sorted, 0.95);
             }
-            rollup
+            (rollup, samples)
         }
         Ok(_) => rebuild_v2_rollup(&log_path)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => rebuild_v2_rollup(&log_path)?,
@@ -919,9 +940,10 @@ fn try_write_telemetry_v2(dir: &Path, entry: &TelemetryV2Entry) -> io::Result<()
     };
     snapshot.version = TELEMETRY_V2_VERSION;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    let encoded = serde_json::to_vec_pretty(&TelemetryV2Snapshot {
+    let encoded = serde_json::to_vec(&TelemetryV2Snapshot {
         rollup: snapshot,
         log_bytes: Some(before + line.len() as u64),
+        hook_latency_samples,
     })?;
     temp.write_all(&encoded)?;
     temp.persist(&rollup_path)?;
@@ -1081,18 +1103,19 @@ pub fn record_mark_used_telemetry(harness: &str, op: &str, project: Option<&str>
 
 /// Load the compacted `telemetry_v2.json` rollup from `dir`.
 pub(crate) fn load_telemetry_v2_from_dir(dir: &Path) -> TelemetryV2Rollup {
-    if let Ok(snapshot) = read_v2_snapshot(&dir.join(TELEMETRY_V2_ROLLUP)) {
-        if snapshot
+    if let Ok(snapshot) = read_v2_snapshot(&dir.join(TELEMETRY_V2_ROLLUP))
+        && snapshot
             .log_bytes
             .is_none_or(|bytes| match fs::metadata(dir.join(TELEMETRY_V2_LOG)) {
                 Ok(log) => log.len() <= bytes,
                 Err(e) => e.kind() == io::ErrorKind::NotFound,
             })
-        {
-            return snapshot.rollup;
-        }
+    {
+        return snapshot.rollup;
     }
-    rebuild_v2_rollup(&dir.join(TELEMETRY_V2_LOG)).unwrap_or_default()
+    rebuild_v2_rollup(&dir.join(TELEMETRY_V2_LOG))
+        .map(|(rollup, _)| rollup)
+        .unwrap_or_default()
 }
 
 /// Load the compacted `telemetry_v2.json` rollup from [`stats_dir`].
@@ -1236,18 +1259,16 @@ fn accumulate_savings(
 
 /// Load the rollup from `dir`, re-aggregating from the JSONL log when `since` is set.
 pub(crate) fn load_rollup_from_dir(dir: &Path, since: Option<DateTime<Utc>>) -> TokenSavingsRollup {
-    if since.is_none() {
-        if let Ok(snapshot) = read_snapshot(&dir.join(SAVINGS_ROLLUP)) {
-            if snapshot
-                .log_bytes
-                .is_none_or(|bytes| match fs::metadata(dir.join(SAVINGS_LOG)) {
-                    Ok(log) => log.len() <= bytes,
-                    Err(e) => e.kind() == io::ErrorKind::NotFound,
-                })
-            {
-                return snapshot.rollup;
-            }
-        }
+    if since.is_none()
+        && let Ok(snapshot) = read_snapshot(&dir.join(SAVINGS_ROLLUP))
+        && snapshot
+            .log_bytes
+            .is_none_or(|bytes| match fs::metadata(dir.join(SAVINGS_LOG)) {
+                Ok(log) => log.len() <= bytes,
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            })
+    {
+        return snapshot.rollup;
     }
     // Slow path: re-aggregate from the JSONL log for filtered queries.
     aggregate_from_log(&dir.join(SAVINGS_LOG), since, None)

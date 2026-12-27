@@ -58,12 +58,37 @@ impl SessionKey {
 
     fn node_id_for([user, session, task]: [&str; 3]) -> String {
         let mut hasher = Sha256::new();
+        for field in [user, session, task] {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field.as_bytes());
+        }
+        format!("session:{:x}", hasher.finalize())
+    }
+
+    /// Pre-upgrade NUL-delimited identity kept read-only so existing checkpoints remain readable.
+    /// Returns `None` if any component contains `\0` (avoiding delimiter collisions).
+    fn legacy_node_id_for([user, session, task]: [&str; 3]) -> Option<String> {
+        if [user, session, task]
+            .iter()
+            .any(|field| field.contains('\0'))
+        {
+            return None;
+        }
+        let mut hasher = Sha256::new();
         hasher.update(user.as_bytes());
         hasher.update([0]);
         hasher.update(session.as_bytes());
         hasher.update([0]);
         hasher.update(task.as_bytes());
-        format!("session:{:x}", hasher.finalize())
+        Some(format!("session:{:x}", hasher.finalize()))
+    }
+
+    fn legacy_node_id(&self) -> Option<String> {
+        Self::legacy_node_id_for([&self.user_id, &self.session_id, &self.task_id])
+    }
+
+    fn matches_node_id(&self, node_id: &str) -> bool {
+        node_id == self.node_id() || self.legacy_node_id().as_deref() == Some(node_id)
     }
 }
 
@@ -243,6 +268,14 @@ impl SessionStore {
     ) -> MemoryResult<SessionSummary> {
         session.updated_at = Utc::now();
         let key = session.key.clone();
+        if [&key.user_id, &key.session_id, &key.task_id]
+            .iter()
+            .any(|component| component.contains('\0'))
+        {
+            return Err(MemoryError::InvalidFile(
+                "session key components must not contain NUL bytes".into(),
+            ));
+        }
         let namespace = session
             .manifest
             .get("default_namespace")
@@ -288,6 +321,18 @@ impl SessionStore {
     }
 
     pub async fn load(&self, key: &SessionKey) -> MemoryResult<Option<Session>> {
+        Ok(self
+            .load_with_node_id(key)
+            .await?
+            .map(|(session, _)| session))
+    }
+
+    /// Load a checkpoint along with its actual stored logical `node_id` (preserving legacy
+    /// checkpoint IDs instead of recomputing the current format).
+    pub async fn load_with_node_id(
+        &self,
+        key: &SessionKey,
+    ) -> MemoryResult<Option<(Session, String)>> {
         self.latest_revisions(
             SessionListFilter {
                 namespace: self.namespace.clone(),
@@ -296,15 +341,37 @@ impl SessionStore {
                 task_id: Some(key.task_id.clone()),
             },
             None,
-            |_, record| record,
+            |_, record| {
+                let node_id = record
+                    .metadata
+                    .get("parent_node")
+                    .cloned()
+                    .unwrap_or_else(|| record.node_id.clone());
+                (record, node_id)
+            },
         )
         .await?
         .remove(key)
-        .map(|revision| session_from_record(key, &revision.value))
+        .map(|revision| {
+            let (record, node_id) = revision.value;
+            session_from_record(key, &record).map(|session| (session, node_id))
+        })
         .transpose()
     }
 
     pub async fn list(&self, filter: SessionListFilter) -> MemoryResult<Vec<SessionSummary>> {
+        Ok(self
+            .list_with_node_ids(filter)
+            .await?
+            .into_iter()
+            .map(|(summary, _)| summary)
+            .collect())
+    }
+
+    pub async fn list_with_node_ids(
+        &self,
+        filter: SessionListFilter,
+    ) -> MemoryResult<Vec<(SessionSummary, String)>> {
         self.latest_revisions(
             SessionListFilter {
                 namespace: self.namespace.clone().or(filter.namespace.clone()),
@@ -312,13 +379,101 @@ impl SessionStore {
             },
             None,
             |key, record| {
-                session_from_record(key, &record).map(|session| SessionSummary::from(&session))
+                let node_id = record
+                    .metadata
+                    .get("parent_node")
+                    .cloned()
+                    .unwrap_or_else(|| record.node_id.clone());
+                session_from_record(key, &record)
+                    .map(|session| (SessionSummary::from(&session), node_id))
             },
         )
         .await?
         .into_values()
         .map(|revision| revision.value)
         .collect()
+    }
+
+    /// Archive all active checkpoints matching `(self.namespace, key)` (including legacy-ID
+    /// checkpoints) using owner-bound expected retraction so older checkpoints cannot resurface
+    /// and sibling namespaces can never be touched.
+    pub async fn archive(
+        &self,
+        key: &SessionKey,
+        reason: Option<&str>,
+    ) -> MemoryResult<Option<(Session, String)>> {
+        let filter = SessionListFilter {
+            namespace: self.namespace.clone(),
+            user_id: Some(key.user_id.clone()),
+            session_id: Some(key.session_id.clone()),
+            task_id: Some(key.task_id.clone()),
+        };
+        let query = filter.records_query();
+        let mut records = Vec::new();
+        self.backend
+            .visit_session_records(filter, &mut |record| {
+                if checkpoint_key(&record, &query).as_ref() == Some(key) {
+                    records.push(record);
+                }
+                Ok(())
+            })
+            .await?;
+        if records.is_empty() {
+            return Ok(None);
+        }
+        records.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        let latest = &records[0];
+        let latest_node_id = latest
+            .metadata
+            .get("parent_node")
+            .cloned()
+            .unwrap_or_else(|| latest.node_id.clone());
+        let session = session_from_record(key, latest)?;
+        for record in &records {
+            let report = self
+                .backend
+                .retract_expected(
+                    &record.id,
+                    record.project.as_deref(),
+                    record.user_id.as_deref(),
+                    reason,
+                    None,
+                )
+                .await?;
+            if report.is_none() {
+                return Err(MemoryError::InvalidFile(format!(
+                    "failed to archive session checkpoint {:?} (record {}): retract_expected returned no match",
+                    record.node_id, record.id
+                )));
+            }
+        }
+        let mut remaining = Vec::new();
+        let verify_filter = SessionListFilter {
+            namespace: self.namespace.clone(),
+            user_id: Some(key.user_id.clone()),
+            session_id: Some(key.session_id.clone()),
+            task_id: Some(key.task_id.clone()),
+        };
+        let verify_query = verify_filter.records_query();
+        self.backend
+            .visit_session_records(verify_filter, &mut |record| {
+                if checkpoint_key(&record, &verify_query).as_ref() == Some(key) {
+                    remaining.push(record.id);
+                }
+                Ok(())
+            })
+            .await?;
+        if !remaining.is_empty() {
+            return Err(MemoryError::InvalidFile(format!(
+                "session archive incomplete: active checkpoints still remain ({})",
+                remaining
+                    .iter()
+                    .map(MemoryId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        Ok(Some((session, latest_node_id)))
     }
 
     /// Match a substring of the task ID without regard to case, preferring the latest revision.
@@ -486,13 +641,15 @@ fn checkpoint_key(record: &MemoryRecord, query: &MemoryQuery) -> Option<SessionK
         session_id: record.session_id.clone()?,
         task_id: record.task_id.clone()?,
     };
-    let node_id = key.node_id();
-    (record.node_id == node_id || record.metadata.get("parent_node") == Some(&node_id))
-        .then_some(key)
+    let matches_parent = record
+        .metadata
+        .get("parent_node")
+        .is_some_and(|parent| key.matches_node_id(parent));
+    (key.matches_node_id(&record.node_id) || matches_parent).then_some(key)
 }
 
 fn is_whole_record(key: &SessionKey, record: &MemoryRecord) -> bool {
-    record.node_id == key.node_id()
+    key.matches_node_id(&record.node_id)
         && !record.metadata.contains_key("parent_node")
         && !record.metadata.contains_key("reconstructed")
 }
@@ -586,7 +743,9 @@ pub(crate) fn is_whole_checkpoint(
         && source == Some(SESSION_RECORD_SOURCE)
         && tags.iter().any(|tag| tag == SESSION_RECORD_TAG)
         && matches!(identity, [Some(user), Some(session), Some(task)]
-            if node_id == Some(SessionKey::node_id_for([user, session, task]).as_str()))
+            if node_id == Some(SessionKey::node_id_for([user, session, task]).as_str())
+                || (node_id.is_some()
+                    && SessionKey::legacy_node_id_for([user, session, task]).as_deref() == node_id))
 }
 
 fn normalize_component(value: Option<String>) -> String {
@@ -594,4 +753,100 @@ fn normalize_component(value: Option<String>) -> String {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_SESSION_COMPONENT.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FilesBackend;
+    use artesian_test_support::TempDir;
+
+    #[test]
+    fn m17_session_summary_struct_literal_compat() {
+        let summary = SessionSummary {
+            key: SessionKey::default_session(),
+            updated_at: Utc::now(),
+            handed_off_from: None,
+            entry_count: 0,
+            token_count: None,
+        };
+        assert!(summary.key.is_default());
+    }
+
+    #[tokio::test]
+    async fn b2_archive_retracts_only_own_namespace_including_legacy_checkpoint() {
+        let dir = TempDir::new("session-b2-archive");
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let key = SessionKey::new(Some("alice".into()), Some("s1".into()), Some("t1".into()));
+
+        let ns_a = "personal/alice/work/orgA/general";
+        let ns_b = "personal/alice/work/orgB/general";
+
+        let store_a = SessionStore::new(Arc::clone(&backend))
+            .with_namespace(Some(ns_a))
+            .unwrap();
+        let store_b = SessionStore::new(Arc::clone(&backend))
+            .with_namespace(Some(ns_b))
+            .unwrap();
+
+        let mk = |ns: &str| {
+            Session::new(
+                key.clone(),
+                serde_json::json!({ "default_namespace": ns }),
+                serde_json::json!({}),
+                serde_json::json!({ "entries": [] }),
+                vec![],
+            )
+        };
+
+        // Store an older legacy-ID checkpoint in ns_a.
+        let legacy_id = key.legacy_node_id().unwrap();
+        let legacy_session = mk(ns_a);
+        let legacy_content = serde_json::to_string(&legacy_session).unwrap();
+        backend
+            .store(StoreMemory {
+                content: legacy_content,
+                tags: vec![SESSION_RECORD_TAG.to_string()],
+                metadata: BTreeMap::from([
+                    ("record_type".to_string(), SESSION_RECORD_TAG.to_string()),
+                    (FORMAT_KEY.to_string(), WHOLE_JSON.to_string()),
+                ]),
+                tier: MemoryTier::L2Scenario,
+                node_id: Some(legacy_id),
+                created_at: Some(Utc::now() - chrono::Duration::seconds(30)),
+                scope: Some(MemoryScope::Session),
+                agent_id: None,
+                session_id: Some(key.session_id.clone()),
+                task_id: Some(key.task_id.clone()),
+                user_id: Some(key.user_id.clone()),
+                project: Some(ns_a.to_string()),
+                source: Some(SESSION_RECORD_SOURCE.to_string()),
+                author_id: None,
+                confidence: Some(1.0),
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
+                relations: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        store_a.store(mk(ns_a)).await.unwrap();
+        // Store a newer checkpoint in ns_b with the exact same key.
+        store_b.store(mk(ns_b)).await.unwrap();
+
+        let listed_a = store_a
+            .list_with_node_ids(SessionListFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(listed_a.len(), 1);
+        assert_eq!(listed_a[0].1, key.node_id());
+
+        let archived = store_a.archive(&key, Some("done")).await.unwrap();
+        assert!(archived.is_some());
+        // Both current and legacy checkpoints in ns_a must now be gone from active load.
+        assert!(store_a.load(&key).await.unwrap().is_none());
+        // ns_b's checkpoint must remain untouched.
+        assert!(store_b.load(&key).await.unwrap().is_some());
+    }
 }

@@ -20,9 +20,25 @@ pub(crate) async fn serve_stdio(server: MemoryServer) -> anyhow::Result<()> {
 }
 
 /// Let discovery-first clients fall back to the existing stateful MCP handshake on this pipe.
-struct DiscoveryFallback<T> {
+#[doc(hidden)]
+pub struct DiscoveryFallback<T> {
     inner: T,
     awaiting_initialize: bool,
+}
+
+impl<T> DiscoveryFallback<T> {
+    #[doc(hidden)]
+    pub fn new(inner: T) -> Self {
+        Self {
+            inner,
+            awaiting_initialize: true,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn is_awaiting_initialize(&self) -> bool {
+        self.awaiting_initialize
+    }
 }
 
 impl<T: Transport<RoleServer>> Transport<RoleServer> for DiscoveryFallback<T> {

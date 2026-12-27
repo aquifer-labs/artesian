@@ -94,8 +94,8 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 80];
-    for chunk in msg.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..80 {
@@ -904,10 +904,10 @@ pub async fn find_with_mode(
 
             // Boost hits that belong to the primer communities; keep others lower in case community coverage is partial.
             for hit in &mut local_hits {
-                if let Some(cid) = hit_community_id(hit) {
-                    if target_comms.contains(cid) {
-                        hit.score *= 1.25;
-                    }
+                if let Some(cid) = hit_community_id(hit)
+                    && target_comms.contains(cid)
+                {
+                    hit.score *= 1.25;
                 }
                 if let Some(level) = hit
                     .record

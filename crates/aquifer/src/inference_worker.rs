@@ -19,7 +19,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, RecvTimeoutError, SyncSender},
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, RecvTimeoutError, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -45,6 +48,9 @@ const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_DOCUMENTS: usize = 4096;
 const STARTUP: Duration = Duration::from_secs(10);
 const REQUEST_IO: Duration = Duration::from_secs(10);
+const KEEPALIVE_IDLE: Duration = Duration::from_millis(50);
+const KEEPALIVE_BURST_MAX: Duration = Duration::from_millis(250);
+const MAX_REQUESTS_PER_CONN: usize = 16;
 const TOKEN_COUNT_TIMEOUT: Duration = Duration::from_secs(2);
 const INFERENCE: Duration = Duration::from_secs(180);
 const COLD_MODEL: Duration = Duration::from_secs(30 * 60);
@@ -82,6 +88,7 @@ fn rerank_timeout() -> Duration {
 enum Request<'a> {
     Query(Cow<'a, str>),
     Passage(Cow<'a, str>),
+    Passages(Vec<Cow<'a, str>>),
     TokenCounts(Vec<Cow<'a, str>>),
     Rank {
         query: Cow<'a, str>,
@@ -93,6 +100,7 @@ enum Request<'a> {
 #[derive(Serialize, Deserialize)]
 enum Response {
     Vector(Vec<f32>),
+    Vectors(Vec<Vec<f32>>),
     Ranked(Vec<(usize, f32)>),
     TokenCounts(Vec<usize>),
     Error(String),
@@ -101,6 +109,11 @@ enum Response {
 /// Lazily connects to the worker. Constructing a client does not start a child or load any model.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SharedInferenceClient;
+
+fn cached_stream_slot() -> &'static Mutex<Option<(PathBuf, UnixStream)>> {
+    static SLOT: OnceLock<Mutex<Option<(PathBuf, UnixStream)>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
 
 impl SharedInferenceClient {
     fn request(request: &Request<'_>) -> MemoryResult<Response> {
@@ -112,22 +125,73 @@ impl SharedInferenceClient {
         read_timeout: Duration,
     ) -> MemoryResult<Response> {
         let dir = runtime_dir()?;
-        let exchange = || {
-            let mut stream = connect_or_start(&dir, STARTUP, || spawn_worker(&dir))?;
-            write_frame(&mut stream, request, REQUEST_IO)?;
-            read_frame::<Response>(&mut stream, read_timeout)
-        };
-        // Re-running inference is idempotent if an idle exit or crash races this request.
-        let response = match exchange() {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
-                ) =>
+        let take_cached = || {
+            let mut guard = cached_stream_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|(cached_dir, _)| cached_dir == &dir)
             {
-                exchange()?
+                guard.take().map(|(_, stream)| stream)
+            } else {
+                None
             }
-            result => result?,
+        };
+        let put_cached = |stream: UnixStream| {
+            let mut guard = cached_stream_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some((dir.clone(), stream));
+        };
+        let exchange = |mut stream: UnixStream| -> io::Result<(UnixStream, Response)> {
+            write_frame(&mut stream, request, REQUEST_IO)?;
+            let reply = read_frame::<Response>(&mut stream, read_timeout)?;
+            Ok((stream, reply))
+        };
+        let mut response = None;
+        if let Some(cached) = take_cached() {
+            match exchange(cached) {
+                Ok((stream, reply)) => {
+                    put_cached(stream);
+                    response = Some(reply);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::TimedOut
+                            | ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let response = match response {
+            Some(reply) => reply,
+            None => {
+                let fresh = || {
+                    let stream = connect_or_start(&dir, STARTUP, || spawn_worker(&dir))?;
+                    exchange(stream)
+                };
+                // Re-running inference is idempotent if an idle exit or crash races this request.
+                let (stream, reply) = match fresh() {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::UnexpectedEof
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        fresh()?
+                    }
+                    result => result?,
+                };
+                put_cached(stream);
+                reply
+            }
         };
         match response {
             Response::Error(message) => Err(MemoryError::BackendUnavailable(message)),
@@ -177,6 +241,30 @@ impl TextEmbedder for SharedInferenceClient {
 
     fn embed_passage(&self, text: &str) -> MemoryResult<Vec<f32>> {
         Self::embed(&Request::Passage(text.into()))
+    }
+
+    fn embed_passages(&self, texts: &[&str]) -> MemoryResult<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() == 1 {
+            return Ok(vec![self.embed_passage(texts[0])?]);
+        }
+        if texts.len() > MAX_DOCUMENTS {
+            return Err(invalid("too many passage inputs").into());
+        }
+        let documents = texts.iter().map(|text| Cow::Borrowed(*text)).collect();
+        match Self::request(&Request::Passages(documents))? {
+            Response::Vectors(vectors)
+                if vectors.len() == texts.len()
+                    && vectors.iter().all(|v| {
+                        v.len() == PINNED_FASTEMBED_DIMENSIONS && v.iter().all(|x| x.is_finite())
+                    }) =>
+            {
+                Ok(vectors)
+            }
+            _ => Err(invalid("invalid inference vector batch").into()),
+        }
     }
 }
 
@@ -590,7 +678,9 @@ pub fn run_inference_worker(count_tokens: fn(&str) -> usize) -> MemoryResult<()>
     let mut reranker_ready = false;
     serve(&dir, idle, |request| {
         let model_ready = match &request {
-            Request::Query(_) | Request::Passage(_) => Some(&mut embedder_ready),
+            Request::Query(_) | Request::Passage(_) | Request::Passages(_) => {
+                Some(&mut embedder_ready)
+            }
             Request::Rank { .. } => Some(&mut reranker_ready),
             Request::TokenCounts(_) => None,
         };
@@ -602,6 +692,13 @@ pub fn run_inference_worker(count_tokens: fn(&str) -> usize) -> MemoryResult<()>
         let result = watchdog.run(limit, || match request {
             Request::Query(text) => embedder.embed_query(&text).map(Response::Vector),
             Request::Passage(text) => embedder.embed_passage(&text).map(Response::Vector),
+            Request::Passages(texts) => {
+                if texts.len() > MAX_DOCUMENTS {
+                    return Err(invalid("too many passage inputs").into());
+                }
+                let refs: Vec<&str> = texts.iter().map(|text| text.as_ref()).collect();
+                embedder.embed_passages(&refs).map(Response::Vectors)
+            }
             Request::TokenCounts(texts) => {
                 if texts.len() > MAX_DOCUMENTS {
                     return Err(invalid("too many token-count inputs").into());
@@ -707,12 +804,28 @@ fn serve_listener(
         if authenticate(&stream).is_err() {
             continue;
         }
-        let response = match read_frame::<Request>(&mut stream, REQUEST_IO) {
-            Ok(request) => infer(request).unwrap_or_else(|e| Response::Error(e.to_string())),
-            Err(_) => continue,
-        };
-        let _ = write_frame(&mut stream, &response, REQUEST_IO);
-        last_completed = Instant::now();
+        // Handle up to MAX_REQUESTS_PER_CONN follow-up requests on the same authenticated stream
+        // while idle timeout and total burst wall time are capped, so pipelined callers skip
+        // reconnect/getpeereid without starving queued 2s token-count clients.
+        let conn_started = Instant::now();
+        for request_index in 0..MAX_REQUESTS_PER_CONN {
+            if request_index > 0 && conn_started.elapsed() >= KEEPALIVE_BURST_MAX {
+                break;
+            }
+            let timeout = if request_index == 0 {
+                REQUEST_IO
+            } else {
+                KEEPALIVE_IDLE
+            };
+            let response = match read_frame::<Request>(&mut stream, timeout) {
+                Ok(request) => infer(request).unwrap_or_else(|e| Response::Error(e.to_string())),
+                Err(_) => break,
+            };
+            if write_frame(&mut stream, &response, REQUEST_IO).is_err() {
+                break;
+            }
+            last_completed = Instant::now();
+        }
     }
 }
 
@@ -1023,5 +1136,66 @@ mod tests {
             parse_rerank_timeout_ms(Some(" 7500 ")),
             Duration::from_millis(7_500)
         );
+    }
+
+    #[test]
+    fn keepalive_cap_prevents_chatty_client_starvation() {
+        let temp = TempDir::new("ipc-fairness");
+        let dir = temp.path().join("sock");
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket_path = dir.join(SOCKET);
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = std::thread::spawn(move || {
+            serve_listener(
+                &listener,
+                Duration::from_millis(300),
+                None,
+                |req| match req {
+                    Request::Query(_) => Ok(Response::Vector(vec![1.0])),
+                    _ => Err(MemoryError::Backend("unsupported".into())),
+                },
+            )
+        });
+
+        let mut chatty = UnixStream::connect(&socket_path).unwrap();
+        let mut second_handle = None;
+        for i in 0..MAX_REQUESTS_PER_CONN {
+            write_frame(
+                &mut chatty,
+                &Request::Query(Cow::Borrowed("ping")),
+                REQUEST_IO,
+            )
+            .unwrap();
+            let resp: Response = read_frame(&mut chatty, REQUEST_IO).unwrap();
+            assert!(matches!(resp, Response::Vector(_)));
+            if i == 0 {
+                let path = socket_path.clone();
+                second_handle = Some(std::thread::spawn(move || {
+                    let start = Instant::now();
+                    let mut peer = UnixStream::connect(path).unwrap();
+                    write_frame(
+                        &mut peer,
+                        &Request::Query(Cow::Borrowed("peer")),
+                        REQUEST_IO,
+                    )
+                    .unwrap();
+                    let resp: Response = read_frame(&mut peer, REQUEST_IO).unwrap();
+                    assert!(matches!(resp, Response::Vector(_)));
+                    start.elapsed()
+                }));
+            }
+        }
+        // After MAX_REQUESTS_PER_CONN, the server closes chatty and serves the queued peer promptly.
+        let elapsed = second_handle.unwrap().join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "second client starved for {elapsed:?}"
+        );
+        let _ = server.join();
     }
 }

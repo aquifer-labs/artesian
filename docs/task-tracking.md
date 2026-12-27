@@ -22,8 +22,10 @@ orchestrator loop remains future work.
   one trait — same dual-backend philosophy as Aquifer.
 - Optional **external connectors** (Jira, Linear) via their MCP servers, so tasks also "land" in
   the tracker the team already uses and are visible in a familiar UI.
-- Reuse the proven `.agent/`-style md queue (atomic `mv` between state directories) that already
-  works in practice.
+- Reuse the proven `.agent/`-style markdown queue backed by single-host POSIX advisory locking
+  (`.lock` via `flock`), permanent ID reservations (`.reservations/<id>` via `O_CREAT | O_EXCL`),
+  `fsync`, and no-clobber publication (`link(2)` / `std::fs::hard_link`). See
+  [task-spine.md](task-spine.md) for the full cross-tracker `task_ref` and `WorkItemKey` contract.
 
 ## 2. Model
 
@@ -64,8 +66,10 @@ flowchart LR
   C --> D[subtask D]
 ```
 
-A task is dispatch-eligible only when all its blockers are terminal — the standard DAG-ready rule.
-References: Russell & Norvig, *AIMA* Ch. 11 (HTN); linear-vs-DAG task representation.
+A task is dispatch-eligible only when `status == Todo` and all its blockers are terminal
+(`TaskStatus::is_terminal(self)` — **only `TaskStatus::Done` is terminal; `TaskStatus::Blocked` is
+non-terminal**). See `crates/headrace/src/store.rs`. References: Russell & Norvig, *AIMA* Ch. 11
+(HTN); linear-vs-DAG task representation.
 
 ## 3. Storage seam — `TaskStore`
 
@@ -73,16 +77,19 @@ Mirror the memory design exactly: a thin trait with interchangeable backends.
 
 ```mermaid
 flowchart TD
-  TS[trait TaskStore] --> FT["FilesTaskStore — md queue, atomic mv (todo/doing/done/blocked)"]
+  TS[trait TaskStore] --> FT["FilesTaskStore — POSIX .lock + .reservations + fsync + link(2)"]
   TS --> VT["VectorTaskStore — tasks indexed in Aquifer for semantic dedup/search"]
   TS --> XC["ExternalConnector — Jira / Linear via their MCP"]
 ```
 
 `TaskStore` operations: `create`, `claim`, `transition`, `get`, `list(filter)`, `find(query)`.
 
-- **`FilesTaskStore`** — the default, zero-infra: tasks are md files under
-  `<root>/tasks/{todo,doing,done,blocked}/`, transitions are atomic `mv` (race-safe), `list` is a
-  directory scan. This is the well-known `.agent/`-style filesystem task-queue pattern.
+- **`FilesTaskStore`** — the default, zero-infra single-host POSIX store (`crates/headrace/src/files.rs`):
+  tasks are markdown files under `<root>/tasks/{todo,doing,done,blocked}/`. Concurrent multi-process
+  `local:T-NNN` minting uses advisory `flock` on `tasks/.lock`, permanent reservation markers under
+  `tasks/.reservations/<id>` (`O_CREAT | O_EXCL`), `fsync`, and no-clobber `link(2)`
+  (`std::fs::hard_link`). Network/cloud-synced filesystems (NFS, SMB, iCloud, Dropbox) are **not**
+  supported for concurrent multi-writer minting.
 - **`VectorTaskStore`** — indexes each task's title+body into a Aquifer collection so the
   agent can `find` semantically similar prior tasks (dedup, "have we solved this before?") and so
   task search shares the memory retrieval stack (RRF, tiers). Can wrap `FilesTaskStore` as the
@@ -130,4 +137,5 @@ artesian task find "vector backend" # semantic search over tasks (VectorTaskStor
   own, and is **composed** by the orchestrator rather than duplicated inside it.
 - Storage parity with memory via a `TaskStore` trait; `FilesTaskStore` is the zero-infra default;
   `VectorTaskStore` reuses Aquifer; external trackers are connectors, never a hard dependency.
-- Single mutation authority + atomic `mv` keep the queue race-free without a database.
+- Single mutation authority + POSIX `.lock`, `.reservations/`, `fsync`, and no-clobber `link(2)`
+  keep the local queue race-free without a database (single-host POSIX filesystems only).

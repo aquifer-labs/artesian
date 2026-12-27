@@ -253,19 +253,17 @@ impl LlmClient for CommandLlmClient {
             let mut child = command
                 .spawn()
                 .map_err(|error| HeadgateError::Llm(format!("spawn failed: {error}")))?;
-            if !uses_placeholder {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let payload = if system.is_empty() {
-                        request.prompt.clone()
-                    } else {
-                        format!("{system}\n\n{}", request.prompt)
-                    };
-                    stdin
-                        .write_all(payload.as_bytes())
-                        .await
-                        .map_err(|error| HeadgateError::Llm(format!("stdin failed: {error}")))?;
-                    drop(stdin);
-                }
+            if !uses_placeholder && let Some(mut stdin) = child.stdin.take() {
+                let payload = if system.is_empty() {
+                    request.prompt.clone()
+                } else {
+                    format!("{system}\n\n{}", request.prompt)
+                };
+                stdin
+                    .write_all(payload.as_bytes())
+                    .await
+                    .map_err(|error| HeadgateError::Llm(format!("stdin failed: {error}")))?;
+                drop(stdin);
             }
 
             let output = tokio::time::timeout(self.timeout, child.wait_with_output())
@@ -300,10 +298,10 @@ pub fn llm_client_from_config(
                 .clone()
                 .ok_or_else(|| HeadgateError::Llm("openai provider requires model".to_string()))?;
             let mut client = OpenAiCompatibleClient::new(base_url, model);
-            if let Some(env) = &config.api_key_env {
-                if let Ok(key) = std::env::var(env) {
-                    client = client.with_api_key(key);
-                }
+            if let Some(env) = &config.api_key_env
+                && let Ok(key) = std::env::var(env)
+            {
+                client = client.with_api_key(key);
             }
             Ok(std::sync::Arc::new(client))
         }

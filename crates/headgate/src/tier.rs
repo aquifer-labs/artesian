@@ -66,6 +66,10 @@ impl JudgeTierConfig {
         }
     }
 
+    #[deprecated(
+        since = "0.8.6",
+        note = "pass explicit stakes to TieredQualifyGate instead of configuring default_stakes"
+    )]
     pub fn with_default_stakes(mut self, default_stakes: f32) -> Self {
         self.default_stakes = default_stakes;
         self

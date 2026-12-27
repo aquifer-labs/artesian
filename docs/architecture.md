@@ -68,5 +68,5 @@ See [memory-constitution.md](memory-constitution.md) for the complete specificat
    and local annotations as untrusted data.
 5. **Trait seams, thin adapters.** Storage engines, embedders, judges, compressors, and trackers
    are pluggable behind documented traits.
-6. **Single mutation authority.** Read-only observers (such as `arisoo v0.5.3`) use read-only
+6. **Single mutation authority.** Read-only observers (such as `arisoo v0.5.4`) use read-only
    Qdrant credentials and route mutations through Artesian.

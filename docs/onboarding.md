@@ -21,22 +21,22 @@ memory and unrelated configuration.
 
 | Crate | Role |
 | --- | --- |
-| `crates/artesian` | Umbrella facade crate |
+| `crates/artesian` | Crates.io name-reservation placeholder (`0.0.0`); not a runtime facade |
 | `crates/artesian-core` | Config (`ArtesianConfig`, `ProjectConfig`, `TrackerConfig`), isolation policies, roles, modes, event envelope |
-| `crates/aquifer` | Memory engine: `MemoryBackend`, `VectorMemoryBackend`, `okf/`, `okf-upstream.lock.toml`, `v2_ext`, `task_ref`, `graph`, `decay`, `dream`, `upkeep`, `qdrant` |
-| `crates/headgate` | ACC control plane: `QualifyGate`, `CommittedContextState`, `CouncilJudge`, `HeadroomCompressor`, token savings & `telemetry_v2` |
-| `crates/headrace` | Local/external task DAG & single-host POSIX `tasks/{todo,doing,done,blocked}/` store |
+| `crates/aquifer` | Memory engine: `MemoryBackend`, `VectorMemoryBackend`, `okf/`, `okf_exchange/`, `okf-upstream.lock.toml`, `v2_ext`, `task_ref`, `graph`, `graphrag`, `decay`, `dream`, `consolidation`, `eviction`, `upkeep`, `qdrant.rs` + `qdrant/{control,hybrid}.rs`, `qdrant_edge`, `sqlite_vec`, `pgvector` |
+| `crates/headgate` | ACC control plane: `QualifyGate`, `CommittedContextState`, `CouncilJudge`, `HeadroomCompressor`, token savings & `telemetry_v2` (`savings.rs`) |
+| `crates/headrace` | Local/external task DAG & single-host POSIX `tasks/{todo,doing,done,blocked}/` store (`files.rs` with `.lock` + `.reservations/` + `link(2)`) |
 | `crates/basin` | Orchestration: `master` / `worker` / `judge`, blackboard, routing |
 | `crates/flume` | Multi-agent teams over shared scoped memory |
 | `crates/gauge` | Recall and agentic (`memory-guides-action`) eval harness |
 | `crates/sandbox` | Optional Docker isolation |
 | `crates/artesian-mcp` | Built-in MCP server (`Minimal = 2`, `Core = 8`, `Memory = 41`, `Full = 61`) |
-| `crates/artesian-cli` | `artesian` CLI (`init`, `onboard`, `mcp`, `memory`, `hooks`, `tokens`, `doctor`, `update`) |
+| `crates/artesian-cli` | `artesian` CLI (`init`, `onboard`, `mcp`, `memory`, `hooks`, `tokens`, `doctor`, `update`; `onboard_wizard.rs`, `onboard_splice.rs`, `migrate_v2.rs`, `qdrant_ops.rs`) |
 | `crates/artesian-bench` | Benchmark runners |
 | `crates/artesian-process-agent` | Subprocess agent bridge |
 | `crates/artesian-test-support` | Shared test fixtures |
 
-Sibling ecosystem repositories: **`arisoo v0.5.0`** (lakehouse & read-only Memory Observatory),
+Sibling ecosystem repositories: **`arisoo v0.5.4`** (lakehouse & read-only Memory Observatory),
 **`ocf v0.2.1`** (Open Committed-state Format), **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.
 
 ---

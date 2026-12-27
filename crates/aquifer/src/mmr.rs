@@ -18,7 +18,7 @@ pub const MMR_MIN_CANDIDATES: usize = 50;
 fn word_set(text: &str) -> BTreeSet<String> {
     text.to_lowercase()
         .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| word.len() > 2)
+        .filter(|word| word.chars().count() > 2)
         .map(str::to_string)
         .collect()
 }
@@ -35,16 +35,31 @@ fn jaccard(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f32 {
 /// (`1.0`) against novelty (`0.0`); see [`MMR_DEFAULT_LAMBDA`]. Relevance is scaled by the largest
 /// score so the trade-off is meaningful regardless of the backend's score scale.
 pub fn mmr_diversify(hits: Vec<SearchHit>, limit: usize, lambda: f32) -> Vec<SearchHit> {
+    let sanitize = |score: f32| if score.is_finite() { score } else { 0.0 };
     if hits.len() <= 1 || limit <= 1 {
-        return hits.into_iter().take(limit).collect();
+        return hits
+            .into_iter()
+            .take(limit)
+            .map(|mut hit| {
+                hit.score = sanitize(hit.score);
+                hit
+            })
+            .collect();
     }
-    let lambda = lambda.clamp(0.0, 1.0);
+    let lambda = if lambda.is_finite() {
+        lambda.clamp(0.0, 1.0)
+    } else {
+        MMR_DEFAULT_LAMBDA
+    };
     // Scale relevance by the largest magnitude rather than min-max: min-max maps the least
     // relevant hit to exactly 0, over-penalizing it; dividing by |max| preserves the score
     // ratios so the trade-off stays meaningful (and tolerates reranker logits).
-    let max = hits.iter().map(|hit| hit.score).fold(f32::MIN, f32::max);
+    let max = hits
+        .iter()
+        .map(|hit| sanitize(hit.score))
+        .fold(f32::NEG_INFINITY, f32::max);
     let denom = max.abs().max(f32::EPSILON);
-    let relevance: Vec<f32> = hits.iter().map(|hit| hit.score / denom).collect();
+    let relevance: Vec<f32> = hits.iter().map(|hit| sanitize(hit.score) / denom).collect();
     let word_sets: Vec<BTreeSet<String>> = hits
         .iter()
         .map(|hit| word_set(&hit.record.content))
@@ -73,7 +88,11 @@ pub fn mmr_diversify(hits: Vec<SearchHit>, limit: usize, lambda: f32) -> Vec<Sea
     let mut slots: Vec<Option<SearchHit>> = hits.into_iter().map(Some).collect();
     selected
         .into_iter()
-        .filter_map(|index| slots[index].take())
+        .filter_map(|index| {
+            let mut hit = slots[index].take()?;
+            hit.score = sanitize(hit.score);
+            Some(hit)
+        })
         .collect()
 }
 
@@ -85,6 +104,11 @@ pub fn mmr_diversify_when_large(
 ) -> Vec<SearchHit> {
     if hits.len() < min_candidates.max(1) {
         hits.truncate(limit);
+        for hit in &mut hits {
+            if !hit.score.is_finite() {
+                hit.score = 0.0;
+            }
+        }
         return hits;
     }
     mmr_diversify(hits, limit, lambda)
@@ -148,5 +172,23 @@ mod tests {
         let out = mmr_diversify_when_large(hits, 2, 0.5, MMR_MIN_CANDIDATES);
         let ids: Vec<String> = out.iter().map(|h| h.record.id.to_string()).collect();
         assert_eq!(ids, vec!["a", "b"], "small pools keep relevance order");
+    }
+
+    #[test]
+    fn singleton_non_finite_score_is_sanitized() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let out = mmr_diversify(vec![hit("only", "singleton record", bad)], 1, 0.5);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].score, 0.0);
+
+            let out_min = mmr_diversify_when_large(
+                vec![hit("only", "singleton record", bad)],
+                1,
+                0.5,
+                MMR_MIN_CANDIDATES,
+            );
+            assert_eq!(out_min.len(), 1);
+            assert_eq!(out_min[0].score, 0.0);
+        }
     }
 }

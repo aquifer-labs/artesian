@@ -148,37 +148,136 @@ pub(crate) fn affected_claims(
     candidates: &[MemoryRecord],
     sources: &[MemoryRecord],
 ) -> Vec<MemoryRecord> {
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-    let source_ids: BTreeSet<_> = sources.iter().map(|record| &record.id).collect();
-    let mut pending: VecDeque<_> = sources.iter().collect();
-    let mut changed = BTreeSet::new();
+    type ChunkFamilyKey<'a> = (
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a str,
+    );
+    fn chunk_family_key(rec: &MemoryRecord) -> Option<ChunkFamilyKey<'_>> {
+        let parent = rec.metadata.get("parent_node")?.as_str();
+        Some((
+            rec.project.as_deref(),
+            rec.user_id.as_deref(),
+            rec.scope.map(|s| s.as_str()),
+            rec.agent_id.as_deref(),
+            rec.session_id.as_deref(),
+            rec.task_id.as_deref(),
+            rec.metadata.get(GROUP).map(String::as_str),
+            parent,
+        ))
+    }
+
+    let mut families: BTreeMap<ChunkFamilyKey<'_>, Vec<&MemoryRecord>> = BTreeMap::new();
+    for record in candidates {
+        if record.state == crate::MemoryState::Active
+            && let Some(key) = chunk_family_key(record)
+        {
+            families.entry(key).or_default().push(record);
+        }
+    }
+
+    type ClaimKey<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    fn claim_key(rec: &MemoryRecord) -> ClaimKey<'_> {
+        (
+            rec.id.as_str(),
+            rec.node_id.as_str(),
+            rec.project.as_deref(),
+            rec.user_id.as_deref(),
+            rec.scope.map(|s| s.as_str()),
+            rec.agent_id.as_deref(),
+            rec.session_id.as_deref(),
+            rec.task_id.as_deref(),
+        )
+    }
+
+    let source_keys: BTreeSet<_> = sources.iter().map(claim_key).collect();
+    let mut pending: VecDeque<&MemoryRecord> = sources.iter().collect();
+    let mut visited: BTreeSet<ClaimKey<'_>> = sources.iter().map(claim_key).collect();
+    let mut changed: BTreeSet<ClaimKey<'_>> = BTreeSet::new();
+
     while let Some(source) = pending.pop_front() {
+        let source_parent = source.metadata.get("parent_node").map(String::as_str);
+        let source_parent_bare =
+            source_parent.map(|parent| parent.strip_prefix("node:").unwrap_or(parent));
+        let source_parent_prefixed = source_parent.map(|parent| {
+            if parent.starts_with("node:") {
+                parent.to_string()
+            } else {
+                format!("node:{parent}")
+            }
+        });
+        let matches_source = |candidate: &str| {
+            candidate == source.id.as_str()
+                || candidate == source.node_id
+                || source_parent.is_some_and(|parent| candidate == parent)
+                || source_parent_bare.is_some_and(|parent| candidate == parent)
+                || source_parent_prefixed
+                    .as_deref()
+                    .is_some_and(|parent| candidate == parent)
+        };
         for record in candidates {
             let same_namespace = record.project == source.project
                 || record.project.as_deref().is_some_and(|project| {
                     project.contains('/') && crate::scope::matches_project(source, project)
                 });
+            let rec_key = claim_key(record);
             if record.user_id != source.user_id
                 || !same_namespace
-                || source_ids.contains(&record.id)
+                || source_keys.contains(&rec_key)
                 || record.state != crate::MemoryState::Active
             {
                 continue;
             }
             if record.relations.iter().any(|edge| {
                 edge.predicate == "derived_from"
-                    && (edge.object == source.id.as_str() || edge.object == source.node_id)
-            }) && changed.insert(record.id.clone())
-            {
-                pending.push_back(record);
+                    && (matches_source(&edge.object)
+                        || crate::graph::direct_target_candidates(&edge.object)
+                            .iter()
+                            .any(|cand| matches_source(cand)))
+            }) {
+                changed.insert(rec_key);
+                if visited.insert(rec_key) {
+                    pending.push_back(record);
+                }
+                if let Some(key) = chunk_family_key(record)
+                    && let Some(siblings) = families.get(&key)
+                {
+                    for sibling in siblings {
+                        let sib_key = claim_key(sibling);
+                        if !source_keys.contains(&sib_key) {
+                            changed.insert(sib_key);
+                            if visited.insert(sib_key) {
+                                pending.push_back(sibling);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     candidates
         .iter()
         .filter(|record| {
-            changed.contains(&record.id) && !record.metadata.contains_key("needs_revalidation")
+            let key = claim_key(record);
+            changed.contains(&key)
+                && !source_keys.contains(&key)
+                && !record.metadata.contains_key("needs_revalidation")
         })
         .cloned()
         .map(|mut record| {
@@ -242,6 +341,10 @@ impl TagGuard {
 }
 
 /// A conditional revision of an existing long-term memory.
+///
+/// Intentionally does not implement `Eq` because `confidence: Option<f32>` can hold `NaN`
+/// before validation in `fingerprint()`.
+#[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RevisionIntent {
     pub node: QualifiedNode,
@@ -269,8 +372,6 @@ pub struct RevisionIntent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_ref: Option<String>,
 }
-
-impl Eq for RevisionIntent {}
 
 /// Stable response for an accepted revision or an idempotent retry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,7 +469,8 @@ fn invalid(message: &str) -> MemoryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemoryTier;
+    use crate::{MemoryTier, Relation};
+    use std::collections::BTreeMap;
 
     #[test]
     fn a_revision_keeps_request_identity_separate_from_generation_identity() {
@@ -427,5 +529,231 @@ mod tests {
             }
             .control_key()
         );
+    }
+
+    #[test]
+    fn affected_claims_matches_canonical_node_prefixed_edges() {
+        // CX-8 witness: derived_from targeting "node:<node_id>" must trigger transitive revalidation.
+        let mut source = MemoryRecord::new(
+            MemoryId::new("src-uuid"),
+            "src-node",
+            "Base fact",
+            Vec::new(),
+            Default::default(),
+            MemoryTier::L1Atom,
+        );
+        source.project = Some("proj-a".into());
+        source.user_id = Some("alice".into());
+
+        let mut claim1 = MemoryRecord::new(
+            MemoryId::new("c1-uuid"),
+            "c1-node",
+            "Claim derived from source",
+            Vec::new(),
+            Default::default(),
+            MemoryTier::L1Atom,
+        );
+        claim1.project = Some("proj-a".into());
+        claim1.user_id = Some("alice".into());
+        claim1.relations.push(crate::Relation::new(
+            "node:c1-node",
+            "derived_from",
+            "node:src-node",
+            "node:c1-node",
+        ));
+
+        let mut claim2 = MemoryRecord::new(
+            MemoryId::new("c2-uuid"),
+            "c2-node",
+            "Transitive claim",
+            Vec::new(),
+            Default::default(),
+            MemoryTier::L1Atom,
+        );
+        claim2.project = Some("proj-a".into());
+        claim2.user_id = Some("alice".into());
+        claim2.relations.push(crate::Relation::new(
+            "node:c2-node",
+            "derived_from",
+            "node:c1-node",
+            "node:c2-node",
+        ));
+
+        let affected = affected_claims(&[claim1, claim2], &[source]);
+        let mut ids: Vec<_> = affected.iter().map(|r| r.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["c1-uuid", "c2-uuid"]);
+        assert!(
+            affected
+                .iter()
+                .all(|r| r.metadata.get("needs_revalidation").map(String::as_str) == Some("true"))
+        );
+    }
+
+    #[test]
+    fn revision_intent_rejects_non_finite_confidence_and_has_no_unsound_eq() {
+        // CX-9 witness: RevisionIntent with NaN confidence must be rejected by fingerprint().
+        let intent = RevisionIntent {
+            node: QualifiedNode {
+                node_id: "n1".into(),
+                project: Some("p".into()),
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+            },
+            expected_generation_id: MemoryId::new("g1"),
+            request_id: "r1".into(),
+            content: "updated".into(),
+            preserve_content: false,
+            reason: None,
+            evidence: None,
+            tag_guard: None,
+            tags: None,
+            add_tags: Vec::new(),
+            remove_tags: Vec::new(),
+            title: None,
+            confidence: Some(f32::NAN),
+            record_kind: None,
+            evidence_ref: None,
+        };
+        assert!(intent.fingerprint().is_err());
+        assert_ne!(intent, intent);
+    }
+
+    #[test]
+    fn affected_claims_matches_chunked_source_parent_node() {
+        let mut chunk = crate::MemoryRecord::new(
+            MemoryId::new("doc#chunk-1-id"),
+            "doc#chunk-1",
+            "chunk body",
+            Vec::new(),
+            std::collections::BTreeMap::from([("parent_node".into(), "node:doc".into())]),
+            crate::MemoryTier::L1Atom,
+        );
+        chunk.project = Some("proj".into());
+
+        let mut claim_prefixed = crate::MemoryRecord::new(
+            MemoryId::new("claim-prefixed"),
+            "node:claim-prefixed",
+            "derived claim prefixed",
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            crate::MemoryTier::L1Atom,
+        );
+        claim_prefixed.project = Some("proj".into());
+        claim_prefixed.relations.push(crate::Relation::new(
+            "node:claim-prefixed",
+            "derived_from",
+            "node:doc",
+            "node:claim-prefixed",
+        ));
+
+        let mut claim_bare = crate::MemoryRecord::new(
+            MemoryId::new("claim-bare"),
+            "node:claim-bare",
+            "derived claim bare",
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            crate::MemoryTier::L1Atom,
+        );
+        claim_bare.project = Some("proj".into());
+        claim_bare.relations.push(crate::Relation::new(
+            "node:claim-bare",
+            "derived_from",
+            "doc",
+            "node:claim-bare",
+        ));
+
+        let affected = affected_claims(&[claim_prefixed, claim_bare], &[chunk]);
+        assert_eq!(affected.len(), 2);
+        assert!(
+            affected
+                .iter()
+                .all(|r| r.metadata.get("needs_revalidation").map(String::as_str) == Some("true"))
+        );
+    }
+
+    #[test]
+    fn m9_partial_invalidation_propagates_to_sibling_and_transitive_without_crossing_generation() {
+        let mut src = MemoryRecord::new(
+            MemoryId::new("src"),
+            "node:src",
+            "source",
+            vec![],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        src.project = Some("proj".into());
+
+        // Chunk 1 already marked needs_revalidation; chunk 2 is unmarked and has no relations.
+        let mut c1 = MemoryRecord::new(
+            MemoryId::new("c1"),
+            "node:derived#chunk-1",
+            "part 1",
+            vec![],
+            BTreeMap::from([
+                ("parent_node".into(), "node:derived".into()),
+                (GROUP.into(), "gen-1".into()),
+                ("needs_revalidation".into(), "true".into()),
+            ]),
+            MemoryTier::L1Atom,
+        );
+        c1.project = Some("proj".into());
+        c1.relations.push(Relation::new(
+            "node:derived",
+            "derived_from",
+            "node:src",
+            "node:derived",
+        ));
+
+        let mut c2 = MemoryRecord::new(
+            MemoryId::new("c2"),
+            "node:derived#chunk-2",
+            "part 2",
+            vec![],
+            BTreeMap::from([
+                ("parent_node".into(), "node:derived".into()),
+                (GROUP.into(), "gen-1".into()),
+            ]),
+            MemoryTier::L1Atom,
+        );
+        c2.project = Some("proj".into());
+
+        // Different revision group must NOT be invalidated.
+        let mut other_gen = MemoryRecord::new(
+            MemoryId::new("other"),
+            "node:derived#chunk-2",
+            "other gen",
+            vec![],
+            BTreeMap::from([
+                ("parent_node".into(), "node:derived".into()),
+                (GROUP.into(), "gen-2".into()),
+            ]),
+            MemoryTier::L1Atom,
+        );
+        other_gen.project = Some("proj".into());
+
+        // Downstream record derived specifically from chunk 2.
+        let mut downstream = MemoryRecord::new(
+            MemoryId::new("down"),
+            "node:down",
+            "derived from c2",
+            vec![],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        downstream.project = Some("proj".into());
+        downstream.relations.push(Relation::new(
+            "node:down",
+            "derived_from",
+            "node:derived#chunk-2",
+            "node:down",
+        ));
+
+        let affected = affected_claims(&[c1, c2, other_gen, downstream], &[src]);
+        let ids: std::collections::BTreeSet<_> = affected.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, std::collections::BTreeSet::from(["c2", "down"]));
     }
 }

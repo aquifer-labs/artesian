@@ -40,6 +40,36 @@ pub struct EvictionLogEntry {
     pub retrieval_strength: f32,
 }
 
+impl EvictionLogEntry {
+    pub(crate) fn new(
+        ts: DateTime<Utc>,
+        record: &MemoryRecord,
+        action: EvictionAction,
+        reason: String,
+        retrieval_strength: f32,
+    ) -> Self {
+        Self {
+            ts,
+            record_id: record.id.to_string(),
+            node_id: record.node_id.clone(),
+            action,
+            reason,
+            retrieval_strength,
+        }
+    }
+
+    pub(crate) fn delete_now(record_id: String, node_id: String, reason: String) -> Self {
+        Self {
+            ts: Utc::now(),
+            record_id,
+            node_id,
+            action: EvictionAction::Delete,
+            reason,
+            retrieval_strength: 0.0,
+        }
+    }
+}
+
 /// The action taken on a record during an eviction pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,14 +123,13 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
         for record in records {
             if record.state == MemoryState::Archived && !is_protected_system_record(record) {
                 let strength = retrieval_strength(record, &policy.decay_config, now);
-                log_entries.push(EvictionLogEntry {
-                    ts: now,
-                    record_id: record.id.to_string(),
-                    node_id: record.node_id.clone(),
-                    action: EvictionAction::Delete,
-                    reason: "hard delete of already-archived record".to_string(),
-                    retrieval_strength: strength,
-                });
+                log_entries.push(EvictionLogEntry::new(
+                    now,
+                    record,
+                    EvictionAction::Delete,
+                    "hard delete of already-archived record".to_string(),
+                    strength,
+                ));
             }
         }
     }
@@ -126,14 +155,13 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
             && now >= expires_at
             && archived_ids.insert(record.id.to_string())
         {
-            log_entries.push(EvictionLogEntry {
-                ts: now,
-                record_id: record.id.to_string(),
-                node_id: record.node_id.clone(),
-                action: EvictionAction::Archive,
-                reason: format!("expires_at: hard expired at {}", expires_at.to_rfc3339()),
-                retrieval_strength: *strength,
-            });
+            log_entries.push(EvictionLogEntry::new(
+                now,
+                record,
+                EvictionAction::Archive,
+                format!("expires_at: hard expired at {}", expires_at.to_rfc3339()),
+                *strength,
+            ));
         }
     }
 
@@ -145,14 +173,13 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
                 && !utility_protected(record, *strength)
                 && archived_ids.insert(record.id.to_string())
             {
-                log_entries.push(EvictionLogEntry {
-                    ts: now,
-                    record_id: record.id.to_string(),
-                    node_id: record.node_id.clone(),
-                    action: EvictionAction::Archive,
-                    reason: format!("TTL: age {age_days:.1}d > ttl {ttl_days}d"),
-                    retrieval_strength: *strength,
-                });
+                log_entries.push(EvictionLogEntry::new(
+                    now,
+                    record,
+                    EvictionAction::Archive,
+                    format!("TTL: age {age_days:.1}d > ttl {ttl_days}d"),
+                    *strength,
+                ));
             }
         }
     }
@@ -161,16 +188,13 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
     if let Some(min_strength) = policy.min_strength {
         for (record, strength) in &scored {
             if *strength < min_strength && archived_ids.insert(record.id.to_string()) {
-                log_entries.push(EvictionLogEntry {
-                    ts: now,
-                    record_id: record.id.to_string(),
-                    node_id: record.node_id.clone(),
-                    action: EvictionAction::Archive,
-                    reason: format!(
-                        "min-strength: strength {strength:.3} < threshold {min_strength:.3}"
-                    ),
-                    retrieval_strength: *strength,
-                });
+                log_entries.push(EvictionLogEntry::new(
+                    now,
+                    record,
+                    EvictionAction::Archive,
+                    format!("min-strength: strength {strength:.3} < threshold {min_strength:.3}"),
+                    *strength,
+                ));
             }
         }
     }
@@ -186,14 +210,13 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
         let evict_count = (scored.len() / 2).max(1).min(scored.len());
         for (record, strength) in scored.iter().take(evict_count) {
             if archived_ids.insert(record.id.to_string()) {
-                log_entries.push(EvictionLogEntry {
-                    ts: now,
-                    record_id: record.id.to_string(),
-                    node_id: record.node_id.clone(),
-                    action: EvictionAction::Archive,
-                    reason: format!("LRU: lowest retrieval strength {strength:.3}"),
-                    retrieval_strength: *strength,
-                });
+                log_entries.push(EvictionLogEntry::new(
+                    now,
+                    record,
+                    EvictionAction::Archive,
+                    format!("LRU: lowest retrieval strength {strength:.3}"),
+                    *strength,
+                ));
             }
         }
     }
@@ -216,16 +239,15 @@ pub fn evict(records: &[MemoryRecord], policy: &EvictionPolicy) -> EvictionRepor
                     continue;
                 }
                 archived_ids.insert(record.id.to_string());
-                log_entries.push(EvictionLogEntry {
-                    ts: now,
-                    record_id: record.id.to_string(),
-                    node_id: record.node_id.clone(),
-                    action: EvictionAction::Archive,
-                    reason: format!(
+                log_entries.push(EvictionLogEntry::new(
+                    now,
+                    record,
+                    EvictionAction::Archive,
+                    format!(
                         "max-keep: {remaining_active} active > {max_keep} cap, strength={strength:.3}"
                     ),
-                    retrieval_strength: *strength,
-                });
+                    *strength,
+                ));
                 evicted += 1;
             }
         }

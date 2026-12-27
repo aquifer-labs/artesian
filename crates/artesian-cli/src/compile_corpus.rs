@@ -11,8 +11,7 @@
 //! Post-apply `--dry-run` reports zero pending updates.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::PathBuf,
     time::Duration,
 };
@@ -23,12 +22,11 @@ use aquifer::{
     constants::{
         ARCHIVE_REASON_KEY, COMMUNITY_REPORT_ENTITY_KIND, COMPILED_MARKER_KEY,
         COMPILED_V2_MARKER_KEY, CONSOLIDATED_INTO_KEY, CONSOLIDATION_ATOMIC_MAX_CHARS,
-        CONSOLIDATION_MAX_NEAR_DUP_ABSORBS, CONSOLIDATION_NEAR_DUP_MAX_CHARS, ENTITY_KIND_COMPAT,
-        ENTITY_KIND_CONTROL, ENTITY_KIND_EVIDENCE_CHUNK, ENTITY_KIND_WORK_ITEM,
-        KEY_CHILD_COMMUNITY_IDS, KEY_COMMUNITY_ID, KEY_COMMUNITY_LEVEL, KEY_ENTITY_KIND,
-        KEY_MEMBER_COUNT, KEY_MEMBER_NODE_IDS, KEY_PARENT_COMMUNITY_ID, KEY_TOP_ENTITIES,
-        LIFECYCLE_COLD_ARCHIVE, NEAR_DUP_COSINE_THRESHOLD, STATE_ACTIVE, STATE_ARCHIVED,
-        VECTOR_DENSE, VECTOR_LEXICAL,
+        CONSOLIDATION_MAX_NEAR_DUP_ABSORBS, CONSOLIDATION_NEAR_DUP_MAX_CHARS,
+        ENTITY_KIND_EVIDENCE_CHUNK, ENTITY_KIND_WORK_ITEM, KEY_CHILD_COMMUNITY_IDS,
+        KEY_COMMUNITY_ID, KEY_COMMUNITY_LEVEL, KEY_ENTITY_KIND, KEY_MEMBER_COUNT,
+        KEY_MEMBER_NODE_IDS, KEY_PARENT_COMMUNITY_ID, KEY_TOP_ENTITIES, LIFECYCLE_COLD_ARCHIVE,
+        NEAR_DUP_COSINE_THRESHOLD, STATE_ACTIVE, STATE_ARCHIVED, VECTOR_DENSE, VECTOR_LEXICAL,
     },
     enrichment::{
         LinkCandidate, auto_link_candidates, dedup_key, derive_clean_title,
@@ -49,11 +47,11 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-pub const CONTROL_KIND: &str = "artesian.control.v1";
-pub const CONTROL_ID_PREFIX: &str = "artesian-control-v1:";
-pub const COMPAT_POINT_ID: &str = "__artesian_compat";
-pub const COMPAT_KIND: &str = "artesian.compat";
-pub const COMPAT_KIND_V1: &str = "artesian.compat.v1";
+use crate::qdrant_ops::{
+    COMPAT_KIND, COMPAT_KIND_V1, CONTROL_KIND, CheckpointState, apply_auth, is_compat_point,
+    is_control_point, load_checkpoint, non_empty_str, save_checkpoint, scroll_cursor_key,
+    scroll_points_page,
+};
 
 #[derive(Debug, ClapArgs)]
 pub(super) struct Args {
@@ -164,14 +162,10 @@ pub struct CorpusCompileReport {
     pub collections: Vec<CollectionCompileReport>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct CheckpointState {
-    offsets: BTreeMap<String, Value>,
-}
-
 #[derive(Debug, Clone)]
 struct LoadedPoint {
     id: String,
+    raw_id: Value,
     payload: Map<String, Value>,
     dense_vector: Option<Vec<f32>>,
     ext: V2Ext,
@@ -209,12 +203,6 @@ enum SkipKind {
     WorkItem,
     Inactive,
     AlreadyCompiled,
-}
-
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 fn meta_str(meta: &Map<String, Value>, key: &str) -> Option<String> {
@@ -274,25 +262,19 @@ fn classify_skip(
     meta: &Map<String, Value>,
     ext: Option<&V2Ext>,
 ) -> Option<SkipKind> {
-    let kind = non_empty_str(payload.get("kind")).unwrap_or("");
+    let kind = non_empty_str(payload.get("kind"));
     let entity_kind = non_empty_str(payload.get("entity_kind"))
-        .or_else(|| non_empty_str(meta.get("entity_kind")))
-        .unwrap_or("");
-    let node_id = non_empty_str(payload.get("node_id")).unwrap_or("");
+        .or_else(|| non_empty_str(meta.get("entity_kind")));
+    let node_id = non_empty_str(payload.get("node_id"));
 
-    if id == COMPAT_POINT_ID
-        || kind == COMPAT_KIND
-        || kind == COMPAT_KIND_V1
-        || entity_kind == ENTITY_KIND_COMPAT
-    {
+    if is_compat_point(id, kind, entity_kind, node_id) {
         return Some(SkipKind::Compat);
     }
-    if kind == CONTROL_KIND
-        || id.starts_with(CONTROL_ID_PREFIX)
-        || entity_kind == ENTITY_KIND_CONTROL
-    {
+    if is_control_point(id, kind, entity_kind, node_id) {
         return Some(SkipKind::Control);
     }
+    let entity_kind = entity_kind.unwrap_or("");
+    let node_id = node_id.unwrap_or("");
     if entity_kind == ENTITY_KIND_EVIDENCE_CHUNK {
         return Some(SkipKind::EvidenceChunk);
     }
@@ -320,6 +302,9 @@ fn classify_skip(
         .unwrap_or("");
     if state != "active" || matches!(lifecycle, "archived" | "retracted" | "superseded") {
         return Some(SkipKind::Inactive);
+    }
+    if payload.is_empty() || !payload.get("content").is_some_and(Value::is_string) {
+        return Some(SkipKind::Control);
     }
     if meta.get(COMPILED_MARKER_KEY).and_then(Value::as_str) == Some("1") {
         return Some(SkipKind::AlreadyCompiled);
@@ -363,23 +348,23 @@ fn infer_trust_tier(payload: &Map<String, Value>, meta: &Map<String, Value>) -> 
         if saw_machine {
             return "machine-confirmed";
         }
-    } else if let Some(raw) = verified.and_then(Value::as_str) {
-        if let Ok(parsed) = serde_json::from_str::<Vec<Value>>(raw) {
-            let mut saw_machine = false;
-            for entry in parsed {
-                if let Some(by) = non_empty_str(entry.get("by")) {
-                    if let Some(person) = by.strip_prefix("human:") {
-                        if !person.trim().is_empty() {
-                            return "human-reviewed";
-                        }
-                    } else {
-                        saw_machine = true;
+    } else if let Some(raw) = verified.and_then(Value::as_str)
+        && let Ok(parsed) = serde_json::from_str::<Vec<Value>>(raw)
+    {
+        let mut saw_machine = false;
+        for entry in parsed {
+            if let Some(by) = non_empty_str(entry.get("by")) {
+                if let Some(person) = by.strip_prefix("human:") {
+                    if !person.trim().is_empty() {
+                        return "human-reviewed";
                     }
+                } else {
+                    saw_machine = true;
                 }
             }
-            if saw_machine {
-                return "machine-confirmed";
-            }
+        }
+        if saw_machine {
+            return "machine-confirmed";
         }
     }
     "unverified"
@@ -849,16 +834,12 @@ fn consolidate_chunks_and_near_dups(
                     let meta_val = Value::Object(winner.metadata.clone());
                     set_patch_if_changed(winner, "metadata", meta_val);
                 }
-                if rels_changed {
-                    if let Ok(v) = serde_json::to_value(&winner.relations) {
-                        set_patch_if_changed(winner, "relations", v);
-                    }
+                if rels_changed && let Ok(v) = serde_json::to_value(&winner.relations) {
+                    set_patch_if_changed(winner, "relations", v);
                 }
-                if ev_changed {
-                    if let Some(ref ev) = winner.evidence_ref {
-                        let v = Value::String(ev.clone());
-                        set_patch_if_changed(winner, "evidence_ref", v);
-                    }
+                if ev_changed && let Some(ref ev) = winner.evidence_ref {
+                    let v = Value::String(ev.clone());
+                    set_patch_if_changed(winner, "evidence_ref", v);
                 }
                 let access_v = json!(winner.access_count);
                 set_patch_if_changed(winner, "access_count", access_v);
@@ -1098,40 +1079,6 @@ fn consolidate_chunks_and_near_dups(
     }
 }
 
-fn apply_auth(req: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
-    match api_key {
-        Some(key) if !key.is_empty() => req.header("api-key", key),
-        _ => req,
-    }
-}
-
-fn load_checkpoint(path: &Option<PathBuf>) -> Result<CheckpointState> {
-    let Some(p) = path else {
-        return Ok(CheckpointState::default());
-    };
-    if !p.exists() {
-        return Ok(CheckpointState::default());
-    }
-    let raw = fs::read_to_string(p)
-        .with_context(|| format!("failed to read checkpoint file {}", p.display()))?;
-    serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse checkpoint file {}", p.display()))
-}
-
-fn save_checkpoint(path: &Option<PathBuf>, state: &CheckpointState) -> Result<()> {
-    let Some(p) = path else {
-        return Ok(());
-    };
-    if let Some(parent) = p.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let encoded = serde_json::to_string_pretty(state)?;
-    fs::write(p, encoded)
-        .with_context(|| format!("failed to write checkpoint file {}", p.display()))
-}
-
 pub(super) async fn run(args: Args) -> Result<()> {
     let apply = args.apply;
     let mode = if apply { "apply" } else { "dry-run" };
@@ -1154,7 +1101,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
         .timeout(Duration::from_secs(60))
         .build()
         .context("build HTTP client")?;
-    let mut checkpoint = load_checkpoint(&args.checkpoint_file)?;
+    let mut checkpoint = load_checkpoint(args.checkpoint_file.as_deref())?;
     let mut reports = Vec::with_capacity(args.collections.len());
 
     for collection in &args.collections {
@@ -1169,7 +1116,9 @@ pub(super) async fn run(args: Args) -> Result<()> {
         )
         .await?;
         reports.push(report);
-        save_checkpoint(&args.checkpoint_file, &checkpoint)?;
+        if apply {
+            save_checkpoint(args.checkpoint_file.as_deref(), &checkpoint)?;
+        }
     }
 
     let run_report = CorpusCompileReport {
@@ -1237,51 +1186,63 @@ async fn compile_collection(
         ..Default::default()
     };
 
-    // Scroll collection points.
+    // Whole-corpus compilation holds all points in memory for cross-collection dedup, linking,
+    // and community detection. A mid-scan offset checkpoint without saved corpus items cannot be
+    // resumed without silently compiling a partial corpus — fail closed instead.
+    if let Some(mid_offset) = checkpoint.offsets.get(collection).filter(|v| !v.is_null()) {
+        anyhow::bail!(
+            "cannot safely resume compile-corpus for collection {collection:?} from mid-scan checkpoint offset {mid_offset}: saved corpus items are absent; remove or reset the checkpoint file to run a clean full scan"
+        );
+    }
+
+    // Scroll collection points cleanly from the beginning.
     let scroll_url = format!("{base_url}/collections/{collection}/points/scroll");
-    let mut offset = checkpoint.offsets.get(collection).cloned();
+    let mut offset: Option<Value> = None;
     let mut loaded: Vec<LoadedPoint> = Vec::new();
     let with_vector = !args.skip_linking || args.consolidate || args.build_communities;
     let want_v2 = args.consolidate || args.build_communities;
     let mut existing_community_reports: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut skipped_active_node_ids: BTreeSet<String> = BTreeSet::new();
     let mut inactive_node_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_cursors: HashSet<String> = HashSet::new();
 
     loop {
-        let mut body = json!({
-            "limit": args.batch_size,
-            "with_payload": true,
-            "with_vector": with_vector,
-        });
-        if let Some(ref off) = offset {
-            body["offset"] = off.clone();
+        let (points, next_offset) = scroll_points_page(
+            client,
+            &scroll_url,
+            api_key,
+            args.batch_size,
+            with_vector,
+            offset.as_ref(),
+        )
+        .await?;
+        if let Some(ref next) = next_offset
+            && !seen_cursors.insert(scroll_cursor_key(next))
+        {
+            bail!("Qdrant scroll at {scroll_url} returned cyclic next_page_offset: {next}");
         }
-        let resp = apply_auth(client.post(&scroll_url).json(&body), api_key)
-            .send()
-            .await
-            .with_context(|| format!("POST {scroll_url} failed"))?;
-        let status = resp.status();
-        let data: Value = resp
-            .json()
-            .await
-            .with_context(|| format!("parse scroll response from {scroll_url}"))?;
-        if !status.is_success() {
-            bail!("Qdrant scroll {collection} failed ({status}): {data}");
-        }
-        let result = &data["result"];
-        let points = result["points"].as_array().cloned().unwrap_or_default();
         for pt in points {
             report.points_scanned += 1;
-            let id = match pt.get("id") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Number(n)) => n.to_string(),
-                _ => continue,
+            let (id, raw_id) = match pt.get("id") {
+                Some(raw @ Value::String(s)) if crate::qdrant_ops::is_valid_qdrant_uuid(s) => {
+                    (s.clone(), raw.clone())
+                }
+                Some(raw @ Value::Number(n)) if n.is_u64() => (n.to_string(), raw.clone()),
+                other => {
+                    bail!(
+                        "Qdrant scroll response at {scroll_url} contains invalid point id: {other:?}"
+                    );
+                }
             };
             let payload = pt
                 .get("payload")
                 .and_then(Value::as_object)
                 .cloned()
-                .unwrap_or_default();
+                .with_context(|| {
+                    format!(
+                        "Qdrant scroll response at {scroll_url} missing object payload for point {id}"
+                    )
+                })?;
             let meta = payload
                 .get("metadata")
                 .and_then(Value::as_object)
@@ -1419,6 +1380,7 @@ async fn compile_collection(
 
             loaded.push(LoadedPoint {
                 id,
+                raw_id,
                 payload,
                 dense_vector,
                 ext,
@@ -1446,17 +1408,14 @@ async fn compile_collection(
             });
         }
 
-        match result.get("next_page_offset") {
-            Some(next) if !next.is_null() => {
-                offset = Some(next.clone());
-                if apply {
-                    checkpoint
-                        .offsets
-                        .insert(collection.to_string(), next.clone());
-                }
+        match next_offset {
+            Some(next) => {
+                offset = Some(next);
             }
-            _ => {
-                checkpoint.offsets.remove(collection);
+            None => {
+                if apply {
+                    checkpoint.offsets.remove(collection);
+                }
                 break;
             }
         }
@@ -1541,6 +1500,8 @@ async fn compile_collection(
             continue;
         }
         let mut ext_changed = false;
+        let mut memory_class_changed = false;
+        let mut entity_refs_changed = false;
 
         // Clean L0 title (`heading` in metadata when absent OR dirty).
         let existing_title =
@@ -1628,6 +1589,7 @@ async fn compile_collection(
         {
             let mc = infer_memory_class(&effective_okf_type, effective_record_kind, &point.content);
             point.ext.memory_class = Some(mc.to_string());
+            memory_class_changed = true;
             ext_changed = true;
         }
 
@@ -1724,6 +1686,7 @@ async fn compile_collection(
         if !extracted_refs.is_empty() {
             point.ext.add_entity_refs(extracted_refs);
             if point.ext.entity_refs.len() > before_refs {
+                entity_refs_changed = true;
                 ext_changed = true;
             }
         }
@@ -1756,9 +1719,29 @@ async fn compile_collection(
         }
 
         if ext_changed {
-            point.ext.v = V2_EXT_VERSION;
-            let serialized =
-                serde_json::to_string(&point.ext).context("serialize compiled artesian.v2.ext")?;
+            let mut raw_ext: Map<String, Value> = match point.metadata.get(V2_EXT_METADATA_KEY) {
+                Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+                    Ok(Value::Object(map)) => map,
+                    _ => {
+                        anyhow::bail!("existing {V2_EXT_METADATA_KEY} must be a valid JSON object")
+                    }
+                },
+                None => Map::new(),
+                Some(_) => anyhow::bail!("{V2_EXT_METADATA_KEY} must be a JSON string"),
+            };
+            raw_ext.insert("v".to_string(), Value::from(V2_EXT_VERSION));
+            if memory_class_changed && let Some(mc) = point.ext.memory_class.clone() {
+                raw_ext.insert("memory_class".to_string(), Value::String(mc));
+            }
+            if entity_refs_changed {
+                raw_ext.insert(
+                    "entity_refs".to_string(),
+                    serde_json::to_value(&point.ext.entity_refs)
+                        .context("serialize compiled artesian.v2.ext entity_refs")?,
+                );
+            }
+            let serialized = serde_json::to_string(&Value::Object(raw_ext))
+                .context("serialize compiled artesian.v2.ext")?;
             point
                 .metadata
                 .insert(V2_EXT_METADATA_KEY.to_string(), Value::String(serialized));
@@ -1844,44 +1827,39 @@ async fn compile_collection(
             if p.archived_reason.is_some() {
                 continue;
             }
-            if let Some((base, idx)) = parse_chunk_parent(&p.node_id) {
-                if idx > 1 && p.relations.len() < MAX_RELATIONS_PER_RECORD {
-                    let parent_opt = node_index
-                        .get(&(
-                            p.tenant_partition.clone(),
-                            p.project.clone(),
-                            format!("{base}#chunk-1"),
-                        ))
-                        .or_else(|| {
-                            node_index.get(&(p.tenant_partition.clone(), p.project.clone(), base))
-                        });
-                    if let Some(parent_node_id) = parent_opt {
-                        let target = format_node_endpoint(parent_node_id);
-                        let rel = Relation::new(
-                            p.node_id.clone(),
-                            "part_of",
-                            target.clone(),
-                            p.node_id.clone(),
-                        );
-                        let dup = p
-                            .relations
-                            .iter()
-                            .any(|r| r.predicate == "part_of" && r.object == target);
-                        if !dup
-                            && validate_two_layer_relation(
-                                p.entity_kind.as_deref(),
-                                &p.node_id,
-                                &rel,
-                            )
+            if let Some((base, idx)) = parse_chunk_parent(&p.node_id)
+                && idx > 1
+                && p.relations.len() < MAX_RELATIONS_PER_RECORD
+            {
+                let parent_opt = node_index
+                    .get(&(
+                        p.tenant_partition.clone(),
+                        p.project.clone(),
+                        format!("{base}#chunk-1"),
+                    ))
+                    .or_else(|| {
+                        node_index.get(&(p.tenant_partition.clone(), p.project.clone(), base))
+                    });
+                if let Some(parent_node_id) = parent_opt {
+                    let target = format_node_endpoint(parent_node_id);
+                    let rel = Relation::new(
+                        p.node_id.clone(),
+                        "part_of",
+                        target.clone(),
+                        p.node_id.clone(),
+                    );
+                    let dup = p
+                        .relations
+                        .iter()
+                        .any(|r| r.predicate == "part_of" && r.object == target);
+                    if !dup
+                        && validate_two_layer_relation(p.entity_kind.as_deref(), &p.node_id, &rel)
                             .is_ok()
-                        {
-                            p.relations.push(rel);
-                            p.dirty_patch.insert(
-                                "relations".to_string(),
-                                serde_json::to_value(&p.relations)?,
-                            );
-                            report.links_part_of_added += 1;
-                        }
+                    {
+                        p.relations.push(rel);
+                        p.dirty_patch
+                            .insert("relations".to_string(), serde_json::to_value(&p.relations)?);
+                        report.links_part_of_added += 1;
                     }
                 }
             }
@@ -1963,10 +1941,10 @@ async fn compile_collection(
             if p.archived_reason.is_some() {
                 continue;
             }
-            if let Some((_, chunk_idx)) = parse_chunk_parent(&p.node_id) {
-                if chunk_idx > 1 {
-                    continue;
-                }
+            if let Some((_, chunk_idx)) = parse_chunk_parent(&p.node_id)
+                && chunk_idx > 1
+            {
+                continue;
             }
             if p.relations.len() >= args.max_links_per_node
                 || p.relations.len() >= MAX_RELATIONS_PER_RECORD
@@ -2243,15 +2221,14 @@ async fn compile_collection(
             payload.insert("metadata".into(), Value::Object(md));
 
             // Idempotency check against existing CommunityReport payload.
-            if let Some(existing) = existing_community_reports.get(&cr.report_id) {
-                if existing.get("content") == payload.get("content")
-                    && existing.get(KEY_COMMUNITY_ID) == payload.get(KEY_COMMUNITY_ID)
-                    && existing.get(KEY_MEMBER_COUNT) == payload.get(KEY_MEMBER_COUNT)
-                    && existing.get(KEY_TOP_ENTITIES) == payload.get(KEY_TOP_ENTITIES)
-                    && existing.get(KEY_MEMBER_NODE_IDS) == payload.get(KEY_MEMBER_NODE_IDS)
-                {
-                    continue;
-                }
+            if let Some(existing) = existing_community_reports.get(&cr.report_id)
+                && existing.get("content") == payload.get("content")
+                && existing.get(KEY_COMMUNITY_ID) == payload.get(KEY_COMMUNITY_ID)
+                && existing.get(KEY_MEMBER_COUNT) == payload.get(KEY_MEMBER_COUNT)
+                && existing.get(KEY_TOP_ENTITIES) == payload.get(KEY_TOP_ENTITIES)
+                && existing.get(KEY_MEMBER_NODE_IDS) == payload.get(KEY_MEMBER_NODE_IDS)
+            {
+                continue;
             }
 
             let Some(dense) = cr.dense_vector else {
@@ -2300,7 +2277,7 @@ async fn compile_collection(
                 .map(|p| {
                     json!({
                         "set_payload": {
-                            "points": [p.id],
+                            "points": [p.raw_id],
                             "payload": p.dirty_patch,
                         }
                     })
@@ -2449,11 +2426,11 @@ mod tests {
                                     let patch =
                                         sp["payload"].as_object().cloned().unwrap_or_default();
                                     for pt in pts.iter_mut() {
-                                        if ids.iter().any(|i| i == &pt["id"]) {
-                                            if let Some(pl) = pt["payload"].as_object_mut() {
-                                                for (k, v) in &patch {
-                                                    pl.insert(k.clone(), v.clone());
-                                                }
+                                        if ids.iter().any(|i| i == &pt["id"])
+                                            && let Some(pl) = pt["payload"].as_object_mut()
+                                        {
+                                            for (k, v) in &patch {
+                                                pl.insert(k.clone(), v.clone());
                                             }
                                         }
                                     }
@@ -2466,11 +2443,11 @@ mod tests {
                                 req_json["payload"].as_object().cloned().unwrap_or_default();
                             let mut pts = st.points.lock().unwrap();
                             for pt in pts.iter_mut() {
-                                if ids.iter().any(|i| i == &pt["id"]) {
-                                    if let Some(pl) = pt["payload"].as_object_mut() {
-                                        for (k, v) in &patch {
-                                            pl.insert(k.clone(), v.clone());
-                                        }
+                                if ids.iter().any(|i| i == &pt["id"])
+                                    && let Some(pl) = pt["payload"].as_object_mut()
+                                {
+                                    for (k, v) in &patch {
+                                        pl.insert(k.clone(), v.clone());
                                     }
                                 }
                             }
@@ -2552,8 +2529,96 @@ mod tests {
                     });
                 }
             });
-            (format!("http://{addr}"), state)
+            let (format_url, state) = (format!("http://{addr}"), state);
+            (format_url, state)
         }
+    }
+
+    fn test_uuid(label: &str) -> String {
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        for &b in label.as_bytes() {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 ^= b as u64;
+        }
+        format!(
+            "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+            (h1 >> 32) as u32,
+            ((h1 >> 16) & 0xffff) as u16,
+            (h1 & 0x0fff) as u16,
+            ((h2 >> 48) & 0x0fff) as u16,
+            h2 & 0x0000_ffff_ffff_ffff,
+        )
+    }
+
+    #[tokio::test]
+    async fn compile_corpus_preserves_numeric_point_ids_and_rejects_null_payload() {
+        // Numeric u64 ID must stay a JSON integer (not string) in /points/batch.
+        let numeric_id = 42u64;
+        let initial = vec![json!({
+            "id": numeric_id,
+            "vector": { "dense": [1.0, 0.0, 0.0] },
+            "payload": {
+                "node_id": "node:num-junk",
+                "entity_kind": "memory",
+                "tenant_partition": "alice:personal",
+                "project": "ops",
+                "state": "active",
+                "content": "---"
+            }
+        })];
+        let (url, mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["ops".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: true,
+            consolidate: false,
+            near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
+            build_communities: false,
+        };
+        let rep = compile_collection(&client, &url, None, "ops", &args, true, &mut checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(rep.applied_updates, 1);
+        let pts = mock.points.lock().unwrap().clone();
+        let pt = pts.iter().find(|p| p["id"] == json!(numeric_id)).unwrap();
+        assert!(pt["id"].is_u64(), "numeric ID type must be preserved");
+        assert_eq!(pt["payload"]["state"], "archived");
+
+        // Null payload must fail before any patch is applied.
+        let null_initial = vec![json!({
+            "id": test_uuid("real-point"),
+            "vector": { "dense": [1.0, 0.0, 0.0] },
+            "payload": null
+        })];
+        let (null_url, _) = MockQdrant::spawn(null_initial).await;
+        let null_err = compile_collection(
+            &client,
+            &null_url,
+            None,
+            "ops",
+            &args,
+            true,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            null_err.to_string().contains("missing object payload"),
+            "{null_err}"
+        );
     }
 
     #[tokio::test]
@@ -2561,7 +2626,7 @@ mod tests {
         let initial = vec![
             // Junk process dump -> archived
             json!({
-                "id": "junk-ps",
+                "id": test_uuid("junk-ps"),
                 "vector": { "dense": [0.0, 1.0, 0.0] },
                 "payload": {
                     "node_id": "node:junk-ps",
@@ -2574,7 +2639,7 @@ mod tests {
             }),
             // Short genuine Russian fact -> preserved active!
             json!({
-                "id": "bot-fact-1",
+                "id": test_uuid("bot-fact-1"),
                 "vector": { "dense": [1.0, 0.0, 0.0] },
                 "payload": {
                     "node_id": "node:bot-fact-1",
@@ -2589,7 +2654,7 @@ mod tests {
             }),
             // Exact duplicate of bot-fact-1 (older, 0 access) -> archived
             json!({
-                "id": "bot-fact-dup",
+                "id": test_uuid("bot-fact-dup"),
                 "vector": { "dense": [1.0, 0.0, 0.0] },
                 "payload": {
                     "node_id": "node:bot-fact-dup",
@@ -2603,7 +2668,7 @@ mod tests {
             }),
             // Chunk 1 & Chunk 2 -> chunk-2 gets part_of -> chunk-1
             json!({
-                "id": "c1",
+                "id": test_uuid("c1"),
                 "vector": { "dense": [0.9, 0.1, 0.0] },
                 "payload": {
                     "node_id": "doc:guide#chunk-1",
@@ -2615,7 +2680,7 @@ mod tests {
                 }
             }),
             json!({
-                "id": "c2",
+                "id": test_uuid("c2"),
                 "vector": { "dense": [0.89, 0.11, 0.0] },
                 "payload": {
                     "node_id": "doc:guide#chunk-2",
@@ -2628,7 +2693,7 @@ mod tests {
             }),
             // Peer in DIFFERENT tenant -> must NEVER be linked!
             json!({
-                "id": "other-tenant",
+                "id": test_uuid("other-tenant"),
                 "vector": { "dense": [1.0, 0.0, 0.0] },
                 "payload": {
                     "node_id": "node:other-tenant",
@@ -2641,7 +2706,7 @@ mod tests {
             }),
             // Same state_key dated evolution -> newer supersedes older
             json!({
-                "id": "sk-old",
+                "id": test_uuid("sk-old"),
                 "vector": { "dense": [0.0, 0.0, 1.0] },
                 "payload": {
                     "node_id": "node:sk-old",
@@ -2655,7 +2720,7 @@ mod tests {
                 }
             }),
             json!({
-                "id": "sk-new",
+                "id": test_uuid("sk-new"),
                 "vector": { "dense": [0.0, 0.0, 1.0] },
                 "payload": {
                     "node_id": "node:sk-new",
@@ -2670,7 +2735,7 @@ mod tests {
             }),
             // Malformed v2_ext -> untouched & reported
             json!({
-                "id": "bad-ext",
+                "id": test_uuid("bad-ext"),
                 "vector": { "dense": [0.5, 0.5, 0.0] },
                 "payload": {
                     "node_id": "node:bad-ext",
@@ -2723,7 +2788,10 @@ mod tests {
         assert!(report.links_extends_added >= 1);
 
         let pts = mock.points.lock().unwrap().clone();
-        let find = |id: &str| pts.iter().find(|p| p["id"] == id).unwrap().clone();
+        let find = |id: &str| {
+            let uuid = test_uuid(id);
+            pts.iter().find(|p| p["id"] == uuid).unwrap().clone()
+        };
 
         // Junk archived & bot fact preserved active.
         assert_eq!(find("junk-ps")["payload"]["state"], "archived");
@@ -2808,7 +2876,7 @@ mod tests {
     async fn compile_corpus_mirrors_existing_metadata_okf_type_to_top_level() {
         let initial = vec![
             json!({
-                "id": "meta-only",
+                "id": test_uuid("meta-only"),
                 "vector": { "dense": [1.0, 0.0, 0.0] },
                 "payload": {
                     "node_id": "node:aaa111",
@@ -2826,7 +2894,7 @@ mod tests {
                 }
             }),
             json!({
-                "id": "peer-node",
+                "id": test_uuid("peer-node"),
                 "vector": { "dense": [1.0, 0.0, 0.0] },
                 "payload": {
                     "node_id": "node:bbb222",
@@ -2863,7 +2931,10 @@ mod tests {
                 .unwrap();
         assert_eq!(report.applied_updates, 2);
         let pts = mock.points.lock().unwrap().clone();
-        let p0 = pts.iter().find(|p| p["id"] == "meta-only").unwrap();
+        let p0 = pts
+            .iter()
+            .find(|p| p["id"] == test_uuid("meta-only"))
+            .unwrap();
         assert_eq!(p0["payload"]["okf_type"], "Reference");
         assert_eq!(p0["payload"]["trust_tier"], "verified");
         assert_eq!(p0["payload"]["lifecycle_state"], "warm_state");
@@ -2894,7 +2965,7 @@ mod tests {
         let initial = vec![
             // Dirty title + generic okf_type: "memory" + multi-chunk doc
             json!({
-                "id": "ch1",
+                "id": test_uuid("ch1"),
                 "vector": { "dense": [0.9, 0.1, 0.0] },
                 "payload": {
                     "node_id": "doc:alpha#chunk-1",
@@ -2909,7 +2980,7 @@ mod tests {
                 }
             }),
             json!({
-                "id": "ch2",
+                "id": test_uuid("ch2"),
                 "vector": { "dense": [0.89, 0.11, 0.0] },
                 "payload": {
                     "node_id": "doc:alpha#chunk-2",
@@ -2930,7 +3001,7 @@ mod tests {
             }),
             // Point linking TO absorbed chunk-2 -> must be remapped to chunk-1!
             json!({
-                "id": "other-doc",
+                "id": test_uuid("other-doc"),
                 "vector": { "dense": [0.5, 0.5, 0.7] },
                 "payload": {
                     "node_id": "other-doc",
@@ -2950,7 +3021,7 @@ mod tests {
             }),
             // Near-duplicate pair in same scope & okf_type (cosine >= 0.99)
             json!({
-                "id": "nd1",
+                "id": test_uuid("nd1"),
                 "vector": { "dense": [0.0, 1.0, 0.0] },
                 "payload": {
                     "node_id": "node:nd1",
@@ -2964,7 +3035,7 @@ mod tests {
                 }
             }),
             json!({
-                "id": "nd2",
+                "id": test_uuid("nd2"),
                 "vector": { "dense": [0.01, 0.9999, 0.0] },
                 "payload": {
                     "node_id": "node:nd2",
@@ -2979,7 +3050,7 @@ mod tests {
             }),
             // Same vector in DIFFERENT tenant -> MUST NEVER merge!
             json!({
-                "id": "bob-nd",
+                "id": test_uuid("bob-nd"),
                 "vector": { "dense": [0.0, 1.0, 0.0] },
                 "payload": {
                     "node_id": "node:bob-nd",
@@ -2993,7 +3064,7 @@ mod tests {
             }),
             // New hygiene noise -> archived
             json!({
-                "id": "noise-prompt",
+                "id": test_uuid("noise-prompt"),
                 "vector": { "dense": [0.0, 0.0, 1.0] },
                 "payload": {
                     "node_id": "node:noise-prompt",
@@ -3006,7 +3077,7 @@ mod tests {
             }),
             // Protected immutable record -> never touched!
             json!({
-                "id": "imm",
+                "id": test_uuid("imm"),
                 "vector": { "dense": [0.0, 1.0, 0.0] },
                 "payload": {
                     "node_id": "node:imm",
@@ -3054,7 +3125,10 @@ mod tests {
         assert!(rep.community_reports_upserted >= 1);
 
         let pts = mock.points.lock().unwrap().clone();
-        let get = |id: &str| pts.iter().find(|p| p["id"] == id).unwrap().clone();
+        let get = |id: &str| {
+            let uuid = test_uuid(id);
+            pts.iter().find(|p| p["id"] == uuid).unwrap().clone()
+        };
 
         // Multi-chunk merged losslessly & absorbed archived with consolidated_into.
         assert_eq!(get("ch1")["payload"]["state"], "active");
@@ -3142,7 +3216,7 @@ mod tests {
     async fn compile_corpus_reprocesses_v1_compiled_active_cold_archive_points() {
         let initial = vec![
             json!({
-                "id": "v1-active-cold",
+                "id": test_uuid("v1-active-cold"),
                 "vector": { "dense": [0.9, 0.1, 0.0] },
                 "payload": {
                     "node_id": "doc:legacy#chunk-1",
@@ -3162,7 +3236,7 @@ mod tests {
                 }
             }),
             json!({
-                "id": "v1-active-cold-2",
+                "id": test_uuid("v1-active-cold-2"),
                 "vector": { "dense": [0.9, 0.1, 0.0] },
                 "payload": {
                     "node_id": "doc:legacy#chunk-2",
@@ -3182,7 +3256,7 @@ mod tests {
                 }
             }),
             json!({
-                "id": "v1-active-peer",
+                "id": test_uuid("v1-active-peer"),
                 "vector": { "dense": [0.85, 0.15, 0.0] },
                 "payload": {
                     "node_id": "doc:peer-qdrant",
@@ -3236,7 +3310,10 @@ mod tests {
         assert!(rep.community_reports_upserted >= 1);
 
         let pts = mock.points.lock().unwrap().clone();
-        let c1 = pts.iter().find(|p| p["id"] == "v1-active-cold").unwrap();
+        let c1 = pts
+            .iter()
+            .find(|p| p["id"] == test_uuid("v1-active-cold"))
+            .unwrap();
         assert_eq!(c1["payload"]["okf_type"], "Decision");
         assert!(
             c1["payload"]["content"]
@@ -3244,7 +3321,10 @@ mod tests {
                 .unwrap()
                 .contains("SHA-256")
         );
-        let c2 = pts.iter().find(|p| p["id"] == "v1-active-cold-2").unwrap();
+        let c2 = pts
+            .iter()
+            .find(|p| p["id"] == test_uuid("v1-active-cold-2"))
+            .unwrap();
         assert_eq!(c2["payload"]["state"], "archived");
 
         let dry = compile_collection(
@@ -3273,7 +3353,7 @@ mod tests {
         let initial = vec![
             // Winner near-dup whose node_id carries a `node:` prefix
             json!({
-                "id": "w1",
+                "id": test_uuid("w1"),
                 "vector": { "dense": [1.0, 0.0, 0.0] },
                 "payload": {
                     "node_id": "node:winner-hash",
@@ -3288,7 +3368,7 @@ mod tests {
             }),
             // Absorbed near-dup whose node_id carries a `node:` prefix
             json!({
-                "id": "l1",
+                "id": test_uuid("l1"),
                 "vector": { "dense": [0.999, 0.04, 0.0] },
                 "payload": {
                     "node_id": "node:loser-hash",
@@ -3303,7 +3383,7 @@ mod tests {
             }),
             // Hygiene-archived junk node
             json!({
-                "id": "junk1",
+                "id": test_uuid("junk1"),
                 "vector": { "dense": [0.0, 1.0, 0.0] },
                 "payload": {
                     "node_id": "node:junk-hash",
@@ -3316,7 +3396,7 @@ mod tests {
             }),
             // Active observer linking to BOTH `node:loser-hash` and `node:junk-hash`
             json!({
-                "id": "obs",
+                "id": test_uuid("obs"),
                 "vector": { "dense": [0.0, 0.0, 1.0] },
                 "payload": {
                     "node_id": "node:observer",
@@ -3372,7 +3452,7 @@ mod tests {
         assert!(rep.relations_remapped >= 2);
 
         let pts = mock.points.lock().unwrap().clone();
-        let obs = pts.iter().find(|p| p["id"] == "obs").unwrap();
+        let obs = pts.iter().find(|p| p["id"] == test_uuid("obs")).unwrap();
         let rels = obs["payload"]["relations"].as_array().unwrap();
         assert_eq!(
             rels.len(),
@@ -3402,7 +3482,7 @@ mod tests {
         let mut initial: Vec<Value> = (0..7)
             .map(|i| {
                 json!({
-                    "id": format!("g{i}"),
+                    "id": test_uuid(&format!("g{i}")),
                     "vector": { "dense": [1.0, 0.0, 0.0] },
                     "payload": {
                         "node_id": format!("node:g{i}"),
@@ -3422,7 +3502,7 @@ mod tests {
         let big_a = "A".repeat(1_400);
         let big_b = "B".repeat(1_400);
         initial.push(json!({
-            "id": "big-a",
+            "id": test_uuid("big-a"),
             "vector": { "dense": [0.0, 1.0, 0.0] },
             "payload": {
                 "node_id": "node:big-a",
@@ -3435,7 +3515,7 @@ mod tests {
             }
         }));
         initial.push(json!({
-            "id": "big-b",
+            "id": test_uuid("big-b"),
             "vector": { "dense": [0.0, 0.999, 0.04] },
             "payload": {
                 "node_id": "node:big-b",
@@ -3472,7 +3552,7 @@ mod tests {
             .await
             .unwrap();
         let pts = mock.points.lock().unwrap().clone();
-        let g0 = pts.iter().find(|p| p["id"] == "g0").unwrap();
+        let g0 = pts.iter().find(|p| p["id"] == test_uuid("g0")).unwrap();
         assert_eq!(g0["payload"]["state"], "active");
         let g0_absorbed = pts
             .iter()
@@ -3485,8 +3565,8 @@ mod tests {
             g0_absorbed <= CONSOLIDATION_MAX_NEAR_DUP_ABSORBS,
             "winner absorbed {g0_absorbed} > cap {CONSOLIDATION_MAX_NEAR_DUP_ABSORBS}"
         );
-        let big_a_pt = pts.iter().find(|p| p["id"] == "big-a").unwrap();
-        let big_b_pt = pts.iter().find(|p| p["id"] == "big-b").unwrap();
+        let big_a_pt = pts.iter().find(|p| p["id"] == test_uuid("big-a")).unwrap();
+        let big_b_pt = pts.iter().find(|p| p["id"] == test_uuid("big-b")).unwrap();
         assert_eq!(big_a_pt["payload"]["state"], "active");
         assert_eq!(big_b_pt["payload"]["state"], "active");
         assert!(
@@ -3504,7 +3584,7 @@ mod tests {
         // cos([1,0,0], [0.94, 0.3412, 0]) = 0.94 < NEAR_DUP_COSINE_THRESHOLD (0.96)
         let initial = vec![
             json!({
-                "id": "n1",
+                "id": test_uuid("n1"),
                 "vector": { "dense": [1.0, 0.0, 0.0] },
                 "payload": {
                     "node_id": "node:n1",
@@ -3517,7 +3597,7 @@ mod tests {
                 }
             }),
             json!({
-                "id": "n2",
+                "id": test_uuid("n2"),
                 "vector": { "dense": [0.94, 0.3412, 0.0] },
                 "payload": {
                     "node_id": "node:n2",
@@ -3568,5 +3648,108 @@ mod tests {
         .unwrap();
         assert_eq!(dry.pending_updates, 0);
         assert_eq!(dry.community_reports_upserted, 0);
+    }
+
+    #[tokio::test]
+    async fn b06_skips_empty_payload_vector_only_point_on_apply() {
+        let initial = vec![json!({
+            "id": 42,
+            "vector": { "dense": [1.0, 0.0, 0.0] },
+            "payload": {}
+        })];
+        let (url, mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["personal".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: true,
+            consolidate: false,
+            near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
+            build_communities: false,
+        };
+        let rep = compile_collection(
+            &client,
+            &url,
+            None,
+            "personal",
+            &args,
+            true,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.junk_archived, 0);
+        assert_eq!(rep.applied_updates, 0);
+        assert_eq!(rep.skipped_control, 1);
+        let pts = mock.points.lock().unwrap().clone();
+        assert_eq!(pts[0]["id"], json!(42));
+        assert_eq!(pts[0]["payload"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn m07_compile_corpus_preserves_unknown_v2_ext_top_level_and_nested_fields() {
+        let initial = vec![json!({
+            "id": test_uuid("m07-unknown"),
+            "vector": { "dense": [1.0, 0.0, 0.0] },
+            "payload": {
+                "node_id": "node:m07-unknown",
+                "entity_kind": "memory",
+                "tenant_partition": "alice:personal",
+                "project": "ops",
+                "state": "active",
+                "content": "Decision: keep forward-compatible extension metadata.",
+                "metadata": {
+                    "artesian.v2.ext": r#"{"v":2,"future":1,"work_item":{"provider":"github","primary_ref":"org/repo#1","future_nested":"keep"}}"#
+                }
+            }
+        })];
+        let (url, mock) = MockQdrant::spawn(initial).await;
+        let client = Client::new();
+        let mut checkpoint = CheckpointState::default();
+        let args = Args {
+            qdrant_url: url.clone(),
+            api_key_env: None,
+            collections: vec!["personal".into()],
+            dry_run: false,
+            apply: true,
+            checkpoint_file: None,
+            json: false,
+            batch_size: 256,
+            min_link_score: 0.80,
+            max_links_per_node: 3,
+            skip_linking: true,
+            consolidate: false,
+            near_dup_threshold: NEAR_DUP_COSINE_THRESHOLD,
+            build_communities: false,
+        };
+        let rep = compile_collection(
+            &client,
+            &url,
+            None,
+            "personal",
+            &args,
+            true,
+            &mut checkpoint,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.applied_updates, 1);
+        let pts = mock.points.lock().unwrap().clone();
+        let raw_ext = pts[0]["payload"]["metadata"]["artesian.v2.ext"]
+            .as_str()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(raw_ext).unwrap();
+        assert_eq!(parsed["future"], 1);
+        assert_eq!(parsed["work_item"]["future_nested"], "keep");
+        assert!(parsed.get("memory_class").is_some());
     }
 }

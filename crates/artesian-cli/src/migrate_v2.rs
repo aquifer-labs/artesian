@@ -16,8 +16,7 @@
 //!   `keyword` with `is_tenant: true` for `tenant_partition`).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
+    collections::{BTreeSet, HashSet},
     path::PathBuf,
     time::Duration,
 };
@@ -32,12 +31,11 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::qdrant_ops::{
+    CheckpointState, apply_auth, is_compat_point, is_control_point, load_checkpoint, non_empty_str,
+    save_checkpoint, scroll_cursor_key, scroll_points_page,
+};
 pub const LEGACY_PREDICATE_METADATA_KEY: &str = "artesian.legacy_predicate";
-pub const CONTROL_KIND: &str = "artesian.control.v1";
-pub const CONTROL_ID_PREFIX: &str = "artesian-control-v1:";
-pub const COMPAT_POINT_ID: &str = "__artesian_compat";
-pub const COMPAT_KIND: &str = "artesian.compat";
-pub const COMPAT_KIND_V1: &str = "artesian.compat.v1";
 pub const FILLER_MIN_CHARS: usize = 45;
 
 #[derive(Debug, ClapArgs)]
@@ -134,11 +132,6 @@ pub struct MigrationRunReport {
     pub collections: Vec<CollectionMigrationReport>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct CheckpointState {
-    offsets: BTreeMap<String, Value>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     Control,
@@ -167,12 +160,6 @@ impl PointTransformOutcome {
     pub fn has_changes(&self) -> bool {
         !self.patch.is_empty()
     }
-}
-
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 pub fn qdrant_native_field(field: &str) -> &str {
@@ -266,19 +253,10 @@ pub fn classify_skip(point_id: &str, payload: &Map<String, Value>) -> Option<Ski
     let node_id = non_empty_str(payload.get("node_id"));
     let tenant_partition = non_empty_str(payload.get("tenant_partition"));
 
-    if kind == Some(COMPAT_KIND)
-        || kind == Some(COMPAT_KIND_V1)
-        || node_id == Some(COMPAT_POINT_ID)
-        || node_id.is_some_and(|n| n.starts_with(COMPAT_POINT_ID))
-        || point_id.starts_with(COMPAT_POINT_ID)
-    {
+    if is_compat_point(point_id, kind, entity_kind, node_id) {
         return Some(SkipReason::Compat);
     }
-    if kind == Some(CONTROL_KIND)
-        || entity_kind == Some("control")
-        || node_id.is_some_and(|n| n.starts_with(CONTROL_ID_PREFIX))
-        || point_id.starts_with(CONTROL_ID_PREFIX)
-    {
+    if is_control_point(point_id, kind, entity_kind, node_id) {
         return Some(SkipReason::Control);
     }
     if entity_kind == Some("quarantined") || tenant_partition == Some("__quarantine__") {
@@ -586,42 +564,6 @@ fn resolve_api_key(explicit_env: Option<&str>, is_apply: bool) -> Result<Option<
     Ok(None)
 }
 
-fn apply_auth(req: reqwest::RequestBuilder, api_key: Option<&str>) -> reqwest::RequestBuilder {
-    if let Some(key) = api_key {
-        req.header("api-key", key)
-    } else {
-        req
-    }
-}
-
-fn load_checkpoint(path: Option<&PathBuf>) -> Result<CheckpointState> {
-    let Some(path) = path else {
-        return Ok(CheckpointState::default());
-    };
-    if !path.exists() {
-        return Ok(CheckpointState::default());
-    }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read checkpoint file {}", path.display()))?;
-    let state: CheckpointState = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse checkpoint file {}", path.display()))?;
-    Ok(state)
-}
-
-fn save_checkpoint(path: Option<&PathBuf>, state: &CheckpointState) -> Result<()> {
-    let Some(path) = path else {
-        return Ok(());
-    };
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let raw = serde_json::to_string_pretty(state)?;
-    fs::write(&tmp, raw)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 async fn get_collection_payload_schema(
     client: &Client,
     base_url: &str,
@@ -778,42 +720,38 @@ async fn migrate_collection(
     report.resumed_from_offset = offset.clone();
 
     let scroll_url = format!("{base_url}/collections/{collection}/points/scroll");
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    if let Some(ref initial) = offset {
+        seen_cursors.insert(scroll_cursor_key(initial));
+    }
     loop {
-        let mut body = json!({
-            "limit": batch_size,
-            "with_payload": true,
-            "with_vector": false,
-        });
-        if let Some(ref off) = offset {
-            body["offset"] = off.clone();
+        let (points, next_offset) = scroll_points_page(
+            client,
+            &scroll_url,
+            api_key,
+            batch_size,
+            false,
+            offset.as_ref(),
+        )
+        .await?;
+        if let Some(ref next) = next_offset
+            && !seen_cursors.insert(scroll_cursor_key(next))
+        {
+            bail!("Qdrant scroll at {scroll_url} returned cyclic next_page_offset: {next}");
         }
-        let resp = apply_auth(client.post(&scroll_url).json(&body), api_key)
-            .send()
-            .await
-            .with_context(|| format!("POST {scroll_url} failed"))?;
-        let status = resp.status();
-        let data: Value = resp
-            .json()
-            .await
-            .with_context(|| format!("invalid JSON from POST {scroll_url}"))?;
-        if !status.is_success() {
-            bail!("POST {scroll_url} returned HTTP {status}");
-        }
-
-        let points = data
-            .pointer("/result/points")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
         if points.is_empty() {
+            if is_apply && next_offset.is_none() {
+                checkpoint.offsets.remove(collection);
+                save_checkpoint(checkpoint_path.map(PathBuf::as_path), checkpoint)?;
+            }
             break;
         }
 
         for pt in &points {
             report.points_scanned += 1;
-            let Some(raw_id) = pt.get("id") else {
-                continue;
-            };
+            let raw_id = pt.get("id").with_context(|| {
+                format!("Qdrant scroll response at {scroll_url} contains point missing id")
+            })?;
             let id_str = point_id_string(raw_id);
             let empty_map = Map::new();
             let payload = pt
@@ -887,22 +825,17 @@ async fn migrate_collection(
             }
         }
 
-        let next_offset = data
-            .pointer("/result/next_page_offset")
-            .filter(|v| !v.is_null())
-            .cloned();
-
         if is_apply {
             match next_offset {
                 Some(ref off) => {
                     checkpoint
                         .offsets
                         .insert(collection.to_string(), off.clone());
-                    save_checkpoint(checkpoint_path, checkpoint)?;
+                    save_checkpoint(checkpoint_path.map(PathBuf::as_path), checkpoint)?;
                 }
                 None => {
                     checkpoint.offsets.remove(collection);
-                    save_checkpoint(checkpoint_path, checkpoint)?;
+                    save_checkpoint(checkpoint_path.map(PathBuf::as_path), checkpoint)?;
                 }
             }
         }
@@ -928,7 +861,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
         .build()
         .context("failed to initialize HTTP client")?;
 
-    let mut checkpoint = load_checkpoint(args.checkpoint_file.as_ref())?;
+    let mut checkpoint = load_checkpoint(args.checkpoint_file.as_deref())?;
     let mut run_report = MigrationRunReport {
         mode: mode.clone(),
         qdrant_url: base_url.clone(),

@@ -453,6 +453,7 @@ impl Delegation {
     }
 
     /// Declare an explicit OCF receipt budget for this delegation.
+    #[deprecated(note = "compatibility helper; prefer Delegation::with_lane_budget")]
     pub fn with_budget(mut self, budget: BudgetEnvelope) -> Self {
         self.budget = Some(budget);
         self
@@ -991,11 +992,13 @@ impl TeamRuntime {
         &self.native_subagents
     }
 
+    #[deprecated(note = "compatibility setter kept for external callers")]
     pub fn with_native_subagents(mut self, native_subagents: NativeSubagentConfig) -> Self {
         self.native_subagents = native_subagents;
         self
     }
 
+    #[deprecated(note = "compatibility setter kept for external callers")]
     pub fn set_native_subagents(&mut self, native_subagents: NativeSubagentConfig) {
         self.native_subagents = native_subagents;
     }
@@ -1204,12 +1207,13 @@ impl TeamRuntime {
                 "approved": request.approved
             }),
         )?;
-        if request.kind == TeamMessageKind::Review && request.approved.unwrap_or(false) {
-            if let Some(task_id) = request.task_id.as_ref() {
-                self.team_mut(&request.team_id)?
-                    .approved_plans
-                    .insert(task_id.clone());
-            }
+        if request.kind == TeamMessageKind::Review
+            && request.approved.unwrap_or(false)
+            && let Some(task_id) = request.task_id.as_ref()
+        {
+            self.team_mut(&request.team_id)?
+                .approved_plans
+                .insert(task_id.clone());
         }
         let (response, worker_events) = if request.execute {
             let Some(to) = request.to.as_ref() else {
@@ -1439,6 +1443,10 @@ impl TeamRuntime {
     }
 
     /// Resolve a definition by name and then resolve its concrete binding.
+    #[deprecated(
+        since = "0.8.6",
+        note = "use definition() followed by resolve_binding_for_definition() instead"
+    )]
     pub fn resolve_binding_for_definition_name(
         &self,
         definition_name: &str,

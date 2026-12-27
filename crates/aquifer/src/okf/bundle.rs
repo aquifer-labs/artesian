@@ -91,6 +91,7 @@ type ChunkGroupKey = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
     String,
 );
 
@@ -140,51 +141,9 @@ fn chunk_group_key(record: &MemoryRecord) -> Option<ChunkGroupKey> {
         record.agent_id.clone(),
         record.session_id.clone(),
         record.task_id.clone(),
+        record.metadata.get(crate::revision::GROUP).cloned(),
         parent,
     ))
-}
-
-fn append_with_overlap(acc: &mut String, next: &str, max_overlap: usize) {
-    if acc.is_empty() {
-        acc.push_str(next);
-        return;
-    }
-    let next_chars: Vec<char> = next.chars().collect();
-    let max_k = max_overlap.min(next_chars.len());
-    let mut best = 0;
-    for k in (1..=max_k).rev() {
-        let prefix: String = next_chars[..k].iter().collect();
-        if acc.ends_with(&prefix) {
-            best = k;
-            break;
-        }
-    }
-    let rest: String = next_chars[best..].iter().collect();
-    if best == 0 && !rest.is_empty() {
-        append_disjoint_separator(acc, &rest);
-    }
-    acc.push_str(&rest);
-}
-
-fn append_disjoint_separator(acc: &mut String, rest: &str) {
-    if acc.ends_with(char::is_whitespace) || rest.starts_with(char::is_whitespace) {
-        return;
-    }
-    if rest.starts_with('#') {
-        acc.push_str("\n\n");
-        return;
-    }
-    let last_token = acc.split_whitespace().last().unwrap_or("");
-    if last_token.contains("://") || last_token.contains('/') || last_token.contains('\\') {
-        return;
-    }
-    let prev_joinable = acc.chars().last().is_some_and(|c| {
-        c.is_alphanumeric() || matches!(c, '.' | '!' | '?' | ':' | ';' | ')' | ']')
-    });
-    let next_joinable = rest.chars().next().is_some_and(char::is_alphanumeric);
-    if prev_joinable && next_joinable {
-        acc.push(' ');
-    }
 }
 
 fn assemble_parent_record(
@@ -202,6 +161,10 @@ fn assemble_parent_record(
         .iter()
         .any(|r| chunk_count_of(r) != Some(expected_count))
     {
+        return None;
+    }
+    let uniform_state = siblings[0].state;
+    if siblings.iter().any(|r| r.state != uniform_state) {
         return None;
     }
     // Every chunk must parse to a valid integer index forming contiguous 1..=N or 0..N.
@@ -223,14 +186,12 @@ fn assemble_parent_record(
     }
 
     let max_overlap = ChunkConfig::default().overlap_chars;
-    let mut content = String::new();
     let mut tags = Vec::new();
     let mut seen_tags = BTreeSet::new();
     let mut relations = Vec::new();
     let mut seen_relations = BTreeSet::new();
     let mut ordered = Vec::with_capacity(indexed.len());
     for (_, sibling) in indexed {
-        append_with_overlap(&mut content, &sibling.content, max_overlap);
         for tag in &sibling.tags {
             if seen_tags.insert(tag.clone()) {
                 tags.push(tag.clone());
@@ -243,6 +204,7 @@ fn assemble_parent_record(
         }
         ordered.push(sibling);
     }
+    let content = crate::chunking::stitch_chunks(&ordered, max_overlap);
 
     let first = ordered.remove(0);
     let mut metadata = first.metadata;
@@ -307,7 +269,7 @@ pub fn reconstruct_parent_chunks(
     }
 
     for (key, siblings) in groups {
-        let parent_node = key.6;
+        let parent_node = key.7;
         let sibling_count = siblings.len();
         if let Some(parent) = assemble_parent_record(&parent_node, siblings) {
             stats.reconstructed_parents += 1;
@@ -520,6 +482,9 @@ pub fn okf_export_bundle(
     dry_run: bool,
 ) -> MemoryResult<OkfBundleExportReport> {
     let (prepared, stats) = reconstruct_parent_chunks(records.to_vec());
+    for record in &prepared {
+        crate::v2_ext::validate_v2_ext_for_export(&record.metadata)?;
+    }
     let backend = OkfBackend::new(root);
     let write_report = if dry_run {
         let dir = disk::open_root(backend.root(), false)?;

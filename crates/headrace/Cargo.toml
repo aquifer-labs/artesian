@@ -12,7 +12,7 @@ artesian-core = { path = "../artesian-core" }
 chrono.workspace = true
 fs2 = "0.4.3"
 futures-util.workspace = true
-aquifer = { path = "../aquifer" }
+aquifer = { path = "../aquifer", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

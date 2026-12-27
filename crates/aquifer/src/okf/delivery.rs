@@ -47,7 +47,17 @@ pub(crate) struct SourceRecord {
     created_at: DateTime<Utc>,
     predecessor: Option<String>,
     content: Checksum,
+    /// Accepted pre-upgrade checksums so existing delivery receipts remain valid:
+    /// - exact pre-branch (`703baa2`) checksum keeping `retracted_reason` and custom `superseded_by`
+    /// - transition-normalized checksum for active records that transitioned to retracted
+    legacy_contents: Vec<Checksum>,
     state: MemoryState,
+}
+
+impl SourceRecord {
+    fn matches_content(&self, checksum: Checksum) -> bool {
+        self.content == checksum || self.legacy_contents.contains(&checksum)
+    }
 }
 
 pub(crate) type ArchivedRecords = BTreeMap<MemoryId, Option<SourceRecord>>;
@@ -105,13 +115,24 @@ pub(crate) fn resolve_archives<'a>(
 
 impl SourceRecord {
     pub(crate) fn new(address: Address, record: &MemoryRecord) -> MemoryResult<Self> {
+        let content = content_revision(record)?;
+        let mut legacy_contents = Vec::new();
+        for legacy in [
+            legacy_content_revision_v0(record)?,
+            legacy_content_revision_transition(record)?,
+        ] {
+            if legacy != content && !legacy_contents.contains(&legacy) {
+                legacy_contents.push(legacy);
+            }
+        }
         Ok(Self {
             address,
             id: record.id.clone(),
             path: codec::record_path(record)?,
             created_at: record.created_at,
             predecessor: record.metadata.get(REVISION_PARENT_ID).cloned(),
-            content: content_revision(record)?,
+            content,
+            legacy_contents,
             state: record.state,
         })
     }
@@ -270,7 +291,7 @@ impl DeliveryTarget {
         }
         if let (Some(private), Some(work)) = (self.private.as_ref(), work) {
             let recoverable = records.get(&work.receipt.id).is_some_and(|source| {
-                source.content == work.receipt.content && source.path == work.receipt.path
+                source.matches_content(work.receipt.content) && source.path == work.receipt.path
             });
             if !recoverable {
                 report.conflicting.push(format!(
@@ -335,7 +356,7 @@ impl DeliveryTarget {
             }
             match receipts.get(&record.id) {
                 Some(receipt)
-                    if record.content != receipt.content
+                    if !record.matches_content(receipt.content)
                         || record.path != receipt.path
                         || (receipt.state == MemoryState::Retracted
                             && record.state != receipt.state) =>
@@ -400,7 +421,9 @@ impl DeliveryTarget {
                     .push(format!("{}: source changed during this poll", summary.id));
                 break;
             }
-            let body = codec::render_record(&summary.path, &normalized(&record))?;
+            let mut deliverable = normalized(&record);
+            crate::v2_ext::strip_annotations_from_metadata(&mut deliverable.metadata);
+            let body = codec::render_record_for_export(&summary.path, &deliverable)?;
             if body.len() > codec::MAX_DOCUMENT_BYTES {
                 return Err(disk::invalid(
                     "delivery document exceeds the OKF size limit",
@@ -471,10 +494,10 @@ fn normalized(record: &MemoryRecord) -> MemoryRecord {
     record
 }
 
-fn content_revision(record: &MemoryRecord) -> MemoryResult<Checksum> {
+/// Exact pre-branch (`703baa2`) checksum algorithm: preserves `retracted_reason` and custom
+/// `superseded_by` metadata verbatim so historical retracted receipts remain valid.
+fn legacy_content_revision_v0(record: &MemoryRecord) -> MemoryResult<Checksum> {
     let mut record = normalized(record);
-    // The receipt compares and journals lifecycle independently. Keep the content
-    // checksum stable so a lifecycle-only change can replace the managed file.
     record
         .metadata
         .remove(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY);
@@ -489,6 +512,107 @@ fn content_revision(record: &MemoryRecord) -> MemoryResult<Checksum> {
         });
     } else if record.state == MemoryState::Archived {
         record.state = MemoryState::Active;
+    }
+    Ok(disk::revision(&serde_json::to_string(&record)?))
+}
+
+/// Transition-normalized legacy checksum for pre-upgrade active receipts that transitioned to
+/// retracted (stripping transition-added retraction keys and bounded edges).
+fn legacy_content_revision_transition(record: &MemoryRecord) -> MemoryResult<Checksum> {
+    let mut record = normalized(record);
+    record
+        .metadata
+        .remove(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY);
+    if record.state == MemoryState::Retracted {
+        record.state = MemoryState::Active;
+        record.metadata.remove("retracted_at");
+        record.metadata.remove("retracted_reason");
+        let custom_successor = record.metadata.remove("superseded_by");
+        strip_retraction_relations(&mut record, custom_successor.as_deref());
+    } else if record.state == MemoryState::Archived {
+        record.state = MemoryState::Active;
+    }
+    Ok(disk::revision(&serde_json::to_string(&record)?))
+}
+
+fn bounded_endpoint(value: &str) -> String {
+    value.chars().take(crate::graph::MAX_ENTITY_CHARS).collect()
+}
+
+fn strip_retraction_relations(record: &mut MemoryRecord, custom_successor: Option<&str>) {
+    let logical_retraction = format!("retract:{}", record.node_id);
+    let logical_retraction_bounded = bounded_endpoint(&logical_retraction);
+    let stored_retraction = format!("retract:{}", record.id);
+    let stored_retraction_bounded = bounded_endpoint(&stored_retraction);
+    record.relations.retain(|edge| {
+        if edge.predicate != "superseded_by" {
+            return true;
+        }
+        if edge.object == logical_retraction
+            || edge.object == logical_retraction_bounded
+            || edge.object == stored_retraction
+            || edge.object == stored_retraction_bounded
+        {
+            return false;
+        }
+        if let Some(target) = custom_successor {
+            let target_trimmed = target.trim();
+            let target_bounded = bounded_endpoint(target_trimmed);
+            let node_prefixed = format!("node:{target_trimmed}");
+            let node_prefixed_bounded = bounded_endpoint(&node_prefixed);
+            let stripped = target_trimmed.strip_prefix("node:");
+            let stripped_bounded = stripped.map(bounded_endpoint);
+            if edge.object == target_trimmed
+                || edge.object == target_bounded
+                || edge.object == node_prefixed
+                || edge.object == node_prefixed_bounded
+                || stripped == Some(edge.object.as_str())
+                || stripped_bounded.as_deref() == Some(edge.object.as_str())
+            {
+                return false;
+            }
+        }
+        true
+    });
+}
+
+fn content_revision(record: &MemoryRecord) -> MemoryResult<Checksum> {
+    let mut record = normalized(record);
+    // The receipt compares and journals lifecycle independently. Keep the content
+    // checksum stable so a lifecycle-only change can replace the managed file.
+    record
+        .metadata
+        .remove(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY);
+    record.metadata.remove(crate::constants::ARCHIVE_REASON_KEY);
+    record
+        .metadata
+        .remove(crate::constants::CONSOLIDATED_INTO_KEY);
+    if let Some(raw_ext) = record.metadata.get(crate::v2_ext::V2_EXT_METADATA_KEY)
+        && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw_ext)
+        && let Some(obj) = value.as_object_mut()
+        && obj
+            .remove(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY)
+            .is_some()
+    {
+        if obj.is_empty() || (obj.len() == 1 && obj.contains_key("v")) {
+            record.metadata.remove(crate::v2_ext::V2_EXT_METADATA_KEY);
+        } else {
+            record.metadata.insert(
+                crate::v2_ext::V2_EXT_METADATA_KEY.into(),
+                serde_json::to_string(&value)?,
+            );
+        }
+    }
+    if record.state == MemoryState::Retracted {
+        record.state = MemoryState::Active;
+        record.metadata.remove("retracted_at");
+        record.metadata.remove("retracted_reason");
+        let custom_successor = record.metadata.remove("superseded_by");
+        strip_retraction_relations(&mut record, custom_successor.as_deref());
+    } else if record.state == MemoryState::Archived {
+        record.state = MemoryState::Active;
+        record.metadata.remove("retracted_reason");
+        record.metadata.remove("superseded_by");
     }
     Ok(disk::revision(&serde_json::to_string(&record)?))
 }
@@ -572,6 +696,11 @@ fn apply_pending(
         ));
     }
     let path = work.path();
+    // M-06: Enforce the current export policy on recovered pending documents before publishing so
+    // a pre-C3 journal cannot publish unstripped annotations or malformed extension metadata.
+    let parsed = codec::parse_record(path, &work.body)?
+        .ok_or_else(|| disk::invalid("pending delivery journal body is not a valid OKF record"))?;
+    crate::v2_ext::validate_v2_ext_for_export(&parsed.metadata)?;
     let current = match read(dir, path) {
         Ok(current) => current,
         Err(error) => {
@@ -698,12 +827,11 @@ fn read_receipts(dir: &Dir) -> MemoryResult<BTreeMap<MemoryId, Receipt>> {
         {
             continue;
         }
-        if let Some(receipt) = read_json::<Receipt>(dir, Path::new(&name), RECEIPT_LIMIT)? {
-            if name != receipt.name().as_str()
-                || receipts.insert(receipt.id.clone(), receipt).is_some()
-            {
-                return Err(disk::invalid("invalid delivery receipt identity"));
-            }
+        if let Some(receipt) = read_json::<Receipt>(dir, Path::new(&name), RECEIPT_LIMIT)?
+            && (name != receipt.name().as_str()
+                || receipts.insert(receipt.id.clone(), receipt).is_some())
+        {
+            return Err(disk::invalid("invalid delivery receipt identity"));
         }
     }
     Ok(receipts)
@@ -741,4 +869,126 @@ fn clear_pending(dir: &Dir) -> MemoryResult<()> {
     let pending = Path::new(PENDING);
     dir.remove_file(pending)?;
     sync_parent(dir, pending)
+}
+
+#[cfg(test)]
+mod delivery_compat_tests {
+    use super::*;
+    use crate::{MemoryTier, Relation};
+
+    #[test]
+    fn long_custom_successor_and_legacy_receipt_checksum_match() {
+        let mut active = MemoryRecord::new(
+            MemoryId::new("deliv-1"),
+            "node:deliv-1",
+            "original body",
+            vec![],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        let baseline = content_revision(&active).unwrap();
+
+        let long_target = format!("node:{}", "s".repeat(160));
+        let mut retracted = active.clone();
+        retracted.state = MemoryState::Retracted;
+        retracted
+            .metadata
+            .insert("retracted_at".into(), "2026-12-27T00:00:00Z".into());
+        retracted
+            .metadata
+            .insert("retracted_reason".into(), "replaced".into());
+        retracted
+            .metadata
+            .insert("superseded_by".into(), long_target.clone());
+        let bounded: String = long_target
+            .chars()
+            .take(crate::graph::MAX_ENTITY_CHARS)
+            .collect();
+        retracted.relations.push(Relation::new(
+            "node:deliv-1",
+            "superseded_by",
+            bounded,
+            "node:deliv-1",
+        ));
+        assert_eq!(
+            content_revision(&retracted).unwrap(),
+            baseline,
+            "truncated >128-char custom successor must match baseline content_revision"
+        );
+
+        active
+            .metadata
+            .insert(crate::constants::ARCHIVE_REASON_KEY.into(), "aged".into());
+        let legacy = legacy_content_revision_v0(&active).unwrap();
+        let src = SourceRecord::new(
+            Address::Uuid("00000000-0000-0000-0000-000000000001".into()),
+            &active,
+        )
+        .unwrap();
+        assert!(src.legacy_contents.contains(&legacy));
+    }
+
+    #[test]
+    fn m06_apply_pending_rejects_annotated_or_malformed_extension() {
+        let tmp = artesian_test_support::TempDir::new("okf-m06-pending");
+        let dest = tmp.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let target = disk::open_root(&dest, false).unwrap().unwrap();
+
+        let mut annotated = MemoryRecord::new(
+            MemoryId::new("m06-ann"),
+            "node:m06-ann",
+            "body text",
+            vec![],
+            BTreeMap::from([(
+                crate::v2_ext::V2_EXT_METADATA_KEY.into(),
+                r#"{"v":2,"annotations":[{"body":"private note"}]}"#.into(),
+            )]),
+            MemoryTier::L1Atom,
+        );
+        annotated.project = Some("team".into());
+        let path = codec::record_path(&annotated).unwrap();
+        let body = codec::render_record(&path, &annotated).unwrap();
+        let work = Pending {
+            receipt: Receipt {
+                id: annotated.id.clone(),
+                path: path.clone(),
+                content: content_revision(&annotated).unwrap(),
+                file: disk::revision(&body),
+                state: annotated.state,
+            },
+            before: None,
+            body,
+        };
+        let mut report = DeliveryReport::default();
+        assert!(
+            apply_pending(&target, &work, &mut report, false).is_err(),
+            "M-06: apply_pending must reject pending body containing unstripped annotations"
+        );
+        assert!(!dest.join(&path).exists());
+
+        let mut malformed = annotated;
+        malformed.metadata.insert(
+            crate::v2_ext::V2_EXT_METADATA_KEY.into(),
+            "{not-json".into(),
+        );
+        let bad_body = codec::render_record(&path, &malformed).unwrap();
+        let bad_work = Pending {
+            receipt: Receipt {
+                id: malformed.id.clone(),
+                path: path.clone(),
+                content: content_revision(&malformed).unwrap(),
+                file: disk::revision(&bad_body),
+                state: malformed.state,
+            },
+            before: None,
+            body: bad_body,
+        };
+        let mut report2 = DeliveryReport::default();
+        assert!(
+            apply_pending(&target, &bad_work, &mut report2, false).is_err(),
+            "M-06: apply_pending must reject pending body containing malformed artesian.v2.ext"
+        );
+        assert!(!dest.join(&path).exists());
+    }
 }

@@ -84,10 +84,13 @@ bench-check:
     just bench-large-source
     git diff --exit-code -- benchmarks/results/sample-run benchmarks/results/large-corpus benchmarks/results/xl-corpus benchmarks/results/session-corpus benchmarks/results/mid-corpus benchmarks/results/mega-corpus benchmarks/results/large-source-run
 
+repo-hygiene:
+    python3 -B tests/repo_hygiene_lints.py
+
 check-qdrant-only:
     cargo check --locked -p aquifer --no-default-features --features qdrant
 
 test-aquifer-no-features:
     cargo test --locked -p aquifer --no-default-features
 
-ci: fmt pr-evidence-test bot-approve-test plugins check-qdrant-only test-aquifer-no-features clippy test retrieval build
+ci: fmt repo-hygiene pr-evidence-test bot-approve-test plugins check-qdrant-only test-aquifer-no-features clippy test retrieval build

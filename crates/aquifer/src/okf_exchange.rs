@@ -25,6 +25,7 @@ use crate::{
 const PAGE: usize = 128;
 // Stored only when a source point has a noncanonical storage ID or extra payload fields.
 const TRANSPORT: &str = "artesian.exchange.qdrant.v1";
+const TRANSPORT_ONLY_KEYS: &[&str] = &["_access_cas_nonce", crate::qdrant::PHYSICAL_ID_FIELD];
 
 #[derive(Debug, Default, Serialize)]
 pub struct ExchangeReport {
@@ -91,6 +92,30 @@ struct Transport {
     original: Option<String>,
 }
 
+impl Transport {
+    fn is_empty(&self) -> bool {
+        self.address.is_none() && self.extra.is_empty() && self.original.is_none()
+    }
+}
+
+fn canonicalize_transport(
+    record: &mut MemoryRecord,
+    mut transport: Transport,
+) -> MemoryResult<Option<Transport>> {
+    for key in TRANSPORT_ONLY_KEYS {
+        transport.extra.remove(*key);
+    }
+    if transport.is_empty() {
+        record.metadata.remove(TRANSPORT);
+        Ok(None)
+    } else {
+        record
+            .metadata
+            .insert(TRANSPORT.to_string(), serde_json::to_string(&transport)?);
+        Ok(Some(transport))
+    }
+}
+
 fn check_record(record: &MemoryRecord) -> MemoryResult<()> {
     if record.id.as_str().trim().is_empty()
         || record.node_id.trim().is_empty()
@@ -102,10 +127,10 @@ fn check_record(record: &MemoryRecord) -> MemoryResult<()> {
             "memory requires nonempty content and non-reserved record and node IDs",
         ));
     }
-    if let Some(value) = record.confidence {
-        if !(0.0..=1.0).contains(&value) {
-            return Err(MemoryError::InvalidConfidence(value));
-        }
+    if let Some(value) = record.confidence
+        && !(0.0..=1.0).contains(&value)
+    {
+        return Err(MemoryError::InvalidConfidence(value));
     }
     Ok(())
 }
@@ -162,19 +187,20 @@ fn decode(address: &Address, payload: Value) -> MemoryResult<MemoryRecord> {
             extra.remove(field);
         }
     }
+    for key in TRANSPORT_ONLY_KEYS {
+        extra.remove(*key);
+    }
 
     let original = record.metadata.remove(TRANSPORT);
     let foreign = (*address != Address::canonical(record.id.as_str())).then(|| address.clone());
-    if foreign.is_some() || !extra.is_empty() || original.is_some() {
-        record.metadata.insert(
-            TRANSPORT.to_string(),
-            serde_json::to_string(&Transport {
-                address: foreign,
-                extra: extra.into_iter().collect(),
-                original,
-            })?,
-        );
-    }
+    let _ = canonicalize_transport(
+        &mut record,
+        Transport {
+            address: foreign,
+            extra: extra.into_iter().collect(),
+            original,
+        },
+    )?;
     Ok(record)
 }
 
@@ -185,13 +211,16 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn new(record: MemoryRecord) -> MemoryResult<Self> {
+    fn new(mut record: MemoryRecord) -> MemoryResult<Self> {
         check_record(&record)?;
         let transport = record
             .metadata
             .get(TRANSPORT)
             .map(|s| serde_json::from_str::<Transport>(s))
-            .transpose()?;
+            .transpose()?
+            .map(|t| canonicalize_transport(&mut record, t))
+            .transpose()?
+            .flatten();
         let address = transport
             .as_ref()
             .and_then(|t| t.address.clone())
@@ -201,18 +230,17 @@ impl Incoming {
                 "memory addresses the reserved Qdrant compatibility point",
             ));
         }
-        if let Address::Uuid(id) = &address {
-            if id.len() != 36
+        if let Address::Uuid(id) = &address
+            && (id.len() != 36
                 || !id.bytes().enumerate().all(|(i, c)| {
                     if [8, 13, 18, 23].contains(&i) {
                         c == b'-'
                     } else {
                         c.is_ascii_hexdigit()
                     }
-                })
-            {
-                return Err(invalid("invalid Qdrant UUID in OKF transport metadata"));
-            }
+                }))
+        {
+            return Err(invalid("invalid Qdrant UUID in OKF transport metadata"));
         }
         let item = Self {
             record,
@@ -246,26 +274,25 @@ impl Incoming {
                     && !transport.extra.contains_key("point_digest")
             }
         };
-        if transport_allows_scope {
-            if let Some(scope) = self
+        if transport_allows_scope
+            && let Some(scope) = self
                 .record
                 .project
                 .as_deref()
                 .map(crate::ResolvedScope::for_project)
                 .transpose()?
                 .flatten()
-            {
-                let Some(boundary) = scope.boundary_id else {
-                    return Err(invalid("OKF import requires a complete namespace"));
-                };
-                if self.record.user_id.as_deref() != Some(scope.owner.as_str()) {
-                    return Err(invalid("OKF namespace owner mismatch"));
-                }
-                payload["namespace_path"] = Value::from(scope.namespace_path);
-                payload["boundary_id"] = Value::from(boundary.clone());
-                payload["tenant_partition"] = Value::from(boundary);
-                payload["point_digest"] = Value::from(self.record.id.to_string());
+        {
+            let Some(boundary) = scope.boundary_id else {
+                return Err(invalid("OKF import requires a complete namespace"));
+            };
+            if self.record.user_id.as_deref() != Some(scope.owner.as_str()) {
+                return Err(invalid("OKF namespace owner mismatch"));
             }
+            payload["namespace_path"] = Value::from(scope.namespace_path);
+            payload["boundary_id"] = Value::from(boundary.clone());
+            payload["tenant_partition"] = Value::from(boundary);
+            payload["point_digest"] = Value::from(self.record.id.to_string());
         }
         if let Some(transport) = &self.transport {
             let metadata = payload["metadata"]
@@ -279,6 +306,9 @@ impl Incoming {
                 .as_object_mut()
                 .expect("MemoryRecord serializes as an object");
             for (key, value) in &transport.extra {
+                if TRANSPORT_ONLY_KEYS.contains(&key.as_str()) {
+                    continue;
+                }
                 fields.entry(key).or_insert_with(|| value.clone());
             }
         }
@@ -357,8 +387,7 @@ pub async fn deliver_qdrant_okf(
             } else if record.source.as_deref() == Some("artesian.retract") {
                 Some("retraction-audit")
             } else if record.metadata.contains_key("parent_node") {
-                if record.state == MemoryState::Active
-                    && record.tier != MemoryTier::L0Raw
+                if record.tier != MemoryTier::L0Raw
                     && matches!(record.scope, None | Some(MemoryScope::Shared))
                 {
                     chunk_candidates.push((address, record));
@@ -402,29 +431,55 @@ pub async fn deliver_qdrant_okf(
     .await?;
     if !chunk_candidates.is_empty() {
         let mut address_by_id = BTreeMap::new();
-        let mut chunk_records = Vec::with_capacity(chunk_candidates.len());
+        // Partition by (parent_node, state, revision_group) so active, retracted, and archived
+        // generations reconstruct independently without dropping retracted families or mixing states.
+        let mut buckets: BTreeMap<(String, u8, Option<String>), Vec<MemoryRecord>> =
+            BTreeMap::new();
         for (address, record) in chunk_candidates {
             address_by_id.insert(record.id.clone(), address);
-            chunk_records.push(record);
-        }
-        let (rebuilt, stats) = crate::okf::reconstruct_parent_chunks(chunk_records);
-        if stats.skipped_chunks > 0 {
-            *report.skipped.entry("chunk").or_default() += stats.skipped_chunks;
-            for (parent, count) in stats.skipped_chunk_parents {
-                *report.skipped_chunk_parents.entry(parent).or_default() += count;
-            }
-        }
-        for parent in rebuilt {
-            let address = address_by_id
-                .get(&parent.id)
+            let parent = record
+                .metadata
+                .get("parent_node")
                 .cloned()
-                .unwrap_or_else(|| Address::canonical(parent.id.as_str()));
-            let summary = SourceRecord::new(address, &parent)?;
-            reconstructed_bodies.insert(parent.id.clone(), parent);
-            if records.insert(summary.id.clone(), summary).is_some() {
-                report
-                    .conflicting
-                    .push("duplicate Qdrant record identity".into());
+                .unwrap_or_else(|| record.node_id.clone());
+            let state_key = match record.state {
+                MemoryState::Active => 0,
+                MemoryState::Retracted => 1,
+                MemoryState::Archived => 2,
+            };
+            let group = record.metadata.get(crate::revision::GROUP).cloned();
+            buckets
+                .entry((parent, state_key, group))
+                .or_default()
+                .push(record);
+        }
+        for chunk_records in buckets.into_values() {
+            let (rebuilt, stats) = crate::okf::reconstruct_parent_chunks(chunk_records);
+            if stats.skipped_chunks > 0 {
+                *report.skipped.entry("chunk").or_default() += stats.skipped_chunks;
+                for (parent, count) in stats.skipped_chunk_parents {
+                    *report.skipped_chunk_parents.entry(parent).or_default() += count;
+                }
+            }
+            for parent in rebuilt {
+                let address = address_by_id
+                    .get(&parent.id)
+                    .cloned()
+                    .unwrap_or_else(|| Address::canonical(parent.id.as_str()));
+                let summary = SourceRecord::new(address, &parent)?;
+                let state = parent.state;
+                reconstructed_bodies.insert(parent.id.clone(), parent);
+                if state == MemoryState::Archived {
+                    *report.skipped.entry("lifecycle").or_default() += 1;
+                    archived
+                        .entry(summary.id.clone())
+                        .and_modify(|candidate| *candidate = None)
+                        .or_insert(Some(summary));
+                } else if records.insert(summary.id.clone(), summary).is_some() {
+                    report
+                        .conflicting
+                        .push("duplicate Qdrant record identity".into());
+                }
             }
         }
     }
@@ -583,21 +638,20 @@ pub async fn export_qdrant_okf(
         {
             return Ok(());
         }
-        let r = decode(&address, payload)?;
-        if !include_history {
-            if let Some(reason) = curated_skip(&r) {
-                if reason == "chunk"
-                    && r.state == MemoryState::Active
-                    && r.tier != MemoryTier::L0Raw
-                    && matches!(r.scope, None | Some(MemoryScope::Shared))
-                    && r.metadata.contains_key("parent_node")
-                {
-                    chunk_candidates.push(r);
-                    return Ok(());
-                }
-                report.skip(reason);
+        let mut r = decode(&address, payload)?;
+        crate::v2_ext::strip_annotations_from_metadata(&mut r.metadata);
+        if !include_history && let Some(reason) = curated_skip(&r) {
+            if reason == "chunk"
+                && r.state == MemoryState::Active
+                && r.tier != MemoryTier::L0Raw
+                && matches!(r.scope, None | Some(MemoryScope::Shared))
+                && r.metadata.contains_key("parent_node")
+            {
+                chunk_candidates.push(r);
                 return Ok(());
             }
+            report.skip(reason);
+            return Ok(());
         }
         if !identities.insert(r.id.to_string()) {
             report.conflicts.push(r.id.to_string());
@@ -623,6 +677,9 @@ pub async fn export_qdrant_okf(
         }
     }
     if report.conflicts.is_empty() {
+        for record in &records {
+            crate::v2_ext::validate_v2_ext_for_export(&record.metadata)?;
+        }
         let batch = bundle.write_records(&records, dry_run)?;
         report.written = batch.written;
         report.unchanged = batch.unchanged;
@@ -725,11 +782,7 @@ fn make_revision(base: &Incoming) -> MemoryResult<Incoming> {
     if let Some(raw) = source.metadata.remove(TRANSPORT) {
         let mut transport: Transport = serde_json::from_str(&raw)?;
         transport.address = None;
-        if !transport.extra.is_empty() || transport.original.is_some() {
-            source
-                .metadata
-                .insert(TRANSPORT.to_string(), serde_json::to_string(&transport)?);
-        }
+        let _ = canonicalize_transport(&mut source, transport)?;
     }
     source.access_count = 0;
     source.useful_count = 0;
@@ -951,15 +1004,13 @@ async fn prepare_target(
             quantization: config.quantization,
         })
         .await
-    {
-        if !store
+        && !store
             .client()
             .collection_exists(collection)
             .await
             .map_err(qdrant_error)?
-        {
-            return Err(error);
-        }
+    {
+        return Err(error);
     }
     for field in ["namespace_path", "tenant_partition", "entity_kind"] {
         store

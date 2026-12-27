@@ -834,11 +834,24 @@ impl MemoryConfig {
         }
     }
 
-    /// An explicit endpoint selects remote Qdrant; without one, Qdrant runs embedded.
+    /// An explicit non-empty endpoint selects remote Qdrant; an explicit empty string
+    /// (`qdrant_url = ""`) explicitly selects embedded Edge, overriding ambient `QDRANT_URL`.
+    /// When unset (`None`), ambient `QDRANT_URL` is consulted and otherwise Qdrant runs embedded.
     pub fn resolve_qdrant_url(&self) -> Option<String> {
-        self.qdrant_url
-            .clone()
-            .or_else(|| env::var("QDRANT_URL").ok())
+        match self.qdrant_url.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => env::var("QDRANT_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+        }
     }
 
     /// Directory to scope `SessionLaneLock` files under, or `None` to fall back to the
@@ -897,10 +910,10 @@ where
     H: Fn() -> Option<PathBuf>,
 {
     let env_name = env_name.and_then(non_empty_trimmed);
-    if let Some(env_name) = env_name {
-        if let Some(value) = getenv(env_name).filter(|value| !value.is_empty()) {
-            return Some(value);
-        }
+    if let Some(env_name) = env_name
+        && let Some(value) = getenv(env_name).filter(|value| !value.is_empty())
+    {
+        return Some(value);
     }
 
     let path = file
@@ -934,10 +947,10 @@ where
 fn qdrant_api_key_from_file_contents(contents: &str, env_name: Option<&str>) -> Option<String> {
     if let Some(env_name) = env_name {
         for line in contents.lines() {
-            if let Some((name, value)) = parse_env_assignment(line) {
-                if name == env_name {
-                    return clean_file_api_key_value(value);
-                }
+            if let Some((name, value)) = parse_env_assignment(line)
+                && name == env_name
+            {
+                return clean_file_api_key_value(value);
             }
         }
     }
@@ -1378,14 +1391,44 @@ fn validate_tracker_provider(provider: &str, context: &str) -> Result<(), String
     Ok(())
 }
 
+/// Format a URL safely for diagnostics and logs without disclosing userinfo,
+/// credentials, query parameters, fragments, or raw unparseable input.
+///
+/// Valid `http`/`https` URLs render as `{scheme}://{host}` or
+/// `{scheme}://{host}:{port}`. Everything else renders as `"<invalid-url>"`.
+pub fn sanitize_url_for_display(raw: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return "<invalid-url>".to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return "<invalid-url>".to_string();
+    }
+    let Some(host) = parsed.host_str() else {
+        return "<invalid-url>".to_string();
+    };
+    if host.is_empty() {
+        return "<invalid-url>".to_string();
+    }
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_ascii_lowercase()
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{formatted_host}:{port}", parsed.scheme()),
+        None => format!("{}://{formatted_host}", parsed.scheme()),
+    }
+}
+
 fn format_origin(url: &url::Url) -> Result<String, String> {
+    let safe = sanitize_url_for_display(url.as_str());
     let host = url
         .host_str()
-        .ok_or_else(|| format!("URL {url} missing host"))?
+        .ok_or_else(|| format!("URL {safe} missing host"))?
         .to_ascii_lowercase();
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| format!("URL {url} missing port"))?;
+        .ok_or_else(|| format!("URL {safe} missing port"))?;
     Ok(format!(
         "{}://{host}:{port}",
         url.scheme().to_ascii_lowercase()
@@ -1393,7 +1436,8 @@ fn format_origin(url: &url::Url) -> Result<String, String> {
 }
 
 fn parse_origin(raw: &str) -> Result<String, String> {
-    let url = url::Url::parse(raw).map_err(|e| format!("invalid origin URL {raw:?}: {e}"))?;
+    let safe = sanitize_url_for_display(raw);
+    let url = url::Url::parse(raw).map_err(|e| format!("invalid origin URL {safe}: {e}"))?;
     format_origin(&url)
 }
 
@@ -1413,12 +1457,13 @@ fn validate_config_url(
     allow_loopback_http: bool,
     obsidian_only: bool,
 ) -> Result<url::Url, String> {
+    let safe = sanitize_url_for_display(raw);
     if raw.is_empty() {
         return Err(format!("invalid URL in {context}: must not be empty"));
     }
     if raw.chars().any(|ch| ch.is_control() || ch == '\\') {
         return Err(format!(
-            "invalid URL {raw:?} in {context}: contains forbidden control character or backslash"
+            "invalid URL {safe} in {context}: contains forbidden control character or backslash"
         ));
     }
     let lower = raw.to_ascii_lowercase();
@@ -1431,14 +1476,14 @@ fn validate_config_url(
         || lower.contains("%00")
     {
         return Err(format!(
-            "invalid URL {raw:?} in {context}: contains forbidden encoded traversal or control sequence"
+            "invalid URL {safe} in {context}: contains forbidden encoded traversal or control sequence"
         ));
     }
     let parsed =
-        url::Url::parse(raw).map_err(|e| format!("invalid URL {raw:?} in {context}: {e}"))?;
+        url::Url::parse(raw).map_err(|e| format!("invalid URL {safe} in {context}: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(format!(
-            "invalid URL {raw:?} in {context}: userinfo/credentials are forbidden"
+            "invalid URL {safe} in {context}: userinfo/credentials are forbidden"
         ));
     }
 
@@ -1446,18 +1491,18 @@ fn validate_config_url(
         "obsidian" => {
             if parsed.host_str() != Some("open") {
                 return Err(format!(
-                    "invalid obsidian URL {raw:?} in {context}: only obsidian://open is allowed"
+                    "invalid obsidian URL {safe} in {context}: only obsidian://open is allowed"
                 ));
             }
             if parsed.port().is_some() {
                 return Err(format!(
-                    "invalid obsidian URL {raw:?} in {context}: port is forbidden"
+                    "invalid obsidian URL {safe} in {context}: port is forbidden"
                 ));
             }
             let path = parsed.path();
             if !path.is_empty() && path != "/" {
                 return Err(format!(
-                    "invalid obsidian URL {raw:?} in {context}: path component is forbidden"
+                    "invalid obsidian URL {safe} in {context}: path component is forbidden"
                 ));
             }
             for (k, v) in parsed.query_pairs() {
@@ -1490,7 +1535,7 @@ fn validate_config_url(
             Ok(parsed)
         }
         "https" if !obsidian_only => {
-            validate_url_path_traversal(&parsed, raw, context)?;
+            validate_url_path_traversal(&parsed, &safe, context)?;
             if !allowed_origins.is_empty() {
                 let origin = format_origin(&parsed)?;
                 if !allowed_origins
@@ -1498,7 +1543,7 @@ fn validate_config_url(
                     .any(|o| parse_origin(o).ok().as_deref() == Some(origin.as_str()))
                 {
                     return Err(format!(
-                        "URL {raw:?} in {context} origin {origin} is not in allowed_origins"
+                        "URL {safe} in {context} origin {origin} is not in allowed_origins"
                     ));
                 }
             }
@@ -1507,15 +1552,15 @@ fn validate_config_url(
         "http" if !obsidian_only => {
             if !allow_loopback_http {
                 return Err(format!(
-                    "plaintext http:// URL {raw:?} in {context} is forbidden unless allow_loopback_http = true"
+                    "plaintext http:// URL {safe} in {context} is forbidden unless allow_loopback_http = true"
                 ));
             }
             if !is_loopback_host(&parsed) {
                 return Err(format!(
-                    "http:// URL {raw:?} in {context} must target a loopback host (127.0.0.1, localhost, [::1])"
+                    "http:// URL {safe} in {context} must target a loopback host (127.0.0.1, localhost, [::1])"
                 ));
             }
-            validate_url_path_traversal(&parsed, raw, context)?;
+            validate_url_path_traversal(&parsed, &safe, context)?;
             if !allowed_origins.is_empty() {
                 let origin = format_origin(&parsed)?;
                 if !allowed_origins
@@ -1523,25 +1568,25 @@ fn validate_config_url(
                     .any(|o| parse_origin(o).ok().as_deref() == Some(origin.as_str()))
                 {
                     return Err(format!(
-                        "URL {raw:?} in {context} origin {origin} is not in allowed_origins"
+                        "URL {safe} in {context} origin {origin} is not in allowed_origins"
                     ));
                 }
             }
             Ok(parsed)
         }
         other => Err(format!(
-            "forbidden URL scheme {other:?} in {context}: {raw:?}"
+            "forbidden URL scheme {other:?} in {context}: {safe}"
         )),
     }
 }
 
-fn validate_url_path_traversal(parsed: &url::Url, raw: &str, context: &str) -> Result<(), String> {
+fn validate_url_path_traversal(parsed: &url::Url, safe: &str, context: &str) -> Result<(), String> {
     if let Some(segments) = parsed.path_segments() {
         for seg in segments {
             let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
             if seg == ".." || decoded == ".." || (decoded.contains("..") && decoded.contains('/')) {
                 return Err(format!(
-                    "invalid URL {raw:?} in {context}: path traversal segment '..' is forbidden"
+                    "invalid URL {safe} in {context}: path traversal segment '..' is forbidden"
                 ));
             }
         }
@@ -1818,8 +1863,8 @@ fn default_track_savings() -> bool {
 mod tests {
     use super::{
         ArtesianConfig, CollectionAccess, CollectionConfig, CollectionsDiscoveryConfig,
-        DEFAULT_DISCOVERY_REFRESH_INTERVAL_SECS, MemoryBackendKind, PluginToolset,
-        resolve_qdrant_api_key_from,
+        DEFAULT_DISCOVERY_REFRESH_INTERVAL_SECS, MemoryBackendKind, PluginToolset, parse_origin,
+        resolve_qdrant_api_key_from, sanitize_url_for_display, validate_config_url,
     };
     use std::{
         fs,
@@ -2165,6 +2210,13 @@ exclude = ["tmp-*", "*-dev", "exact"]
         cfg.root = ".artesian".to_string();
         assert_eq!(cfg.lane_lock_root(), Some(PathBuf::from(".artesian")));
 
+        // Explicit empty string selects embedded Edge and ignores ambient QDRANT_URL.
+        cfg.qdrant_url = Some(String::new());
+        assert_eq!(cfg.resolve_qdrant_url(), None);
+        assert_eq!(cfg.lane_lock_root(), Some(PathBuf::from(".artesian")));
+        cfg.qdrant_url = Some("   ".to_string());
+        assert_eq!(cfg.resolve_qdrant_url(), None);
+
         cfg.qdrant_url = Some("http://127.0.0.1:6334".to_string());
         cfg.root = ".artesian".to_string();
         assert_eq!(cfg.lane_lock_root(), None);
@@ -2216,6 +2268,46 @@ require_tags_prefix = ["ring:", "owner:"]
         let mut bad = config.memory.clone();
         bad.require_tags_prefix = vec![" ring:".to_string()];
         assert!(bad.resolved_collections().is_err());
+    }
+
+    #[test]
+    fn sanitize_url_for_display_strips_credentials_and_hides_unparseable_input() {
+        assert_eq!(
+            sanitize_url_for_display("https://user:secret@example.com:6333/path?api_key=tok#frag"),
+            "https://example.com:6333"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://EXAMPLE.COM/healthz?token=abc"),
+            "http://example.com"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://[::1]:6334/foo"),
+            "http://[::1]:6334"
+        );
+        assert_eq!(
+            sanitize_url_for_display("ftp://user:secret@example.com"),
+            "<invalid-url>"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://user:secret@bad host"),
+            "<invalid-url>"
+        );
+
+        let err = validate_config_url(
+            "https://user:topsecret@example.com/api?token=leak",
+            "test.url",
+            &[],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(!err.contains("topsecret"), "{err}");
+        assert!(!err.contains("leak"), "{err}");
+        assert!(err.contains("https://example.com"), "{err}");
+
+        let parse_err = parse_origin("http://user:topsecret@bad host").unwrap_err();
+        assert!(!parse_err.contains("topsecret"), "{parse_err}");
+        assert!(parse_err.contains("<invalid-url>"), "{parse_err}");
     }
 
     fn temp_dir(name: &str) -> PathBuf {

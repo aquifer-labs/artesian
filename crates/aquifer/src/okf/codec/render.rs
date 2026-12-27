@@ -223,6 +223,15 @@ pub(crate) fn render_record(path: &Path, record: &MemoryRecord) -> MemoryResult<
     render_record_with_links(path, record, &[])
 }
 
+#[cfg(feature = "qdrant")]
+pub(crate) fn render_record_for_export(path: &Path, record: &MemoryRecord) -> MemoryResult<String> {
+    // M-14: Enforce export-time annotation stripping and extension validation only on external
+    // export/delivery boundaries, leaving trusted local OKF persistence free to mutate existing
+    // annotated records.
+    crate::v2_ext::validate_v2_ext_for_export(&record.metadata)?;
+    render_record_with_links(path, record, &[])
+}
+
 pub(crate) fn render_record_with_links(
     path: &Path,
     record: &MemoryRecord,

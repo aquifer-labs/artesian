@@ -284,27 +284,27 @@ pub(super) fn namespace_conflicts<'a>(
             }
         }
     }
-    if !case_conflicts.is_empty() {
-        if let Some(dir) = root {
-            let entries = dir
-                .entries()?
-                .map(|e| e.map(|e| e.file_name()))
-                .collect::<io::Result<BTreeSet<_>>>()?;
-            for name in &entries {
-                let Some(name) = name.to_str() else { continue };
-                let alternate = if name == name.to_ascii_uppercase() {
-                    name.to_ascii_lowercase()
-                } else {
-                    name.to_ascii_uppercase()
-                };
-                if alternate != name {
-                    if !entries.contains(std::ffi::OsStr::new(&alternate))
-                        && metadata(dir, Path::new(&alternate))?.is_some()
-                    {
-                        conflicts.extend(case_conflicts);
-                    }
-                    break;
+    if !case_conflicts.is_empty()
+        && let Some(dir) = root
+    {
+        let entries = dir
+            .entries()?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        for name in &entries {
+            let Some(name) = name.to_str() else { continue };
+            let alternate = if name == name.to_ascii_uppercase() {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_ascii_uppercase()
+            };
+            if alternate != name {
+                if !entries.contains(std::ffi::OsStr::new(&alternate))
+                    && metadata(dir, Path::new(&alternate))?.is_some()
+                {
+                    conflicts.extend(case_conflicts);
                 }
+                break;
             }
         }
     }

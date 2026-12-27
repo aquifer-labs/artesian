@@ -24,6 +24,10 @@ pub use governed_session::{
     revise_memory,
 };
 mod stdio;
+#[doc(hidden)]
+pub use mcplog::is_pre_init_notification;
+#[doc(hidden)]
+pub use stdio::DiscoveryFallback;
 
 use std::{
     borrow::Cow,
@@ -559,6 +563,11 @@ impl MemoryServer {
         self
     }
 
+    #[doc(hidden)]
+    pub fn skill_execution_enabled(&self) -> bool {
+        self.allow_skill_execution
+    }
+
     pub fn with_runtime_config(mut self, config: &ArtesianConfig) -> Self {
         self.mode = config.mode;
         self.acc = config.acc.clone();
@@ -869,7 +878,15 @@ impl MemoryServer {
             {
                 continue;
             }
-            if let Ok(Some(record)) = slot.backend.mark_used(id).await {
+            if let Ok(Some(record)) = slot
+                .backend
+                .mark_used_expected(
+                    &existing.id,
+                    existing.project.as_deref(),
+                    existing.user_id.as_deref(),
+                )
+                .await
+            {
                 self.record_op_telemetry(
                     slot,
                     "memory.mark_used",
@@ -884,6 +901,47 @@ impl MemoryServer {
 
     fn default_slot(&self) -> &CollectionSlot {
         &self.collections[&self.default_collection]
+    }
+
+    async fn resolve_scoped_collection(
+        &self,
+        requested: Option<&str>,
+        write: bool,
+        project: Option<&str>,
+        user_id: Option<&str>,
+        tool: &str,
+    ) -> Result<CollectionSlot, ErrorData> {
+        let slot = self.resolve_collection(requested, write).await?;
+        enforce_isolation(&slot, project, user_id, &[], tool, false)?;
+        Ok(slot)
+    }
+
+    async fn resolve_scoped_node(
+        &self,
+        requested: Option<&str>,
+        write: bool,
+        project: Option<&str>,
+        user_id: Option<&str>,
+        node_id: &str,
+        tool: &str,
+    ) -> Result<(CollectionSlot, MemoryRecord), ErrorData> {
+        let node_id = node_id.trim();
+        if node_id.is_empty() {
+            return Err(invalid_params(format!(
+                "{tool} requires a non-empty node_id"
+            )));
+        }
+        let slot = self
+            .resolve_scoped_collection(requested, write, project, user_id, tool)
+            .await?;
+        let existing = slot
+            .backend
+            .get_node(node_id)
+            .await
+            .map_err(internal_err)?
+            .ok_or_else(|| invalid_params(format!("memory node {node_id:?} not found")))?;
+        enforce_record_tenancy(&slot, &existing, project, user_id, tool)?;
+        Ok((slot, existing))
     }
 
     async fn resolve_collection(
@@ -1011,7 +1069,6 @@ impl MemoryServer {
                 },
             );
         }
-        #[allow(unused_mut)]
         let mut server = Self::with_collections(config.collection.clone(), collections);
         server.guards = config.guards.clone();
         server.degraded_text_policy = config.degraded_text_policy;
@@ -1135,7 +1192,7 @@ impl MemoryServer {
     fn binding_for_role(&self, role: Role) -> Result<AgentBinding, ErrorData> {
         self.bindings
             .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
             .iter()
             .find(|binding| binding.role == role)
             .cloned()
@@ -1194,7 +1251,7 @@ impl MemoryServer {
     ) -> Result<(), ErrorData> {
         self.delegate_results
             .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
             .insert(task_id, DelegateRecord { status, result });
         Ok(())
     }
@@ -1223,14 +1280,11 @@ impl MemoryServer {
         self.routing
             .lock()
             .map(|routing| routing.clone())
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+            .map_err(internal_err)
     }
 
     fn upsert_routing_profile(&self, profile: AgentRoutingProfile) -> Result<(), ErrorData> {
-        let mut routing = self
-            .routing
-            .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let mut routing = self.routing.lock().map_err(internal_err)?;
         routing.profiles.retain(|existing| {
             !(existing.role == profile.role
                 && existing.agent == profile.agent
@@ -1932,6 +1986,12 @@ pub struct SessionListItem {
 impl From<aquifer::SessionSummary> for SessionListItem {
     fn from(s: aquifer::SessionSummary) -> Self {
         let node_id = s.key.node_id();
+        Self::from((s, node_id))
+    }
+}
+
+impl From<(aquifer::SessionSummary, String)> for SessionListItem {
+    fn from((s, node_id): (aquifer::SessionSummary, String)) -> Self {
         Self {
             user_id: s.key.user_id,
             session_id: s.key.session_id,
@@ -2145,9 +2205,9 @@ pub struct MemoryHistoryResponse {
 fn revision_error(error: aquifer::MemoryError) -> ErrorData {
     let message = error.to_string();
     if matches!(error, aquifer::MemoryError::InvalidFile(_)) {
-        ErrorData::invalid_params(message, None)
+        invalid_params(message)
     } else {
-        ErrorData::internal_error(message, None)
+        internal_err(message)
     }
 }
 
@@ -2743,13 +2803,13 @@ impl From<QualifySignal> for QualifySignalResponse {
 }
 
 fn validate_confidence(confidence: Option<f32>) -> Result<Option<f32>, ErrorData> {
-    if let Some(value) = confidence {
-        if !(0.0..=1.0).contains(&value) {
-            return Err(ErrorData::invalid_params(
-                format!("confidence must be within 0.0..=1.0, got {value}"),
-                None,
-            ));
-        }
+    if let Some(value) = confidence
+        && !(0.0..=1.0).contains(&value)
+    {
+        return Err(ErrorData::invalid_params(
+            format!("confidence must be within 0.0..=1.0, got {value}"),
+            None,
+        ));
     }
     Ok(confidence)
 }
@@ -2801,7 +2861,7 @@ fn validate_mcp_two_layer_relation(
         ));
     }
     aquifer::graph::validate_two_layer_relation(entity_kind, asserting, &unwrapped)
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+        .map_err(invalid_params)
 }
 
 fn validate_mcp_import_relation(
@@ -2830,7 +2890,7 @@ fn validate_mcp_import_relation(
     if is_work_item {
         let asserting = unwrap_node_endpoint(asserting_node_id);
         return aquifer::graph::validate_two_layer_relation(entity_kind, asserting, &unwrapped)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None));
+            .map_err(invalid_params);
     }
     if aquifer::graph::is_work_item_predicate(&unwrapped.predicate) {
         return Err(ErrorData::invalid_params(
@@ -2844,8 +2904,7 @@ fn validate_mcp_import_relation(
     if unwrapped.predicate == "part_of"
         && aquifer::task_ref::is_work_item_or_task_target(&unwrapped.object)
     {
-        aquifer::task_ref::validate_work_item_node_id(&unwrapped.object)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        aquifer::task_ref::validate_work_item_node_id(&unwrapped.object).map_err(invalid_params)?;
     }
     Ok(())
 }
@@ -2872,7 +2931,7 @@ async fn run_scoped_find(
         (expand && search_mode == aquifer::SearchMode::Hybrid).then(|| query.clone());
     let mut hits = aquifer::find_with_mode(slot.backend.as_ref(), query, search_mode)
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        .map_err(internal_err)?;
     let expanded = expansion_filter.is_some();
     if let Some(filter) = expansion_filter {
         hits = aquifer::expand_scoped_neighbors(
@@ -2882,7 +2941,7 @@ async fn run_scoped_find(
             &filter,
         )
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        .map_err(internal_err)?;
     }
     hits.retain(|hit| {
         aquifer::evidence_is_current(
@@ -2921,11 +2980,11 @@ fn normalize_tags_vec(tags: impl IntoIterator<Item = String>) -> Vec<String> {
 fn default_anchor_key(slot: &CollectionSlot) -> Result<Option<SessionKey>, ErrorData> {
     let scope =
         aquifer::ResolvedScope::for_project(slot.default_project.as_deref().unwrap_or_default())
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            .map_err(invalid_params)?;
     scope
         .map(|scope| aquifer::scoped_anchor_key(&scope, "default", "main", "default"))
         .transpose()
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+        .map_err(invalid_params)
 }
 
 fn enforce_isolation(
@@ -2937,8 +2996,7 @@ fn enforce_isolation(
     check_tags: bool,
 ) -> Result<(), ErrorData> {
     if let Some(project) = project.filter(|project| project.contains('/')) {
-        let scope = aquifer::ResolvedScope::parse(project)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let scope = aquifer::ResolvedScope::parse(project).map_err(invalid_params)?;
         if scope.boundary_id.is_none() || user_id.is_some_and(|owner| owner != scope.owner) {
             return Err(ErrorData::invalid_params(
                 "operation requires a complete namespace and matching owner",
@@ -3022,7 +3080,7 @@ fn enforce_record_tenancy(
         let scope = requested_project
             .map(aquifer::ResolvedScope::parse)
             .transpose()
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            .map_err(invalid_params)?;
         if scope.as_ref().is_none_or(|scope| {
             scope.boundary_id.is_none()
                 || record.project.as_deref() != Some(&scope.namespace_path)
@@ -3034,28 +3092,44 @@ fn enforce_record_tenancy(
             ));
         }
     }
-    let policy = slot.effective_isolation(record.project.as_deref().or(requested_project));
-    if let Some(expected_project) = requested_project {
-        if !expected_project.contains('/') && record.project.as_deref() != Some(expected_project) {
-            return Err(ErrorData::invalid_params(
-                format!(
-                    "node {:?} does not belong to project {expected_project:?} for {operation}",
-                    record.node_id
-                ),
-                None,
-            ));
-        }
+    if let Some(expected_project) = requested_project
+        && record
+            .project
+            .as_deref()
+            .is_some_and(|project| project.contains('/'))
+            != expected_project.contains('/')
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "node {:?} namespace scope does not match project {expected_project:?} for {operation}",
+                record.node_id
+            ),
+            None,
+        ));
     }
-    if let Some(expected_user) = requested_user_id {
-        if record.user_id.as_deref() != Some(expected_user) {
-            return Err(ErrorData::invalid_params(
-                format!(
-                    "node {:?} does not belong to user_id {expected_user:?} for {operation}",
-                    record.node_id
-                ),
-                None,
-            ));
-        }
+    let policy = slot.effective_isolation(record.project.as_deref().or(requested_project));
+    if let Some(expected_project) = requested_project
+        && !expected_project.contains('/')
+        && record.project.as_deref() != Some(expected_project)
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "node {:?} does not belong to project {expected_project:?} for {operation}",
+                record.node_id
+            ),
+            None,
+        ));
+    }
+    if let Some(expected_user) = requested_user_id
+        && record.user_id.as_deref() != Some(expected_user)
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "node {:?} does not belong to user_id {expected_user:?} for {operation}",
+                record.node_id
+            ),
+            None,
+        ));
     }
     if policy.require_user_id
         && record
@@ -3141,15 +3215,35 @@ fn find_hit_with_options(hit: SearchHit, native_okf: bool, with_annotations: boo
 
 fn find_files_record_path(memory_dir: &std::path::Path, record_id: &str) -> Option<PathBuf> {
     let target = format!("{record_id}.md");
+    let canonical_root = std::fs::canonicalize(memory_dir).ok()?;
     let entries = std::fs::read_dir(memory_dir).ok()?;
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(&target) {
+        if file_type.is_file()
+            && path.file_name().and_then(|n| n.to_str()) == Some(&target)
+            && std::fs::canonicalize(&path)
+                .ok()
+                .is_some_and(|c| c.starts_with(&canonical_root))
+        {
             return Some(path);
         }
-        if path.is_dir() {
+        if file_type.is_dir() {
             let candidate = path.join(&target);
-            if candidate.is_file() {
+            let Ok(cand_meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if cand_meta.file_type().is_file()
+                && !cand_meta.file_type().is_symlink()
+                && std::fs::canonicalize(&candidate)
+                    .ok()
+                    .is_some_and(|c| c.starts_with(&canonical_root))
+            {
                 return Some(candidate);
             }
         }
@@ -3157,65 +3251,149 @@ fn find_files_record_path(memory_dir: &std::path::Path, record_id: &str) -> Opti
     None
 }
 
-fn update_record_v2_ext_on_files<T, F>(
+fn verify_no_symlink_components_under(
+    root: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), ErrorData> {
+    let rel = target.strip_prefix(root).map_err(|_| {
+        invalid_params(format!(
+            "refusing path outside collection root: {}",
+            target.display()
+        ))
+    })?;
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        cur.push(component);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(invalid_params(format!(
+                    "refusing metadata update through symlink component {}",
+                    cur.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(internal_err(err)),
+        }
+    }
+    Ok(())
+}
+
+async fn update_record_v2_ext_on_files<T, F>(
     slot: &CollectionSlot,
     record_id: &str,
     mutate: F,
 ) -> Result<T, ErrorData>
 where
-    F: FnOnce(&mut BTreeMap<String, String>) -> aquifer::MemoryResult<T>,
+    T: Send + 'static,
+    F: FnOnce(&mut BTreeMap<String, String>) -> aquifer::MemoryResult<T> + Send + 'static,
 {
-    let Some(root) = slot.headwater_root.as_deref() else {
+    let Some(root) = slot.headwater_root.clone() else {
         return Err(ErrorData::internal_error(
             "in-place metadata updates (memory.annotate / memory.feedback) require a local files-backed collection root",
             None,
         ));
     };
-    let memory_dir = root.join("memory");
-    std::fs::create_dir_all(&memory_dir)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(memory_dir.join(".artesian-write.lock"))
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-    #[allow(clippy::incompatible_msrv)]
-    lock_file
-        .lock()
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-    let path = find_files_record_path(&memory_dir, record_id).ok_or_else(|| {
-        ErrorData::internal_error(
-            format!(
-                "record {record_id:?} not found on local files backend; in-place metadata updates require a files-backed record"
-            ),
-            None,
-        )
-    })?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-    let mut record = aquifer::files_parse_record(&raw)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-    let out = mutate(&mut record.metadata)
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-    let rendered = aquifer::files_render_record(&record)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let tmp = parent.join(format!(
-        ".{}.{}.v2ext.tmp",
-        path.file_name()
+    let record_id = record_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        static V2EXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let memory_dir = root.join("memory");
+        verify_no_symlink_components_under(&root, &memory_dir)?;
+        std::fs::create_dir_all(&memory_dir).map_err(internal_err)?;
+        let canonical_root = std::fs::canonicalize(&memory_dir).map_err(internal_err)?;
+        let lock_path = memory_dir.join(".artesian-write.lock");
+        verify_no_symlink_components_under(&root, &lock_path)?;
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(internal_err)?;
+        fs2::FileExt::lock_exclusive(&lock_file).map_err(internal_err)?;
+        let path = find_files_record_path(&memory_dir, &record_id).ok_or_else(|| {
+            ErrorData::internal_error(
+                format!(
+                    "record {record_id:?} not found on local files backend; in-place metadata updates require a files-backed record"
+                ),
+                None,
+            )
+        })?;
+        verify_no_symlink_components_under(&root, &path)?;
+        let canonical_path = std::fs::canonicalize(&path).map_err(internal_err)?;
+        if !canonical_path.starts_with(&canonical_root) {
+            return Err(invalid_params(format!(
+                "refusing metadata update outside collection root: {}",
+                path.display()
+            )));
+        }
+        let raw = std::fs::read_to_string(&canonical_path).map_err(internal_err)?;
+        let mut record = aquifer::files_parse_record(&raw).map_err(internal_err)?;
+        if record.id.as_str() != record_id {
+            return Err(invalid_params(format!(
+                "refusing metadata update: file at {} contains record {}, expected {record_id}",
+                path.display(),
+                record.id
+            )));
+        }
+        let out = mutate(&mut record.metadata).map_err(invalid_params)?;
+        let rendered = aquifer::files_render_record(&record).map_err(internal_err)?;
+        let parent = canonical_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let file_name = canonical_path
+            .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("record"),
-        std::process::id()
-    ));
-    std::fs::write(&tmp, rendered)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-    if let Err(error) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ErrorData::internal_error(error.to_string(), None));
-    }
-    Ok(out)
+            .unwrap_or("record");
+        let mut opened = None;
+        for _ in 0..1024 {
+            let seq = V2EXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = parent.join(format!(
+                ".{file_name}.{}.{seq}.v2ext.tmp",
+                std::process::id()
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    opened = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(internal_err(err)),
+            }
+        }
+        let (tmp, mut file) = opened.ok_or_else(|| {
+            internal_err(format!(
+                "failed to allocate unique temp file for {}",
+                canonical_path.display()
+            ))
+        })?;
+        if let Err(error) = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            file.write_all(rendered.as_bytes())?;
+            file.sync_all()
+        })() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(internal_err(error));
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&tmp, &canonical_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(internal_err(error.to_string()));
+        }
+        #[cfg(unix)]
+        {
+            let dir = std::fs::File::open(parent).map_err(internal_err)?;
+            dir.sync_all().map_err(internal_err)?;
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(internal_err)?
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -3228,10 +3406,7 @@ async fn checkpoint_anchor(
     request: &SessionCheckpointRequest,
 ) -> Result<SessionAnchor, ErrorData> {
     let existing = if let Some(store) = store {
-        store
-            .get_for_session(key)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+        store.get_for_session(key).await.map_err(internal_err)?
     } else {
         None
     };
@@ -3286,7 +3461,7 @@ async fn session_scoped_hits(
     let hits = backend
         .find(query)
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+        .map_err(internal_err)?
         .into_iter()
         .filter(|hit| !hit.record.tags.iter().any(|tag| tag == SESSION_RECORD_TAG))
         .collect();
@@ -3313,10 +3488,7 @@ async fn invariant_hits(
     if !key.is_default() {
         query.user_id = Some(key.user_id.clone());
     }
-    backend
-        .find(query)
-        .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+    backend.find(query).await.map_err(internal_err)
 }
 
 fn build_session_bundle(
@@ -3545,9 +3717,9 @@ fn checkpoint_write_error(error: anyhow::Error) -> ErrorData {
             | "control request ID was reused with a different prepared value")
     );
     if request_conflict {
-        ErrorData::invalid_params(message, None)
+        invalid_params(message)
     } else {
-        ErrorData::internal_error(message, None)
+        internal_err(message)
     }
 }
 
@@ -4684,11 +4856,7 @@ impl MemoryServer {
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
-        let projects = slot
-            .backend
-            .projects()
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let projects = slot.backend.projects().await.map_err(internal_err)?;
         Ok(Json(ProjectsResponse {
             collection: slot.name.clone(),
             projects,
@@ -4719,11 +4887,7 @@ impl MemoryServer {
         let mut query = MemoryQuery::new("");
         apply_project_scope(&mut query, &project);
         query.user_id.clone_from(&request.user_id);
-        let tags = slot
-            .backend
-            .tag_counts(query)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let tags = slot.backend.tag_counts(query).await.map_err(internal_err)?;
         Ok(Json(TagsResponse {
             tags,
             scope_applied: scope_applied(&project, request.user_id, &slot.name),
@@ -4750,7 +4914,7 @@ impl MemoryServer {
             request.mode.unwrap_or(aquifer::SearchMode::Hybrid),
         )
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        .map_err(internal_err)?;
         Ok(Json(response))
     }
 
@@ -4773,7 +4937,7 @@ impl MemoryServer {
             request.goal.as_deref(),
         )
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        .map_err(internal_err)?;
         if !response.admitted {
             self.record_op_telemetry(
                 &slot,
@@ -4913,7 +5077,7 @@ impl MemoryServer {
                 .backend
                 .find_goal_invariants(invariant_query)
                 .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+                .map_err(internal_err)?
                 .into_iter()
                 .filter(|hit| {
                     aquifer::evidence_is_current(
@@ -4967,30 +5131,30 @@ impl MemoryServer {
                 request.infer_mode == Some(aquifer::InferMode::Verbatim),
                 request.evidence_ref.as_deref(),
             )
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            .map_err(invalid_params)?;
         }
         let is_session_scope = matches!(request.scope, Some(ScopeRequest::Session));
         let mut metadata = std::collections::BTreeMap::new();
         self.stamp_server_provenance("mcp:memory.store", &mut metadata, !is_session_scope);
         if let Some(mode) = request.infer_mode {
             let mut ext = aquifer::V2Ext::from_metadata(&metadata)
-                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?
+                .map_err(invalid_params)?
                 .unwrap_or_default();
             ext.infer_mode = Some(mode);
             ext.apply_to_metadata(&mut metadata)
-                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+                .map_err(invalid_params)?;
         }
         let mut record_kind = request.record_kind;
         if request.auto_enrich == Some(true) {
-            if let Some(ref ct) = request.concept_type {
-                if !ct.trim().is_empty() {
-                    metadata.insert("okf_type".into(), ct.clone());
-                }
+            if let Some(ref ct) = request.concept_type
+                && !ct.trim().is_empty()
+            {
+                metadata.insert("okf_type".into(), ct.clone());
             }
-            if let Some(ref t) = request.title {
-                if !t.trim().is_empty() {
-                    metadata.insert("heading".into(), t.clone());
-                }
+            if let Some(ref t) = request.title
+                && !t.trim().is_empty()
+            {
+                metadata.insert("heading".into(), t.clone());
             }
             aquifer::enrich_record_metadata(
                 &request.content,
@@ -4999,7 +5163,7 @@ impl MemoryServer {
                 &mut record_kind,
                 &mut metadata,
             )
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            .map_err(invalid_params)?;
         }
         let (agent_id, author_id) = if is_session_scope {
             (
@@ -5048,16 +5212,13 @@ impl MemoryServer {
             true,
         )?;
         validate_evidence_ref_target(memory.evidence_ref.as_deref())?;
-        memory
-            .validate_record_semantics()
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        memory.validate_record_semantics().map_err(invalid_params)?;
         let entity_kind = memory.metadata.get("entity_kind").map(String::as_str);
         let asserting_node_id = memory.node_id.as_deref().unwrap_or("");
         for relation in &memory.relations {
             validate_mcp_two_layer_relation(entity_kind, asserting_node_id, relation, false)?;
         }
-        let memory = qualify_session_store(memory)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let memory = qualify_session_store(memory).map_err(invalid_params)?;
         let record = aquifer::revision::store_canonical(slot.backend.as_ref(), memory)
             .await
             .map_err(revision_error)?;
@@ -5193,8 +5354,7 @@ impl MemoryServer {
         let session_id_for_telemetry = receipt.node.session_id.clone();
         let project_for_telemetry = receipt.node.project.clone();
         let user_id_for_piggyback = receipt.node.user_id.clone();
-        let node = serde_json::to_value(receipt.node)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let node = serde_json::to_value(receipt.node).map_err(internal_err)?;
         let latency_ms = elapsed_ms(started);
         self.apply_piggyback_used_ids(
             &slot,
@@ -5271,7 +5431,7 @@ impl MemoryServer {
                 Ok::<_, serde_json::Error>(value)
             })
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         Ok(Json(MemoryHistoryResponse { versions }))
     }
 
@@ -5306,20 +5466,15 @@ impl MemoryServer {
         #[cfg(feature = "llm")]
         {
             if let Some(judge) = &self.acc.judge {
-                let client = headgate::llm_client_from_config(judge)
-                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                let client = headgate::llm_client_from_config(judge).map_err(internal_err)?;
                 headgate = headgate.with_gate(Arc::new(headgate::JudgeQualifyGate::new(client)));
             }
             if let Some(compressor) = &self.acc.compressor {
-                let client = headgate::llm_client_from_config(compressor)
-                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                let client = headgate::llm_client_from_config(compressor).map_err(internal_err)?;
                 headgate = headgate.with_compressor(Arc::new(headgate::LlmCompressor::new(client)));
             }
         }
-        let metrics = headgate
-            .cycle(&request.query)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let metrics = headgate.cycle(&request.query).await.map_err(internal_err)?;
         Ok(Json(CommitResponse {
             committed_context: headgate.render(),
             candidates: metrics.candidates,
@@ -5359,7 +5514,7 @@ impl MemoryServer {
             Some(key) => store.get_for_session(&key).await,
             None => store.get().await,
         }
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+        .map_err(internal_err)?
         .map(AnchorPayload::from);
         Ok(Json(AnchorGetResponse { anchor }))
     }
@@ -5391,7 +5546,7 @@ impl MemoryServer {
             Some(key) => store.set_for_session(&key, anchor).await,
             None => store.set(anchor).await,
         }
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        .map_err(internal_err)?;
         Ok(Json(AnchorGetResponse {
             anchor: Some(AnchorPayload::from(anchor)),
         }))
@@ -5459,7 +5614,7 @@ impl MemoryServer {
         let scope = aquifer::ResolvedScope::for_project(
             slot.default_project.as_deref().unwrap_or_default(),
         )
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        .map_err(invalid_params)?;
         let key = SessionKey::new(
             request
                 .user_id
@@ -5471,7 +5626,7 @@ impl MemoryServer {
         let anchor_key = match &scope {
             Some(scope) => {
                 aquifer::scoped_anchor_key(scope, &key.session_id, &key.task_id, &request.agent_id)
-                    .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?
+                    .map_err(invalid_params)?
             }
             None => key.clone(),
         };
@@ -5508,19 +5663,19 @@ impl MemoryServer {
             request.last_failed_check.as_deref(),
         );
         bundle.manifest.default_namespace = namespace.map(str::to_owned);
-        let session = qualify_legacy_checkpoint(bundle, &key, &request.agent_id)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let session =
+            qualify_legacy_checkpoint(bundle, &key, &request.agent_id).map_err(internal_err)?;
         let packet = checkpoint_resume_packet(&session)?;
         if let Some(store) = &slot.anchor_store {
             store
                 .set_for_session(&anchor_key, anchor)
                 .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                .map_err(internal_err)?;
         }
         let summary = SessionStore::new(slot.backend.clone())
             .store(session)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         Ok(Json(SessionCheckpointResponse {
             summary: SessionSummaryPayload::from(summary),
             packet,
@@ -5571,7 +5726,7 @@ impl MemoryServer {
             let project = effective_project(None, slot.default_project.as_deref());
             let response = governed_resume(slot.backend.as_ref(), &project, &key, &working_state)
                 .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+                .map_err(internal_err)?
                 .ok_or_else(|| {
                     ErrorData::invalid_params(
                         "no admitted checkpoint on the requested branch or revision",
@@ -5596,12 +5751,8 @@ impl MemoryServer {
         let key = SessionKey::new(request.user_id, request.session_id, request.task_id);
         let store = SessionStore::new(slot.backend.clone())
             .with_namespace(slot.default_project.as_deref())
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        let Some(session) = store
-            .load(&key)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-        else {
+            .map_err(invalid_params)?;
+        let Some(session) = store.load(&key).await.map_err(internal_err)? else {
             return Err(ErrorData::invalid_params(
                 format!(
                     "no resumable session for user_id={} session_id={} task_id={}",
@@ -5652,7 +5803,7 @@ impl MemoryServer {
                 &working_state,
             )
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
             .ok_or_else(|| {
                 ErrorData::invalid_params(
                     "no admitted checkpoint matched on the requested branch",
@@ -5676,11 +5827,11 @@ impl MemoryServer {
             .await?;
         let store = SessionStore::new(slot.backend.clone())
             .with_namespace(slot.default_project.as_deref())
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            .map_err(invalid_params)?;
         let Some(matched) = store
             .load_by_task(&request.task_query, request.user_id)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
         else {
             return Err(ErrorData::invalid_params(
                 format!("no session matched task query {:?}", request.task_query),
@@ -5741,9 +5892,7 @@ impl MemoryServer {
             .map(|s| {
                 chrono::DateTime::parse_from_rfc3339(s)
                     .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .map_err(|e| {
-                        ErrorData::invalid_params(format!("invalid since timestamp: {e}"), None)
-                    })
+                    .map_err(|e| invalid_params(format!("invalid since timestamp: {e}")))
             })
             .transpose()?;
         let rollup = if request.collection.is_some() {
@@ -5817,12 +5966,10 @@ impl MemoryServer {
             .await?;
         let kit_root = slot.kit_root(slot.name == self.default_collection)?;
 
-        std::fs::create_dir_all(&kit_root)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        std::fs::create_dir_all(&kit_root).map_err(internal_err)?;
 
         if let Some(vision) = &request.vision {
-            std::fs::write(kit_root.join("vision.md"), vision)
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            std::fs::write(kit_root.join("vision.md"), vision).map_err(internal_err)?;
         }
 
         // Re-read and return the current kit state.
@@ -5860,12 +6007,27 @@ impl MemoryServer {
             ));
         }
         let limit = request.limit.unwrap_or(3).max(1);
-        let mut tools = tool_registry()
+        let catalog = Self::mode_tool_router(self.mode)
+            .list_all()
+            .into_iter()
+            .map(|tool| {
+                (
+                    tool.name.into_owned(),
+                    tool.description
+                        .map(std::borrow::Cow::into_owned)
+                        .unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut tools = catalog
             .iter()
-            .map(|tool| ToolMatch {
-                name: tool.name.to_string(),
-                description: tool.description.to_string(),
-                score: lexical_score(&request.task, tool.description),
+            .map(|(name, description)| ToolMatch {
+                name: name.clone(),
+                description: description.clone(),
+                score: lexical_score(
+                    &request.task,
+                    &format!("{} {description}", name.replace('.', " ")),
+                ),
             })
             .filter(|tool| tool.score > 0.0)
             .collect::<Vec<_>>();
@@ -5874,12 +6036,13 @@ impl MemoryServer {
                 .score
                 .partial_cmp(&left.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.name.cmp(&right.name))
         });
         tools.truncate(limit);
         let prompt_tokens_before = estimate_tokens(&request.task)
-            + tool_registry()
+            + catalog
                 .iter()
-                .map(|tool| estimate_tokens(tool.description))
+                .map(|(_, description)| estimate_tokens(description))
                 .sum::<usize>();
         let prompt_tokens_after = estimate_tokens(&request.task)
             + tools
@@ -5900,11 +6063,7 @@ impl MemoryServer {
     )]
     pub async fn agents_list(&self) -> Result<Json<AgentsListResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
-        let catalog = self
-            .catalog
-            .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .clone();
+        let catalog = self.catalog.lock().map_err(internal_err)?.clone();
         Ok(Json(AgentsListResponse { catalog }))
     }
 
@@ -5917,8 +6076,7 @@ impl MemoryServer {
         Parameters(request): Parameters<BindRequest>,
     ) -> Result<Json<BindResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
-        let role = Role::from_str(&request.role)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let role = Role::from_str(&request.role).map_err(invalid_params)?;
         let binding = AgentBinding {
             role,
             agent: request.agent.clone(),
@@ -5927,18 +6085,11 @@ impl MemoryServer {
             args: request.args.clone().unwrap_or_default(),
             timeout_seconds: request.timeout_seconds,
         };
-        let mut bindings = self
-            .bindings
-            .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let mut bindings = self.bindings.lock().map_err(internal_err)?;
         let mut next_bindings = bindings.clone();
         next_bindings.retain(|existing| existing.role != role);
         next_bindings.push(binding.clone());
-        let mut catalog = self
-            .catalog
-            .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .clone();
+        let mut catalog = self.catalog.lock().map_err(internal_err)?.clone();
         if !catalog
             .agents
             .iter()
@@ -5948,13 +6099,9 @@ impl MemoryServer {
                 .agents
                 .extend(fallback_agent_catalog(std::slice::from_ref(&binding)).agents);
         }
-        validate_binding_model(&binding, &catalog)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        validate_binding_model(&binding, &catalog).map_err(invalid_params)?;
         *bindings = next_bindings;
-        *self
-            .catalog
-            .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))? = catalog;
+        *self.catalog.lock().map_err(internal_err)? = catalog;
         let routing_profile = routing_profile_from_bind_request(role, &binding, &request);
         if let Some(profile) = routing_profile.clone() {
             self.upsert_routing_profile(profile)?;
@@ -5995,8 +6142,7 @@ impl MemoryServer {
         ct: CancellationToken,
     ) -> Result<Json<DelegateResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
-        let role = Role::from_str(&request.role)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let role = Role::from_str(&request.role).map_err(invalid_params)?;
         let binding = self.binding_for_role(role)?;
         let routing_config = self.routing_config()?;
         let required_capabilities = request
@@ -6058,31 +6204,23 @@ impl MemoryServer {
                 }));
             }
         }
-        let catalog = self
-            .catalog
-            .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .clone();
-        validate_binding_model(&binding, &catalog)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let catalog = self.catalog.lock().map_err(internal_err)?.clone();
+        validate_binding_model(&binding, &catalog).map_err(invalid_params)?;
         let task_id = format!("mcp-{}-{}", role.canonical_alias(), now_id());
         let task_store = FilesTaskStore::new(&self.task_root);
         let mut task = NewTask::primitive(first_line_or_default(&request.task));
         task.id = Some(task_id.clone());
         task.role = role;
         task.description = request.task.clone();
-        let _task = task_store
-            .create(task)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let _task = task_store.create(task).await.map_err(internal_err)?;
         let _claimed = task_store
             .claim(ClaimRequest {
                 task_id: Some(task_id.clone()),
                 claimant: format!("mcp-{}", role.canonical_alias()),
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| ErrorData::internal_error("task was not claimable".to_string(), None))?;
+            .map_err(internal_err)?
+            .ok_or_else(|| internal_err("task was not claimable".to_string()))?;
         let process = self.process_agent_for_binding(&binding);
         let session = process
             .spawn(SpawnRequest {
@@ -6093,7 +6231,7 @@ impl MemoryServer {
                 resume_packet: None,
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         // Drive the agent call inside a select so a client cancel returns promptly.
         // Dropping `session` when the cancel branch fires triggers process-group cleanup.
         let response = tokio::select! {
@@ -6129,7 +6267,7 @@ impl MemoryServer {
                         status: TaskStatus::Done,
                     })
                     .await
-                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                    .map_err(internal_err)?;
                 self.record_delegate(
                     task_id.clone(),
                     "done".to_string(),
@@ -6177,9 +6315,7 @@ impl MemoryServer {
                         status: TaskStatus::Blocked,
                     })
                     .await
-                    .map_err(|task_error| {
-                        ErrorData::internal_error(task_error.to_string(), None)
-                    })?;
+                    .map_err(|task_error| internal_err(task_error.to_string()))?;
                 self.record_delegate(task_id.clone(), "blocked".to_string(), None)?;
                 if routing_requested {
                     let error_text = error.to_string();
@@ -6196,7 +6332,7 @@ impl MemoryServer {
                     self.store_routing_trace(&meta, "fail", estimate_tokens(&error_text))
                         .await;
                 }
-                Err(ErrorData::internal_error(error.to_string(), None))
+                Err(internal_err(error.to_string()))
             }
         }
     }
@@ -6210,10 +6346,7 @@ impl MemoryServer {
         Parameters(request): Parameters<StatusRequest>,
     ) -> Result<Json<StatusResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
-        let records = self
-            .delegate_results
-            .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let records = self.delegate_results.lock().map_err(internal_err)?;
         let record = records
             .get(&request.task_id)
             .cloned()
@@ -6256,8 +6389,7 @@ impl MemoryServer {
     ) -> Result<Json<HandoffResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
         let slot = self.resolve_collection(None, true).await?;
-        let to = Role::from_str(&request.to)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let to = Role::from_str(&request.to).map_err(invalid_params)?;
         if !matches!(to, Role::Judge | Role::Master) {
             return Err(ErrorData::invalid_params(
                 "handoff target must be judge or master".to_string(),
@@ -6354,10 +6486,8 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         self.ensure_orchestration_enabled()?;
         let slot = self.resolve_collection(None, true).await?;
         let run_id = loop_core::loop_run_id();
-        let run_log_dir = loop_core::loop_run_log_dir()
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let stop_file = loop_core::loop_stop_file()
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let run_log_dir = loop_core::loop_run_log_dir().map_err(internal_err)?;
+        let stop_file = loop_core::loop_stop_file().map_err(internal_err)?;
         let legacy_anchors = AnchorAnchorStore::new(&self.repo_root);
         let anchor_store = slot
             .anchor_store
@@ -6389,7 +6519,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let report =
             loop_core::run_loop_core(options, Some(backend_ref), anchor_store, &mut commands)
                 .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                .map_err(internal_err)?;
         let failure_trail: Vec<serde_json::Value> = report
             .failure_trail
             .iter()
@@ -6428,8 +6558,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             plan_approval_roles: request.plan_approval_roles.unwrap_or_default(),
         });
         Ok(Json(TeamResponse {
-            team: serde_json::to_value(team)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+            team: serde_json::to_value(team).map_err(internal_err)?,
         }))
     }
 
@@ -6476,11 +6605,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let poll_interval = await_poll_interval(request.poll_interval_ms);
         let deadline = tokio::time::Instant::now() + timeout;
         let started = std::time::Instant::now();
-        let bindings = self
-            .bindings
-            .lock()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .clone();
+        let bindings = self.bindings.lock().map_err(internal_err)?.clone();
         let routing_config = self.routing_config()?;
         let routing_requested = routing_config.is_active()
             || request.tasks.iter().any(|task| {
@@ -6797,7 +6922,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         }
         let existing = runtime
             .status(&team_id)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
             .teammates
             .into_iter()
             .map(|teammate| teammate.name)
@@ -6812,7 +6937,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     definition: definition.clone(),
                 })
                 .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                .map_err(internal_err)?;
             if let Some(reason) = teammate.paused_reason {
                 return Err(ErrorData::internal_error(
                     format!("team.run could not spawn {definition}: {reason}"),
@@ -6845,7 +6970,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     blockers: Vec::new(),
                 })
                 .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                .map_err(internal_err)?;
             runtime
                 .claim_task(TeamTaskClaim {
                     team_id: team_id.to_string(),
@@ -6853,11 +6978,11 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     teammate: definition.clone(),
                 })
                 .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                .map_err(internal_err)?;
             let instruction = format!("Task ID: {}\n\n{}", task_record.id, task.instruction);
             let delegation = runtime
                 .delegation_for_teammate(team_id, &definition, &instruction, None)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                .map_err(internal_err)?;
             let binding = delegation.binding.clone();
             let delegation = if routing
                 .profile_for(&binding)
@@ -6903,7 +7028,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 approved,
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         Ok(())
     }
 
@@ -7085,10 +7210,9 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 definition: request.definition,
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         Ok(Json(TeamSpawnResponse {
-            teammate: serde_json::to_value(teammate)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+            teammate: serde_json::to_value(teammate).map_err(internal_err)?,
         }))
     }
 
@@ -7111,13 +7235,8 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 blockers: request.blockers.unwrap_or_default(),
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        Ok(Json(TeamTaskResponse {
-            task_id: task.id.clone(),
-            status: format!("{:?}", task.status).to_ascii_lowercase(),
-            task: serde_json::to_value(task)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
-        }))
+            .map_err(internal_err)?;
+        Ok(Json(team_task_response(task)?))
     }
 
     #[tool(
@@ -7137,12 +7256,12 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 teammate: request.teammate,
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         Ok(Json(TeamTaskClaimResponse {
             task: task
                 .map(serde_json::to_value)
                 .transpose()
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+                .map_err(internal_err)?,
         }))
     }
 
@@ -7164,13 +7283,8 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 approved: request.approved,
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        Ok(Json(TeamTaskResponse {
-            task_id: task.id.clone(),
-            status: format!("{:?}", task.status).to_ascii_lowercase(),
-            task: serde_json::to_value(task)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
-        }))
+            .map_err(internal_err)?;
+        Ok(Json(team_task_response(task)?))
     }
 
     #[tool(
@@ -7207,9 +7321,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let task_ids = normalize_await_task_ids(&request)?;
         {
             let runtime = self.team_runtime.lock().await;
-            runtime
-                .status(&request.team_id)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            runtime.status(&request.team_id).map_err(internal_err)?;
         }
 
         let timeout = await_timeout(request.timeout_secs);
@@ -7289,9 +7401,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let supervisor = ProcessSupervisor::new(self.process_defaults.registry_dir.clone())
             .with_termination_grace(self.process_defaults.termination_grace)
             .with_max_concurrent_spawns(self.process_defaults.max_concurrent_spawns);
-        let entries = supervisor
-            .entries()
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let entries = supervisor.entries().map_err(internal_err)?;
         Ok(entries
             .into_iter()
             .filter(|entry| {
@@ -7362,7 +7472,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                         resume_packet: request.resume_packet,
                     })
                     .await
-                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+                    .map_err(internal_err)
             } => result?,
             () = ct.cancelled() => {
                 return Err(ErrorData::invalid_request(
@@ -7372,15 +7482,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             }
         };
         Ok(Json(TeamMessageResponse {
-            event: serde_json::to_value(outcome.event)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+            event: serde_json::to_value(outcome.event).map_err(internal_err)?,
             response: outcome.response,
             worker_events: outcome
                 .worker_events
                 .into_iter()
                 .map(serde_json::to_value)
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+                .map_err(internal_err)?,
         }))
     }
 
@@ -7394,12 +7503,9 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
     ) -> Result<Json<TeamResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
         let runtime = self.team_runtime.lock().await;
-        let team = runtime
-            .status(&request.team_id)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let team = runtime.status(&request.team_id).map_err(internal_err)?;
         Ok(Json(TeamResponse {
-            team: serde_json::to_value(team)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+            team: serde_json::to_value(team).map_err(internal_err)?,
         }))
     }
 
@@ -7413,12 +7519,9 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
     ) -> Result<Json<TeamResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
         let mut runtime = self.team_runtime.lock().await;
-        let team = runtime
-            .cleanup(&request.team_id)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let team = runtime.cleanup(&request.team_id).map_err(internal_err)?;
         Ok(Json(TeamResponse {
-            team: serde_json::to_value(team)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+            team: serde_json::to_value(team).map_err(internal_err)?,
         }))
     }
 
@@ -7439,9 +7542,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         if let Some(secs) = request.heartbeat_timeout_secs {
             options = options.with_heartbeat_timeout(Duration::from_secs(secs));
         }
-        let report = runtime
-            .gc(options)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let report = runtime.gc(options).map_err(internal_err)?;
         Ok(Json(TeamGcResponse {
             scanned: report.scanned,
             terminated: report.terminated,
@@ -7461,12 +7562,9 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
     ) -> Result<Json<TeamPresenceResponse>, ErrorData> {
         self.ensure_orchestration_enabled()?;
         let runtime = self.team_runtime.lock().await;
-        let snapshot = runtime
-            .presence(&request.team_id)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let snapshot = runtime.presence(&request.team_id).map_err(internal_err)?;
         Ok(Json(TeamPresenceResponse {
-            presence: serde_json::to_value(snapshot)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+            presence: serde_json::to_value(snapshot).map_err(internal_err)?,
         }))
     }
 
@@ -7501,10 +7599,9 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 team_id: request.team_id,
                 lane,
             })
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         Ok(Json(TeamLaneResponse {
-            lane: serde_json::to_value(summary)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+            lane: serde_json::to_value(summary).map_err(internal_err)?,
         }))
     }
 
@@ -7525,10 +7622,9 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 task_id: request.task_id,
                 task_title: request.task_title,
             })
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         Ok(Json(TeamLaneResponse {
-            lane: serde_json::to_value(summary)
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?,
+            lane: serde_json::to_value(summary).map_err(internal_err)?,
         }))
     }
 
@@ -7549,8 +7645,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .resolve_collection(request.collection.as_deref(), true)
             .await?;
         let out_path = std::path::PathBuf::from(&request.out);
-        std::fs::create_dir_all(&out_path)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        std::fs::create_dir_all(&out_path).map_err(internal_err)?;
 
         // Read all scoped records via paginated scan with track_access = false (no silent cap).
         let mut query = MemoryQuery::new("");
@@ -7560,7 +7655,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .backend
             .scan_scoped_records(query, 256)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         let records_read = records.len();
 
         let opts = aquifer::DreamOptions {
@@ -7574,11 +7669,10 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             &slot.name
         };
 
-        let result = aquifer::dream(&records, &opts, None)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let result = aquifer::dream(&records, &opts, None).map_err(internal_err)?;
 
         aquifer::write_dream_bundle(&result, &opts, &out_path, source_label)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
 
         let mut files = vec![
             out_path.join("manifest.json").display().to_string(),
@@ -7624,14 +7718,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 .map(Into::into)
                 .collect(),
         )
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        .map_err(invalid_params)?;
 
         // Canonical body: title as a heading followed by the skill content.
         let body = format!("# {}\n\n{}", request.title, request.content);
 
         // Stable node_id: same title + content → same hash → idempotent re-store.
         let identity = skill_identity_material(&request.title, &request.content, &procedure)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         let hash = loop_core::stable_content_hash(&identity);
         let node_id = format!("skill:{hash}");
 
@@ -7651,8 +7745,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         }
         self.stamp_server_provenance("mcp:memory.learn", &mut metadata, true);
         let mut warnings = self.check_text_quality(&body)?;
-        insert_skill_procedure_metadata(&mut metadata, &procedure)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        insert_skill_procedure_metadata(&mut metadata, &procedure).map_err(internal_err)?;
 
         // Tags: always include "skill"; append caller-supplied extras without duplicates.
         let mut raw_tags = vec![loop_core::LOOP_SKILL_TAG.to_string()];
@@ -7691,7 +7784,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 relations: Vec::new(),
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
 
         Ok(Json(LearnResponse {
             id: record.id.to_string(),
@@ -7719,11 +7812,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let mut query = MemoryQuery::new("").with_limit(limit);
         query.tags = vec![loop_core::LOOP_SKILL_TAG.to_string()];
         query.track_access = Some(false);
-        let mut hits = slot
-            .backend
-            .find(query)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let mut hits = slot.backend.find(query).await.map_err(internal_err)?;
 
         if by_usage {
             hits.sort_by_key(|h| std::cmp::Reverse(h.record.access_count));
@@ -7736,7 +7825,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 let title = rec.metadata.get("title").cloned();
                 let last_access = rec.last_access.map(|dt| dt.to_rfc3339());
                 let procedure = skill_procedure_from_metadata(&rec.metadata)
-                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+                    .map_err(internal_err)?
                     .map(|procedure| procedure.into_iter().map(Into::into).collect());
                 Ok(SkillHit {
                     id: rec.id.to_string(),
@@ -7785,7 +7874,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             slot.track_savings,
         )
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        .map_err(internal_err)?;
         Ok(Json(response))
     }
 
@@ -7802,42 +7891,36 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         &self,
         Parameters(request): Parameters<LinkRequest>,
     ) -> Result<Json<LinkResponse>, ErrorData> {
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
         let slot = self
-            .resolve_collection(request.collection.as_deref(), true)
+            .resolve_scoped_collection(
+                request.collection.as_deref(),
+                true,
+                req_project,
+                req_user,
+                "memory.link",
+            )
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        enforce_isolation(&slot, req_project, req_user, &[], "memory.link", false)?;
+        let from_node_id = request.from_node_id.trim();
+        let to_node_id = request.to_node_id.trim();
+        if from_node_id.is_empty() || to_node_id.is_empty() {
+            return Err(invalid_params(
+                "memory.link requires non-empty from_node_id and to_node_id",
+            ));
+        }
         let from_record = slot
             .backend
-            .get_node(&request.from_node_id)
+            .get_node(from_node_id)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("source node {:?} not found", request.from_node_id),
-                    None,
-                )
-            })?;
+            .map_err(internal_err)?
+            .ok_or_else(|| invalid_params(format!("source node {from_node_id:?} not found")))?;
         let to_record = slot
             .backend
-            .get_node(&request.to_node_id)
+            .get_node(to_node_id)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("target node {:?} not found", request.to_node_id),
-                    None,
-                )
-            })?;
+            .map_err(internal_err)?
+            .ok_or_else(|| invalid_params(format!("target node {to_node_id:?} not found")))?;
         enforce_record_tenancy(&slot, &from_record, req_project, req_user, "memory.link")?;
         enforce_record_tenancy(&slot, &to_record, req_project, req_user, "memory.link")?;
         let candidate = Relation::new(
@@ -7854,13 +7937,17 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         )?;
         let record = slot
             .backend
-            .link(
-                &request.from_node_id,
+            .link_expected(
+                &from_record.id,
+                from_record.project.as_deref(),
+                from_record.user_id.as_deref(),
                 &request.predicate,
-                &request.to_node_id,
+                &to_record.id,
+                to_record.project.as_deref(),
+                to_record.user_id.as_deref(),
             )
             .await
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            .map_err(invalid_params)?;
         let relations = record
             .relations
             .into_iter()
@@ -7885,42 +7972,26 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         &self,
         Parameters(request): Parameters<RetractRequest>,
     ) -> Result<Json<RetractResponse>, ErrorData> {
-        let slot = self
-            .resolve_collection(request.collection.as_deref(), true)
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
+        let node_id = request.node_id.trim();
+        let (slot, existing) = self
+            .resolve_scoped_node(
+                request.collection.as_deref(),
+                true,
+                req_project,
+                req_user,
+                node_id,
+                "memory.retract",
+            )
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        enforce_isolation(&slot, req_project, req_user, &[], "memory.retract", false)?;
-        let existing = slot
-            .backend
-            .get_node(&request.node_id)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("memory node {:?} not found", request.node_id),
-                    None,
-                )
-            })?;
-        enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.retract")?;
         let confirmed = request.confirm.unwrap_or(false);
         if self.guards.require_confirm_retract_invariant
             && existing.tags.iter().any(|t| t == INVARIANT_TAG)
             && !confirmed
         {
             return Err(ErrorData::invalid_params(
-                format!(
-                    "retracting invariant-tagged node {:?} requires confirm=true",
-                    request.node_id
-                ),
+                format!("retracting invariant-tagged node {node_id:?} requires confirm=true"),
                 None,
             ));
         }
@@ -7930,26 +8001,24 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         {
             return Err(ErrorData::invalid_params(
                 format!(
-                    "retracting node {:?} owned by agent {owner:?} requires confirm=true",
-                    request.node_id
+                    "retracting node {node_id:?} owned by agent {owner:?} requires confirm=true"
                 ),
                 None,
             ));
         }
         let report = slot
             .backend
-            .retract_with_details(
-                &request.node_id,
+            .retract_expected(
+                &existing.id,
+                existing.project.as_deref(),
+                existing.user_id.as_deref(),
                 request.reason.as_deref(),
                 request.superseded_by.as_deref(),
             )
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
             .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("memory node {:?} not found", request.node_id),
-                    None,
-                )
+                ErrorData::invalid_params(format!("memory node {node_id:?} not found"), None)
             })?;
         self.record_op_telemetry(
             &slot,
@@ -7979,20 +8048,17 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         &self,
         Parameters(request): Parameters<ForgetRequest>,
     ) -> Result<Json<ForgetResponse>, ErrorData> {
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
         let slot = self
-            .resolve_collection(request.collection.as_deref(), true)
+            .resolve_scoped_collection(
+                request.collection.as_deref(),
+                true,
+                req_project,
+                req_user,
+                "memory.forget",
+            )
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        enforce_isolation(&slot, req_project, req_user, &[], "memory.forget", false)?;
         if !self.guards.allow_forget {
             return Err(ErrorData::invalid_params(
                 "memory.forget is disabled by [memory.guards].allow_forget = false",
@@ -8008,26 +8074,32 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 None,
             ));
         }
-        if let Some(existing) = slot
-            .backend
-            .get_node(&request.node_id)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-        {
-            enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.forget")?;
-        } else {
-            return Ok(Json(ForgetResponse {
-                node_id: request.node_id,
-                deleted_points: 0,
-                scrubbed_artifacts: 0,
-                audit_recorded: false,
-            }));
+        let node_id = request.node_id.trim();
+        if node_id.is_empty() {
+            return Err(invalid_params("memory.forget requires a non-empty node_id"));
         }
+        let existing =
+            if let Some(existing) = slot.backend.get_node(node_id).await.map_err(internal_err)? {
+                enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.forget")?;
+                existing
+            } else {
+                return Ok(Json(ForgetResponse {
+                    node_id: node_id.to_string(),
+                    deleted_points: 0,
+                    scrubbed_artifacts: 0,
+                    audit_recorded: false,
+                }));
+            };
         let report = slot
             .backend
-            .forget(&request.node_id, &request.reason)
+            .forget_expected(
+                &existing.id,
+                existing.project.as_deref(),
+                existing.user_id.as_deref(),
+                &request.reason,
+            )
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         Ok(Json(ForgetResponse {
             node_id: report.node_id,
             deleted_points: report.deleted_points,
@@ -8049,42 +8121,30 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         &self,
         Parameters(request): Parameters<MarkUsedRequest>,
     ) -> Result<Json<MarkUsedResponse>, ErrorData> {
-        let slot = self
-            .resolve_collection(request.collection.as_deref(), true)
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
+        let node_id = request.node_id.trim();
+        let (slot, existing) = self
+            .resolve_scoped_node(
+                request.collection.as_deref(),
+                true,
+                req_project,
+                req_user,
+                node_id,
+                "memory.mark_used",
+            )
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        enforce_isolation(&slot, req_project, req_user, &[], "memory.mark_used", false)?;
-        let existing = slot
-            .backend
-            .get_node(&request.node_id)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("memory node {:?} not found", request.node_id),
-                    None,
-                )
-            })?;
-        enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.mark_used")?;
         let record = slot
             .backend
-            .mark_used(&request.node_id)
+            .mark_used_expected(
+                &existing.id,
+                existing.project.as_deref(),
+                existing.user_id.as_deref(),
+            )
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
             .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("memory node {:?} not found", request.node_id),
-                    None,
-                )
+                ErrorData::invalid_params(format!("memory node {node_id:?} not found"), None)
             })?;
         self.record_op_telemetry(
             &slot,
@@ -8113,35 +8173,25 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         &self,
         Parameters(request): Parameters<AnnotateRequest>,
     ) -> Result<Json<AnnotateResponse>, ErrorData> {
-        let slot = self
-            .resolve_collection(request.collection.as_deref(), true)
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
+        let (slot, existing) = self
+            .resolve_scoped_node(
+                request.collection.as_deref(),
+                true,
+                req_project,
+                req_user,
+                &request.node_id,
+                "memory.annotate",
+            )
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        enforce_isolation(&slot, req_project, req_user, &[], "memory.annotate", false)?;
-        let existing = slot
-            .backend
-            .get_node(&request.node_id)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("memory node {:?} not found", request.node_id),
-                    None,
-                )
-            })?;
-        enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.annotate")?;
-        let annotation = update_record_v2_ext_on_files(&slot, existing.id.as_str(), |metadata| {
-            aquifer::v2_ext::record_annotation(metadata, request.body, request.author)
-        })?;
+        let body = request.body;
+        let author = request.author;
+        let annotation =
+            update_record_v2_ext_on_files(&slot, existing.id.as_str(), move |metadata| {
+                aquifer::v2_ext::record_annotation(metadata, body, author)
+            })
+            .await?;
         self.record_op_telemetry(
             &slot,
             "memory.annotate",
@@ -8173,35 +8223,24 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         &self,
         Parameters(request): Parameters<FeedbackRequest>,
     ) -> Result<Json<FeedbackResponse>, ErrorData> {
-        let slot = self
-            .resolve_collection(request.collection.as_deref(), true)
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
+        let (slot, existing) = self
+            .resolve_scoped_node(
+                request.collection.as_deref(),
+                true,
+                req_project,
+                req_user,
+                &request.node_id,
+                "memory.feedback",
+            )
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        enforce_isolation(&slot, req_project, req_user, &[], "memory.feedback", false)?;
-        let existing = slot
-            .backend
-            .get_node(&request.node_id)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("memory node {:?} not found", request.node_id),
-                    None,
-                )
-            })?;
-        enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.feedback")?;
-        let ext = update_record_v2_ext_on_files(&slot, existing.id.as_str(), |metadata| {
-            aquifer::v2_ext::record_feedback(metadata, request.kind, request.reason)
-        })?;
+        let kind = request.kind;
+        let reason = request.reason;
+        let ext = update_record_v2_ext_on_files(&slot, existing.id.as_str(), move |metadata| {
+            aquifer::v2_ext::record_feedback(metadata, kind, reason)
+        })
+        .await?;
         self.record_op_telemetry(
             &slot,
             "memory.feedback",
@@ -8231,7 +8270,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
         let report = aquifer::okf_validate_bundle(std::path::Path::new(&request.root))
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            .map_err(invalid_params)?;
         Ok(Json(report))
     }
 
@@ -8253,21 +8292,54 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .await?;
         let project = effective_project(request.project, slot.default_project.as_deref());
         enforce_isolation(&slot, Some(&project), None, &[], "okf.export", false)?;
-        let mut query =
-            MemoryQuery::new("").with_limit(request.limit.unwrap_or(500).clamp(1, 5_000));
+        let limit = request.limit.unwrap_or(500).clamp(1, 5_000);
+        let mut query = MemoryQuery::new("");
         query.track_access = Some(false);
         query.with_annotations = false;
         apply_project_scope(&mut query, &project);
-        let hits = slot
+        let mut raw_records = slot
             .backend
-            .find(query)
+            .scan_scoped_records(query, 256)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let records: Vec<MemoryRecord> = hits.into_iter().map(|hit| hit.record).collect();
+            .map_err(internal_err)?;
+        let mut chunk_member_ids = std::collections::HashSet::new();
+        for record in &mut raw_records {
+            aquifer::v2_ext::strip_annotations_from_metadata(&mut record.metadata);
+            aquifer::v2_ext::validate_v2_ext_for_export(&record.metadata)
+                .map_err(invalid_params)?;
+            let is_chunk_member = record.metadata.contains_key("parent_node")
+                || (record.metadata.contains_key("chunk_index")
+                    && record
+                        .metadata
+                        .get("chunk_count")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .is_some_and(|n| n > 1));
+            if is_chunk_member {
+                chunk_member_ids.insert(record.id.clone());
+            }
+        }
+        let (mut logical_records, stats) = aquifer::reconstruct_parent_chunks(raw_records);
+        logical_records.sort_by(|a, b| {
+            (std::cmp::Reverse(a.created_at), &a.node_id, &a.id).cmp(&(
+                std::cmp::Reverse(b.created_at),
+                &b.node_id,
+                &b.id,
+            ))
+        });
+        logical_records.truncate(limit);
+        let kept_reconstructed = logical_records
+            .iter()
+            .filter(|r| chunk_member_ids.contains(&r.id))
+            .count();
         let dry_run = request.dry_run.unwrap_or(false);
-        let report =
-            aquifer::okf_export_bundle(std::path::Path::new(&request.root), &records, dry_run)
-                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let mut report = aquifer::okf_export_bundle(
+            std::path::Path::new(&request.root),
+            &logical_records,
+            dry_run,
+        )
+        .map_err(invalid_params)?;
+        report.reconstructed_parents = report.reconstructed_parents.max(kept_reconstructed);
+        report.skipped_chunks = report.skipped_chunks.max(stats.skipped_chunks);
         if !dry_run {
             self.record_op_telemetry(
                 &slot,
@@ -8302,7 +8374,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         enforce_isolation(&slot, Some(&project), None, &[], "okf.import", !dry_run)?;
         let (records, report) =
             aquifer::okf_import_bundle(std::path::Path::new(&request.root), Some(project.as_str()))
-                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+                .map_err(invalid_params)?;
         if !dry_run {
             for record in records {
                 enforce_isolation(
@@ -8339,10 +8411,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     evidence_ref: record.evidence_ref,
                     supersedes_id: record.supersedes_id,
                 };
-                slot.backend
-                    .store(store_mem)
-                    .await
-                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                slot.backend.store(store_mem).await.map_err(internal_err)?;
             }
             self.record_op_telemetry(&slot, "okf.import", None, Some(&project), 0, None);
         }
@@ -8365,7 +8434,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             std::path::Path::new(&request.root),
             std::path::Path::new(&request.path),
         )
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        .map_err(invalid_params)?;
         Ok(Json(verification))
     }
 
@@ -8378,36 +8447,22 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         &self,
         Parameters(request): Parameters<NeighborsRequest>,
     ) -> Result<Json<NeighborsResponse>, ErrorData> {
-        let slot = self
-            .resolve_collection(request.collection.as_deref(), false)
-            .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        enforce_isolation(&slot, req_project, req_user, &[], "memory.neighbors", false)?;
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
         let hops = request
             .hops
             .unwrap_or(aquifer::DEFAULT_GRAPH_HOPS)
             .clamp(1, aquifer::MAX_GRAPH_HOPS);
-        let seed = slot
-            .backend
-            .get_node(&request.node_id)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("memory node {:?} not found", request.node_id),
-                    None,
-                )
-            })?;
-        enforce_record_tenancy(&slot, &seed, req_project, req_user, "memory.neighbors")?;
+        let (slot, seed) = self
+            .resolve_scoped_node(
+                request.collection.as_deref(),
+                false,
+                req_project,
+                req_user,
+                &request.node_id,
+                "memory.neighbors",
+            )
+            .await?;
 
         let mut scope_query = MemoryQuery::new("");
         scope_query.project = req_project
@@ -8423,7 +8478,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .backend
             .scan_scoped_records(scope_query, 256)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         if !records.iter().any(|r| r.node_id == seed.node_id) {
             records.push(seed.clone());
         }
@@ -8464,16 +8519,8 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
         enforce_isolation(
             &slot,
             req_project,
@@ -8498,7 +8545,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .backend
             .scan_scoped_records(scope_query, 256)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         let by_id: HashMap<&str, &aquifer::MemoryRecord> =
             records.iter().map(|r| (r.id.as_str(), r)).collect();
         let by_node: HashMap<&str, &aquifer::MemoryRecord> =
@@ -8637,16 +8684,8 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let slot = self
             .resolve_collection(request.collection.as_deref(), false)
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
         enforce_isolation(
             &slot,
             req_project,
@@ -8660,16 +8699,16 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .or_else(|| slot.default_project.clone());
         let store = SessionStore::new(slot.backend.clone())
             .with_namespace(namespace.as_deref())
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+            .map_err(invalid_params)?;
         let sessions: Vec<SessionListItem> = store
-            .list(aquifer::SessionListFilter {
+            .list_with_node_ids(aquifer::SessionListFilter {
                 namespace,
                 user_id: req_user.map(str::to_string),
                 session_id: request.session_id,
                 task_id: request.task_id,
             })
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
             .into_iter()
             .map(SessionListItem::from)
             .collect();
@@ -8694,16 +8733,8 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let slot = self
             .resolve_collection(request.collection.as_deref(), !read_only)
             .await?;
-        let req_project = request
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let req_user = request
-            .user_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let req_project = trimmed_non_empty(request.project.as_deref());
+        let req_user = trimmed_non_empty(request.user_id.as_deref());
         enforce_isolation(
             &slot,
             req_project,
@@ -8722,12 +8753,9 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         );
         let store = SessionStore::new(slot.backend.clone())
             .with_namespace(namespace.as_deref())
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        let loaded = store
-            .load(&key)
-            .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let Some(session) = loaded else {
+            .map_err(invalid_params)?;
+        let loaded = store.load_with_node_id(&key).await.map_err(internal_err)?;
+        let Some((session, node_id)) = loaded else {
             return Ok(Json(MemorySessionLifecycleResponse {
                 action: request.action,
                 session_id: request.session_id,
@@ -8739,7 +8767,6 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                 archived: false,
             }));
         };
-        let node_id = key.node_id();
         let entry_count = session.entry_count();
         let updated_at = Some(session.updated_at.to_rfc3339());
         match request.action {
@@ -8768,12 +8795,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     .reason
                     .as_deref()
                     .unwrap_or("governed session archive");
-                let archived = slot
-                    .backend
-                    .retract_with_details(&node_id, Some(reason), None)
+                let archived_session = store
+                    .archive(&key, Some(reason))
                     .await
-                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-                    .is_some();
+                    .map_err(internal_err)?;
+                let (archived, archived_node_id) = match archived_session {
+                    Some((_, archived_node_id)) => (true, archived_node_id),
+                    None => (false, node_id),
+                };
                 Ok(Json(MemorySessionLifecycleResponse {
                     action: request.action,
                     session_id: request.session_id,
@@ -8782,7 +8811,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
                     } else {
                         "missing".to_string()
                     },
-                    node_id: Some(node_id),
+                    node_id: Some(archived_node_id),
                     updated_at,
                     entry_count: Some(entry_count),
                     resumed: false,
@@ -8819,18 +8848,14 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .as_deref()
             .map(chrono::DateTime::parse_from_rfc3339)
             .transpose()
-            .map_err(|error| {
-                ErrorData::invalid_params(format!("invalid since timestamp: {error}"), None)
-            })?
+            .map_err(|error| invalid_params(format!("invalid since timestamp: {error}")))?
             .map(|dt| dt.with_timezone(&chrono::Utc));
         let until = request
             .until
             .as_deref()
             .map(chrono::DateTime::parse_from_rfc3339)
             .transpose()
-            .map_err(|error| {
-                ErrorData::invalid_params(format!("invalid until timestamp: {error}"), None)
-            })?
+            .map_err(|error| invalid_params(format!("invalid until timestamp: {error}")))?
             .map(|dt| dt.with_timezone(&chrono::Utc));
         if let (Some(s), Some(u)) = (since, until)
             && s > u
@@ -8860,7 +8885,7 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
             .backend
             .find(query)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .map_err(internal_err)?
             .into_iter()
             .filter(|hit| since.is_none_or(|dt| hit.record.created_at >= dt))
             .filter(|hit| until.is_none_or(|dt| hit.record.created_at <= dt))
@@ -8962,15 +8987,13 @@ impl MemoryServer {
             return Ok((tags.to_vec(), Vec::new()));
         }
         let schema = to_aquifer_tag_schema(&policy.tag_schema);
-        let outcome = aquifer::apply_tag_schema(tags, &schema)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let outcome = aquifer::apply_tag_schema(tags, &schema).map_err(invalid_params)?;
         Ok((outcome.tags, outcome.warnings))
     }
 
     fn check_text_quality(&self, content: &str) -> Result<Vec<String>, ErrorData> {
         let policy = to_aquifer_text_policy(self.degraded_text_policy);
-        aquifer::enforce_text_quality(content, policy)
-            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+        aquifer::enforce_text_quality(content, policy).map_err(invalid_params)
     }
     fn canonical_tool_name<'a>(&self, name: &'a str) -> &'a str {
         if self.tool_router.has_route(name) {
@@ -9704,203 +9727,24 @@ fn sqlite_path(root: &str) -> PathBuf {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RegisteredTool {
-    name: &'static str,
-    description: &'static str,
+fn internal_err(error: impl std::fmt::Display) -> ErrorData {
+    ErrorData::internal_error(error.to_string(), None)
 }
 
-fn tool_registry() -> &'static [RegisteredTool] {
-    &[
-        RegisteredTool {
-            name: "memory.collections",
-            description: "List configured collections with access policies and default projects.",
-        },
-        RegisteredTool {
-            name: "memory.find",
-            description: "WHEN TO CALL: targeted lookup (pass project, task_id, latest_only=true). DO NOT CALL: chat dumps or textbook facts.",
-        },
-        RegisteredTool {
-            name: "memory.store",
-            description: "WHEN TO CALL: durable atomic learning <=1,500 chars (pass project, tags, task_id). DO NOT CALL: secrets, transcripts, or replacements.",
-        },
-        RegisteredTool {
-            name: "memory.revise",
-            description: "WHEN TO CALL: supersede/correct exact node (project, node_id, expected_generation_id, request_id, task_id). DO NOT CALL: brand-new facts.",
-        },
-        RegisteredTool {
-            name: "memory.history",
-            description: "WHEN TO CALL: inspect accepted revisions of an exact node_id before revising or auditing drift.",
-        },
-        RegisteredTool {
-            name: "memory.answer",
-            description: "WHEN TO CALL: answer one bounded question from committed memory with node_id citations.",
-        },
-        RegisteredTool {
-            name: "memory.context",
-            description: "WHEN TO CALL: start of non-trivial task/bug/arch/resume (pass project, task_id). DO NOT CALL: trivial acks or already-injected steps.",
-        },
-        RegisteredTool {
-            name: "memory.anchor.get",
-            description: "Read the current session anchor from local storage before resuming work.",
-        },
-        RegisteredTool {
-            name: "memory.anchor.set",
-            description: "Save the current task, plan pointer, decisions, and next step as a session anchor.",
-        },
-        RegisteredTool {
-            name: "memory.session.checkpoint",
-            description: "Checkpoint a resumable OCF session before yielding to another agent.",
-        },
-        RegisteredTool {
-            name: "memory.session.resume",
-            description: "Resume a committed OCF session by user_id/session_id/task_id without matching agent_id.",
-        },
-        RegisteredTool {
-            name: "memory.link",
-            description: "Add a direct node:<from> -(predicate)-> node:<to> relation between two active records.",
-        },
-        RegisteredTool {
-            name: "memory.retract",
-            description: "Retract a memory node with optional reason and superseded_by reference.",
-        },
-        RegisteredTool {
-            name: "memory.forget",
-            description: "Permanently delete a non-managed memory node when allow_forget is enabled.",
-        },
-        RegisteredTool {
-            name: "memory.mark_used",
-            description: "Increment useful_count for a recalled memory node that proved helpful.",
-        },
-        RegisteredTool {
-            name: "memory.annotate",
-            description: "WHEN TO CALL: attach an untrusted local annotation inside metadata[\"artesian.v2.ext\"] (excluded from memory.find unless with_annotations=true).",
-        },
-        RegisteredTool {
-            name: "memory.feedback",
-            description: "WHEN TO CALL: record up/down feedback with an optional structured reason label on an existing memory node.",
-        },
-        RegisteredTool {
-            name: "okf.validate",
-            description: "WHEN TO CALL: validate an OKF v0.3 bundle directory for schema, status, trust tier, freshness, and symlink safety.",
-        },
-        RegisteredTool {
-            name: "okf.export",
-            description: "WHEN TO CALL: export scoped memories to an OKF v0.3 bundle directory reconstructing multi-chunk parents.",
-        },
-        RegisteredTool {
-            name: "okf.import",
-            description: "WHEN TO CALL: import an OKF v0.3 bundle directory into a scoped collection (supports dry_run=true).",
-        },
-        RegisteredTool {
-            name: "okf.verify",
-            description: "WHEN TO CALL: verify one concept inside an OKF v0.3 bundle for validity, trust tier, freshness, and supersession.",
-        },
-        RegisteredTool {
-            name: "memory.neighbors",
-            description: "WHEN TO CALL: explore scoped bidirectional graph neighbors around a memory node up to 3 hops.",
-        },
-        RegisteredTool {
-            name: "memory.timeline_chain",
-            description: "WHEN TO CALL: trace a multi-hop supersedes_id/superseded_by/revision_of/derived_from history chain.",
-        },
-        RegisteredTool {
-            name: "memory.session.list",
-            description: "WHEN TO CALL: list governed session checkpoints within the caller's authorized scope.",
-        },
-        RegisteredTool {
-            name: "memory.session.lifecycle",
-            description: "WHEN TO CALL: check status, resume, or non-destructively archive a governed session checkpoint.",
-        },
-        RegisteredTool {
-            name: "memory.timeline",
-            description: "List memories ordered chronologically (newest first) within a project and time window.",
-        },
-        RegisteredTool {
-            name: "memory.upkeep.status",
-            description: "Inspect autonomous memory upkeep configuration and last persisted run status.",
-        },
-        RegisteredTool {
-            name: "agents.list",
-            description: "List reachable configured agent CLIs and available models.",
-        },
-        RegisteredTool {
-            name: "orchestrate.delegate",
-            description: "Delegate a bounded subtask to a configured supervised role agent.",
-        },
-        RegisteredTool {
-            name: "orchestrate.bind",
-            description: "Bind an orchestration role to a reachable agent model for this session.",
-        },
-        RegisteredTool {
-            name: "orchestrate.status",
-            description: "Check the status and result of a delegated orchestration task.",
-        },
-        RegisteredTool {
-            name: "orchestrate.handoff",
-            description: "Hand results to judge or master for orchestration follow-up.",
-        },
-        RegisteredTool {
-            name: "orchestrate.loop",
-            description: "Run the Artesian agentic loop: recall, act (worker), verify (goal), commit skill/spec/invariant.",
-        },
-        RegisteredTool {
-            name: "team.create",
-            description: "Create a Flume agent team topology in orchestrate or full mode.",
-        },
-        RegisteredTool {
-            name: "team.run",
-            description: "Atomic blocking multi-worker fan-out; returns bounded results after every task reaches done or blocked.",
-        },
-        RegisteredTool {
-            name: "team.spawn",
-            description: "Spawn a defined teammate; for multi-worker work prefer one team.run call.",
-        },
-        RegisteredTool {
-            name: "team.task.add",
-            description: "Add a team task; for fan-out use team.run, otherwise immediately block on team.task.await.",
-        },
-        RegisteredTool {
-            name: "team.task.await",
-            description: "Blocking, heartbeated wait for one or more team tasks to finish; keeps the client request active and interruptible.",
-        },
-        RegisteredTool {
-            name: "team.task.claim",
-            description: "Atomically claim an eligible team task with plan gate checks.",
-        },
-        RegisteredTool {
-            name: "team.task.complete",
-            description: "Complete or block a team task through judge or master review.",
-        },
-        RegisteredTool {
-            name: "team.message",
-            description: "Post ASK, RESULT, REVIEW, or DONE messages to the EventEnvelope pool.",
-        },
-        RegisteredTool {
-            name: "team.status",
-            description: "Inspect a non-blocking team snapshot; use team.task.await to block on teammate completion.",
-        },
-        RegisteredTool {
-            name: "team.presence",
-            description: "Live presence snapshot: which lane/agent is active on what task, load vs. cap.",
-        },
-        RegisteredTool {
-            name: "team.lane.add",
-            description: "Register a specialist lane with a contract (scope, non-goals, budget, handoff).",
-        },
-        RegisteredTool {
-            name: "team.lane.assign",
-            description: "Assign a task to a lane, enforcing dedup and budget across all lanes.",
-        },
-        RegisteredTool {
-            name: "team.cleanup",
-            description: "Clean up tracked teammate process groups and mark a team cleaned up.",
-        },
-        RegisteredTool {
-            name: "team.gc",
-            description: "Garbage-collect orphaned, expired, or hung teammate process groups across the registry.",
-        },
-    ]
+fn invalid_params(message: impl std::fmt::Display) -> ErrorData {
+    ErrorData::invalid_params(message.to_string(), None)
+}
+
+fn trimmed_non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn team_task_response(task: headrace::Task) -> Result<TeamTaskResponse, ErrorData> {
+    Ok(TeamTaskResponse {
+        task_id: task.id.clone(),
+        status: format!("{:?}", task.status).to_ascii_lowercase(),
+        task: serde_json::to_value(task).map_err(internal_err)?,
+    })
 }
 
 fn normalize_await_task_ids(request: &TeamTaskAwaitRequest) -> Result<Vec<String>, ErrorData> {
@@ -10094,7 +9938,7 @@ fn routing_candidates<'a>(
     for definition in definitions {
         let binding = runtime
             .resolve_binding_for_definition(definition)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+            .map_err(internal_err)?;
         let profile = routing.profile_for(&binding);
         if !required_capabilities.is_empty() {
             let Some(profile) = profile else { continue };
@@ -10140,9 +9984,7 @@ fn select_routing_candidate<'a>(
                 .total_cmp(&candidate_score(right, routing, experience))
                 .then_with(|| right.definition.name.cmp(&left.definition.name))
         })
-        .ok_or_else(|| {
-            ErrorData::internal_error("routing candidate set was empty".to_string(), None)
-        })
+        .ok_or_else(|| internal_err("routing candidate set was empty".to_string()))
 }
 
 fn candidate_score(
@@ -10217,7 +10059,7 @@ fn matching_team_run_definitions<'a>(
         })
         .map(Role::from_str)
         .transpose()
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        .map_err(invalid_params)?;
     let matches = definitions
         .iter()
         .filter(|definition| {
@@ -10288,7 +10130,7 @@ fn resolve_team_run_definition(
         })
         .map(Role::from_str)
         .transpose()
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        .map_err(invalid_params)?;
 
     let matches = definitions
         .iter()
@@ -10422,10 +10264,8 @@ async fn load_await_tasks(
         let task = task_store
             .get(task_id)
             .await
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(format!("team task not found: {task_id}"), None)
-            })?;
+            .map_err(internal_err)?
+            .ok_or_else(|| invalid_params(format!("team task not found: {task_id}")))?;
         tasks.push(task);
     }
     Ok(tasks)
@@ -10491,8 +10331,7 @@ fn bounded_task_value(
     task: Task,
     max_output_chars: Option<usize>,
 ) -> Result<serde_json::Value, ErrorData> {
-    let mut value = serde_json::to_value(task)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+    let mut value = serde_json::to_value(task).map_err(internal_err)?;
     if let Some(description) = value
         .get("description")
         .and_then(serde_json::Value::as_str)
@@ -10580,15 +10419,14 @@ async fn resolve_revision_node_agent(
     if node.agent_id.is_some() || matches!(node.scope, Some(MemoryScope::Agent)) {
         return node;
     }
-    if let Ok(Some(existing)) = backend.get_node(&node.node_id).await {
-        if existing.project == node.project
-            && existing.scope == node.scope
-            && existing.session_id == node.session_id
-            && existing.task_id == node.task_id
-            && existing.user_id == node.user_id
-        {
-            node.agent_id = existing.agent_id;
-        }
+    if let Ok(Some(existing)) = backend.get_node(&node.node_id).await
+        && existing.project == node.project
+        && existing.scope == node.scope
+        && existing.session_id == node.session_id
+        && existing.task_id == node.task_id
+        && existing.user_id == node.user_id
+    {
+        node.agent_id = existing.agent_id;
     }
     node
 }
@@ -12692,5 +12530,495 @@ mod tests {
             record.metadata.get("okf_type").map(String::as_str),
             Some("Decision")
         );
+    }
+
+    #[test]
+    fn enforce_record_tenancy_rejects_namespaced_vs_flat_mismatch() {
+        let dir = artesian_test_support::TempDir::new("mcp-tenancy-ns-flat");
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let server = MemoryServer::with_backend(backend);
+        let slot = server.default_slot();
+
+        let mut flat = MemoryRecord::new(
+            aquifer::MemoryId::new("flat-1"),
+            "node:flat-1",
+            "flat project secret",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        flat.project = Some("other".to_string());
+        flat.user_id = Some("alice".to_string());
+
+        assert!(
+            enforce_record_tenancy(
+                slot,
+                &flat,
+                Some("collection/alice/personal/work"),
+                Some("alice"),
+                "memory.retract",
+            )
+            .is_err(),
+            "namespaced request must not authorize flat project record"
+        );
+    }
+
+    #[tokio::test]
+    async fn forget_rejects_padded_id_belonging_to_other_project() {
+        let dir = artesian_test_support::TempDir::new("mcp-forget-trimmed");
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let server = MemoryServer::with_backend(backend.clone());
+
+        let mut mem = StoreMemory::atom("protected B record");
+        mem.node_id = Some("node:x".to_string());
+        mem.project = Some("proj-b".to_string());
+        backend.store(mem).await.unwrap();
+
+        let res = server
+            .memory_forget(Parameters(ForgetRequest {
+                node_id: " node:x ".to_string(),
+                reason: "cross-tenant attempt".to_string(),
+                project: Some("proj-a".to_string()),
+                user_id: None,
+                collection: None,
+                confirm: Some(true),
+            }))
+            .await;
+        assert!(
+            res.is_err(),
+            "padded ID must be trimmed before tenancy check"
+        );
+        assert!(backend.get_node("node:x").await.unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_ext_update_skips_symlinked_dirs_and_verifies_record_id() {
+        let dir = artesian_test_support::TempDir::new("mcp-v2ext-sym");
+        let outside = artesian_test_support::TempDir::new("mcp-v2ext-outside");
+        let memory_dir = dir.path().join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+
+        let ext_rec = MemoryRecord::new(
+            aquifer::MemoryId::new("ext-rec"),
+            "node:ext-rec",
+            "outside",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        std::fs::write(
+            outside.path().join("ext-rec.md"),
+            aquifer::files_render_record(&ext_rec).unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), memory_dir.join("symdir")).unwrap();
+        assert!(find_files_record_path(&memory_dir, "ext-rec").is_none());
+
+        let wrong_rec = MemoryRecord::new(
+            aquifer::MemoryId::new("actual-id"),
+            "node:wrong",
+            "wrong id",
+            Vec::new(),
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        std::fs::write(
+            memory_dir.join("expected-id.md"),
+            aquifer::files_render_record(&wrong_rec).unwrap(),
+        )
+        .unwrap();
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let mut slot = MemoryServer::with_backend(backend).default_slot().clone();
+        slot.headwater_root = Some(dir.path().to_path_buf());
+        let res = update_record_v2_ext_on_files(&slot, "expected-id", |meta| {
+            aquifer::v2_ext::record_annotation(meta, "note", None)
+        })
+        .await;
+        assert!(res.is_err(), "mismatched parsed record.id must be rejected");
+    }
+
+    #[tokio::test]
+    async fn b1_cross_tenant_node_id_vs_physical_id_collision_is_isolated() {
+        let dir = artesian_test_support::TempDir::new("mcp-b1-collision");
+        let memory_dir = dir.path().join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+
+        let mut rec_a = MemoryRecord::new(
+            aquifer::MemoryId::new("collide-id"),
+            "node:foo-a",
+            "tenant A record",
+            vec!["fact".to_string()],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        rec_a.project = Some("tenant-a".to_string());
+        rec_a.user_id = Some("alice".to_string());
+        rec_a.created_at = chrono::Utc::now() - chrono::Duration::seconds(10);
+
+        let mut rec_b = MemoryRecord::new(
+            aquifer::MemoryId::new("b-phys-id"),
+            "collide-id",
+            "tenant B record",
+            vec!["fact".to_string()],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        rec_b.project = Some("tenant-b".to_string());
+        rec_b.user_id = Some("bob".to_string());
+        rec_b.created_at = chrono::Utc::now();
+
+        let mut target_a = MemoryRecord::new(
+            aquifer::MemoryId::new("target-a-phys"),
+            "node:target-a",
+            "tenant A target",
+            vec!["fact".to_string()],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        target_a.project = Some("tenant-a".to_string());
+        target_a.user_id = Some("alice".to_string());
+
+        for rec in [&rec_a, &rec_b, &target_a] {
+            std::fs::write(
+                memory_dir.join(format!("{}.md", rec.id)),
+                aquifer::files_render_record(rec).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let mut server = MemoryServer::with_backend(backend.clone());
+        server.guards.allow_forget = true;
+
+        // mark_used on "collide-id" scoped to tenant-a must touch ONLY tenant-a's record.
+        let Json(marked) = server
+            .memory_mark_used(Parameters(MarkUsedRequest {
+                collection: None,
+                project: Some("tenant-a".to_string()),
+                user_id: Some("alice".to_string()),
+                node_id: "collide-id".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(marked.node_id, "node:foo-a");
+        assert_eq!(marked.useful_count, 1);
+        let b_after_mark = backend.get_node("b-phys-id").await.unwrap().unwrap();
+        assert_eq!(b_after_mark.useful_count, 0);
+
+        // link from "collide-id" to "node:target-a" scoped to tenant-a must touch ONLY tenant-a.
+        let Json(linked) = server
+            .memory_link(Parameters(LinkRequest {
+                collection: None,
+                project: Some("tenant-a".to_string()),
+                user_id: Some("alice".to_string()),
+                from_node_id: "collide-id".to_string(),
+                predicate: "extends".to_string(),
+                to_node_id: "node:target-a".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(linked.node_id, "node:foo-a");
+        let b_after_link = backend.get_node("b-phys-id").await.unwrap().unwrap();
+        assert!(b_after_link.relations.is_empty());
+
+        // forget "collide-id" scoped to tenant-a must delete ONLY tenant-a's record.
+        let Json(forgotten) = server
+            .memory_forget(Parameters(ForgetRequest {
+                collection: None,
+                project: Some("tenant-a".to_string()),
+                user_id: Some("alice".to_string()),
+                node_id: "collide-id".to_string(),
+                reason: "tenant-a cleanup".to_string(),
+                confirm: Some(true),
+            }))
+            .await
+            .unwrap();
+        assert!(forgotten.deleted_points >= 1);
+        assert!(backend.get_node("collide-id").await.unwrap().is_some());
+        let remaining_b = backend.get_node("b-phys-id").await.unwrap().unwrap();
+        assert_eq!(remaining_b.project.as_deref(), Some("tenant-b"));
+        assert_eq!(remaining_b.node_id, "collide-id");
+    }
+
+    #[tokio::test]
+    async fn b2_session_archive_isolates_namespaces_and_retires_legacy_checkpoint() {
+        use sha2::{Digest, Sha256};
+
+        let dir = artesian_test_support::TempDir::new("mcp-b2-session-archive");
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let server = MemoryServer::with_backend(backend.clone());
+
+        let ns_a = "collection/alice/work/orgA/general";
+        let ns_b = "collection/alice/work/orgB/general";
+        let key = SessionKey::new(
+            Some("alice".to_string()),
+            Some("sess-shared".to_string()),
+            Some("T-1".to_string()),
+        );
+
+        let store_a = SessionStore::new(backend.clone())
+            .with_namespace(Some(ns_a))
+            .unwrap();
+        let store_b = SessionStore::new(backend.clone())
+            .with_namespace(Some(ns_b))
+            .unwrap();
+
+        let make_session = |entry: &str, updated_at: chrono::DateTime<chrono::Utc>| {
+            let mut s = aquifer::Session::new(
+                key.clone(),
+                serde_json::json!({}),
+                serde_json::json!({}),
+                serde_json::json!({"entries": [{"text": entry}]}),
+                vec![],
+            );
+            s.updated_at = updated_at;
+            s
+        };
+
+        let t0 = chrono::Utc::now() - chrono::Duration::seconds(120);
+        let t1 = chrono::Utc::now() - chrono::Duration::seconds(60);
+        let t2 = chrono::Utc::now();
+
+        // Store an older active legacy-ID checkpoint directly in orgA.
+        let mut legacy_hasher = Sha256::new();
+        legacy_hasher.update(b"alice");
+        legacy_hasher.update([0]);
+        legacy_hasher.update(b"sess-shared");
+        legacy_hasher.update([0]);
+        legacy_hasher.update(b"T-1");
+        let legacy_node_id = format!("session:{:x}", legacy_hasher.finalize());
+        let legacy_session_json = serde_json::to_string(&make_session("legacy-orgA", t0)).unwrap();
+        let mut legacy_mem = StoreMemory::atom(legacy_session_json);
+        legacy_mem.node_id = Some(legacy_node_id.clone());
+        legacy_mem.scope = Some(aquifer::MemoryScope::Session);
+        legacy_mem.project = Some(ns_a.to_string());
+        legacy_mem.user_id = Some("alice".to_string());
+        legacy_mem.session_id = Some("sess-shared".to_string());
+        legacy_mem.task_id = Some("T-1".to_string());
+        legacy_mem.source = Some(aquifer::SESSION_RECORD_SOURCE.to_string());
+        legacy_mem.tags = vec![aquifer::SESSION_RECORD_TAG.to_string()];
+        legacy_mem.created_at = Some(t0);
+        legacy_mem
+            .metadata
+            .insert("session_format".to_string(), "ocf-json".to_string());
+        backend.store(legacy_mem).await.unwrap();
+        assert!(
+            store_a.load(&key).await.unwrap().is_some(),
+            "legacy checkpoint must be recognized before archiving"
+        );
+
+        // Store current checkpoint in orgA and a newer checkpoint in orgB.
+        store_a
+            .store(make_session("current-orgA", t1))
+            .await
+            .unwrap();
+        store_b
+            .store(make_session("current-orgB", t2))
+            .await
+            .unwrap();
+
+        let Json(listed_a) = server
+            .memory_session_list(Parameters(SessionListRequest {
+                collection: None,
+                project: Some(ns_a.to_string()),
+                user_id: Some("alice".to_string()),
+                session_id: Some("sess-shared".to_string()),
+                task_id: Some("T-1".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(listed_a.count, 1);
+
+        // Archive orgA: must leave orgB untouched and retire the older legacy checkpoint in orgA.
+        let Json(archived) = server
+            .memory_session_lifecycle(Parameters(MemorySessionLifecycleRequest {
+                collection: None,
+                project: Some(ns_a.to_string()),
+                user_id: Some("alice".to_string()),
+                session_id: "sess-shared".to_string(),
+                task_id: Some("T-1".to_string()),
+                action: MemorySessionLifecycleAction::Archive,
+                reason: Some("archive orgA".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert!(archived.archived);
+        assert_eq!(archived.status, "archived");
+
+        // orgA must have no active checkpoint left (legacy checkpoint must not resurface).
+        assert!(store_a.load(&key).await.unwrap().is_none());
+        let legacy_after = backend.get_node(&legacy_node_id).await.unwrap().unwrap();
+        assert_eq!(legacy_after.state, aquifer::MemoryState::Retracted);
+
+        // orgB must remain active and intact.
+        let loaded_b = store_b.load(&key).await.unwrap();
+        assert!(loaded_b.is_some(), "archiving orgA must not affect orgB");
+    }
+
+    #[tokio::test]
+    async fn m10_okf_export_reconstructs_multichunk_respects_limit_and_sanitizes_v2_ext() {
+        let store_dir = artesian_test_support::TempDir::new("mcp-m10-export-store");
+        let bundle_dir = artesian_test_support::TempDir::new("mcp-m10-export-bundle");
+        let memory_dir = store_dir.path().join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+
+        let t_old = chrono::Utc::now() - chrono::Duration::seconds(30);
+        let t_new = chrono::Utc::now();
+
+        let mut c1_meta = BTreeMap::new();
+        c1_meta.insert("parent_node".to_string(), "node:multi".to_string());
+        c1_meta.insert("chunk_index".to_string(), "1".to_string());
+        c1_meta.insert("chunk_count".to_string(), "2".to_string());
+        c1_meta.insert("chunk_overlap".to_string(), "0".to_string());
+        c1_meta.insert(
+            aquifer::v2_ext::V2_EXT_METADATA_KEY.to_string(),
+            r#"{"v":99,"annotations":[{"body":"secret-note"}]}"#.to_string(),
+        );
+        let mut c1 = MemoryRecord::new(
+            aquifer::MemoryId::new("multi-c1"),
+            "node:multi#c1",
+            "alpha part one",
+            vec!["doc".to_string()],
+            c1_meta,
+            MemoryTier::L1Atom,
+        );
+        c1.project = Some("proj-exp".to_string());
+        c1.created_at = t_new;
+
+        let mut c2_meta = BTreeMap::new();
+        c2_meta.insert("parent_node".to_string(), "node:multi".to_string());
+        c2_meta.insert("chunk_index".to_string(), "2".to_string());
+        c2_meta.insert("chunk_count".to_string(), "2".to_string());
+        c2_meta.insert("chunk_overlap".to_string(), "0".to_string());
+        let mut c2 = MemoryRecord::new(
+            aquifer::MemoryId::new("multi-c2"),
+            "node:multi#c2",
+            "beta part two",
+            vec!["doc".to_string()],
+            c2_meta,
+            MemoryTier::L1Atom,
+        );
+        c2.project = Some("proj-exp".to_string());
+        c2.created_at = t_new;
+
+        let mut solo = MemoryRecord::new(
+            aquifer::MemoryId::new("solo-1"),
+            "node:solo",
+            "older standalone document",
+            vec!["doc".to_string()],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        solo.project = Some("proj-exp".to_string());
+        solo.created_at = t_old;
+
+        for rec in [&c1, &c2, &solo] {
+            std::fs::write(
+                memory_dir.join(format!("{}.md", rec.id)),
+                aquifer::files_render_record(rec).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(store_dir.path()));
+        let server = MemoryServer::with_backend(backend);
+
+        // limit = 1 applies to logical documents AFTER reconstructing the 2-chunk family.
+        let Json(report) = server
+            .okf_export(Parameters(OkfExportRequest {
+                collection: None,
+                root: bundle_dir.path().display().to_string(),
+                project: Some("proj-exp".to_string()),
+                limit: Some(1),
+                dry_run: Some(false),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(report.written, 1);
+        assert_eq!(report.reconstructed_parents, 1);
+        assert_eq!(report.skipped_chunks, 0);
+
+        let (imported, _) =
+            aquifer::okf_import_bundle(bundle_dir.path(), Some("proj-exp")).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].content.contains("alpha part one"));
+        assert!(imported[0].content.contains("beta part two"));
+        assert!(!imported[0].content.contains("secret-note"));
+        assert!(
+            !imported[0]
+                .metadata
+                .contains_key(aquifer::v2_ext::V2_EXT_METADATA_KEY)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn m18_memory_annotate_does_not_deadlock_on_current_thread_runtime() {
+        let dir = artesian_test_support::TempDir::new("mcp-m18-current-thread");
+        let server = MemoryServer::new(dir.path());
+        server
+            .memory_store(Parameters(StoreRequest {
+                collection: None,
+                content: "record for current-thread annotation".to_string(),
+                tags: None,
+                node_id: Some("node:m18".to_string()),
+                scope: None,
+                agent_id: None,
+                session_id: None,
+                task_id: None,
+                user_id: None,
+                project: Some("proj".to_string()),
+                source: None,
+                author_id: None,
+                confidence: None,
+                relations: None,
+                record_kind: None,
+                evidence_ref: None,
+                supersedes_id: None,
+                infer_mode: None,
+                auto_enrich: None,
+                used_ids: None,
+                concept_type: None,
+                title: None,
+            }))
+            .await
+            .unwrap();
+
+        // Hold `.artesian-write.lock` inside a task on the same `current_thread` runtime across
+        // an `.await` point. Synchronous lock acquisition inside `memory_annotate` would deadlock.
+        let lock_path = dir.path().join("memory").join(".artesian-write.lock");
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn(async move {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&file).unwrap();
+            let _ = locked_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            drop(file);
+        });
+        locked_rx.await.unwrap();
+
+        let ann = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.memory_annotate(Parameters(AnnotateRequest {
+                collection: None,
+                project: Some("proj".to_string()),
+                user_id: None,
+                node_id: "node:m18".to_string(),
+                body: "safe annotation".to_string(),
+                author: Some("tester".to_string()),
+            })),
+        )
+        .await
+        .expect("memory.annotate must not deadlock on current_thread runtime")
+        .unwrap()
+        .0;
+        holder.await.unwrap();
+        assert!(ann.fenced_xml.contains("safe annotation"));
     }
 }

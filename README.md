@@ -30,7 +30,7 @@
 
 Artesian governs what one agent loop holds in force: what enters the context (a qualify-gate), what it costs (a token budget), what survives compaction and disconnects (scoped anchors + committed state), and **why** — every admit/reject decision in an append-only audit log. Memory stays small, boundary-isolated, and survivable — the agent **acts on what it knows** instead of re-reading everything it has ever stored.
 
-> **Release line:** **`v0.8.5`**. Sibling ecosystem: **`arisoo v0.5.3`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
+> **Release line:** **`v0.8.5`**. Sibling ecosystem: **`arisoo v0.5.4`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
 > **Upstream standard pins** ([`crates/aquifer/okf-upstream.lock.toml`](crates/aquifer/okf-upstream.lock.toml)): Open Knowledge Format `v0.3` @ `527e81aff55992be21507e97004286789126f88c` (`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`), Google Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
 
 ---
@@ -83,7 +83,7 @@ When installing or configuring Artesian for a user who did not specify defaults:
    - **Storage:** embedded Qdrant Edge *(recommended, zero server)* | local Markdown files | Docker/remote Qdrant URL
    - **Harness & toolset:** host(s) (`antigravity`, `claude`, `codex`, `pi`, generic MCP) + `core` *(8 tools, recommended)* vs `memory` *(41 tools)*
    - **Rules & tracker:** native plugin rules vs brownfield `--dry-run` splice (`AGENTS.md`/`CLAUDE.md`/`MEMORY.md`) + tracker (`none|local|github|jira|asana|notion|linear|trello|obsidian`)
-3. **Preview first** with `artesian onboard --dry-run` (or `artesian onboard --guided`), never delete existing memories, and verify with `artesian doctor --mcp` plus one `memory.store` / `memory.find` round-trip.
+3. **Preview first** with `artesian onboard --dry-run` (or `artesian onboard --guided --dry-run`), apply separately with `artesian onboard --guided` only after reviewing the plan, never delete existing memories, and verify with `artesian doctor --mcp` plus one `memory.store` / `memory.find` round-trip.
 
 ---
 
@@ -103,6 +103,9 @@ Artesian separates **four orthogonal data planes** so runtime control state and 
 2. **Plane B — Compiled Knowledge (`OKF v0.3`)** (`okf_concept`; lossless concept-metadata preservation, trust-tiered, `stale_after` + `superseded_by`)
 3. **Plane C — Experiential Memory** (`memory`; ADD-only hot path, T1→T4 lifecycle, bitemporal + bounded soft decay + proposal-first dreaming)
 4. **Plane D — Inline Runtime Control & Recovery** (`control` / `__artesian_compat`; stored **inline per collection** — there is **no** shared `_artesian_control` collection — and strictly filtered out of every memory list, graph, facet, count, and SSE API)
+
+> **Repository map (`14` workspace crates):** `artesian` (crates.io name-reservation placeholder; not a runtime facade), `artesian-core` (config/scope/roles), `aquifer` (memory engine + `okf/` + `qdrant/{control,hybrid}.rs`), `headgate` (ACC + `savings.rs`/`telemetry_v2`), `headrace` (POSIX task DAG), `basin` (orchestrator), `flume` (teams), `gauge` (eval harness), `sandbox` (Docker isolation), `artesian-mcp` (MCP server), `artesian-cli` (`artesian` CLI + `onboard_wizard.rs`), `artesian-bench`, `artesian-process-agent`, and `artesian-test-support`. Full map: [docs/onboarding.md](docs/onboarding.md).  
+> **Note:** Standalone `ARTESIAN.md` was retired in favor of the lean `AGENTS.md`, `docs/`, and native plugin rules/skills.
 
 ---
 

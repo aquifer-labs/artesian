@@ -125,7 +125,7 @@ hide:
 | Component | Target Version | Role |
 | --- | --- | --- |
 | `artesian` | **`v0.8.5`** | Context governor & memory engine (`14` crates) |
-| `arisoo` | **`v0.5.3`** | Lakehouse & read-only Memory Observatory |
+| `arisoo` | **`v0.5.4`** | Lakehouse & read-only Memory Observatory |
 | `ocf` | **`v0.2.1`** | Open Committed-state Format specification |
 | `piaduct` | **`v0.0.7`** | Pi integration bridge |
 | `artesian-langchain` | **`v0.2.0`** | LangChain / LangGraph adapter |

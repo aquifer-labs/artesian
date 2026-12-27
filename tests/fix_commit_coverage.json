@@ -1,0 +1,408 @@
+{
+  "schema_version": 1,
+  "repository": "artesian",
+  "base_commit": "703baa2",
+  "total_commits": 57,
+  "notes": "Maps all 57 commits whose subject begins with 'fix' (case-insensitive, --no-merges) up to 703baa2 to executable property tests, integration tests, or static/contract gates.",
+  "commits": [
+    {
+      "sha": "83fbd9d",
+      "date": "2026-06-13",
+      "subject": "Fix Rust 1.96 clippy sort lint",
+      "kind": "CONTRACT/STATIC",
+      "verification": "cargo clippy --workspace --all-targets -- -D warnings"
+    },
+    {
+      "sha": "e9f963a",
+      "date": "2026-06-16",
+      "subject": "fix(memory): char-based rechunk gate + restore green CI (validated by claude)",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/tests/formal_invariants.rs::proptest_chunk_text_utf8_bounds_and_indices; crates/aquifer/tests/rechunk.rs"
+    },
+    {
+      "sha": "6f3af2b",
+      "date": "2026-06-17",
+      "subject": "fix(memory): make filter-only retrieval correct + indexed on every vector backend",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/tests/memory_backend_contract.rs"
+    },
+    {
+      "sha": "b7fea43",
+      "date": "2026-06-17",
+      "subject": "fix(memory): center small-to-big window on the best chunk; live-Qdrant validated",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/vector_memory.rs::tests::proptest_build_parent_window_respects_budget_and_preserves_anchor"
+    },
+    {
+      "sha": "4a4e72e",
+      "date": "2026-06-20",
+      "subject": "fix(aquifer): clippy -D warnings — consolidation + quantization test",
+      "kind": "CONTRACT/STATIC",
+      "verification": "cargo clippy --workspace --all-targets -- -D warnings"
+    },
+    {
+      "sha": "fe951f1",
+      "date": "2026-06-22",
+      "subject": "fix(gauge): clean up per-case bench temp dirs (no more leak) + clippy drift",
+      "kind": "PROPTEST",
+      "verification": "crates/gauge/src/eval.rs; cargo clippy --workspace --all-targets -- -D warnings"
+    },
+    {
+      "sha": "0be4847",
+      "date": "2026-06-22",
+      "subject": "fix(process-agent): tolerate broken pipe when a worker exits unread",
+      "kind": "INTEGRATION",
+      "verification": "crates/artesian-mcp/tests/memory_tools.rs"
+    },
+    {
+      "sha": "27e43f6",
+      "date": "2026-06-23",
+      "subject": "fix(import): skip hidden + vendor/cache dirs when scanning for memory",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/backfill.rs; crates/aquifer/tests/backfill.rs"
+    },
+    {
+      "sha": "77aa2f2",
+      "date": "2026-06-26",
+      "subject": "fix(update): detect non-Homebrew install before calling brew upgrade",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/src/update.rs (unit tests)"
+    },
+    {
+      "sha": "8d47c21",
+      "date": "2026-06-27",
+      "subject": "fix(mcp): isolate registration under ARTESIAN_HOME so tests never touch the real user config",
+      "kind": "INTEGRATION",
+      "verification": "crates/artesian-cli/tests/cli.rs"
+    },
+    {
+      "sha": "651c567",
+      "date": "2026-06-29",
+      "subject": "fix(backfill): --project stamps all imported records incl. pre-OCF + alias-delete guard",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/tests/backfill.rs"
+    },
+    {
+      "sha": "17a50ec",
+      "date": "2026-06-29",
+      "subject": "fix(gauge): clippy push_str single-char -> push in retrieval_regression",
+      "kind": "CONTRACT/STATIC",
+      "verification": "cargo clippy -p gauge --all-targets -- -D warnings"
+    },
+    {
+      "sha": "0d9124d",
+      "date": "2026-08-12",
+      "subject": "fix(aquifer): replace record files atomically (#4)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/tests/access_tracking.rs; crates/aquifer/tests/formal_invariants.rs::files_backend_atomic_write_and_read_round_trip"
+    },
+    {
+      "sha": "0acbad6",
+      "date": "2026-08-12",
+      "subject": "fix(headrace): carry unmodelled front matter through task writes (#3)",
+      "kind": "PROPTEST",
+      "verification": "crates/headrace/tests/task_store.rs"
+    },
+    {
+      "sha": "5caba33",
+      "date": "2026-08-12",
+      "subject": "fix(headrace): find a task by its id, not by its file name (#5)",
+      "kind": "PROPTEST",
+      "verification": "crates/headrace/tests/task_store.rs"
+    },
+    {
+      "sha": "b08a02a",
+      "date": "2026-08-17",
+      "subject": "fix: share one embedding session per process, and make the cost visible (#9)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/src/retrieval.rs; crates/aquifer/src/vector_memory.rs"
+    },
+    {
+      "sha": "b7a84c6",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): preserve Unicode boundaries in dream consolidation (#33)",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/consolidation.rs; crates/aquifer/tests/formal_invariants.rs::proptest_chunk_text_utf8_bounds_and_indices"
+    },
+    {
+      "sha": "c449c7a",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): resolve memory.find by returned parent node ID (#34)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/tests/memory_backend_contract.rs"
+    },
+    {
+      "sha": "c32104f",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): bind pgvector writes as JSONB (#37)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/src/pgvector.rs (live pgvector test)"
+    },
+    {
+      "sha": "43bd15a",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): compile the Qdrant backend without SQLite (#38)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "cargo check -p aquifer --no-default-features --features qdrant"
+    },
+    {
+      "sha": "0f268bf",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): decode PostgreSQL keyword ranks as real (#41)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/src/pgvector.rs (live pgvector test)"
+    },
+    {
+      "sha": "cbddb43",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): support file memory without Cargo features (#42)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "cargo test -p aquifer --no-default-features"
+    },
+    {
+      "sha": "6243b9e",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): complete Qdrant keyword recall across pages (#43)",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/tests/qdrant.rs; crates/aquifer/tests/formal_invariants.rs::proptest_rrf_finite_sorted_bounded_and_dedup"
+    },
+    {
+      "sha": "10202cb",
+      "date": "2026-12-02",
+      "subject": "fix(cli): verify the running MCP image before stale termination (#50)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/src/update/tests.rs"
+    },
+    {
+      "sha": "41d7f00",
+      "date": "2026-12-02",
+      "subject": "fix(session): restore complete checkpoints outside ranked recall (#53)",
+      "kind": "INTEGRATION",
+      "verification": "crates/artesian-mcp/tests/session_resume.rs"
+    },
+    {
+      "sha": "bbe70e6",
+      "date": "2026-12-02",
+      "subject": "fix(okf): keep session anchors out of reserved logs (#60)",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/tests/formal_invariants.rs::proptest_session_key_node_id_collision_free; crates/aquifer/src/okf/anchors.rs"
+    },
+    {
+      "sha": "890438b",
+      "date": "2026-12-02",
+      "subject": "fix(mcp): require lexical evidence for goal invariants (#62)",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/goal.rs; crates/artesian-mcp/tests/memory_tools.rs"
+    },
+    {
+      "sha": "be9fd3b",
+      "date": "2026-12-02",
+      "subject": "fix(cli): diagnose local inference worker deadlines (#63)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/tests/cli.rs"
+    },
+    {
+      "sha": "1dd728f",
+      "date": "2026-12-02",
+      "subject": "fix(cli): report the actual doctor configuration scope (#65)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/tests/cli.rs"
+    },
+    {
+      "sha": "da5f638",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): locate deprecated collection metadata in warnings (#67)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/tests/cli.rs; crates/aquifer/src/okf_exchange/tests.rs"
+    },
+    {
+      "sha": "e6cb43b",
+      "date": "2026-12-02",
+      "subject": "fix(mcp): let stdio discovery probes fall back to initialize (#68)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-mcp/tests/formal_invariants.rs::proptest_discovery_fallback_state_machine"
+    },
+    {
+      "sha": "40b3c37",
+      "date": "2026-12-02",
+      "subject": "fix(ci): retry transient approval compare lookups (#69)",
+      "kind": "CONTRACT/STATIC",
+      "verification": ".github/scripts/test_bot_approve.py"
+    },
+    {
+      "sha": "7ae59a2",
+      "date": "2026-12-02",
+      "subject": "fix(mcp): require an operator opt-in for skill execution (#81)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-mcp/tests/formal_invariants.rs::skill_execution_is_opt_in_and_disabled_by_default"
+    },
+    {
+      "sha": "573d3d0",
+      "date": "2026-12-02",
+      "subject": "fix(cli): check Qdrant collection access without writes (#73)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/tests/qdrant.rs"
+    },
+    {
+      "sha": "cf66135",
+      "date": "2026-12-02",
+      "subject": "fix(aquifer): refuse headwater cutover after failed backfill (#72)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/tests/survivability.rs"
+    },
+    {
+      "sha": "e83ccf8",
+      "date": "2026-12-02",
+      "subject": "fix(mcp): describe session packets and optional recall counts (#78)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/tests/okf.rs"
+    },
+    {
+      "sha": "995c54e",
+      "date": "2026-12-02",
+      "subject": "fix(cli): identify the failing Qdrant doctor transport (#85)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/tests/cli.rs"
+    },
+    {
+      "sha": "da36f15",
+      "date": "2026-12-02",
+      "subject": "fix(cli): report Qdrant headwater rebuild coverage (#71)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/tests/rebuild.rs"
+    },
+    {
+      "sha": "7366f70",
+      "date": "2026-12-03",
+      "subject": "fix(cli): use the native Zed MCP settings format (#80)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/tests/cli.rs"
+    },
+    {
+      "sha": "10f051d",
+      "date": "2026-12-03",
+      "subject": "fix(aquifer): refuse headwater cutover without inputs (#82)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/tests/survivability.rs"
+    },
+    {
+      "sha": "d4f26b6",
+      "date": "2026-12-03",
+      "subject": "fix(aquifer): preserve the configured Qdrant route on fallback (#75)",
+      "kind": "INTEGRATION",
+      "verification": "crates/aquifer/src/qdrant.rs"
+    },
+    {
+      "sha": "3cd62a9",
+      "date": "2026-12-15",
+      "subject": "fix(aquifer,mcp): avoid writing lane locks and runtime dirs into cwd (#106)",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/lane_lock.rs; crates/artesian-mcp/tests/stdio_compat.rs"
+    },
+    {
+      "sha": "5fd7a42",
+      "date": "2026-12-22",
+      "subject": "fix(aquifer,pi): exclude session checkpoints by default and prevent anchor/echo bloat (v0.5.27) (#111)",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/tests/formal_invariants.rs::exhaustive_session_exclusion_truth_table"
+    },
+    {
+      "sha": "4e314a8",
+      "date": "2026-12-22",
+      "subject": "fix(ci): update release smoke test tool count to 31 for v0.6.0 (#118)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-mcp/tests/stdio_compat.rs::readme_matches_registered_tool_counts_cli_defaults_and_okf_lockfile"
+    },
+    {
+      "sha": "12f15de",
+      "date": "2026-12-23",
+      "subject": "fix(update): sync Codex plugin natively, preserve handoff restart snapshot, and bump v0.6.2 (#120)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/src/update/reconcile.rs; crates/artesian-cli/src/update.rs"
+    },
+    {
+      "sha": "cea4cfc",
+      "date": "2026-12-23",
+      "subject": "fix(doctor): treat native plugins as valid MCP registrations (#121)",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/artesian-cli/src/mcp_doctor.rs"
+    },
+    {
+      "sha": "d3f8539",
+      "date": "2026-12-25",
+      "subject": "fix(w0): scoped graph lookups, replication fixes, inline control filtering, backend-agnostic evict, and AGY hooks",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/tests/formal_invariants.rs::proptest_graph_bfs_terminates_and_respects_bounds; crates/aquifer/src/graph.rs"
+    },
+    {
+      "sha": "b78e1fd",
+      "date": "2026-12-25",
+      "subject": "fix(v1.0.0): close all 18 Cross-Review #1 findings, activate task_refs index, add migrate-v2, and refresh docs",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/dream.rs; crates/aquifer/src/eviction.rs; crates/aquifer/src/v2_ext.rs"
+    },
+    {
+      "sha": "76d1935",
+      "date": "2026-12-25",
+      "subject": "fix(v0.8.0): close all 19 Cross-Review #2 findings and pin 0.8.0 release line",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/tests/formal_invariants.rs::exhaustive_two_layer_graph_gate_and_inverses; crates/aquifer/src/files.rs"
+    },
+    {
+      "sha": "e4c1988",
+      "date": "2026-12-25",
+      "subject": "fix(plugin): accept 0.8.x and 0.9.x releases in artesian-mcp launcher",
+      "kind": "CONTRACT/STATIC",
+      "verification": "tests/test_plugin_launcher.py"
+    },
+    {
+      "sha": "4daa63d",
+      "date": "2026-12-25",
+      "subject": "fix(hygiene): preserve flattened single-line markdown chunks from HeadingOnlyStub archival",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/text_quality.rs"
+    },
+    {
+      "sha": "11c2cf7",
+      "date": "2026-12-25",
+      "subject": "fix(compile-corpus): avoid double node: prefix, mirror top-level metadata, and batch Qdrant writes",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/tests/formal_invariants.rs::proptest_node_endpoint_canonicalization_idempotent"
+    },
+    {
+      "sha": "543b0c6",
+      "date": "2026-12-25",
+      "subject": "fix(compile-corpus): reprocess v1-compiled points under consolidate/communities and scope benchmark by tenant",
+      "kind": "INTEGRATION",
+      "verification": "crates/artesian-cli/src/compile_corpus.rs; scripts/qdrant_benchmark.py"
+    },
+    {
+      "sha": "9deaadd",
+      "date": "2026-12-26",
+      "subject": "fix(compile-corpus): cap near-dup merges, remap node-prefixed edges, prune archived targets, and stamp compiled_v2",
+      "kind": "PROPTEST",
+      "verification": "crates/artesian-cli/src/compile_corpus.rs; crates/aquifer/src/revision.rs::tests::affected_claims_matches_canonical_node_prefixed_edges"
+    },
+    {
+      "sha": "d05cf0a",
+      "date": "2026-12-26",
+      "subject": "fix(graphrag): default missing tier/created_at on MemoryPayload and emit them on CommunityReports",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/vector_memory.rs"
+    },
+    {
+      "sha": "7a871c9",
+      "date": "2026-12-26",
+      "subject": "fix(cli,ci,plugins): add --collection override, fix CI/plugin validation, bump 0.8.3",
+      "kind": "CONTRACT/STATIC",
+      "verification": "crates/aquifer/tests/task_spine.rs; crates/artesian-cli/src/mcp_doctor.rs; plugins/tests/test_marketplaces.py"
+    },
+    {
+      "sha": "703baa2",
+      "date": "2026-12-27",
+      "subject": "fix(okf): strip lifecycle_state from content_revision and update multi-chunk delivery test",
+      "kind": "PROPTEST",
+      "verification": "crates/aquifer/src/okf/delivery/tests.rs::content_revision_is_invariant_across_lifecycle_metadata_transitions"
+    }
+  ]
+}

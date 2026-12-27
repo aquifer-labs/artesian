@@ -149,14 +149,15 @@ fn resolve_edge<'a>(
     writer: &MemoryRecord,
     edge: &Relation,
 ) -> Option<&'a MemoryRecord> {
-    if edge.predicate == "revision_of" && edge.subject == writer.node_id {
-        if let Some(id) = writer.metadata.get(super::REVISION_PARENT_ID) {
-            return nodes
-                .by_id
-                .get(id.as_str())
-                .copied()
-                .filter(|target| target.node_id == edge.object && may_reference(writer, target));
-        }
+    if edge.predicate == "revision_of"
+        && edge.subject == writer.node_id
+        && let Some(id) = writer.metadata.get(super::REVISION_PARENT_ID)
+    {
+        return nodes
+            .by_id
+            .get(id.as_str())
+            .copied()
+            .filter(|target| target.node_id == edge.object && may_reference(writer, target));
     }
     resolve_node(nodes, writer, &edge.object)
 }
@@ -175,14 +176,14 @@ pub(super) fn linked_neighbors(
         let mut next = Vec::new();
         for from in frontier {
             for edge in &from.relations {
-                if let Some(target) = resolve_edge(&nodes, from, edge) {
-                    if seen.insert(target.id.clone()) {
-                        found.push(target.clone());
-                        if found.len() == GRAPH_EXPANSION_LIMIT {
-                            return Ok(found);
-                        }
-                        next.push(target);
+                if let Some(target) = resolve_edge(&nodes, from, edge)
+                    && seen.insert(target.id.clone())
+                {
+                    found.push(target.clone());
+                    if found.len() == GRAPH_EXPANSION_LIMIT {
+                        return Ok(found);
                     }
+                    next.push(target);
                 }
             }
         }
@@ -192,12 +193,12 @@ pub(super) fn linked_neighbors(
         frontier = next;
     }
     for key in neighbor_node_ids(records, &origin.node_id, hops) {
-        if let Some(target) = resolve_node(&nodes, origin, &key) {
-            if seen.insert(target.id.clone()) {
-                found.push(target.clone());
-                if found.len() == GRAPH_EXPANSION_LIMIT {
-                    break;
-                }
+        if let Some(target) = resolve_node(&nodes, origin, &key)
+            && seen.insert(target.id.clone())
+        {
+            found.push(target.clone());
+            if found.len() == GRAPH_EXPANSION_LIMIT {
+                break;
             }
         }
     }
@@ -214,10 +215,10 @@ fn document_targets(
         .collect();
     if record.content.contains('[') {
         for event in Parser::new(&record.content) {
-            if let Event::Start(Tag::Link { dest_url, .. }) = event {
-                if let Some(path) = local_target(source, &dest_url) {
-                    found.insert(("references".into(), path));
-                }
+            if let Event::Start(Tag::Link { dest_url, .. }) = event
+                && let Some(path) = local_target(source, &dest_url)
+            {
+                found.insert(("references".into(), path));
             }
         }
     }
@@ -431,7 +432,18 @@ mod tests {
             .find(|hit| hit.record.id == plain.id)
             .unwrap()
             .record;
-        assert!(super::super::same_okf_record(read, &plain).unwrap());
+        assert!(
+            !read
+                .metadata
+                .get(super::super::codec::SOURCE)
+                .is_some_and(|raw| raw.contains("x-artesian-record")
+                    || raw.contains("annotations")
+                    || raw.contains("displaced_metadata")
+                    || raw.contains("custom operator metadata")),
+            "N-03: default recall must sanitize artesian.okf.original.v1"
+        );
+        let full = backend.get_node(&plain.node_id).await.unwrap().unwrap();
+        assert!(super::super::same_okf_record(&full, &plain).unwrap());
         assert_eq!(read.relations.len(), 5);
         assert!(
             read.relations

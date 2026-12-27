@@ -403,24 +403,24 @@ pub trait VectorStore: Send + Sync {
         async move {
             let mut points = Vec::with_capacity(hits.len());
             for hit in hits {
-                if let Ok(Some(mut point)) = self.get(collection, hit.record.id.as_str()).await {
-                    if let Some(fields) = point.payload.as_object_mut() {
-                        let count = fields
-                            .get("access_count")
-                            .and_then(Value::as_u64)
-                            .and_then(|n| u32::try_from(n).ok())
-                            .unwrap_or(hit.record.access_count);
-                        let previous = fields
-                            .get("last_access")
-                            .and_then(Value::as_str)
-                            .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok());
-                        fields.insert("access_count".into(), count.saturating_add(1).into());
-                        fields.insert(
-                            "last_access".into(),
-                            serde_json::to_value(previous.map_or(at, |last| last.max(at)))?,
-                        );
-                        points.push(point);
-                    }
+                if let Ok(Some(mut point)) = self.get(collection, hit.record.id.as_str()).await
+                    && let Some(fields) = point.payload.as_object_mut()
+                {
+                    let count = fields
+                        .get("access_count")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(hit.record.access_count);
+                    let previous = fields
+                        .get("last_access")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok());
+                    fields.insert("access_count".into(), count.saturating_add(1).into());
+                    fields.insert(
+                        "last_access".into(),
+                        serde_json::to_value(previous.map_or(at, |last| last.max(at)))?,
+                    );
+                    points.push(point);
                 }
             }
             if !points.is_empty() {

@@ -560,3 +560,65 @@ fn scoped_record_with_extension_fields_preserves_identity_on_roundtrip() {
     );
     assert_eq!(decode(&address, restored).expect("re-decode"), exported);
 }
+
+#[test]
+fn access_cas_nonce_is_stripped_from_transport_and_import() {
+    let record = MemoryRecord::new(
+        MemoryId::new("cas-nonce-1"),
+        "node:cas-nonce-1",
+        "transport hygiene check",
+        vec![],
+        BTreeMap::new(),
+        MemoryTier::L1Atom,
+    );
+    let address = Address::canonical(record.id.as_str());
+    let mut payload = serde_json::to_value(&record).unwrap();
+    payload["_access_cas_nonce"] = serde_json::json!("1234-0-1");
+
+    let decoded = decode(&address, payload).expect("decode");
+    assert!(
+        !decoded.metadata.contains_key(TRANSPORT),
+        "transport metadata must not be created solely for _access_cas_nonce"
+    );
+
+    let mut with_nonce = record.clone();
+    with_nonce.metadata.insert(
+        TRANSPORT.into(),
+        serde_json::json!({
+            "extra": {
+                "_access_cas_nonce": "9999-1-2",
+                "custom_keep": "yes"
+            }
+        })
+        .to_string(),
+    );
+    let incoming = Incoming::new(with_nonce).expect("incoming");
+    let restored = incoming.payload().expect("payload");
+    assert!(restored.get("_access_cas_nonce").is_none());
+    assert_eq!(
+        restored.get("custom_keep").and_then(|v| v.as_str()),
+        Some("yes")
+    );
+
+    // Nonce-only transport envelope must drop the TRANSPORT key entirely on Incoming::new.
+    let mut nonce_only = record.clone();
+    nonce_only.metadata.insert(
+        TRANSPORT.into(),
+        serde_json::json!({
+            "extra": {
+                "_access_cas_nonce": "old"
+            }
+        })
+        .to_string(),
+    );
+    let incoming_nonce_only = Incoming::new(nonce_only).expect("nonce-only incoming must succeed");
+    assert!(!incoming_nonce_only.record.metadata.contains_key(TRANSPORT));
+    assert!(incoming_nonce_only.transport.is_none());
+
+    // Already-empty transport envelope must also normalize away cleanly.
+    let mut empty_env = record;
+    empty_env.metadata.insert(TRANSPORT.into(), "{}".into());
+    let incoming_empty = Incoming::new(empty_env).expect("empty transport envelope must succeed");
+    assert!(!incoming_empty.record.metadata.contains_key(TRANSPORT));
+    assert!(incoming_empty.transport.is_none());
+}

@@ -20,7 +20,7 @@ pub use config::{
     MemoryConfig, MemoryGuardsConfig, Mode, PluginToolset, ProjectConfig, ResolvedCollectionConfig,
     ResourceQuotaConfig, SecondaryTrackerConfig, SemanticCacheConfig, TagSchemaConfig,
     TagSchemaModeConfig, TagSeparatorStyleConfig, TrackerConfig, TrackerFallback, UpkeepConfig,
-    UpkeepEvictModeConfig, VerifierCommandConfig,
+    UpkeepEvictModeConfig, VerifierCommandConfig, sanitize_url_for_display,
 };
 pub use coordination::{Barrier, ResourceQuota, TokenAccounting};
 pub use event::{EventEnvelope, EventSender, EventType};

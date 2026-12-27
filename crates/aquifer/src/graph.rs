@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures_util::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
@@ -217,18 +217,18 @@ pub fn scan_work_item_refs_page(
         if record.task_id.as_deref() == Some(target.canonical_task_ref.as_str()) {
             reasons.push(FallbackMatchReason::PrimaryRef);
         }
-        if let Ok(Some(ext)) = V2Ext::from_metadata(&record.metadata) {
-            if let Some(wi) = ext.work_item {
-                if wi
-                    .secondary_refs
-                    .iter()
-                    .any(|r| r == &target.canonical_task_ref)
-                {
-                    reasons.push(FallbackMatchReason::SecondaryRef);
-                }
-                if wi.parent_ref.as_deref() == Some(target.canonical_task_ref.as_str()) {
-                    reasons.push(FallbackMatchReason::ParentRef);
-                }
+        if let Ok(Some(ext)) = V2Ext::from_metadata(&record.metadata)
+            && let Some(wi) = ext.work_item
+        {
+            if wi
+                .secondary_refs
+                .iter()
+                .any(|r| r == &target.canonical_task_ref)
+            {
+                reasons.push(FallbackMatchReason::SecondaryRef);
+            }
+            if wi.parent_ref.as_deref() == Some(target.canonical_task_ref.as_str()) {
+                reasons.push(FallbackMatchReason::ParentRef);
             }
         }
         if record
@@ -328,30 +328,29 @@ pub fn work_item_edges_for_key(
                     rel.object.clone(),
                     false,
                 );
-            } else if rel.object == target_node {
-                if let Some(inv) = inverse_work_item_predicate(&rel.predicate) {
-                    push_edge(
-                        target_node.clone(),
-                        inv.to_string(),
-                        rel.subject.clone(),
-                        true,
-                    );
-                }
+            } else if rel.object == target_node
+                && let Some(inv) = inverse_work_item_predicate(&rel.predicate)
+            {
+                push_edge(
+                    target_node.clone(),
+                    inv.to_string(),
+                    rel.subject.clone(),
+                    true,
+                );
             }
         }
 
         // Overflow parent_ref mirror beyond MAX_RELATIONS_PER_RECORD = 64.
-        if let Ok(Some(ext)) = V2Ext::from_metadata(&record.metadata) {
-            if let Some(wi) = ext.work_item {
-                if let Some(parent_ref) = wi.parent_ref {
-                    let child_node = format!("{WORK_ITEM_PREFIX}{}", wi.primary_ref);
-                    if parent_ref == target.canonical_task_ref {
-                        push_edge(target_node.clone(), "parent_of".into(), child_node, false);
-                    } else if child_node == target_node {
-                        let parent_node = format!("{WORK_ITEM_PREFIX}{parent_ref}");
-                        push_edge(target_node.clone(), "subtask_of".into(), parent_node, true);
-                    }
-                }
+        if let Ok(Some(ext)) = V2Ext::from_metadata(&record.metadata)
+            && let Some(wi) = ext.work_item
+            && let Some(parent_ref) = wi.parent_ref
+        {
+            let child_node = format!("{WORK_ITEM_PREFIX}{}", wi.primary_ref);
+            if parent_ref == target.canonical_task_ref {
+                push_edge(target_node.clone(), "parent_of".into(), child_node, false);
+            } else if child_node == target_node {
+                let parent_node = format!("{WORK_ITEM_PREFIX}{parent_ref}");
+                push_edge(target_node.clone(), "subtask_of".into(), parent_node, true);
             }
         }
     }
@@ -436,15 +435,75 @@ pub fn direct_target_node_id(endpoint: &str) -> Option<&str> {
     (!target.is_empty()).then_some(target)
 }
 
-/// Format a node identifier as a direct `node:<id>` relation endpoint without double-prefixing
-/// node IDs that already start with `node:`.
-pub fn node_link_endpoint(node_id: &str) -> String {
-    let trimmed = node_id.trim();
-    if trimmed.starts_with(NODE_LINK_PREFIX) {
-        trimmed.to_string()
-    } else {
-        format!("{NODE_LINK_PREFIX}{trimmed}")
+/// Canonicalize a relation endpoint ID without duplicating `node:` prefixes, preserving
+/// `work_item:` endpoints, and rejecting empty endpoints (`""`, `"node:"`, `"work_item:"`).
+pub fn try_node_link_endpoint(node_id: &str) -> Option<String> {
+    let mut current = node_id.trim();
+    while let Some(rest) = current.strip_prefix(NODE_LINK_PREFIX) {
+        current = rest.trim_start();
     }
+    if current.is_empty() {
+        return None;
+    }
+    if let Some(work_item_id) = current.strip_prefix(crate::task_ref::WORK_ITEM_PREFIX) {
+        if work_item_id.trim().is_empty() {
+            return None;
+        }
+        return Some(current.to_string());
+    }
+    Some(format!("{NODE_LINK_PREFIX}{current}"))
+}
+
+/// Format a node identifier as a direct `node:<id>` relation endpoint without double-prefixing
+/// `node:` or wrapping `work_item:` endpoints. Returns an empty string for empty inputs.
+pub fn node_link_endpoint(node_id: &str) -> String {
+    try_node_link_endpoint(node_id).unwrap_or_default()
+}
+
+/// Build and validate a direct two-layer link relation between two nodes.
+pub(crate) fn build_validated_link_relation(
+    parent_source_node_id: &str,
+    raw_source_node_id: &str,
+    entity_kind: Option<&str>,
+    is_work_item_source: bool,
+    target_node_id: &str,
+    predicate: &str,
+    asserting_node_id: &str,
+) -> crate::MemoryResult<Relation> {
+    let source_endpoint = if is_work_item_source {
+        raw_source_node_id.to_string()
+    } else {
+        node_link_endpoint(parent_source_node_id)
+    };
+    let target_endpoint = if is_work_item_source
+        || (predicate == "part_of" && target_node_id.starts_with(crate::task_ref::WORK_ITEM_PREFIX))
+        || is_work_item_predicate(predicate)
+    {
+        target_node_id.to_string()
+    } else {
+        node_link_endpoint(target_node_id)
+    };
+    if source_endpoint.is_empty() || target_endpoint.is_empty() {
+        return Err(crate::MemoryError::InvalidFile(
+            "link endpoint cannot be empty".into(),
+        ));
+    }
+    if source_endpoint.chars().count() > MAX_ENTITY_CHARS
+        || target_endpoint.chars().count() > MAX_ENTITY_CHARS
+        || predicate.chars().count() > MAX_PREDICATE_CHARS
+    {
+        return Err(crate::MemoryError::InvalidFile(
+            "link endpoint or predicate exceeds maximum length".into(),
+        ));
+    }
+    let relation = Relation::new(
+        source_endpoint,
+        predicate.to_string(),
+        target_endpoint,
+        asserting_node_id.to_string(),
+    );
+    validate_two_layer_relation(entity_kind, asserting_node_id, &relation)?;
+    Ok(relation)
 }
 
 /// Return both candidate `node_id` lookups for a direct `node:<id>` relation endpoint:
@@ -462,18 +521,24 @@ pub fn direct_target_candidates(endpoint: &str) -> Vec<String> {
     }
 }
 
+fn direct_target_pair(endpoint: &str) -> Option<(&str, &str)> {
+    let full = endpoint.trim();
+    let stripped = direct_target_node_id(full)?;
+    Some((full, stripped))
+}
+
 pub fn by_entity_node_ids(records: &[MemoryRecord], entity: &str) -> Vec<String> {
     let entity = entity.trim();
     if entity.is_empty() {
         return Vec::new();
     }
 
-    let mut seen = BTreeSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut node_ids = Vec::new();
     for record in records {
         for relation in &record.relations {
             if relation_mentions_entity(relation, entity)
-                && seen.insert(relation.source_node_id.clone())
+                && seen.insert(relation.source_node_id.as_str())
             {
                 node_ids.push(relation.source_node_id.clone());
                 if node_ids.len() >= GRAPH_EXPANSION_LIMIT {
@@ -485,75 +550,80 @@ pub fn by_entity_node_ids(records: &[MemoryRecord], entity: &str) -> Vec<String>
     node_ids
 }
 
+fn sort_and_dedup_lists(map: &mut HashMap<&str, Vec<&str>>) {
+    for list in map.values_mut() {
+        if list.len() > 1 {
+            list.sort_unstable();
+            list.dedup();
+        }
+    }
+}
+
 pub fn neighbor_node_ids(records: &[MemoryRecord], node_id: &str, hops: usize) -> Vec<String> {
     if node_id.trim().is_empty() || hops == 0 {
         return Vec::new();
     }
 
     let hops = hops.min(MAX_GRAPH_HOPS);
-    let mut source_to_entities: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut entity_to_sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut direct_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let known_nodes: BTreeSet<String> = records.iter().map(|r| r.node_id.clone()).collect();
+    let mut source_to_entities: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut entity_to_sources: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut direct_edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let known_nodes: HashSet<&str> = records.iter().map(|r| r.node_id.as_str()).collect();
     for record in records {
         for relation in &record.relations {
-            for entity in relation_entities(relation) {
-                push_unique(
-                    source_to_entities
-                        .entry(relation.source_node_id.clone())
-                        .or_default(),
-                    entity.clone(),
-                );
-                push_unique(
-                    entity_to_sources.entry(entity.clone()).or_default(),
-                    relation.source_node_id.clone(),
-                );
-                for target in direct_target_candidates(&entity) {
-                    if known_nodes.contains(&target) && target != relation.source_node_id {
-                        push_unique(
-                            direct_edges
-                                .entry(relation.source_node_id.clone())
-                                .or_default(),
-                            target.clone(),
-                        );
-                        push_unique(
-                            direct_edges.entry(target).or_default(),
-                            relation.source_node_id.clone(),
-                        );
+            let src = relation.source_node_id.as_str();
+            for entity in [relation.subject.trim(), relation.object.trim()] {
+                if entity.is_empty() {
+                    continue;
+                }
+                source_to_entities.entry(src).or_default().push(entity);
+                entity_to_sources.entry(entity).or_default().push(src);
+                if let Some((full, stripped)) = direct_target_pair(entity) {
+                    if known_nodes.contains(full) && full != src {
+                        direct_edges.entry(src).or_default().push(full);
+                        direct_edges.entry(full).or_default().push(src);
+                    }
+                    if stripped != full && known_nodes.contains(stripped) && stripped != src {
+                        direct_edges.entry(src).or_default().push(stripped);
+                        direct_edges.entry(stripped).or_default().push(src);
                     }
                 }
             }
         }
     }
+    sort_and_dedup_lists(&mut source_to_entities);
+    sort_and_dedup_lists(&mut entity_to_sources);
+    sort_and_dedup_lists(&mut direct_edges);
 
-    let mut visited = BTreeSet::from([node_id.to_string()]);
-    let mut frontier = vec![node_id.to_string()];
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(node_id);
+    let mut frontier: Vec<&str> = vec![node_id];
     let mut output = Vec::new();
     for _ in 0..hops {
-        let mut next = Vec::new();
+        let mut next: Vec<&str> = Vec::new();
         for source in frontier {
-            if let Some(targets) = direct_edges.get(&source) {
-                for candidate in targets {
-                    if visited.insert(candidate.clone()) {
-                        output.push(candidate.clone());
-                        next.push(candidate.clone());
+            if let Some(targets) = direct_edges.get(source) {
+                for &candidate in targets {
+                    if visited.insert(candidate) {
+                        output.push(candidate.to_string());
+                        next.push(candidate);
                         if output.len() >= GRAPH_EXPANSION_LIMIT {
                             return output;
                         }
                     }
                 }
             }
-            let Some(entities) = source_to_entities.get(&source) else {
+            let Some(entities) = source_to_entities.get(source) else {
                 continue;
             };
-            for entity in entities {
+            for &entity in entities {
                 let Some(candidates) = entity_to_sources.get(entity) else {
                     continue;
                 };
-                for candidate in candidates {
-                    if visited.insert(candidate.clone()) {
-                        output.push(candidate.clone());
-                        next.push(candidate.clone());
+                for &candidate in candidates {
+                    if visited.insert(candidate) {
+                        output.push(candidate.to_string());
+                        next.push(candidate);
                         if output.len() >= GRAPH_EXPANSION_LIMIT {
                             return output;
                         }
@@ -570,13 +640,43 @@ pub fn neighbor_node_ids(records: &[MemoryRecord], node_id: &str, hops: usize) -
 }
 
 pub fn records_by_node_ids(records: &[MemoryRecord], node_ids: Vec<String>) -> Vec<MemoryRecord> {
+    if node_ids.is_empty() || records.is_empty() {
+        return Vec::new();
+    }
+    let mut matched: HashMap<&str, Option<usize>> = HashMap::with_capacity(node_ids.len());
+    for id in &node_ids {
+        matched.entry(id.as_str()).or_insert(None);
+    }
+    let mut remaining = matched.len();
+    for (idx, record) in records.iter().enumerate() {
+        if let Some(slot) = matched.get_mut(record.node_id.as_str())
+            && slot.is_none()
+        {
+            *slot = Some(idx);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if record.id.as_str() != record.node_id.as_str()
+            && let Some(slot) = matched.get_mut(record.id.as_str())
+            && slot.is_none()
+        {
+            *slot = Some(idx);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
     node_ids
-        .into_iter()
+        .iter()
         .filter_map(|node_id| {
-            records
-                .iter()
-                .find(|record| record.node_id == node_id || record.id.as_str() == node_id)
-                .cloned()
+            matched
+                .get(node_id.as_str())
+                .copied()
+                .flatten()
+                .map(|idx| records[idx].clone())
         })
         .collect()
 }
@@ -657,19 +757,15 @@ pub fn expand_scoped_neighbors_with_options<'a, B: MemoryBackend + ?Sized>(
     query: &'a crate::MemoryQuery,
     include_work_items: bool,
 ) -> BoxFuture<'a, MemoryResult<Vec<SearchHit>>> {
-    let allow_retracted = query.include_archived || query.include_retracted;
+    let allow_history = query.include_history || !query.latest_only;
+    let allow_retracted = allow_history || query.include_archived || query.include_retracted;
     expand_matching_neighbors(backend, hits, hops, Some(query), move |record| {
-        let state_ok = match record.state {
-            crate::MemoryState::Active => true,
-            crate::MemoryState::Archived => query.include_archived,
-            crate::MemoryState::Retracted => allow_retracted,
-        };
         let session_ok =
             crate::query_requests_session_records(query) || !crate::is_session_record(record);
         let tombstone_ok = allow_retracted || !is_retraction_tombstone(record);
         let entity_ok =
             record.is_memory_entity() || (include_work_items && is_work_item_record(record));
-        state_ok
+        query.record_matches_history(record)
             && session_ok
             && tombstone_ok
             && entity_ok
@@ -721,8 +817,11 @@ fn expand_matching_neighbors<'a, B: MemoryBackend + ?Sized>(
                         .await?
                 }
             };
-            for record in neighbors {
+            for mut record in neighbors {
                 if eligible(&record) && seen.insert(graph_node_key(&record)) {
+                    if scope_query.is_some_and(|query| !query.with_annotations) {
+                        crate::v2_ext::strip_annotations_from_metadata(&mut record.metadata);
+                    }
                     let seed_ratio =
                         if max_direct > 0.0 && seed_score.is_finite() && seed_score > 0.0 {
                             (seed_score / max_direct).clamp(0.0, 1.0)
@@ -775,20 +874,11 @@ fn relation_mentions_entity(relation: &Relation, entity: &str) -> bool {
     relation.subject == entity || relation.object == entity
 }
 
-fn relation_entities(relation: &Relation) -> [String; 2] {
-    [relation.subject.clone(), relation.object.clone()]
-}
-
-fn push_unique(values: &mut Vec<String>, value: String) {
-    if !values.contains(&value) {
-        values.push(value);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{MemoryId, MemoryTier, StoreMemory};
+    use std::collections::BTreeMap;
 
     struct StubBackend(Vec<MemoryRecord>);
 
@@ -924,5 +1014,65 @@ mod tests {
             direct_target_candidates("node:custom-c"),
             vec!["node:custom-c".to_string(), "custom-c".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn expand_scoped_neighbors_excludes_t4_and_superseded_by_default() {
+        let dir = artesian_test_support::TempDir::new("graph-latest-only");
+        let backend = crate::FilesBackend::new(dir.path()).with_track_access(false);
+
+        let mut seed = crate::StoreMemory::atom("seed memory");
+        seed.node_id = Some("node:seed".into());
+        seed.project = Some("proj".into());
+        seed.relations.push(Relation::new(
+            "node:seed",
+            "extends",
+            "node:old-t4",
+            "node:seed",
+        ));
+        seed.relations.push(Relation::new(
+            "node:seed",
+            "extends",
+            "node:superseded",
+            "node:seed",
+        ));
+        seed.relations.push(Relation::new(
+            "node:seed",
+            "extends",
+            "node:current",
+            "node:seed",
+        ));
+        let seed_rec = backend.store(seed).await.unwrap();
+
+        let mut t4 = crate::StoreMemory::atom("low trust neighbor");
+        t4.node_id = Some("node:old-t4".into());
+        t4.project = Some("proj".into());
+        t4.metadata
+            .insert(crate::v2_ext::TRUST_TIER_METADATA_KEY.into(), "T4".into());
+        backend.store(t4).await.unwrap();
+
+        let mut superseded = crate::StoreMemory::atom("superseded neighbor");
+        superseded.node_id = Some("node:superseded".into());
+        superseded.project = Some("proj".into());
+        superseded.metadata.insert(
+            crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY.into(),
+            "superseded".into(),
+        );
+        backend.store(superseded).await.unwrap();
+
+        let mut current = crate::StoreMemory::atom("current neighbor");
+        current.node_id = Some("node:current".into());
+        current.project = Some("proj".into());
+        backend.store(current).await.unwrap();
+
+        let query = crate::MemoryQuery::new("seed").with_project("proj");
+        let expanded =
+            expand_scoped_neighbors(&backend, vec![SearchHit::keyword(seed_rec, 1.0)], 1, &query)
+                .await
+                .unwrap();
+        let nodes: Vec<&str> = expanded.iter().map(|h| h.record.node_id.as_str()).collect();
+        assert!(nodes.contains(&"node:current"));
+        assert!(!nodes.contains(&"node:old-t4"));
+        assert!(!nodes.contains(&"node:superseded"));
     }
 }

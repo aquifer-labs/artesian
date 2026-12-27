@@ -161,13 +161,13 @@ fn truncate_title(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     let slice: String = chars[..max_chars].iter().collect();
-    if let Some(pos) = slice.rfind(' ') {
-        if pos >= max_chars / 2 {
-            return slice[..pos]
-                .trim_end_matches([',', ';', ':', '-', '—', '.'])
-                .trim()
-                .to_string();
-        }
+    if let Some(pos) = slice.rfind(' ')
+        && pos >= max_chars / 2
+    {
+        return slice[..pos]
+            .trim_end_matches([',', ';', ':', '-', '—', '.'])
+            .trim()
+            .to_string();
     }
     slice.trim().to_string()
 }
@@ -457,10 +457,10 @@ pub fn extract_event_start(content: &str, title: Option<&str>) -> Option<String>
         }
         None
     };
-    if let Some(t) = title {
-        if let Some(found) = search_in(t) {
-            return Some(found);
-        }
+    if let Some(t) = title
+        && let Some(found) = search_in(t)
+    {
+        return Some(found);
     }
     search_in(content)
 }
@@ -533,11 +533,11 @@ pub fn enrich_record_metadata(
     }
 
     // Event start from explicit ISO dates.
-    if non_empty(metadata, EVENT_START_METADATA_KEY).is_none() {
-        if let Some(ts) = extract_event_start(content, effective_title.as_deref()) {
-            metadata.insert(EVENT_START_METADATA_KEY.to_string(), ts.clone());
-            summary.event_start_filled = Some(ts);
-        }
+    if non_empty(metadata, EVENT_START_METADATA_KEY).is_none()
+        && let Some(ts) = extract_event_start(content, effective_title.as_deref())
+    {
+        metadata.insert(EVENT_START_METADATA_KEY.to_string(), ts.clone());
+        summary.event_start_filled = Some(ts);
     }
 
     // Trust tier defaults to `unverified` unless explicitly supplied.
@@ -570,12 +570,7 @@ pub fn enrich_record_metadata(
 
 /// Format a relation endpoint ID without duplicating an existing `node:` or `work_item:` prefix.
 pub fn format_node_endpoint(node_id: &str) -> String {
-    let trimmed = node_id.trim();
-    if trimmed.starts_with("node:") || trimmed.starts_with("work_item:") {
-        trimmed.to_string()
-    } else {
-        format!("node:{trimmed}")
-    }
+    crate::graph::node_link_endpoint(node_id)
 }
 
 /// Parse `<base>#chunk-<N>` node IDs (`N >= 1`), returning `(base, N)`.
@@ -659,38 +654,38 @@ pub fn auto_link_candidates(
     let chunk_info = parse_chunk_parent(source_node_id);
 
     // 1. If this is `#chunk-N` with N > 1, link `part_of` -> `<base>#chunk-1` or `<base>`.
-    if let Some((base, idx)) = &chunk_info {
-        if *idx > 1 {
-            let chunk1 = format!("{base}#chunk-1");
-            let parent = candidates
-                .iter()
-                .filter(|c| same_eligible_peer(source_node_id, src_tenant, src_project, c))
-                .find(|c| c.node_id == chunk1)
-                .or_else(|| {
-                    candidates
-                        .iter()
-                        .filter(|c| same_eligible_peer(source_node_id, src_tenant, src_project, c))
-                        .find(|c| c.node_id == *base)
-                });
-            if let Some(p) = parent {
-                let target_endpoint = format_node_endpoint(&p.node_id);
-                let rel = Relation::new(
-                    source_node_id.to_string(),
-                    "part_of",
-                    target_endpoint.clone(),
-                    source_node_id.to_string(),
-                );
-                let key = (
-                    source_node_id.to_string(),
-                    "part_of".to_string(),
-                    target_endpoint,
-                );
-                if !seen.contains(&key)
-                    && validate_two_layer_relation(source_entity_kind, source_node_id, &rel).is_ok()
-                {
-                    seen.insert(key);
-                    added.push(rel);
-                }
+    if let Some((base, idx)) = &chunk_info
+        && *idx > 1
+    {
+        let chunk1 = format!("{base}#chunk-1");
+        let parent = candidates
+            .iter()
+            .filter(|c| same_eligible_peer(source_node_id, src_tenant, src_project, c))
+            .find(|c| c.node_id == chunk1)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .filter(|c| same_eligible_peer(source_node_id, src_tenant, src_project, c))
+                    .find(|c| c.node_id == *base)
+            });
+        if let Some(p) = parent {
+            let target_endpoint = format_node_endpoint(&p.node_id);
+            let rel = Relation::new(
+                source_node_id.to_string(),
+                "part_of",
+                target_endpoint.clone(),
+                source_node_id.to_string(),
+            );
+            let key = (
+                source_node_id.to_string(),
+                "part_of".to_string(),
+                target_endpoint,
+            );
+            if !seen.contains(&key)
+                && validate_two_layer_relation(source_entity_kind, source_node_id, &rel).is_ok()
+            {
+                seen.insert(key);
+                added.push(rel);
             }
         }
     }
@@ -701,10 +696,10 @@ pub fn auto_link_candidates(
         .filter(|c| same_eligible_peer(source_node_id, src_tenant, src_project, c))
         .filter(|c| {
             // Avoid linking chunks of the same parent to each other via extends/complements.
-            if let (Some((sb, _)), Some((cb, _))) = (&chunk_info, parse_chunk_parent(&c.node_id)) {
-                if sb == &cb {
-                    return false;
-                }
+            if let (Some((sb, _)), Some((cb, _))) = (&chunk_info, parse_chunk_parent(&c.node_id))
+                && sb == &cb
+            {
+                return false;
             }
             c.score >= min_score
         })
@@ -780,15 +775,16 @@ fn same_eligible_peer(
     if cand_tenant != src_tenant || cand_project != src_project {
         return false;
     }
-    if let Some(ref st) = cand.state {
-        if st.trim() != "active" {
-            return false;
-        }
+    if let Some(ref st) = cand.state
+        && st.trim() != "active"
+    {
+        return false;
     }
-    if let Some(ref kind) = cand.entity_kind {
-        if !kind.trim().is_empty() && kind.trim() != "memory" {
-            return false;
-        }
+    if let Some(ref kind) = cand.entity_kind
+        && !kind.trim().is_empty()
+        && kind.trim() != "memory"
+    {
+        return false;
     }
     true
 }

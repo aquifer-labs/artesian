@@ -192,6 +192,10 @@ impl LaneState {
     }
 
     /// Whether this lane would exceed its turn budget on the next invocation.
+    #[deprecated(
+        since = "0.8.6",
+        note = "turn budget checks are enforced internally during assign_task()"
+    )]
     pub fn can_use_turn(&self) -> bool {
         match self.lane.contract.budget.max_turns {
             Some(cap) => self.turns_used < cap,
@@ -295,11 +299,16 @@ impl LaneCoordinator {
     }
 
     /// Record one turn for a lane (used by the coordinator when a worker invocation completes).
+    #[deprecated(
+        since = "0.8.6",
+        note = "turn accounting is updated automatically by complete_task()"
+    )]
     pub fn record_turn(&mut self, lane_name: &str) -> Result<(), LaneError> {
         let state = self
             .lanes
             .get_mut(lane_name)
             .ok_or_else(|| LaneError::LaneNotFound(lane_name.to_string()))?;
+        #[allow(deprecated)]
         if !state.can_use_turn() {
             return Err(LaneError::BudgetExceeded(format!(
                 "lane '{}' turn budget ({}) exhausted",
@@ -317,6 +326,10 @@ impl LaneCoordinator {
     }
 
     /// Owner lane name for a task id (for presence / dedup queries).
+    #[deprecated(
+        since = "0.8.6",
+        note = "inspect lane_summaries() for task ownership instead"
+    )]
     pub fn owner_of(&self, task_id: &str) -> Option<&str> {
         self.task_owners
             .iter()

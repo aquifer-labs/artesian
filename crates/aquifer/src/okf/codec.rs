@@ -22,6 +22,8 @@ pub use context::{OkfContext, okf_context};
 mod render;
 #[cfg(any(test, feature = "qdrant"))]
 mod revision;
+#[cfg(feature = "qdrant")]
+pub(crate) use render::render_record_for_export;
 use render::{canonical, record_title, record_type};
 pub(crate) use render::{render_record, render_record_with_links};
 #[cfg(any(test, feature = "qdrant"))]
@@ -33,7 +35,7 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_HEADER_BYTES: usize = 256 * 1024;
 const EXT: &str = "x-artesian-record";
 const SCHEMA: &str = "artesian.memory/1";
-const SOURCE: &str = "artesian.okf.original.v1";
+pub(crate) const SOURCE: &str = "artesian.okf.original.v1";
 
 /// Rehome an authored OKF document onto a distinct sibling revision path instead of
 /// detaching its original frontmatter and extension metadata.
@@ -118,6 +120,74 @@ fn original(record: &MemoryRecord) -> Option<Original> {
         .metadata
         .get(SOURCE)
         .and_then(|v| serde_json::from_str(v).ok())
+}
+
+/// Sanitize `artesian.okf.original.v1` on default recall hits (`!query.with_annotations`).
+/// Drops `x-artesian-record`, `displaced_metadata`, `suffix`, `inferred`, and all non-allowlisted
+/// front-matter keys so untrusted annotations can never leak through retained source capsules,
+/// while preserving the allowlisted OKF presentation headers read by `okf_context`.
+/// Removes the key completely when malformed, synthetic, or lacking allowlisted headers.
+pub(crate) fn sanitize_source_for_recall(metadata: &mut BTreeMap<String, String>) {
+    let Some(raw) = metadata.get(SOURCE) else {
+        return;
+    };
+    let Ok(source) = serde_json::from_str::<Original>(raw) else {
+        metadata.remove(SOURCE);
+        return;
+    };
+    if source.synthetic {
+        metadata.remove(SOURCE);
+        return;
+    }
+    let Ok(Some(doc)) = document(&source.prefix) else {
+        metadata.remove(SOURCE);
+        return;
+    };
+    let mut safe = Mapping::new();
+    for key in [
+        "type",
+        "title",
+        "status",
+        "superseded_by",
+        "verified",
+        "stale_after",
+        "generated",
+    ] {
+        if let Some(value) = doc.fields.get(key) {
+            safe.insert(Value::String(key.to_owned()), value.clone());
+        }
+    }
+    if safe.is_empty() {
+        metadata.remove(SOURCE);
+        return;
+    }
+    let Ok(yaml) = serde_yaml::to_string(&safe) else {
+        metadata.remove(SOURCE);
+        return;
+    };
+    let yaml_nl = if yaml.ends_with('\n') {
+        yaml
+    } else {
+        format!("{yaml}\n")
+    };
+    let sanitized = Original {
+        path: source.path,
+        prefix: format!("---\n{yaml_nl}---\n"),
+        body_sha256: source.body_sha256,
+        manual: source.manual,
+        synthetic: false,
+        inferred: BTreeSet::new(),
+        displaced_metadata: None,
+        suffix: String::new(),
+    };
+    match serde_json::to_string(&sanitized) {
+        Ok(encoded) => {
+            metadata.insert(SOURCE.into(), encoded);
+        }
+        Err(_) => {
+            metadata.remove(SOURCE);
+        }
+    }
 }
 
 fn restore_metadata(record: &mut MemoryRecord, source: &Original) {
@@ -282,12 +352,11 @@ pub(super) fn validate_root_metadata(prefix: &str) -> MemoryResult<()> {
         return Ok(());
     };
     for key in ["okf_version", "title", "description", "license"] {
-        if let Some(value) = doc.fields.get(key) {
-            if !matches!(value, Value::Null | Value::String(_))
-                && !value.as_sequence().is_some_and(Vec::is_empty)
-            {
-                return Err(invalid(format!("bundle index {key} must be a string")));
-            }
+        if let Some(value) = doc.fields.get(key)
+            && !matches!(value, Value::Null | Value::String(_))
+            && !value.as_sequence().is_some_and(Vec::is_empty)
+        {
+            return Err(invalid(format!("bundle index {key} must be a string")));
         }
     }
     Ok(())
@@ -467,10 +536,9 @@ fn intact_suffix<'a>(fields: &Mapping, body: &'a str) -> (&'a str, &'a str) {
     if let Some((content, tail)) = len
         .and_then(|n| body.len().checked_sub(n))
         .and_then(|start| body.split_at_checked(start))
+        && string(proof.get("sha256")) == Some(&digest(tail.as_bytes()))
     {
-        if string(proof.get("sha256")) == Some(&digest(tail.as_bytes())) {
-            return (content, tail);
-        }
+        return (content, tail);
     }
     (body, "")
 }
@@ -522,10 +590,10 @@ pub(super) fn path_fields(record: &MemoryRecord) -> MemoryResult<Vec<(String, St
         .into_iter()
         .map(|s| ("references".into(), s.to_owned()))
         .collect();
-    if string(fields.get("status")) == Some("deprecated") {
-        if let Some(target) = string(fields.get("superseded_by")) {
-            paths.push(("superseded_by".into(), target.to_owned()));
-        }
+    if string(fields.get("status")) == Some("deprecated")
+        && let Some(target) = string(fields.get("superseded_by"))
+    {
+        paths.push(("superseded_by".into(), target.to_owned()));
     }
     Ok(paths)
 }

@@ -121,7 +121,8 @@ pub(crate) fn is_pre_init_eof(error: &anyhow::Error) -> bool {
 /// before completing the MCP `initialize` handshake instead of the expected `initialize` message.
 /// Matches the typed `rmcp` error variant so an unexpected `Request(...)` frame whose payload
 /// mentions `"Notification("` is never misclassified as a clean shutdown.
-pub(crate) fn is_pre_init_notification(error: &anyhow::Error) -> bool {
+#[doc(hidden)]
+pub fn is_pre_init_notification(error: &anyhow::Error) -> bool {
     use rmcp::{model::ClientJsonRpcMessage, service::ServerInitializeError};
 
     for cause in error.chain() {

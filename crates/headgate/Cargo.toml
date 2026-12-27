@@ -22,7 +22,7 @@ headroom = []
 schema = ["dep:schemars"]
 
 [dependencies]
-aquifer = { path = "../aquifer" }
+aquifer = { path = "../aquifer", default-features = false }
 artesian-core = { path = "../artesian-core" }
 chrono.workspace = true
 fs2 = "0.4.3"

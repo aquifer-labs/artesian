@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{FutureExt, future::BoxFuture};
@@ -57,10 +58,15 @@ struct CacheEntry {
 /// Bounded, LRU semantic cache of query results keyed by embedding similarity.
 pub struct SemanticCache {
     entries: Mutex<VecDeque<CacheEntry>>,
+    epoch: AtomicU64,
+    in_flight_mutations: AtomicUsize,
+    cancel_uncertain_until: Mutex<Option<Instant>>,
     capacity: usize,
     min_similarity: f32,
     ttl: Option<Duration>,
 }
+
+const CANCEL_UNCERTAIN_WINDOW: Duration = Duration::from_secs(5);
 
 impl SemanticCache {
     /// `capacity` caps stored entries (LRU eviction); `min_similarity` is the cosine threshold
@@ -68,10 +74,27 @@ impl SemanticCache {
     pub fn new(capacity: usize, min_similarity: f32) -> Self {
         Self {
             entries: Mutex::new(VecDeque::new()),
+            epoch: AtomicU64::new(0),
+            in_flight_mutations: AtomicUsize::new(0),
+            cancel_uncertain_until: Mutex::new(None),
             capacity: capacity.max(1),
             min_similarity,
             ttl: None,
         }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn mutations_blocking_cache(&self) -> bool {
+        if self.in_flight_mutations.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let Ok(guard) = self.cancel_uncertain_until.lock() else {
+            return true;
+        };
+        guard.is_some_and(|until| Instant::now() < until)
     }
 
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
@@ -84,6 +107,9 @@ impl SemanticCache {
     /// the front (most-recently-used) and the result is truncated to `limit`.
     pub fn lookup(&self, embedding: &[f32], limit: usize) -> Option<Vec<SearchHit>> {
         let mut entries = self.entries.lock().ok()?;
+        if self.mutations_blocking_cache() {
+            return None;
+        }
         self.expire_locked(&mut entries);
         let now = Instant::now();
         let mut best: Option<(usize, f32)> = None;
@@ -91,10 +117,10 @@ impl SemanticCache {
             if entry.limit < limit {
                 continue;
             }
-            if let Some(ttl) = self.ttl {
-                if now.duration_since(entry.inserted) > ttl {
-                    continue;
-                }
+            if let Some(ttl) = self.ttl
+                && now.duration_since(entry.inserted) > ttl
+            {
+                continue;
             }
             let similarity = cosine_similarity(embedding, &entry.embedding);
             if similarity >= self.min_similarity && best.is_none_or(|(_, b)| similarity > b) {
@@ -113,6 +139,9 @@ impl SemanticCache {
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
+        if self.mutations_blocking_cache() {
+            return;
+        }
         entries.push_front(CacheEntry {
             embedding,
             limit,
@@ -124,8 +153,36 @@ impl SemanticCache {
         }
     }
 
+    /// Store `hits` only if no invalidation occurred since `expected_epoch` and no mutation
+    /// is in flight or inside a cancelled-mutation uncertainty window.
+    pub fn insert_if_epoch(
+        &self,
+        expected_epoch: u64,
+        embedding: Vec<f32>,
+        limit: usize,
+        hits: Vec<SearchHit>,
+    ) -> bool {
+        let Ok(mut entries) = self.entries.lock() else {
+            return false;
+        };
+        if self.mutations_blocking_cache() || self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        entries.push_front(CacheEntry {
+            embedding,
+            limit,
+            hits,
+            inserted: Instant::now(),
+        });
+        while entries.len() > self.capacity {
+            entries.pop_back();
+        }
+        true
+    }
+
     pub fn clear(&self) {
         if let Ok(mut entries) = self.entries.lock() {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
             entries.clear();
         }
     }
@@ -207,6 +264,58 @@ fn is_cacheable(query: &MemoryQuery) -> bool {
         && query.record_kind.is_none()
         && !query.include_archived
         && !query.include_retracted
+        && !query.with_annotations
+        && query.latest_only
+        && !query.include_history
+        && query.mode == crate::SearchMode::Hybrid
+}
+
+struct MutationGuard<'a> {
+    cache: &'a SemanticCache,
+    completed: bool,
+}
+
+impl<'a> MutationGuard<'a> {
+    fn enter(cache: &'a SemanticCache) -> Self {
+        cache.in_flight_mutations.fetch_add(1, Ordering::AcqRel);
+        cache.clear();
+        Self {
+            cache,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+        if let Ok(mut entries) = self.cache.entries.lock() {
+            self.cache.epoch.fetch_add(1, Ordering::AcqRel);
+            entries.clear();
+            if let Ok(mut until) = self.cache.cancel_uncertain_until.lock() {
+                *until = None;
+            }
+        }
+        self.cache
+            .in_flight_mutations
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for MutationGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut entries) = self.cache.entries.lock() {
+            self.cache.epoch.fetch_add(1, Ordering::AcqRel);
+            entries.clear();
+            if let Ok(mut until) = self.cache.cancel_uncertain_until.lock() {
+                *until = Some(Instant::now() + CANCEL_UNCERTAIN_WINDOW);
+            }
+        }
+        self.cache
+            .in_flight_mutations
+            .fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBackend<B, V> {
@@ -236,7 +345,13 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         generation: crate::MemoryId,
         body: StoreMemory,
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
-        self.inner.stage_revision(generation, body)
+        async move {
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self.inner.stage_revision(generation, body).await;
+            guard.complete();
+            result
+        }
+        .boxed()
     }
 
     fn transition_revision(
@@ -246,8 +361,9 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         change: crate::revision::ProjectionChange,
     ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
         async move {
+            let guard = MutationGuard::enter(&self.cache);
             let result = self.inner.transition_revision(node, ids, change).await;
-            self.cache.clear();
+            guard.complete();
             result
         }
         .boxed()
@@ -259,12 +375,14 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         }
         let embedding = self.vectorizer.vectorize(&query.text);
         let limit = query.limit;
+        let epoch = self.cache.epoch();
         if let Some(hits) = self.cache.lookup(&embedding, limit) {
             return async move { Ok(hits) }.boxed();
         }
         async move {
             let hits = self.inner.find(query).await?;
-            self.cache.insert(embedding, limit, hits.clone());
+            self.cache
+                .insert_if_epoch(epoch, embedding, limit, hits.clone());
             Ok(hits)
         }
         .boxed()
@@ -272,9 +390,10 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
 
     fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         async move {
-            let record = self.inner.store(memory).await?;
-            self.cache.clear();
-            Ok(record)
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self.inner.store(memory).await;
+            guard.complete();
+            result
         }
         .boxed()
     }
@@ -312,11 +431,10 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
     ) -> BoxFuture<'_, MemoryResult<bool>> {
         let record_id = record_id.clone();
         async move {
-            let deleted = self.inner.forget_archived_record(&record_id).await?;
-            if deleted {
-                self.cache.clear();
-            }
-            Ok(deleted)
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self.inner.forget_archived_record(&record_id).await;
+            guard.complete();
+            result
         }
         .boxed()
     }
@@ -361,9 +479,35 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
     fn mark_used(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
         let node_id = node_id.to_string();
         async move {
-            let result = self.inner.mark_used(&node_id).await?;
-            self.cache.clear();
-            Ok(result)
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self.inner.mark_used(&node_id).await;
+            guard.complete();
+            result
+        }
+        .boxed()
+    }
+
+    fn mark_used_expected(
+        &self,
+        expected_id: &crate::MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+        let expected_id = expected_id.clone();
+        let expected_project = expected_project.map(str::to_string);
+        let expected_user_id = expected_user_id.map(str::to_string);
+        async move {
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self
+                .inner
+                .mark_used_expected(
+                    &expected_id,
+                    expected_project.as_deref(),
+                    expected_user_id.as_deref(),
+                )
+                .await;
+            guard.complete();
+            result
         }
         .boxed()
     }
@@ -371,9 +515,23 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
     fn retract(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<crate::RetractReport>>> {
         let node_id = node_id.to_string();
         async move {
-            let result = self.inner.retract(&node_id).await?;
-            self.cache.clear();
-            Ok(result)
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self.inner.retract(&node_id).await;
+            guard.complete();
+            result
+        }
+        .boxed()
+    }
+
+    fn invalidate_derivations(
+        &self,
+        sources: Vec<MemoryRecord>,
+    ) -> BoxFuture<'_, MemoryResult<()>> {
+        async move {
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self.inner.invalidate_derivations(sources).await;
+            guard.complete();
+            result
         }
         .boxed()
     }
@@ -388,12 +546,44 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         let reason = reason.map(str::to_string);
         let superseded_by = superseded_by.map(str::to_string);
         async move {
+            let guard = MutationGuard::enter(&self.cache);
             let result = self
                 .inner
                 .retract_with_details(&node_id, reason.as_deref(), superseded_by.as_deref())
-                .await?;
-            self.cache.clear();
-            Ok(result)
+                .await;
+            guard.complete();
+            result
+        }
+        .boxed()
+    }
+
+    fn retract_expected(
+        &self,
+        expected_id: &crate::MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+        reason: Option<&str>,
+        superseded_by: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<crate::RetractReport>>> {
+        let expected_id = expected_id.clone();
+        let expected_project = expected_project.map(str::to_string);
+        let expected_user_id = expected_user_id.map(str::to_string);
+        let reason = reason.map(str::to_string);
+        let superseded_by = superseded_by.map(str::to_string);
+        async move {
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self
+                .inner
+                .retract_expected(
+                    &expected_id,
+                    expected_project.as_deref(),
+                    expected_user_id.as_deref(),
+                    reason.as_deref(),
+                    superseded_by.as_deref(),
+                )
+                .await;
+            guard.complete();
+            result
         }
         .boxed()
     }
@@ -406,9 +596,38 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         let node_id = node_id.to_string();
         let reason = reason.to_string();
         async move {
-            let result = self.inner.forget(&node_id, &reason).await?;
-            self.cache.clear();
-            Ok(result)
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self.inner.forget(&node_id, &reason).await;
+            guard.complete();
+            result
+        }
+        .boxed()
+    }
+
+    fn forget_expected(
+        &self,
+        expected_id: &crate::MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+        reason: &str,
+    ) -> BoxFuture<'_, MemoryResult<crate::ForgetReport>> {
+        let expected_id = expected_id.clone();
+        let expected_project = expected_project.map(str::to_string);
+        let expected_user_id = expected_user_id.map(str::to_string);
+        let reason = reason.to_string();
+        async move {
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self
+                .inner
+                .forget_expected(
+                    &expected_id,
+                    expected_project.as_deref(),
+                    expected_user_id.as_deref(),
+                    &reason,
+                )
+                .await;
+            guard.complete();
+            result
         }
         .boxed()
     }
@@ -423,12 +642,50 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         let predicate = predicate.to_string();
         let to_node_id = to_node_id.to_string();
         async move {
+            let guard = MutationGuard::enter(&self.cache);
             let result = self
                 .inner
                 .link(&from_node_id, &predicate, &to_node_id)
-                .await?;
-            self.cache.clear();
-            Ok(result)
+                .await;
+            guard.complete();
+            result
+        }
+        .boxed()
+    }
+
+    fn link_expected(
+        &self,
+        from_id: &crate::MemoryId,
+        from_project: Option<&str>,
+        from_user_id: Option<&str>,
+        predicate: &str,
+        to_id: &crate::MemoryId,
+        to_project: Option<&str>,
+        to_user_id: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+        let from_id = from_id.clone();
+        let from_project = from_project.map(str::to_string);
+        let from_user_id = from_user_id.map(str::to_string);
+        let predicate = predicate.to_string();
+        let to_id = to_id.clone();
+        let to_project = to_project.map(str::to_string);
+        let to_user_id = to_user_id.map(str::to_string);
+        async move {
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self
+                .inner
+                .link_expected(
+                    &from_id,
+                    from_project.as_deref(),
+                    from_user_id.as_deref(),
+                    &predicate,
+                    &to_id,
+                    to_project.as_deref(),
+                    to_user_id.as_deref(),
+                )
+                .await;
+            guard.complete();
+            result
         }
         .boxed()
     }
@@ -439,9 +696,10 @@ impl<B: MemoryBackend, V: QueryVectorizer> MemoryBackend for CachingMemoryBacken
         batch_size: usize,
     ) -> BoxFuture<'a, crate::BulkStoreReport> {
         async move {
-            let report = self.inner.bulk_store(memories, batch_size).await;
-            self.cache.clear();
-            report
+            let guard = MutationGuard::enter(&self.cache);
+            let result = self.inner.bulk_store(memories, batch_size).await;
+            guard.complete();
+            result
         }
         .boxed()
     }
@@ -616,5 +874,208 @@ mod tests {
         // Both bypass the cache.
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(caching.cache().is_empty());
+    }
+
+    #[test]
+    fn is_cacheable_bypasses_visibility_annotations_and_mode_flags() {
+        let base = MemoryQuery::new("hello");
+        assert!(is_cacheable(&base));
+
+        let mut with_ann = base.clone();
+        with_ann.with_annotations = true;
+        assert!(!is_cacheable(&with_ann));
+
+        let mut not_latest = base.clone();
+        not_latest.latest_only = false;
+        assert!(!is_cacheable(&not_latest));
+
+        let mut history = base.clone();
+        history.include_history = true;
+        assert!(!is_cacheable(&history));
+
+        let mut global = base.clone();
+        global.mode = crate::SearchMode::Global;
+        assert!(!is_cacheable(&global));
+    }
+
+    struct ErrMutatingBackend {
+        inner: CountingBackend,
+        fail_mutations: bool,
+    }
+
+    impl MemoryBackend for ErrMutatingBackend {
+        fn find(&self, query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+            self.inner.find(query)
+        }
+
+        fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+            let fail = self.fail_mutations;
+            async move {
+                if fail {
+                    return Err(crate::MemoryError::Backend("audit failed".into()));
+                }
+                Ok(MemoryRecord::new(
+                    MemoryId::new("new"),
+                    "new",
+                    memory.content,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    MemoryTier::L1Atom,
+                ))
+            }
+            .boxed()
+        }
+
+        fn retract(
+            &self,
+            _node_id: &str,
+        ) -> BoxFuture<'_, MemoryResult<Option<crate::RetractReport>>> {
+            async move { Err(crate::MemoryError::Backend("post-retract audit err".into())) }.boxed()
+        }
+
+        fn get_node(&self, _node_id: &str) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+            async move { Ok(None) }.boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn epoch_prevents_in_flight_resurrection_and_err_clears_cache() {
+        let cache = SemanticCache::new(8, 0.9);
+        let before = cache.epoch();
+        cache.clear();
+        assert!(cache.epoch() > before);
+        assert!(!cache.insert_if_epoch(before, vec![1.0, 0.0], 1, vec![hit("stale")]));
+        assert!(cache.is_empty());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = CachingMemoryBackend::new(
+            ErrMutatingBackend {
+                inner: CountingBackend {
+                    calls: Arc::clone(&calls),
+                },
+                fail_mutations: true,
+            },
+            IdentityVectorizer,
+            SemanticCache::new(8, 0.99),
+        );
+        let _ = backend.find(MemoryQuery::new("hello")).await.unwrap();
+        assert_eq!(backend.cache().len(), 1);
+        assert!(backend.retract("node:x").await.is_err());
+        assert!(
+            backend.cache().is_empty(),
+            "cache must clear even when mutation returns Err"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_derivations_clears_cache_unconditionally() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = CachingMemoryBackend::new(
+            CountingBackend {
+                calls: Arc::clone(&calls),
+            },
+            IdentityVectorizer,
+            SemanticCache::new(8, 0.99),
+        );
+        let _ = backend.find(MemoryQuery::new("hello")).await.unwrap();
+        assert_eq!(backend.cache().len(), 1);
+        backend.invalidate_derivations(Vec::new()).await.unwrap();
+        assert!(
+            backend.cache().is_empty(),
+            "invalidate_derivations must clear cached recall entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_retract_future_still_clears_cache() {
+        struct PendingRetractBackend;
+        impl MemoryBackend for PendingRetractBackend {
+            fn find(&self, _query: MemoryQuery) -> BoxFuture<'_, MemoryResult<Vec<SearchHit>>> {
+                async { Ok(vec![hit("a")]) }.boxed()
+            }
+            fn store(&self, memory: StoreMemory) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+                async move {
+                    Ok(MemoryRecord::new(
+                        MemoryId::new("a"),
+                        "a",
+                        memory.content,
+                        memory.tags,
+                        memory.metadata,
+                        memory.tier,
+                    ))
+                }
+                .boxed()
+            }
+            fn retract_with_details(
+                &self,
+                _node_id: &str,
+                _reason: Option<&str>,
+                _superseded_by: Option<&str>,
+            ) -> BoxFuture<'_, MemoryResult<Option<crate::RetractReport>>> {
+                std::future::pending().boxed()
+            }
+            fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
+                async { Ok(Vec::new()) }.boxed()
+            }
+            fn tag_counts(
+                &self,
+                _query: MemoryQuery,
+            ) -> BoxFuture<'_, MemoryResult<Vec<crate::TagCount>>> {
+                async { Ok(Vec::new()) }.boxed()
+            }
+            fn neighbors(
+                &self,
+                _node_id: &str,
+                _hops: usize,
+            ) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+                async { Ok(Vec::new()) }.boxed()
+            }
+            fn by_entity(&self, _entity: &str) -> BoxFuture<'_, MemoryResult<Vec<MemoryRecord>>> {
+                async { Ok(Vec::new()) }.boxed()
+            }
+            fn get_node(
+                &self,
+                _node_id: &str,
+            ) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+                async { Ok(None) }.boxed()
+            }
+        }
+
+        let backend = CachingMemoryBackend::new(
+            PendingRetractBackend,
+            IdentityVectorizer,
+            SemanticCache::new(8, 0.99),
+        );
+        let _ = backend.find(MemoryQuery::new("hello")).await.unwrap();
+        assert_eq!(backend.cache().len(), 1);
+        let fut = backend.retract_with_details("a", None, None);
+        // Simulate cancelling mid-flight after a partial mutation commit.
+        let _ = tokio::time::timeout(Duration::from_millis(5), fut).await;
+        assert!(
+            backend.cache().is_empty(),
+            "cache must be cleared even when a retract future is cancelled/dropped"
+        );
+    }
+
+    #[test]
+    fn m13_cancelled_mutation_guard_blocks_lookup_and_insert_until_completed() {
+        let cache = SemanticCache::new(4, 0.9);
+        let epoch0 = cache.epoch();
+        let guard = MutationGuard::enter(&cache);
+        assert!(cache.lookup(&[1.0, 0.0], 1).is_none());
+        assert!(!cache.insert_if_epoch(epoch0, vec![1.0, 0.0], 1, vec![hit("a")]));
+        // Dropping without complete() enters the uncertainty window.
+        drop(guard);
+        let epoch_after_cancel = cache.epoch();
+        assert!(cache.lookup(&[1.0, 0.0], 1).is_none());
+        assert!(!cache.insert_if_epoch(epoch_after_cancel, vec![1.0, 0.0], 1, vec![hit("b")]));
+        assert!(cache.is_empty());
+
+        // A subsequent completed mutation clears the uncertainty window.
+        let guard2 = MutationGuard::enter(&cache);
+        guard2.complete();
+        let epoch_ok = cache.epoch();
+        assert!(cache.insert_if_epoch(epoch_ok, vec![1.0, 0.0], 1, vec![hit("c")]));
+        assert!(cache.lookup(&[1.0, 0.0], 1).is_some());
     }
 }

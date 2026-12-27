@@ -1,103 +1,49 @@
 ---
 name: artesian-setup
-description: Configure, validate, and troubleshoot Artesian memory via the 5-branch onboarding flow, MCP plugin wiring, and hooks.
+description: Interactive 5-branch setup for Artesian memory using built-in MCP and onboarding commands
 ---
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Artesian Setup
 
-Use this skill when onboarding a repository, updating Artesian configuration, or verifying MCP/hook wiring.
+Use Artesian's built-in MCP server (`artesian-mcp` or `artesian mcp`) directly. Never write a custom wrapper, proxy gateway, or duplicate SQLite catalog in front of it; per-project scoping and read-only/read-write access live in `artesian.toml`.
 
-## Step 0 — Use the Built-in MCP Server (Hard Rule)
+## 1. Interview (5 Onboarding Dimensions)
 
-Artesian **already ships a built-in MCP server** inside the unified `artesian` binary (`artesian-mcp`
-via Homebrew/release tarball, or **`artesian mcp`** from any build including `cargo install`) plus
-official native plugins for Antigravity, Codex, Claude Code, and Pi.
+Ask briefly for any option the user did not specify (all flags mirror `artesian onboard`):
 
-- **NEVER** write a custom Python, Node, or shell MCP wrapper around the `artesian` CLI.
-- **Do NOT** build a proxy MCP gateway or duplicate SQLite catalog on top of `artesian-mcp` for
-  multi-project access control — per-project scoping (`project`), `[memory.collections.<name>]`,
-  and `access = "read-only" | "read-write"` are built directly into `artesian.toml`.
-- If a custom hand-rolled MCP wrapper around `artesian` is already registered, report its path and
-  config entry clearly, migrate to the native plugin or built-in `artesian-mcp` / `artesian mcp`,
-  and ask explicit confirmation before disabling or removing the custom wrapper. Never delete
-  existing memories.
+1. **Repo mode (`--mode`)**: `new` (greenfield setup), `brownfield` (default; surgical `.bak`-backed markdown splice), `existing` (attach to an existing collection/server), `migrate` (read-only inventory before v2 migration), or `ci` (non-interactive deterministic run).
+2. **Storage backend (`--storage`)**: `local` (`Files` markdown, zero deps), `edge` (default; embedded Qdrant Edge, no server), `docker`, or `server` (remote Qdrant URL).
+3. **Harnesses (`--harness`)**: comma-separated `claude`, `codex`, `antigravity`, `pi` (also accepts `all` or `none`). Default: `claude`.
+4. **Tracker provider (`--tracker`)**: one of the 9 providers — `none`, `local` (alias `markdown`), `github` (writes `gh` with issue/PR URL templates), `jira`, `asana`, `notion`, `linear`, `trello`, or `obsidian` (writes `obsidian://open?vault=<vault>&file=`). Zero secrets are stored in `[projects.<name>.tracker]`.
+5. **Autonomy profile (`--autonomy`)**: `advisory` (recall-only), `assisted` (default; recall + explicit `store`/`revise` + proposal-first dreaming), or `autonomous` (adds `0600` scoped Stop candidate queue; T3 still requires human approval).
 
-## 3-Question Fast-Start Interview
+Optional `--splice` targets `AGENTS.md,CLAUDE.md,SOUL.md,DESIGN.md,MEMORY.md`, `all`, or `none`.
 
-When the user did not specify defaults, ask **at most 3 short multiple-choice questions** (skip
-anything already given; bold the recommended choice):
+## 2. Preview & Apply
 
-1. **Storage:** **`edge`** embedded Qdrant *(recommended, zero server)* | `local` markdown files | `docker`/`server` Qdrant URL
-2. **Harness & MCP toolset:** host(s) (`antigravity`, `claude`, `codex`, `pi`, generic MCP) + **`core`** *(8 tools, recommended)* vs `memory` *(41 tools)*
-3. **Rules & tracker:** native plugin rules vs brownfield `--dry-run` splice (`AGENTS.md`/`CLAUDE.md`/`MEMORY.md`) + tracker (`none|local|github|jira|asana|notion|linear|trello|obsidian`)
-
-## Mandatory Preview-First Workflow
-
-Always preview onboarding changes with `--dry-run` **before** applying any file or config writes:
+Always preview first with `--dry-run` and inspect the planned tracker TOML and unified splice diffs before mutating user config (omitting `--dry-run` applies changes to disk):
 
 ```sh
-artesian onboard <PROJECT_OR_DIRECTORY> \
-  --mode <new|brownfield|existing|migrate|ci> \
-  --storage <local|edge|docker|server> \
-  --harness <claude,codex,antigravity,pi|all|none> \
-  --tracker <none|local|markdown|jira|asana|notion|linear|trello|github|obsidian> \
-  --autonomy <advisory|assisted|autonomous> \
-  --splice <AGENTS.md,CLAUDE.md,SOUL.md,DESIGN.md,MEMORY.md|all|none> \
-  --dry-run
+artesian onboard --guided --dry-run
 ```
 
-Show the user the planned `[projects.<name>.tracker]` TOML and unified markdown splice diffs from `--dry-run`. Apply by re-running without `--dry-run` only after confirming the preview.
+Apply only after user confirmation so managed blocks are spliced safely and existing `artesian.toml` settings are merged with a `.bak` backup on first write:
 
-## 5-Branch Conversational Onboarding Flow
+```sh
+artesian onboard --guided
+```
 
-Collect one choice per branch (skip any branch already supplied by flags):
+`--mode existing` validates and attaches without re-initializing the store. `--mode migrate` runs a strictly read-only inventory without writing or splicing files. `--mode ci` always forces non-interactive execution (zero prompts even if `--guided` is passed on a TTY).
 
-1. **Storage** (`--storage`):
-   - `local` — file-backed local store (zero external services)
-   - `edge` — embedded Qdrant Edge vector store (default)
-   - `docker` — containerized Qdrant server
-   - `server` — remote Qdrant server via configured endpoint (read API key from env/file only, never inline in TOML)
-2. **Harness** (`--harness`):
-   - `claude` (Claude Code), `codex`, `antigravity`, `pi`, `all`, or `none`
-   - Hook installation merges non-destructively with existing harness hooks.
-3. **Repo Mode** (`--mode`):
-   - `new` — Greenfield repo setup (`artesian.toml`, hooks, optional instruction splice)
-   - `brownfield` — Existing repo with surgical marker splicing (`.bak` backup on first write, YAML frontmatter preserved, fails closed on malformed markers)
-   - Additional CLI branches: `existing` (attach to an existing collection), `migrate` (read-only inventory before migrating legacy notes), and `ci` (non-interactive deterministic setup)
-4. **Tracker** (`--tracker`, mapped to top-level `[projects.<name>.tracker]`):
-   - `jira` -> `provider = "jira"`
-   - `asana` -> `provider = "asana"`
-   - `notion` -> `provider = "notion"`
-   - `linear` -> `provider = "linear"`
-   - `trello` -> `provider = "trello"`
-   - `github` -> `provider = "gh"` (with `url_template` and `pr_url_template` for `gh-pr`)
-   - `obsidian` -> `provider = "obs"` (with validated `obsidian_base_url = "obsidian://open?vault=<vault>&file="`)
-   - `markdown` / `local` -> `provider = "local"`, `fallback = "headrace_markdown"`
-   - `none` -> `provider = "local"`, `fallback = "headrace_markdown"`, `auto_parse = false`
-5. **Autonomy** (`--autonomy`, controls spliced instruction blocks):
-   - `advisory` — recall-only (zero write or Stop directives)
-   - `assisted` — recall plus suggest storing durable facts and ask before revising
-   - `autonomous` — proactive store/revise/Stop memory discipline
+Keep secrets (API keys, tokens) in environment variables or OS keychain, never committed into config or docs.
 
-## Verification & Sync
+## 3. Verify
 
-1. Verify MCP registrations, plugin bundle integrity (`rules/`, `skills/`, `hooks.json` schema, and `bin/artesian-mcp` version parity), running servers, and config resolution:
+Confirm the MCP server, plugin assets, schema, and storage backend are healthy:
 
-   ```sh
-   artesian doctor --mcp
-   ```
+```sh
+artesian doctor --mcp
+```
 
-2. Sync native plugin assets atomically when outdated or missing files:
-
-   ```sh
-   artesian update
-   ```
-
-## Guardrails
-
-- Always run `artesian onboard ... --dry-run` before applying changes.
-- Keep `MEMORY.md` as a thin compiled view/pointer rather than a parallel hand-edited log.
-- Never overwrite or delete unrelated MCP entries, hooks, or existing memory data.
-- Never embed secrets, API keys, bearer tokens, or machine-local/personal paths in generated TOML or committed files.
-- Do not switch an existing collection's embedding model in place; use migration workflows instead.
+Report any remaining warnings or missing credentials clearly, and do not fabricate passing checks.

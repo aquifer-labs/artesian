@@ -6,16 +6,23 @@
 use std::time::Duration;
 
 // ── Payload & Metadata Keys ───────────────────────────────────────────────────
+#[deprecated(note = "compatibility constant; prefer typed MemoryRecord fields")]
 pub const KEY_ID: &str = "id";
 pub const KEY_NODE_ID: &str = "node_id";
+#[deprecated(note = "compatibility constant; prefer typed KEY_ENTITY_KIND or RecordKind")]
 pub const KEY_KIND: &str = "kind";
 pub const KEY_ENTITY_KIND: &str = "entity_kind";
+#[deprecated(note = "compatibility constant; prefer typed MemoryRecord fields")]
 pub const KEY_CONTENT: &str = "content";
+#[deprecated(note = "compatibility constant; prefer typed MemoryRecord fields")]
 pub const KEY_METADATA: &str = "metadata";
+#[deprecated(note = "compatibility constant; prefer typed metadata helpers")]
 pub const KEY_HEADING: &str = "heading";
+#[deprecated(note = "compatibility constant; prefer typed metadata helpers")]
 pub const KEY_TITLE: &str = "title";
 pub const KEY_TAGS: &str = "tags";
 pub const KEY_ENTITY_REFS: &str = "entity_refs";
+#[deprecated(note = "compatibility constant; prefer typed MemoryRecord fields")]
 pub const KEY_RELATIONS: &str = "relations";
 pub const KEY_TENANT_PARTITION: &str = "tenant_partition";
 pub const KEY_PROJECT: &str = "project";
@@ -29,12 +36,19 @@ pub const KEY_EVENT_START: &str = "event_start";
 pub const KEY_STALE_AFTER: &str = "stale_after";
 pub const KEY_EXPIRES_AT: &str = "expires_at";
 pub const KEY_CREATED_AT: &str = "created_at";
+#[deprecated(note = "compatibility constant; prefer typed MemoryRecord fields")]
 pub const KEY_ACCESS_COUNT: &str = "access_count";
+#[deprecated(note = "compatibility constant; prefer typed MemoryRecord fields")]
 pub const KEY_USEFUL_COUNT: &str = "useful_count";
+#[deprecated(note = "compatibility constant; prefer typed MemoryRecord fields")]
 pub const KEY_TIER: &str = "tier";
+#[deprecated(note = "compatibility constant; prefer typed MemoryRecord fields")]
 pub const KEY_EVIDENCE_REF: &str = "evidence_ref";
+#[deprecated(note = "compatibility constant; prefer typed metadata helpers")]
 pub const KEY_QUARANTINED: &str = "quarantined";
+#[deprecated(note = "compatibility constant; prefer typed metadata helpers")]
 pub const KEY_IMMUTABLE: &str = "immutable";
+#[deprecated(note = "compatibility constant; prefer typed metadata helpers")]
 pub const KEY_EXCLUDE_FROM_DREAM: &str = "exclude_from_dream";
 
 // ── Compiler & Consolidation Markers ──────────────────────────────────────────
@@ -69,6 +83,7 @@ pub const VECTOR_LEXICAL: &str = "lexical_v1";
 // ── Record States ─────────────────────────────────────────────────────────────
 pub const STATE_ACTIVE: &str = "active";
 pub const STATE_ARCHIVED: &str = "archived";
+#[deprecated(note = "compatibility constant; prefer MemoryState::Retracted")]
 pub const STATE_RETRACTED: &str = "retracted";
 pub const LIFECYCLE_COLD_ARCHIVE: &str = "cold_archive";
 

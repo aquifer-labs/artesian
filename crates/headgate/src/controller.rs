@@ -111,6 +111,10 @@ impl Headgate {
     }
 
     /// Replace the committed-state schema (resets the committed state).
+    #[deprecated(
+        since = "0.8.6",
+        note = "configure the schema when constructing ContextController instead"
+    )]
     pub fn with_schema(mut self, schema: CcsSchema) -> Self {
         self.ccs = CommittedContextState::new(schema, self.config.budget_tokens);
         self
@@ -173,6 +177,7 @@ impl Headgate {
     }
 
     /// Run the configured qualify-gate on one candidate against the current committed state.
+    #[deprecated(since = "0.8.6", note = "use gate.qualify() or cycle() instead")]
     pub async fn qualify_candidate(&self, item: &RecallItem) -> QualifyDecision {
         self.gate.qualify(item, &self.ccs).await
     }

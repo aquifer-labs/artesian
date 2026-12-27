@@ -31,7 +31,7 @@ use crate::update::{
 };
 use crate::{command_on_path, home_dir, zed_settings_path};
 
-const CELLAR_MARKER: &str = "/Cellar/artesian/";
+pub(crate) const CELLAR_MARKER: &str = "/Cellar/artesian/";
 const CELLAR_STABLE_PATH: &str = "/opt/homebrew/opt/artesian/bin/artesian-mcp";
 const MAX_STALE_RESUME_SESSIONS: usize = 6;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -704,33 +704,32 @@ fn analyze_session_file(path: &Path) -> Result<Vec<StaleResumeFinding>> {
                 let added = string_list(attachment.get("addedNames"));
                 let readded = string_list(attachment.get("readdedNames"));
                 for name in &removed {
-                    if let Some((server, _tool)) = parse_mcp_tool_name(name) {
-                        if server_is_artesian(server) {
-                            let state = per_server.entry(server.to_string()).or_default();
-                            state.removed_at = timestamp.clone();
-                            state.readded_after_removal = false;
-                            state.instructions_readded_at = None;
-                        }
+                    if let Some((server, _tool)) = parse_mcp_tool_name(name)
+                        && server_is_artesian(server)
+                    {
+                        let state = per_server.entry(server.to_string()).or_default();
+                        state.removed_at = timestamp.clone();
+                        state.readded_after_removal = false;
+                        state.instructions_readded_at = None;
                     }
                 }
                 for name in added.iter().chain(readded.iter()) {
-                    if let Some((server, _tool)) = parse_mcp_tool_name(name) {
-                        if let Some(state) = per_server.get_mut(server) {
-                            if state.removed_at.is_some() {
-                                state.readded_after_removal = true;
-                            }
-                        }
+                    if let Some((server, _tool)) = parse_mcp_tool_name(name)
+                        && let Some(state) = per_server.get_mut(server)
+                        && state.removed_at.is_some()
+                    {
+                        state.readded_after_removal = true;
                     }
                 }
             }
             Some("mcp_instructions_delta") => {
                 for server in string_list(attachment.get("addedNames")) {
-                    if server_is_artesian(&server) {
-                        if let Some(state) = per_server.get_mut(&server) {
-                            if state.removed_at.is_some() && !state.readded_after_removal {
-                                state.instructions_readded_at = timestamp.clone();
-                            }
-                        }
+                    if server_is_artesian(&server)
+                        && let Some(state) = per_server.get_mut(&server)
+                        && state.removed_at.is_some()
+                        && !state.readded_after_removal
+                    {
+                        state.instructions_readded_at = timestamp.clone();
                     }
                 }
             }
@@ -1213,16 +1212,22 @@ fn parse_claude_plugin_install_path(text: &str) -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+fn is_safe_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
 pub(crate) fn claude_plugin_install_dir(home: &Path) -> Option<PathBuf> {
     let claude_path = home.join(".claude/plugins/installed_plugins.json");
     if let Ok(text) = fs::read_to_string(&claude_path)
         && let Some(path) = parse_claude_plugin_install_path(&text)
-        && path.is_dir()
+        && is_safe_real_dir(&path)
     {
         return Some(path);
     }
     let fallback = home.join(".claude/plugins/artesian");
-    fallback.join("plugin.json").is_file().then_some(fallback)
+    check_regular_plugin_file(&fallback, "plugin.json")
+        .is_ok()
+        .then_some(fallback)
 }
 
 pub(crate) fn codex_plugin_install_dir(codex_dir: &Path) -> Option<PathBuf> {
@@ -1234,7 +1239,7 @@ pub(crate) fn codex_plugin_install_dir(codex_dir: &Path) -> Option<PathBuf> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.is_dir() {
+            if !is_safe_real_dir(&path) {
                 return None;
             }
             let name = entry.file_name().into_string().ok()?;
@@ -1333,10 +1338,122 @@ pub(crate) fn validate_hooks_json_schema(val: &Value) -> std::result::Result<(),
     Ok(())
 }
 
+pub(crate) enum PluginFileReadError {
+    NotFound,
+    UnsafeOrUnreadable(String),
+}
+
+pub(crate) fn check_regular_plugin_file(
+    plugin_dir: &Path,
+    rel: &str,
+) -> std::result::Result<PathBuf, PluginFileReadError> {
+    match fs::symlink_metadata(plugin_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(PluginFileReadError::UnsafeOrUnreadable(format!(
+                "symlinked plugin root directory: {}",
+                plugin_dir.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(PluginFileReadError::UnsafeOrUnreadable(format!(
+                "non-directory plugin root: {}",
+                plugin_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PluginFileReadError::NotFound);
+        }
+        Err(err) => {
+            return Err(PluginFileReadError::UnsafeOrUnreadable(format!(
+                "cannot inspect plugin root {}: {err}",
+                plugin_dir.display()
+            )));
+        }
+    }
+    let mut cur = plugin_dir.to_path_buf();
+    let components: Vec<_> = Path::new(rel).components().collect();
+    for (idx, component) in components.iter().enumerate() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(PluginFileReadError::UnsafeOrUnreadable(format!(
+                "non-normal plugin path component in {rel:?}"
+            )));
+        }
+        cur.push(component.as_os_str());
+        let is_last = idx + 1 == components.len();
+        let rel_cur = cur
+            .strip_prefix(plugin_dir)
+            .unwrap_or(&cur)
+            .display()
+            .to_string();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let kind = if is_last { "file" } else { "directory" };
+                return Err(PluginFileReadError::UnsafeOrUnreadable(format!(
+                    "symlinked plugin {kind}: {rel_cur}"
+                )));
+            }
+            Ok(meta) if !is_last && !meta.is_dir() => {
+                return Err(PluginFileReadError::UnsafeOrUnreadable(format!(
+                    "non-directory plugin path: {rel_cur}"
+                )));
+            }
+            Ok(meta) if is_last && !meta.is_file() => {
+                return Err(PluginFileReadError::UnsafeOrUnreadable(format!(
+                    "non-file plugin path: {rel_cur}"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PluginFileReadError::NotFound);
+            }
+            Err(err) => {
+                return Err(PluginFileReadError::UnsafeOrUnreadable(format!(
+                    "cannot inspect plugin path: {rel_cur}: {err}"
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn read_regular_plugin_file(
+    plugin_dir: &Path,
+    rel: &str,
+) -> std::result::Result<String, PluginFileReadError> {
+    let cur = check_regular_plugin_file(plugin_dir, rel)?;
+    fs::read_to_string(&cur).map_err(|err| {
+        PluginFileReadError::UnsafeOrUnreadable(format!("unreadable plugin file: {rel}: {err}"))
+    })
+}
+
 pub(crate) fn validate_plugin_bundle(plugin_dir: &Path) -> Vec<String> {
     let mut issues = Vec::new();
-    let plugin_json_path = plugin_dir.join("plugin.json");
-    let plugin_version = match fs::read_to_string(&plugin_json_path) {
+    match fs::symlink_metadata(plugin_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            issues.push(format!(
+                "symlinked plugin root directory: {}",
+                plugin_dir.display()
+            ));
+            return issues;
+        }
+        Ok(meta) if !meta.is_dir() => {
+            issues.push(format!(
+                "non-directory plugin root: {}",
+                plugin_dir.display()
+            ));
+            return issues;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            issues.push(format!(
+                "cannot inspect plugin root {}: {err}",
+                plugin_dir.display()
+            ));
+            return issues;
+        }
+    }
+    let plugin_version = match read_regular_plugin_file(plugin_dir, "plugin.json") {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(val) => match val
                 .get("version")
@@ -1355,35 +1472,129 @@ pub(crate) fn validate_plugin_bundle(plugin_dir: &Path) -> Vec<String> {
                 None
             }
         },
-        Err(_) => {
+        Err(PluginFileReadError::NotFound) => {
             issues.push("missing plugin.json".to_string());
+            None
+        }
+        Err(PluginFileReadError::UnsafeOrUnreadable(msg)) => {
+            issues.push(msg);
             None
         }
     };
 
+    for required in ["rules/artesian-memory.md", "skills/artesian-setup/SKILL.md"] {
+        let req_path = plugin_dir.join(required);
+        match fs::symlink_metadata(&req_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                issues.push(format!("symlinked plugin markdown file: {required}"));
+            }
+            Ok(meta) if !meta.is_file() => {
+                issues.push(format!("non-file plugin markdown path: {required}"));
+            }
+            Ok(_) => match fs::read_to_string(&req_path) {
+                Ok(text) if !text.trim().is_empty() => {}
+                Ok(_) => issues.push(format!("empty plugin markdown file: {required}")),
+                Err(err) => {
+                    issues.push(format!(
+                        "unreadable plugin markdown file: {required}: {err}"
+                    ));
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                issues.push(format!("missing plugin markdown file: {required}"));
+            }
+            Err(err) => {
+                issues.push(format!(
+                    "cannot inspect plugin markdown file: {required}: {err}"
+                ));
+            }
+        }
+    }
+
     let rules_dir = plugin_dir.join("rules");
-    let has_rules = rules_dir.is_dir()
-        && fs::read_dir(&rules_dir).ok().is_some_and(|mut it| {
-            it.any(|e| {
-                e.ok().is_some_and(|entry| {
-                    let p = entry.path();
-                    p.is_file() && p.metadata().is_ok_and(|m| m.len() > 0)
-                })
-            })
-        });
-    if !has_rules {
-        issues.push("missing or empty rules/ directory".to_string());
+    for dir in [rules_dir, plugin_dir.join("skills")] {
+        let mut stack = vec![dir];
+        while let Some(cur) = stack.pop() {
+            let rel_cur = cur
+                .strip_prefix(plugin_dir)
+                .unwrap_or(&cur)
+                .display()
+                .to_string();
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    issues.push(format!("symlinked plugin markdown directory: {rel_cur}"));
+                    continue;
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    issues.push(format!("non-directory plugin markdown path: {rel_cur}"));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    issues.push(format!(
+                        "cannot inspect plugin markdown directory: {rel_cur}: {err}"
+                    ));
+                    continue;
+                }
+            }
+            let entries = match fs::read_dir(&cur) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    issues.push(format!(
+                        "cannot read plugin markdown directory: {rel_cur}: {err}"
+                    ));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        issues.push(format!(
+                            "error reading entry in plugin directory {rel_cur}: {err}"
+                        ));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(plugin_dir)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        issues.push(format!("cannot inspect plugin path {rel}: {err}"));
+                        continue;
+                    }
+                };
+                let file_type = meta.file_type();
+                if file_type.is_symlink() {
+                    issues.push(format!("symlinked plugin markdown path: {rel}"));
+                    continue;
+                }
+                if file_type.is_dir() {
+                    stack.push(path);
+                } else if file_type.is_file()
+                    && path.extension().and_then(|s| s.to_str()) == Some("md")
+                {
+                    match fs::read_to_string(&path) {
+                        Ok(text) if text.trim().is_empty() => {
+                            issues.push(format!("empty plugin markdown file: {rel}"));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            issues.push(format!("unreadable plugin markdown file: {rel}: {err}"));
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    let skill_path = plugin_dir.join("skills/artesian-setup/SKILL.md");
-    let has_skills =
-        skill_path.is_file() && fs::read_to_string(&skill_path).is_ok_and(|s| !s.trim().is_empty());
-    if !has_skills {
-        issues.push("missing or empty skills/artesian-setup/SKILL.md".to_string());
-    }
-
-    let hooks_path = plugin_dir.join("hooks.json");
-    match fs::read_to_string(&hooks_path) {
+    match read_regular_plugin_file(plugin_dir, "hooks.json") {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(val) => {
                 if let Err(err) = validate_hooks_json_schema(&val) {
@@ -1392,11 +1603,11 @@ pub(crate) fn validate_plugin_bundle(plugin_dir: &Path) -> Vec<String> {
             }
             Err(err) => issues.push(format!("hooks.json is invalid JSON: {err}")),
         },
-        Err(_) => issues.push("missing hooks.json".to_string()),
+        Err(PluginFileReadError::NotFound) => issues.push("missing hooks.json".to_string()),
+        Err(PluginFileReadError::UnsafeOrUnreadable(msg)) => issues.push(msg),
     }
 
-    let launcher_path = plugin_dir.join("bin/artesian-mcp");
-    match fs::read_to_string(&launcher_path) {
+    match read_regular_plugin_file(plugin_dir, "bin/artesian-mcp") {
         Ok(content) => match extract_launcher_version(&content) {
             Some(launcher_ver) => {
                 if let Some(ref expected) = plugin_version
@@ -1409,25 +1620,28 @@ pub(crate) fn validate_plugin_bundle(plugin_dir: &Path) -> Vec<String> {
             }
             None => issues.push("bin/artesian-mcp is missing VERSION constant".to_string()),
         },
-        Err(_) => issues.push("missing bin/artesian-mcp launcher".to_string()),
+        Err(PluginFileReadError::NotFound) => {
+            issues.push("missing bin/artesian-mcp launcher".to_string())
+        }
+        Err(PluginFileReadError::UnsafeOrUnreadable(msg)) => issues.push(msg),
     }
 
-    let claude_manifest = plugin_dir.join(".claude-plugin/plugin.json");
-    if claude_manifest.is_file()
-        && let Some(ref expected) = plugin_version
-    {
-        match fs::read_to_string(&claude_manifest)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
-        {
-            Some(claude_ver) if claude_ver == *expected => {}
-            Some(claude_ver) => issues.push(format!(
-                ".claude-plugin/plugin.json version ({claude_ver}) does not match plugin.json ({expected})"
-            )),
-            None => issues.push(
-                ".claude-plugin/plugin.json is missing a valid \"version\"".to_string(),
-            ),
+    if let Some(ref expected) = plugin_version {
+        match read_regular_plugin_file(plugin_dir, ".claude-plugin/plugin.json") {
+            Ok(text) => match serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+            {
+                Some(claude_ver) if claude_ver == *expected => {}
+                Some(claude_ver) => issues.push(format!(
+                    ".claude-plugin/plugin.json version ({claude_ver}) does not match plugin.json ({expected})"
+                )),
+                None => issues.push(
+                    ".claude-plugin/plugin.json is missing a valid \"version\"".to_string(),
+                ),
+            },
+            Err(PluginFileReadError::NotFound) => {}
+            Err(PluginFileReadError::UnsafeOrUnreadable(msg)) => issues.push(msg),
         }
     }
 
@@ -1455,6 +1669,362 @@ fn check_plugin_bundle_integrity(label: &str, plugin_dir: &Path, problems: &mut 
     }
 }
 
+fn resolve_doctor_config_path_with(
+    cwd: &Path,
+    env_config: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = env_config {
+        return Some(explicit.to_path_buf());
+    }
+    for ancestor in cwd.ancestors() {
+        let root_candidate = ancestor.join("artesian.toml");
+        if root_candidate.is_file() {
+            return Some(root_candidate);
+        }
+        let nested_candidate = ancestor.join(".artesian/artesian.toml");
+        if nested_candidate.is_file() {
+            return Some(nested_candidate);
+        }
+    }
+    let config_home = xdg_config_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".config")));
+    if let Some(base) = config_home {
+        let candidate = base.join("artesian/artesian.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn authority_has_userinfo(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..end].contains('@')
+}
+
+fn parse_http_probe_url(raw: &str, label: &str) -> std::result::Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    let safe = artesian_core::sanitize_url_for_display(trimmed);
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|err| format!("invalid {label} {safe}: {err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("invalid {label} {safe}: unsupported scheme"));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("invalid {label} {safe}: missing host"));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || authority_has_userinfo(trimmed)
+    {
+        return Err(format!(
+            "invalid {label} {safe}: userinfo/credentials are forbidden"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn format_probe_base_url(mut parsed: reqwest::Url) -> String {
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.as_str().trim_end_matches('/').to_string()
+}
+
+fn derive_qdrant_rest_probe_url_with(
+    memory: &artesian_core::MemoryConfig,
+    env_qdrant_url: Option<&str>,
+    env_rest_url: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    // Explicit empty string (`qdrant_url = ""`) selects embedded Edge, overriding ambient env vars.
+    if memory
+        .qdrant_url
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let effective_qdrant = match memory.qdrant_url.as_deref() {
+        Some(raw) => Some(raw.trim()),
+        None => env_qdrant_url.map(str::trim).filter(|s| !s.is_empty()),
+    };
+    // Always validate qdrant_url even when a REST override is configured.
+    let parsed_qdrant = effective_qdrant
+        .map(|raw| parse_http_probe_url(raw, "qdrant URL"))
+        .transpose()?;
+
+    // Match runtime: when qdrant_url is absent in config and env, embedded Edge is selected
+    // even if QDRANT_REST_URL is set.
+    let Some(mut parsed) = parsed_qdrant else {
+        return Ok(None);
+    };
+
+    if let Some(rest) = memory
+        .qdrant_rest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parsed_rest = parse_http_probe_url(rest, "qdrant URL (qdrant_rest_url)")?;
+        return Ok(Some(format_probe_base_url(parsed_rest)));
+    }
+    if let Some(env_rest) = env_rest_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed_rest = parse_http_probe_url(env_rest, "qdrant URL (QDRANT_REST_URL)")?;
+        return Ok(Some(format_probe_base_url(parsed_rest)));
+    }
+    // Match runtime QdrantEndpoints::from_urls port derivation.
+    match parsed.port() {
+        Some(6333) => {}
+        Some(6334) | None => {
+            let _ = parsed.set_port(Some(6333));
+        }
+        Some(port) => {
+            return Err(format!(
+                "cannot derive Qdrant REST endpoint from custom qdrant_url port {port}; pass qdrant_rest_url explicitly"
+            ));
+        }
+    }
+    Ok(Some(format_probe_base_url(parsed)))
+}
+
+fn derive_qdrant_rest_probe_url(
+    memory: &artesian_core::MemoryConfig,
+) -> std::result::Result<Option<String>, String> {
+    let env_qdrant = std::env::var("QDRANT_URL").ok();
+    let env_rest = std::env::var("QDRANT_REST_URL").ok();
+    derive_qdrant_rest_probe_url_with(memory, env_qdrant.as_deref(), env_rest.as_deref())
+}
+
+fn resolve_backend_root(cfg_path: &Path, root: &str) -> PathBuf {
+    let raw = PathBuf::from(root);
+    if raw.is_absolute() {
+        raw
+    } else {
+        cfg_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(raw)
+    }
+}
+
+fn backend_kind_label(kind: artesian_core::MemoryBackendKind) -> &'static str {
+    use artesian_core::MemoryBackendKind;
+    match kind {
+        MemoryBackendKind::Files => "files",
+        MemoryBackendKind::Okf => "okf",
+        MemoryBackendKind::SqliteVec => "sqlite-vec",
+        MemoryBackendKind::Qdrant => "qdrant",
+        MemoryBackendKind::TencentDb => "tencent-db",
+    }
+}
+
+async fn probe_backend_read_only(
+    cfg_path: &Path,
+    memory: &artesian_core::MemoryConfig,
+) -> std::result::Result<(Level, String), String> {
+    use artesian_core::MemoryBackendKind;
+    match memory.backend {
+        MemoryBackendKind::Files | MemoryBackendKind::Okf => {
+            let label = backend_kind_label(memory.backend);
+            let root = resolve_backend_root(cfg_path, &memory.root);
+            let meta = fs::metadata(&root)
+                .map_err(|e| format!("{label} root {} is unreadable: {e}", root.display()))?;
+            if !meta.is_dir() {
+                return Err(format!(
+                    "{label} root {} is not a directory",
+                    root.display()
+                ));
+            }
+            fs::read_dir(&root)
+                .map_err(|e| format!("cannot list {label} root {}: {e}", root.display()))?;
+            Ok((
+                Level::Ok,
+                format!("{label} root readable ({})", root.display()),
+            ))
+        }
+        MemoryBackendKind::SqliteVec => {
+            let root = resolve_backend_root(cfg_path, &memory.root);
+            if root.exists() {
+                let meta = fs::metadata(&root).map_err(|e| {
+                    format!("sqlite-vec path {} is unreadable: {e}", root.display())
+                })?;
+                if meta.is_file() {
+                    fs::File::open(&root).map_err(|e| {
+                        format!("cannot open sqlite-vec file {}: {e}", root.display())
+                    })?;
+                    return Ok((
+                        Level::Ok,
+                        format!("sqlite-vec file readable ({})", root.display()),
+                    ));
+                }
+                if meta.is_dir() {
+                    fs::read_dir(&root).map_err(|e| {
+                        format!("cannot list sqlite-vec root {}: {e}", root.display())
+                    })?;
+                    return Ok((
+                        Level::Ok,
+                        format!("sqlite-vec root readable ({})", root.display()),
+                    ));
+                }
+            }
+            let parent = root
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::read_dir(parent).map_err(|e| {
+                format!(
+                    "sqlite-vec path {} does not exist and parent {} is unreadable: {e}",
+                    root.display(),
+                    parent.display()
+                )
+            })?;
+            Ok((
+                Level::Warn,
+                format!(
+                    "sqlite-vec path {} not yet created (parent {} readable)",
+                    root.display(),
+                    parent.display()
+                ),
+            ))
+        }
+        MemoryBackendKind::Qdrant => {
+            if let Some(base_url) = derive_qdrant_rest_probe_url(memory)? {
+                // Health probes (/healthz, /readyz) are unauthenticated: NEVER read
+                // qdrant_api_key_env, attach credentials, or follow redirects.
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(2))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|e| format!("failed to build HTTP probe client: {e}"))?;
+                let mut last_err = String::new();
+                for path in ["/healthz", "/readyz"] {
+                    let url = format!("{base_url}{path}");
+                    let display_url = format!(
+                        "{}{path}",
+                        artesian_core::sanitize_url_for_display(&base_url)
+                    );
+                    match client.get(&url).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            return Ok((
+                                Level::Ok,
+                                format!(
+                                    "qdrant REST health probe ok (gRPC not probed; {display_url} -> {})",
+                                    resp.status()
+                                ),
+                            ));
+                        }
+                        Ok(resp) => {
+                            last_err = format!("{display_url} returned HTTP {}", resp.status());
+                        }
+                        Err(err) => {
+                            last_err = format!("{display_url} unreachable: {}", err.without_url());
+                        }
+                    }
+                }
+                return Err(format!("qdrant read-only probe failed: {last_err}"));
+            }
+            let root = resolve_backend_root(cfg_path, &memory.root);
+            let edge_dir = root.join("qdrant-edge");
+            let probe_dir = if edge_dir.exists() { &edge_dir } else { &root };
+            let meta = fs::metadata(probe_dir).map_err(|e| {
+                format!(
+                    "qdrant-edge path {} is unreadable: {e}",
+                    probe_dir.display()
+                )
+            })?;
+            if !meta.is_dir() {
+                return Err(format!(
+                    "qdrant-edge path {} is not a directory",
+                    probe_dir.display()
+                ));
+            }
+            fs::read_dir(probe_dir).map_err(|e| {
+                format!("cannot list qdrant-edge path {}: {e}", probe_dir.display())
+            })?;
+            Ok((
+                Level::Ok,
+                format!("qdrant-edge root readable ({})", probe_dir.display()),
+            ))
+        }
+        MemoryBackendKind::TencentDb => Err("tencent-db backend is not yet available".to_string()),
+    }
+}
+
+async fn check_backend_config_readiness(
+    cwd: &Path,
+    explicit_config: Option<&Path>,
+    problems: &mut usize,
+) {
+    let env_config = std::env::var_os("ARTESIAN_CONFIG")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let home = home_dir().ok();
+    let Some(cfg_path) = resolve_doctor_config_path_with(
+        cwd,
+        explicit_config.or(env_config.as_deref()),
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+    ) else {
+        report(
+            Level::Warn,
+            "backend config: no artesian.toml found (defaulting to local files backend)",
+            Some("run `artesian onboard --guided --dry-run` to preview setup"),
+            problems,
+        );
+        return;
+    };
+    let parsed = fs::read_to_string(&cfg_path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| artesian_core::ArtesianConfig::from_toml_validated(&text));
+    let config = match parsed {
+        Ok(cfg) => {
+            report(
+                Level::Ok,
+                &format!(
+                    "backend config: valid ({}, backend={})",
+                    cfg_path.display(),
+                    backend_kind_label(cfg.memory.backend)
+                ),
+                None,
+                problems,
+            );
+            cfg
+        }
+        Err(err) => {
+            report(
+                Level::Fail,
+                &format!("backend config: invalid {}: {err}", cfg_path.display()),
+                Some("fix artesian.toml errors or rerun `artesian onboard --guided --dry-run`"),
+                problems,
+            );
+            return;
+        }
+    };
+    match probe_backend_read_only(&cfg_path, &config.memory).await {
+        Ok((level, msg)) => report(
+            level,
+            &format!("backend probe: {msg}"),
+            (level == Level::Warn).then_some("initialize the backend store if needed"),
+            problems,
+        ),
+        Err(err) => report(
+            Level::Fail,
+            &format!("backend probe: {err}"),
+            Some("verify storage root permissions or remote Qdrant endpoint"),
+            problems,
+        ),
+    }
+}
+
 fn check_installed_plugin_bundles(home: &Path, codex_dir: &Path, problems: &mut usize) {
     let agy_dir = home.join(".gemini/config/plugins/artesian");
     if agy_dir.is_dir() {
@@ -1475,14 +2045,15 @@ pub(crate) fn detect_native_plugins(home: &Path) -> NativePlugins {
 }
 
 fn detect_native_plugins_in(home: &Path, codex_dir: &Path) -> NativePlugins {
-    let agy_path = home.join(".gemini/config/plugins/artesian/plugin.json");
-    let agy = agy_path.is_file().then(|| {
-        fs::read_to_string(&agy_path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or_else(|| "installed".to_string())
-    });
+    let agy_dir = home.join(".gemini/config/plugins/artesian");
+    let agy = read_regular_plugin_file(&agy_dir, "plugin.json")
+        .ok()
+        .map(|text| {
+            serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "installed".to_string())
+        });
 
     let claude_path = home.join(".claude/plugins/installed_plugins.json");
     let claude = fs::read_to_string(&claude_path).ok().and_then(|text| {
@@ -1629,7 +2200,7 @@ fn check_native_plugins_and_duplicates(
 
 /// Run all `--mcp` checks and print an ok/warn/fail report. Returns an error (after printing
 /// everything) when any fail-level finding was seen, so scripts can gate on the exit code.
-pub(crate) async fn run(cwd: &Path) -> Result<()> {
+pub(crate) async fn run(cwd: &Path, explicit_config: Option<&Path>) -> Result<()> {
     println!("artesian doctor --mcp (v{})", env!("CARGO_PKG_VERSION"));
     let mut problems = 0usize;
 
@@ -1696,6 +2267,7 @@ pub(crate) async fn run(cwd: &Path) -> Result<()> {
     if let Ok(home) = home_dir() {
         check_installed_plugin_bundles(&home, &codex_home(&home), &mut problems);
     }
+    check_backend_config_readiness(cwd, explicit_config, &mut problems).await;
     check_stale_resume(cwd, &mut problems);
 
     println!();
@@ -2272,15 +2844,15 @@ mod tests {
 
         assert!(validate_plugin_bundle(&plugin).is_empty());
 
-        // Break hooks schema, version parity, rules, and skills.
+        // Break hooks schema, version parity, and leave an empty markdown rule/skill.
         fs::write(
             plugin.join("hooks.json"),
             r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"./bin/artesian hooks antigravity session-start"}]}]}}"#,
         )
         .unwrap();
         fs::write(plugin.join("bin/artesian-mcp"), "VERSION = \"0.6.0\"\n").unwrap();
-        fs::remove_file(plugin.join("rules/artesian-memory.md")).unwrap();
-        fs::remove_file(plugin.join("skills/artesian-setup/SKILL.md")).unwrap();
+        fs::write(plugin.join("rules/artesian-memory.md"), "   \n").unwrap();
+        fs::write(plugin.join("skills/artesian-setup/SKILL.md"), "").unwrap();
 
         let issues = validate_plugin_bundle(&plugin);
         assert!(issues.iter().any(|i| i.contains("rules/")), "{issues:?}");
@@ -2294,6 +2866,431 @@ mod tests {
                 .iter()
                 .any(|i| i.contains("does not match plugin.json")),
             "{issues:?}"
+        );
+
+        // Missing required rule and setup skill must also be caught.
+        fs::remove_file(plugin.join("rules/artesian-memory.md")).unwrap();
+        fs::remove_file(plugin.join("skills/artesian-setup/SKILL.md")).unwrap();
+        let missing = validate_plugin_bundle(&plugin);
+        assert!(
+            missing
+                .iter()
+                .any(|i| i.contains("missing plugin markdown file: rules/artesian-memory.md")),
+            "{missing:?}"
+        );
+        assert!(
+            missing
+                .iter()
+                .any(|i| i.contains("missing plugin markdown file: skills/artesian-setup/SKILL.md")),
+            "{missing:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_plugin_bundle_flags_symlinked_rules_and_skills() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir();
+        let plugin = dir.join("artesian");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(plugin.join("rules")).unwrap();
+        fs::create_dir_all(plugin.join("skills/artesian-setup")).unwrap();
+        fs::create_dir_all(plugin.join("bin")).unwrap();
+        fs::write(
+            plugin.join("plugin.json"),
+            r#"{"name":"artesian","version":"0.8.5"}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugin.join("hooks.json"),
+            r#"{"artesian-memory":{"SessionStart":[{"type":"command","command":"./bin/artesian hooks antigravity session-start"}]}}"#,
+        )
+        .unwrap();
+        fs::write(plugin.join("bin/artesian-mcp"), "VERSION = \"0.8.5\"\n").unwrap();
+        let secret = outside.join("secret.md");
+        fs::write(&secret, "# secret\n").unwrap();
+        symlink(&secret, plugin.join("rules/artesian-memory.md")).unwrap();
+        symlink(&outside, plugin.join("skills/linked-dir")).unwrap();
+        fs::write(plugin.join("skills/artesian-setup/SKILL.md"), "# Setup\n").unwrap();
+
+        let issues = validate_plugin_bundle(&plugin);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("symlinked plugin markdown file: rules/artesian-memory.md")),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("symlinked plugin markdown path: skills/linked-dir")),
+            "{issues:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backend_config_readiness_validates_typed_config_and_probes_backend() {
+        let dir = tempdir();
+        let root_cfg = dir.join("artesian.toml");
+        let nested_cfg = dir.join(".artesian/artesian.toml");
+        let sub = dir.join("nested/sub");
+        fs::create_dir_all(dir.join(".artesian")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&root_cfg, "").unwrap();
+        fs::write(&nested_cfg, "").unwrap();
+
+        // Ancestor resolution finds artesian.toml before .artesian/artesian.toml, and ARTESIAN_CONFIG wins.
+        assert_eq!(
+            resolve_doctor_config_path_with(&sub, None, None, None),
+            Some(root_cfg.clone())
+        );
+        let explicit = dir.join("explicit.toml");
+        assert_eq!(
+            resolve_doctor_config_path_with(&sub, Some(&explicit), None, None),
+            Some(explicit.clone())
+        );
+
+        // Syntactically valid TOML with invalid memory backend must fail typed validation.
+        fs::write(
+            &root_cfg,
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"nonexistent\"\nroot = \".artesian\"\n",
+        )
+        .unwrap();
+        assert!(
+            artesian_core::ArtesianConfig::from_toml_validated(
+                &fs::read_to_string(&root_cfg).unwrap()
+            )
+            .is_err()
+        );
+
+        // Valid files backend passes read-only probe when root exists and fails when missing.
+        let ok_files = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = \".artesian\"\n",
+        )
+        .unwrap();
+        assert!(
+            probe_backend_read_only(&root_cfg, &ok_files.memory)
+                .await
+                .is_ok()
+        );
+
+        let missing_files = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = \"does-not-exist\"\n",
+        )
+        .unwrap();
+        assert!(
+            probe_backend_read_only(&root_cfg, &missing_files.memory)
+                .await
+                .is_err()
+        );
+
+        // Unreachable Qdrant server must fail read-only probe.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let unreachable_qdrant = artesian_core::ArtesianConfig::from_toml_validated(&format!(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"http://127.0.0.1:{port}\"\n"
+        ))
+        .unwrap();
+        assert!(
+            probe_backend_read_only(&root_cfg, &unreachable_qdrant.memory)
+                .await
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_qdrant_rest_probe_url_validates_and_preserves_base_path() {
+        // Pure unit test isolated from ambient QDRANT_URL / QDRANT_REST_URL env vars.
+        let invalid_url = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"not-a-url\"\n",
+        )
+        .unwrap();
+        let err = derive_qdrant_rest_probe_url_with(&invalid_url.memory, None, None).unwrap_err();
+        assert!(err.contains("invalid qdrant URL"), "{err}");
+        assert!(err.contains("<invalid-url>"), "{err}");
+        assert!(!err.contains("not-a-url"), "{err}");
+
+        let slashes_url = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"///\"\n",
+        )
+        .unwrap();
+        let err = derive_qdrant_rest_probe_url_with(&slashes_url.memory, None, None).unwrap_err();
+        assert!(err.contains("invalid qdrant URL"), "{err}");
+
+        // Invalid qdrant_url must be rejected even when qdrant_rest_url override is valid.
+        let bad_grpc_good_rest = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"http://user:secret@bad host\"\nqdrant_rest_url = \"http://127.0.0.1:6333\"\n",
+        )
+        .unwrap();
+        let err =
+            derive_qdrant_rest_probe_url_with(&bad_grpc_good_rest.memory, None, None).unwrap_err();
+        assert!(err.contains("invalid qdrant URL"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+
+        let invalid_rest = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"http://127.0.0.1:6334\"\nqdrant_rest_url = \":::bad:::\"\n",
+        )
+        .unwrap();
+        let err = derive_qdrant_rest_probe_url_with(&invalid_rest.memory, None, None).unwrap_err();
+        assert!(err.contains("invalid qdrant URL"), "{err}");
+        assert!(!err.contains(":::bad:::"), "{err}");
+
+        // Userinfo (@) must be rejected and never disclosed in error diagnostics.
+        let userinfo_url = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"https://admin:topsecret@example.com:6334\"\n",
+        )
+        .unwrap();
+        let err = derive_qdrant_rest_probe_url_with(&userinfo_url.memory, None, None).unwrap_err();
+        assert!(err.contains("userinfo/credentials are forbidden"), "{err}");
+        assert!(!err.contains("topsecret"), "{err}");
+        assert!(!err.contains("admin"), "{err}");
+        assert!(err.contains("https://example.com:6334"), "{err}");
+
+        let empty_userinfo_url = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"http://@example.com:6333\"\n",
+        )
+        .unwrap();
+        assert!(derive_qdrant_rest_probe_url_with(&empty_userinfo_url.memory, None, None).is_err());
+
+        // Omitted port derives default Qdrant REST port 6333 (matching runtime).
+        let no_port = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"https://qdrant.example.com\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            derive_qdrant_rest_probe_url_with(&no_port.memory, None, None).unwrap(),
+            Some("https://qdrant.example.com:6333".to_string())
+        );
+
+        // Reverse-proxy base paths must be preserved (trimmed of trailing '/', stripped of query/fragment).
+        let proxy_path = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"https://host/qdrant\"\nqdrant_rest_url = \"https://host/qdrant/?token=abc#frag\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            derive_qdrant_rest_probe_url_with(&proxy_path.memory, None, None).unwrap(),
+            Some("https://host/qdrant".to_string())
+        );
+        let derived_proxy_path = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"https://host/qdrant\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            derive_qdrant_rest_probe_url_with(&derived_proxy_path.memory, None, None).unwrap(),
+            Some("https://host:6333/qdrant".to_string())
+        );
+
+        // Custom non-6333/6334 port without qdrant_rest_url fails like runtime.
+        let custom_port = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"http://127.0.0.1:7000\"\n",
+        )
+        .unwrap();
+        assert!(derive_qdrant_rest_probe_url_with(&custom_port.memory, None, None).is_err());
+
+        // Absent qdrant_url selects embedded Edge even if QDRANT_REST_URL is set.
+        let absent_qdrant = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            derive_qdrant_rest_probe_url_with(
+                &absent_qdrant.memory,
+                None,
+                Some("http://ambient:6333"),
+            )
+            .unwrap(),
+            None
+        );
+
+        // Explicit Edge (`qdrant_url = ""`) overrides ambient QDRANT_URL and QDRANT_REST_URL.
+        let explicit_edge = artesian_core::ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            derive_qdrant_rest_probe_url_with(
+                &explicit_edge.memory,
+                Some("http://ambient:6334"),
+                Some("http://ambient:6333"),
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn qdrant_health_probe_sends_no_credentials_and_refuses_redirects() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempdir();
+        let root_cfg = dir.join("artesian.toml");
+        fs::write(&root_cfg, "").unwrap();
+
+        fn accept_with_timeout(
+            listener: &std::net::TcpListener,
+            timeout: Duration,
+        ) -> Option<std::net::TcpStream> {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => return Some(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        // 1. Verify no `api-key` header is ever sent even when qdrant_api_key_env points to a set var.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(5)) {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                *captured_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+
+        let cfg = artesian_core::ArtesianConfig::from_toml_validated(&format!(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"http://127.0.0.1:{port}\"\nqdrant_rest_url = \"http://127.0.0.1:{port}\"\nqdrant_api_key_env = \"HOME\"\n"
+        ))
+        .unwrap();
+        let res = probe_backend_read_only(&root_cfg, &cfg.memory).await;
+        server.join().unwrap();
+        let (level, msg) = res.expect("health probe should succeed");
+        assert_eq!(level, Level::Ok);
+        assert!(
+            msg.contains("qdrant REST health probe ok (gRPC not probed"),
+            "{msg}"
+        );
+        let req_text = captured.lock().unwrap().clone();
+        assert!(
+            !req_text.contains("api-key:"),
+            "health probe leaked api-key header: {req_text}"
+        );
+
+        // 2. Verify 302 redirect is NOT followed.
+        let target_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        target_listener.set_nonblocking(true).unwrap();
+
+        let redirect_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_port = redirect_listener.local_addr().unwrap().port();
+        redirect_listener.set_nonblocking(true).unwrap();
+        let redirect_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Some(mut stream) =
+                    accept_with_timeout(&redirect_listener, Duration::from_secs(5))
+                {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/healthz\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let redirect_cfg = artesian_core::ArtesianConfig::from_toml_validated(&format!(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\nqdrant_url = \"http://127.0.0.1:{redirect_port}\"\nqdrant_rest_url = \"http://127.0.0.1:{redirect_port}\"\n"
+        ))
+        .unwrap();
+        let redirect_res = probe_backend_read_only(&root_cfg, &redirect_cfg.memory).await;
+        redirect_server.join().unwrap();
+        assert!(redirect_res.is_err(), "redirect must not be followed");
+        assert!(
+            matches!(target_listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "redirect target should never be contacted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_plugin_bundle_rejects_symlinked_manifest_and_launcher() {
+        let dir = tempdir();
+        let outside = dir.join("outside");
+        let plugin = dir.join("plugin");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(plugin.join("rules")).unwrap();
+        fs::create_dir_all(plugin.join("skills/artesian-setup")).unwrap();
+        fs::create_dir_all(plugin.join("bin")).unwrap();
+
+        fs::write(plugin.join("rules/artesian-memory.md"), "# rules\n").unwrap();
+        fs::write(plugin.join("skills/artesian-setup/SKILL.md"), "# setup\n").unwrap();
+        fs::write(outside.join("plugin.json"), r#"{"version":"0.8.5"}"#).unwrap();
+        fs::write(outside.join("hooks.json"), r#"{}"#).unwrap();
+        fs::write(outside.join("artesian-mcp"), "VERSION=\"0.8.5\"\n").unwrap();
+
+        std::os::unix::fs::symlink(outside.join("plugin.json"), plugin.join("plugin.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.join("hooks.json"), plugin.join("hooks.json")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("artesian-mcp"),
+            plugin.join("bin/artesian-mcp"),
+        )
+        .unwrap();
+
+        let issues = validate_plugin_bundle(&plugin);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("symlinked plugin file: plugin.json")),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("symlinked plugin file: hooks.json")),
+            "{issues:?}"
+        );
+
+        // Native plugin detection must not follow symlinked plugin.json.
+        let home = dir.join("home");
+        let agy_dir = home.join(".gemini/config/plugins/artesian");
+        fs::create_dir_all(&agy_dir).unwrap();
+        std::os::unix::fs::symlink(outside.join("plugin.json"), agy_dir.join("plugin.json"))
+            .unwrap();
+        let native = detect_native_plugins_in(&home, &home.join(".codex"));
+        assert_eq!(native.agy, None);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("symlinked plugin file: bin/artesian-mcp")),
+            "{issues:?}"
+        );
+
+        let link_root = dir.join("plugin-link");
+        std::os::unix::fs::symlink(&plugin, &link_root).unwrap();
+        let root_issues = validate_plugin_bundle(&link_root);
+        assert!(
+            root_issues
+                .iter()
+                .any(|i| i.contains("symlinked plugin root directory")),
+            "{root_issues:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

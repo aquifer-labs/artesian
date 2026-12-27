@@ -6,7 +6,7 @@
 
 pub(crate) mod anchors;
 mod bundle;
-mod codec;
+pub(crate) mod codec;
 pub(crate) mod control_file;
 #[cfg(feature = "qdrant")]
 pub(crate) mod delivery;
@@ -248,13 +248,13 @@ fn plan(
                 ));
                 continue;
             }
-        } else if let Some(dir) = root {
-            if disk::exists(dir, &path)? {
-                report
-                    .conflicts
-                    .push(format!("{}: occupied path {}", incoming.id, path.display()));
-                continue;
-            }
+        } else if let Some(dir) = root
+            && disk::exists(dir, &path)?
+        {
+            report
+                .conflicts
+                .push(format!("{}: occupied path {}", incoming.id, path.display()));
+            continue;
         }
         // Capture the current bytes only for an explicitly authorized mutation.
         let previous = if let Some(expected) = replace.get(&incoming.id) {
@@ -418,11 +418,10 @@ impl OkfBackend {
             let limit = query.limit;
             let include_sessions = crate::query_requests_session_records(&query);
             let session_id = query.session_id.clone();
+            let with_annotations = query.with_annotations;
             let mut hits: Vec<_> = records
                 .iter()
-                .filter(|r| {
-                    !is_staged(r) && (query.include_archived || r.state == MemoryState::Active)
-                })
+                .filter(|r| !is_staged(r) && query.record_matches_history(r))
                 .filter(|r| include_sessions || !crate::is_session_record(r))
                 .filter(|r| {
                     matches_node_filter(r, query.node_id.as_deref(), &query.node_ids)
@@ -467,6 +466,12 @@ impl OkfBackend {
                 }
             }
             hits.truncate(limit);
+            if !with_annotations {
+                for hit in &mut hits {
+                    crate::v2_ext::strip_annotations_from_metadata(&mut hit.record.metadata);
+                    crate::okf::codec::sanitize_source_for_recall(&mut hit.record.metadata);
+                }
+            }
             annotate_session_distances(&mut hits, &records, session_id.as_deref());
             Ok(hits)
         })
@@ -584,7 +589,10 @@ impl MemoryBackend for OkfBackend {
         let terms = query_terms(&query.text);
         // Ordinary tagged recall and filter-only lookups can browse records without text overlap.
         let keep_zero = query.has_tag_filter() || query.is_filter_only();
-        self.find_scored(query, move |record| score_record(record, &terms, keep_zero))
+        let with_annotations = query.with_annotations;
+        self.find_scored(query, move |record| {
+            score_record(record, &terms, keep_zero, with_annotations)
+        })
     }
 
     fn find_goal_invariants(

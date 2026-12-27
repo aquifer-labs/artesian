@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Once, OnceLock};
@@ -180,6 +180,72 @@ impl QdrantVectorStore {
 
     pub fn client(&self) -> &Qdrant {
         &self.client
+    }
+
+    async fn get_point_with_options(
+        &self,
+        collection: &str,
+        point_id: &str,
+        with_vectors: bool,
+    ) -> MemoryResult<Option<VectorPoint>> {
+        let is_compat_lookup = point_id == crate::COMPAT_POINT_ID;
+        let builder = GetPointsBuilder::new(collection, vec![resolve_lookup_point_id(point_id)])
+            .with_payload(true)
+            .with_vectors(with_vectors);
+        let response = self
+            .retry_request(|client| client.get_points(builder.clone()))
+            .await
+            .map_err(qdrant_error)?;
+        match response.result.into_iter().next() {
+            Some(point) if is_compat_lookup => {
+                let payload = json_from_payload(point.payload)?;
+                Ok(Some(VectorPoint {
+                    id: payload_id(&payload),
+                    vector: if with_vectors {
+                        extract_vector(&point.vectors).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    payload,
+                }))
+            }
+            Some(point) => retrieved_memory_point(point),
+            None => Ok(None),
+        }
+    }
+
+    async fn get_payload_only(
+        &self,
+        collection: &str,
+        point_id: &str,
+    ) -> MemoryResult<Option<VectorPoint>> {
+        self.get_point_with_options(collection, point_id, false)
+            .await
+    }
+
+    #[allow(dead_code)]
+    async fn get_payload_by_filter(
+        &self,
+        collection: &str,
+        filter: qdrant_client::qdrant::Filter,
+    ) -> MemoryResult<Option<VectorPoint>> {
+        use qdrant_client::qdrant::ScrollPointsBuilder;
+        let response = self
+            .retry_request(|client| {
+                client.scroll(
+                    ScrollPointsBuilder::new(collection)
+                        .filter(filter.clone())
+                        .limit(1)
+                        .with_payload(true)
+                        .with_vectors(false),
+                )
+            })
+            .await
+            .map_err(qdrant_error)?;
+        match response.result.into_iter().next() {
+            Some(point) => retrieved_memory_point(point),
+            None => Ok(None),
+        }
     }
 
     fn primary_in_cooldown(&self) -> bool {
@@ -623,39 +689,6 @@ impl QdrantVectorStore {
         Ok(total)
     }
 
-    /// Scroll every point ID (as UUID strings) in `collection` into a `HashSet`. Used by
-    /// incremental replication to compute the ID diff without fetching payloads/vectors.
-    #[allow(dead_code)]
-    pub(crate) async fn scroll_all_ids(
-        &self,
-        collection: &str,
-        batch: u32,
-    ) -> MemoryResult<HashSet<String>> {
-        let mut ids = HashSet::new();
-        let mut offset: Option<PointId> = None;
-        loop {
-            let mut builder = ScrollPointsBuilder::new(collection)
-                .limit(batch.max(1))
-                .with_payload(false)
-                .with_vectors(false);
-            if let Some(off) = offset.clone() {
-                builder = builder.offset(off);
-            }
-            let response = self.client.scroll(builder).await.map_err(qdrant_error)?;
-            let next = response.next_page_offset.clone();
-            for point in response.result {
-                if let Some(id) = point.id {
-                    ids.insert(point_id_to_string(&id));
-                }
-            }
-            match next {
-                Some(next_offset) => offset = Some(next_offset),
-                None => break,
-            }
-        }
-        Ok(ids)
-    }
-
     /// Delete `ids` (UUID strings) from `collection` on the target, batched to avoid
     /// oversized single requests. Used by incremental replication with `--prune`.
     async fn delete_ids(
@@ -838,6 +871,7 @@ fn counter_stripe_lock(collection: &str, point_key: &str) -> &'static tokio::syn
 }
 
 /// Monotonic saturating merge for `u32` access counters and timestamps.
+#[allow(dead_code)]
 pub(crate) fn monotonic_counter_merge(
     current_count: u32,
     current_last: Option<chrono::DateTime<chrono::Utc>>,
@@ -1128,73 +1162,142 @@ impl VectorStore for QdrantVectorStore {
         hits: &'a [crate::SearchHit],
         at: chrono::DateTime<chrono::Utc>,
     ) -> BoxFuture<'a, MemoryResult<()>> {
-        use qdrant_client::qdrant::{Condition, DatetimeRange, SetPayloadPointsBuilder, Timestamp};
+        use qdrant_client::qdrant::{
+            Condition, DatetimeRange, ScrollPointsBuilder, SetPayloadPointsBuilder, Timestamp,
+        };
+        static CAS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         async move {
-            const MAX_CAS_ATTEMPTS: usize = 8;
+            const MAX_CAS_ATTEMPTS: usize = 16;
             for hit in hits {
                 let record = &hit.record;
                 let id_str = record.id.to_string();
-                let _guard = counter_stripe_lock(collection, &id_str).lock().await;
-                let mut observed_count = record.access_count;
-                let mut observed_last = record.last_access;
-                let mut updated = false;
+                let scope = record.project.as_ref().map_or_else(
+                    || Condition::is_empty("project"),
+                    |p| Condition::matches("project", p.clone()),
+                );
+                let identity_filter = Filter::must([
+                    Condition::matches("node_id", record.node_id.clone()),
+                    Condition::matches("id", id_str.clone()),
+                    scope,
+                ]);
+                let (physical_key, physical_id) = match self
+                    .get_payload_only(collection, &id_str)
+                    .await?
+                {
+                    Some(point) => {
+                        let key = point
+                            .payload
+                            .get(PHYSICAL_ID_FIELD)
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or(&id_str)
+                            .to_owned();
+                        let pid = resolve_lookup_point_id(&key);
+                        (key, pid)
+                    }
+                    None => {
+                        let response = self
+                            .retry_request(|client| {
+                                client.scroll(
+                                    ScrollPointsBuilder::new(collection)
+                                        .filter(identity_filter.clone())
+                                        .limit(2)
+                                        .with_payload(true)
+                                        .with_vectors(false),
+                                )
+                            })
+                            .await
+                            .map_err(qdrant_error)?;
+                        match response.result.len() {
+                            0 => continue,
+                            1 => {
+                                let raw = response.result.into_iter().next().expect("len == 1");
+                                let Some(point) = retrieved_memory_point(raw)? else {
+                                    continue;
+                                };
+                                let key = point
+                                    .payload
+                                    .get(PHYSICAL_ID_FIELD)
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or(&id_str)
+                                    .to_owned();
+                                let pid = resolve_lookup_point_id(&key);
+                                (key, pid)
+                            }
+                            _ => {
+                                return Err(MemoryError::Backend(format!(
+                                    "ambiguous access_count update for {id_str}: multiple points matched logical selector"
+                                )));
+                            }
+                        }
+                    }
+                };
 
-                for attempt in 0..MAX_CAS_ATTEMPTS {
-                    if attempt > 0 {
-                        let Some(fresh) = self.get(collection, &id_str).await? else {
-                            updated = true;
-                            break;
-                        };
-                        observed_count = fresh.payload["access_count"]
-                            .as_u64()
-                            .and_then(|v| u32::try_from(v).ok())
-                            .unwrap_or(0);
-                        observed_last = fresh.payload["last_access"]
-                            .as_str()
-                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                            .map(|dt| dt.with_timezone(&chrono::Utc));
+                let _guard = counter_stripe_lock(collection, &physical_key).lock().await;
+                let mut updated = false;
+                for _attempt in 0..MAX_CAS_ATTEMPTS {
+                    let Some(fresh) = self
+                        .get_point_with_options(collection, &physical_key, false)
+                        .await?
+                    else {
+                        updated = true;
+                        break;
+                    };
+                    let observed_count = fresh.payload["access_count"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+                    let observed_last = fresh.payload["last_access"]
+                        .as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&chrono::Utc));
+
+                    let next_count = observed_count.saturating_add(1);
+                    let seq = CAS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let jitter_ns =
+                        ((u64::from(std::process::id()) % 997) * 1_000 + (seq % 999) + 1) as i64;
+                    let base = match observed_last {
+                        Some(prev) => at.max(prev + chrono::Duration::nanoseconds(1)),
+                        None => at,
+                    };
+                    let mut when = base + chrono::Duration::nanoseconds(jitter_ns);
+                    if let Some(prev) = observed_last
+                        && when <= prev
+                    {
+                        when = prev + chrono::Duration::nanoseconds(jitter_ns);
                     }
 
-                    let (next_count, when) =
-                        monotonic_counter_merge(observed_count, observed_last, at);
                     let matches_count =
                         Condition::matches("access_count", i64::from(observed_count));
-                    let expected = if observed_count == 0 {
+                    let count_match = if observed_count == 0 {
                         Filter::should([Condition::is_empty("access_count"), matches_count]).into()
                     } else {
                         matches_count
                     };
-                    let timestamp = Timestamp {
-                        seconds: when.timestamp(),
-                        nanos: when.timestamp_subsec_nanos() as i32,
+                    let exact_last_match = match observed_last {
+                        Some(prev) => {
+                            let prev_ts = Timestamp {
+                                seconds: prev.timestamp(),
+                                nanos: prev.timestamp_subsec_nanos() as i32,
+                            };
+                            Condition::datetime_range(
+                                "last_access",
+                                DatetimeRange {
+                                    gte: Some(prev_ts),
+                                    lte: Some(prev_ts),
+                                    ..Default::default()
+                                },
+                            )
+                        }
+                        None => Condition::is_empty("last_access"),
                     };
-                    let time = Filter::should([
-                        Condition::is_empty("last_access"),
-                        Condition::datetime_range(
-                            "last_access",
-                            DatetimeRange {
-                                lte: Some(timestamp),
-                                ..Default::default()
-                            },
-                        ),
-                    ]);
-                    // Match logical IDs as well as the indexed node: imported/legacy points may use
-                    // numeric storage IDs. A concurrent newer observation fails these preconditions
-                    // and triggers a fresh CAS read/retry so bumps are never silently lost.
-                    let scope = record.project.as_ref().map_or_else(
-                        || Condition::is_empty("project"),
-                        |p| Condition::matches("project", p.clone()),
-                    );
                     let selector = Filter::must([
-                        Condition::matches("node_id", record.node_id.clone()),
-                        Condition::matches("id", id_str.clone()),
-                        scope,
-                        expected,
-                        time.into(),
+                        Condition::has_id([physical_id.clone()]),
+                        count_match,
+                        exact_last_match,
                     ]);
                     let payload = Payload::try_from(serde_json::json!({
                         "access_count": i64::from(next_count),
-                        "last_access": when.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                        "last_access": when.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
                     }))
                     .map_err(|error| MemoryError::InvalidFile(error.to_string()))?;
                     self.retry_request(|client| {
@@ -1207,17 +1310,22 @@ impl VectorStore for QdrantVectorStore {
                     .await
                     .map_err(qdrant_error)?;
 
-                    if let Some(after) = self.get(collection, &id_str).await? {
-                        let after_count = after.payload["access_count"]
-                            .as_u64()
-                            .and_then(|v| u32::try_from(v).ok())
-                            .unwrap_or(0);
-                        if after_count >= next_count {
-                            updated = true;
-                            break;
-                        }
-                    } else {
-                        // Point ID may be legacy numeric; precondition update succeeded without error.
+                    let Some(after) = self
+                        .get_point_with_options(collection, &physical_key, false)
+                        .await?
+                    else {
+                        updated = true;
+                        break;
+                    };
+                    let after_count = after.payload["access_count"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+                    let after_last = after.payload["last_access"]
+                        .as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&chrono::Utc));
+                    if after_count == next_count && after_last == Some(when) {
                         updated = true;
                         break;
                     }
@@ -1371,27 +1479,8 @@ impl VectorStore for QdrantVectorStore {
         let collection = collection.to_string();
         let point_id = point_id.to_string();
         async move {
-            let is_compat_lookup = point_id == crate::COMPAT_POINT_ID;
-            let builder =
-                GetPointsBuilder::new(collection, vec![resolve_lookup_point_id(&point_id)])
-                    .with_payload(true)
-                    .with_vectors(true);
-            let response = self
-                .retry_request(|client| client.get_points(builder.clone()))
+            self.get_point_with_options(&collection, &point_id, true)
                 .await
-                .map_err(qdrant_error)?;
-            match response.result.into_iter().next() {
-                Some(point) if is_compat_lookup => {
-                    let payload = json_from_payload(point.payload)?;
-                    Ok(Some(VectorPoint {
-                        id: payload_id(&payload),
-                        vector: extract_vector(&point.vectors).unwrap_or_default(),
-                        payload,
-                    }))
-                }
-                Some(point) => retrieved_memory_point(point),
-                None => Ok(None),
-            }
         }
         .boxed()
     }
@@ -2224,7 +2313,7 @@ fn scored_point_to_point(point: ScoredPoint) -> MemoryResult<Option<VectorPoint>
     }
     verify_scoped_point(point.id.as_ref(), &payload)?;
     let logical_id = effective_point_id(point.id.as_ref(), &payload);
-    attach_physical_point_id(&mut payload, point.id.as_ref(), &logical_id);
+    attach_physical_point_id(&mut payload, point.id.as_ref());
     if let JsonValue::Object(map) = &mut payload {
         map.insert("_score".to_string(), JsonValue::from(point.score));
     }
@@ -2242,7 +2331,7 @@ fn retrieved_memory_point(point: RetrievedPoint) -> MemoryResult<Option<VectorPo
     }
     verify_scoped_point(point.id.as_ref(), &payload)?;
     let logical_id = effective_point_id(point.id.as_ref(), &payload);
-    attach_physical_point_id(&mut payload, point.id.as_ref(), &logical_id);
+    attach_physical_point_id(&mut payload, point.id.as_ref());
     Ok(Some(VectorPoint {
         id: logical_id,
         vector: Vec::new(),
@@ -2265,10 +2354,10 @@ fn parse_physical_point_id(raw: &str) -> Option<PointId> {
     if let Some(num) = raw.strip_prefix("num:") {
         return num.parse::<u64>().ok().map(PointId::from);
     }
-    if let Some(uuid) = raw.strip_prefix("uuid:") {
-        if !uuid.is_empty() {
-            return Some(PointId::from(uuid.to_owned()));
-        }
+    if let Some(uuid) = raw.strip_prefix("uuid:")
+        && !uuid.is_empty()
+    {
+        return Some(PointId::from(uuid.to_owned()));
     }
     None
 }
@@ -2277,15 +2366,18 @@ fn resolve_lookup_point_id(raw: &str) -> PointId {
     parse_physical_point_id(raw).unwrap_or_else(|| PointId::from(qdrant_point_id(raw)))
 }
 
-fn attach_physical_point_id(payload: &mut JsonValue, id: Option<&PointId>, logical_id: &str) {
+fn attach_physical_point_id(payload: &mut JsonValue, id: Option<&PointId>) {
+    // B-01: Always strip any payload-supplied physical ID first so a spoofed field can never
+    // redirect mutations, then always record the real server-returned PointId (both `num:{n}`
+    // and `uuid:{uuid}`, including canonical UUID points) so logical IDs like "num:7" can never
+    // alias numeric point 7 during deletion or lookup.
+    strip_internal_payload_fields(payload);
     let Some(id) = id else {
         return;
     };
     let encoded = match &id.point_id_options {
         Some(PointIdOptions::Num(n)) => Some(format!("num:{n}")),
-        Some(PointIdOptions::Uuid(uuid)) if uuid != &qdrant_point_id(logical_id) => {
-            Some(format!("uuid:{uuid}"))
-        }
+        Some(PointIdOptions::Uuid(uuid)) if !uuid.is_empty() => Some(format!("uuid:{uuid}")),
         _ => None,
     };
     if let (Some(encoded), Some(map)) = (encoded, payload.as_object_mut()) {
@@ -3356,6 +3448,91 @@ mod tests {
         assert_eq!(
             resolve_lookup_point_id("uuid:11111111-2222-3333-4444-555555555555"),
             PointId::from(uuid_str.to_string())
+        );
+
+        // B-01: Spoofed PHYSICAL_ID_FIELD must always be overwritten with the real server-returned
+        // PointId on BOTH canonical UUID points and numeric points.
+        let canonical_uuid = super::qdrant_point_id("canonical-logical-a");
+        let spoofed_canonical = RetrievedPoint {
+            id: Some(PointId::from(canonical_uuid.clone())),
+            payload: Payload::try_from(serde_json::json!({
+                "id": "canonical-logical-a",
+                "node_id": "note-a",
+                "content": "tenant a",
+                "tags": [],
+                "metadata": {},
+                "tier": "l1-atom",
+                "created_at": "2025-01-01T00:00:00Z",
+                PHYSICAL_ID_FIELD: "num:999",
+            }))
+            .unwrap()
+            .into(),
+            ..Default::default()
+        };
+        let decoded_canonical = retrieved_memory_point(spoofed_canonical)
+            .expect("decode canonical")
+            .expect("memory point");
+        assert_eq!(
+            decoded_canonical.payload[PHYSICAL_ID_FIELD].as_str(),
+            Some(format!("uuid:{canonical_uuid}").as_str()),
+            "canonical UUID points must always carry their real uuid: physical id"
+        );
+
+        // B-01 regression: canonical UUID point whose logical ID looks like "num:7" must carry
+        // "uuid:<canonical>" and never resolve to numeric point 7.
+        let num_like_canonical = super::qdrant_point_id("num:7");
+        let num_like_point = RetrievedPoint {
+            id: Some(PointId::from(num_like_canonical.clone())),
+            payload: Payload::try_from(serde_json::json!({
+                "id": "num:7",
+                "node_id": "note-num-like",
+                "content": "tenant a logical id num:7",
+                "tags": [],
+                "metadata": {},
+                "tier": "l1-atom",
+                "created_at": "2025-01-01T00:00:00Z",
+            }))
+            .unwrap()
+            .into(),
+            ..Default::default()
+        };
+        let decoded_num_like = retrieved_memory_point(num_like_point)
+            .expect("decode num-like canonical")
+            .expect("memory point");
+        let expected_tag = format!("uuid:{num_like_canonical}");
+        assert_eq!(
+            decoded_num_like.payload[PHYSICAL_ID_FIELD].as_str(),
+            Some(expected_tag.as_str())
+        );
+        assert_eq!(
+            resolve_lookup_point_id(&expected_tag),
+            PointId::from(num_like_canonical),
+            "uuid: physical id for logical 'num:7' must resolve as UUID, never numeric 7"
+        );
+
+        let spoofed_numeric = RetrievedPoint {
+            id: Some(PointId::from(7_u64)),
+            payload: Payload::try_from(serde_json::json!({
+                "id": "legacy-logical-7",
+                "node_id": "note-7",
+                "content": "tenant a numeric",
+                "tags": [],
+                "metadata": {},
+                "tier": "l1-atom",
+                "created_at": "2025-01-01T00:00:00Z",
+                PHYSICAL_ID_FIELD: "num:999",
+            }))
+            .unwrap()
+            .into(),
+            ..Default::default()
+        };
+        let decoded_spoofed_num = retrieved_memory_point(spoofed_numeric)
+            .expect("decode spoofed numeric")
+            .expect("memory point");
+        assert_eq!(
+            decoded_spoofed_num.payload[PHYSICAL_ID_FIELD].as_str(),
+            Some("num:7"),
+            "spoofed physical id must be overwritten from real PointId"
         );
     }
 }

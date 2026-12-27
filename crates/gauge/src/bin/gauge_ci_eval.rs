@@ -97,10 +97,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         print!("{markdown}");
     }
 
-    if let Some(comparison) = comparison {
-        if !comparison.passed {
-            std::process::exit(1);
-        }
+    if let Some(comparison) = comparison
+        && !comparison.passed
+    {
+        std::process::exit(1);
     }
     Ok(())
 }

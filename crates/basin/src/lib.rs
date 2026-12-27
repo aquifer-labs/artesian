@@ -71,6 +71,10 @@ impl OrchestratorConfig {
         }
     }
 
+    #[deprecated(
+        since = "0.8.6",
+        note = "use OrchestratorConfig::from_artesian with memory_limit = 0"
+    )]
     pub fn memory_disabled(repo_root: impl Into<PathBuf>) -> Self {
         Self {
             mode: Mode::Memory,

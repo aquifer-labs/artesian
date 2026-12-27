@@ -91,12 +91,6 @@ pub(crate) enum EnqueueOutcome {
     DroppedNotSalient,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct DrainCursor {
-    last_drained_seq: u64,
-    updated_at: Option<DateTime<Utc>>,
-}
-
 /// Resolve the base Artesian state directory:
 /// `$ARTESIAN_STATS_DIR` -> `$XDG_STATE_HOME/artesian` -> `~/.artesian`.
 pub(crate) fn resolve_queue_dir() -> Result<PathBuf> {
@@ -123,10 +117,6 @@ pub(crate) fn queue_file_path(queue_dir: &Path, scope: &QueueScope) -> PathBuf {
 
 fn lock_file_path(queue_dir: &Path, scope: &QueueScope) -> PathBuf {
     queue_dir.join(format!(".{}.lock", scope.hash()))
-}
-
-fn cursor_file_path(queue_dir: &Path, scope: &QueueScope) -> PathBuf {
-    queue_dir.join(format!("{}.cursor.json", scope.hash()))
 }
 
 fn ensure_dir_0700(dir: &Path) -> Result<()> {
@@ -167,8 +157,7 @@ fn open_lock_file(queue_dir: &Path, scope: &QueueScope) -> Result<File> {
         .open(&lock_path)
         .with_context(|| format!("open queue lockfile {}", lock_path.display()))?;
     set_file_0600(&lock_path)?;
-    #[allow(clippy::incompatible_msrv)]
-    file.lock()
+    fs2::FileExt::lock_exclusive(&file)
         .with_context(|| format!("acquire exclusive lock on {}", lock_path.display()))?;
     Ok(file)
 }
@@ -535,42 +524,51 @@ pub(crate) fn enqueue_candidate(
     Ok(EnqueueOutcome::Enqueued(Box::new(entry)))
 }
 
-/// Idempotently drain entries with `seq > last_drained_seq` for the given scope.
-#[allow(dead_code)]
-pub(crate) fn drain_candidates(
-    queue_dir: &Path,
-    scope: &QueueScope,
-    now: DateTime<Utc>,
-) -> Result<Vec<CandidateEntry>> {
-    let path = queue_file_path(queue_dir, scope);
-    let cursor_path = cursor_file_path(queue_dir, scope);
-    let _lock = open_lock_file(queue_dir, scope)?;
-
-    let mut cursor: DrainCursor = fs::read_to_string(&cursor_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-
-    let cutoff = now - Duration::days(QUEUE_TTL_DAYS);
-    let entries = read_entries_unlocked(&path);
-    let drained: Vec<CandidateEntry> = entries
-        .into_iter()
-        .filter(|e| e.created_at >= cutoff && e.seq > cursor.last_drained_seq)
-        .collect();
-
-    if let Some(max_seq) = drained.iter().map(|e| e.seq).max() {
-        cursor.last_drained_seq = max_seq;
-        cursor.updated_at = Some(now);
-        let bytes = serde_json::to_vec(&cursor)?;
-        write_file_atomic_0600(&cursor_path, &bytes)?;
-    }
-
-    Ok(drained)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    struct DrainCursor {
+        last_drained_seq: u64,
+        updated_at: Option<DateTime<Utc>>,
+    }
+
+    fn cursor_file_path(queue_dir: &Path, scope: &QueueScope) -> PathBuf {
+        queue_dir.join(format!("{}.cursor.json", scope.hash()))
+    }
+
+    /// Idempotently drain entries with `seq > last_drained_seq` for the given scope.
+    fn drain_candidates(
+        queue_dir: &Path,
+        scope: &QueueScope,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<CandidateEntry>> {
+        let path = queue_file_path(queue_dir, scope);
+        let cursor_path = cursor_file_path(queue_dir, scope);
+        let _lock = open_lock_file(queue_dir, scope)?;
+
+        let mut cursor: DrainCursor = fs::read_to_string(&cursor_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let cutoff = now - Duration::days(QUEUE_TTL_DAYS);
+        let entries = read_entries_unlocked(&path);
+        let drained: Vec<CandidateEntry> = entries
+            .into_iter()
+            .filter(|e| e.created_at >= cutoff && e.seq > cursor.last_drained_seq)
+            .collect();
+
+        if let Some(max_seq) = drained.iter().map(|e| e.seq).max() {
+            cursor.last_drained_seq = max_seq;
+            cursor.updated_at = Some(now);
+            let bytes = serde_json::to_vec(&cursor)?;
+            write_file_atomic_0600(&cursor_path, &bytes)?;
+        }
+
+        Ok(drained)
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(

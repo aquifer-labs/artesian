@@ -543,10 +543,10 @@ pub fn parse_task_refs(
 
     // Stage 2b: Configured tracker base_url prefixes (validated final URLs only).
     let mut base_url_rules: Vec<(&TrackerPatternRule, String)> = Vec::new();
-    if let Some(ref rule) = config.active_tracker {
-        if let Some(ref base) = rule.base_url {
-            base_url_rules.push((rule, base.clone()));
-        }
+    if let Some(ref rule) = config.active_tracker
+        && let Some(ref base) = rule.base_url
+    {
+        base_url_rules.push((rule, base.clone()));
     }
     for rule in &config.secondary_trackers {
         if let Some(ref base) = rule.base_url {
@@ -561,10 +561,10 @@ pub fn parse_task_refs(
             let raw_url = m.as_str().trim_end_matches('.');
             for (rule, base) in &base_url_rules {
                 let mut origins = config.allowed_origins.clone();
-                if let Ok(base_origin) = origin_string(base) {
-                    if !origins.contains(&base_origin) {
-                        origins.push(base_origin);
-                    }
+                if let Ok(base_origin) = origin_string(base)
+                    && !origins.contains(&base_origin)
+                {
+                    origins.push(base_origin);
                 }
                 let policy = UrlValidationPolicy {
                     allowed_origins: &origins,
@@ -963,12 +963,12 @@ fn validate_obsidian_url(
             }
         }
     }
-    if let Some(req) = required_vault {
-        if seen_vault.as_deref() != Some(req) {
-            return Err(MemoryError::InvalidFile(format!(
-                "obsidian URL {raw:?} vault does not match configured vault {req:?}"
-            )));
-        }
+    if let Some(req) = required_vault
+        && seen_vault.as_deref() != Some(req)
+    {
+        return Err(MemoryError::InvalidFile(format!(
+            "obsidian URL {raw:?} vault does not match configured vault {req:?}"
+        )));
     }
     Ok(parsed.clone())
 }

@@ -366,10 +366,10 @@ fn read_codex_transcript_quota(root: Option<&Path>) -> Option<(PathBuf, Vec<Pars
     });
 
     for candidate in candidates.into_iter().take(MAX_CODEX_ROLLOUT_CANDIDATES) {
-        if let Ok(Some(parsed)) = parse_codex_rollout_file(&candidate.path) {
-            if parsed.iter().any(|window| window.pct.is_some()) {
-                return Some((candidate.path, parsed));
-            }
+        if let Ok(Some(parsed)) = parse_codex_rollout_file(&candidate.path)
+            && parsed.iter().any(|window| window.pct.is_some())
+        {
+            return Some((candidate.path, parsed));
         }
     }
     None
@@ -533,10 +533,10 @@ fn parse_quota_text(agent: &str, raw: &str) -> anyhow::Result<Vec<ParsedWindow>>
             return Ok(parsed);
         }
     }
-    if json_text.contains("\"rate_limits\"") {
-        if let Some(parsed) = parse_quota_jsonl(json_text.as_bytes()) {
-            return Ok(parsed);
-        }
+    if json_text.contains("\"rate_limits\"")
+        && let Some(parsed) = parse_quota_jsonl(json_text.as_bytes())
+    {
+        return Ok(parsed);
     }
     Ok(parse_status_text(agent, raw))
 }

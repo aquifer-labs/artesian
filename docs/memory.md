@@ -301,14 +301,20 @@ flowchart TD
 |---|---|---|---|---|
 | `FilesBackend` | substring over md | — | n/a (keyword only) | none |
 | `SqliteVecVectorStore` | FTS5 **BM25** | `vec0` cosine | **RRF** (client) | none (embedded) |
-| `QdrantVectorStore` | payload match¹ | HNSW cosine | **RRF** (client) | Qdrant server |
+| `QdrantVectorStore` (server) | `lexical_v1` sparse IDF¹ | HNSW cosine | **RRF** (client) | Qdrant server |
+| `QdrantEdgeVectorStore` (embedded) | filtered substring scan | local HNSW cosine | **RRF** (client) | none (embedded Edge) |
 
-¹ Both vector backends currently report `supports_server_side_hybrid = false`
-(`sqlite_vec.rs`, `qdrant.rs`), so fusion runs client-side via RRF. `capabilities()` is the seam
-for future server-side fusion (Qdrant Query-API / sparse vectors); when a backend sets the flag,
-`VectorMemoryBackend::hybrid_rrf` delegates to the engine instead. sqlite-vec already gives a true
-BM25 keyword channel; Qdrant's keyword channel stays payload-match until sparse/BM25 is added
-**[planned]**.
+¹ All vector backends currently report `supports_server_side_hybrid = false`
+(`sqlite_vec.rs`, `qdrant.rs`, `pgvector.rs`), so fusion runs client-side via RRF (`k = 60`).
+On Qdrant **server** `1.19+`, new collections configure named `dense` vectors
+(`intfloat/multilingual-e5-small`) plus scoped sparse IDF `lexical_v1` vectors
+(`crates/aquifer/src/qdrant/hybrid.rs`, `crates/aquifer/src/graphrag.rs`), with payload-match
+fallback for legacy unnamed collections. **Embedded Qdrant Edge** does not maintain a server-side
+sparse index; its keyword channel runs a filtered case-insensitive substring scan over `content`
+(`crates/aquifer/src/qdrant_edge.rs`). `sqlite-vec` provides an embedded FTS5 BM25 keyword channel.
+`capabilities()` remains the seam for future server-side fusion; when a backend sets
+`supports_server_side_hybrid = true`, `VectorMemoryBackend::hybrid_rrf` delegates fusion to the
+engine instead.
 
 The normalized `Filter` (`eq`/`in`/`range`/`exists` with `must`/`should`/`must_not`,
 `types`/`vector.rs`) is the only query DSL consumers touch; each adapter translates it to native
@@ -465,29 +471,34 @@ Additional levers Artesian uses or exposes (each cheap or opt-in):
 
 ---
 
-## 8. Memory lifecycle — consolidation, decay, pruning [planned, opt-in]
+## 8. Memory lifecycle — decay, access tracking, consolidation, pruning
 
-Unbounded growth raises latency and dilutes relevance, so a long-lived memory needs active
-management. Artesian will run these as an **optional, asynchronous, off-by-default** consolidation
-pass (never on the agent's critical path; not active in plain memory mode unless enabled):
+Default vector retrieval (`VectorMemoryBackend::find`) applies **bounded soft decay** on read
+over `[0.3×..1.5×]` (`1.0×` fixed for `T3` / `immutable` and cold start `access_count == 0`)
+and awaits **access-count / last-accessed metadata updates** on returned hits unless
+`track_access = false`. See [lifecycle-and-dreaming.md](lifecycle-and-dreaming.md) for the exact
+implemented formula.
+
+Unbounded growth raises latency and dilutes relevance, so a long-lived memory also supports
+optional maintenance passes implemented in
+`crates/aquifer/src/{decay,consolidation,dream,eviction,upkeep}.rs`. Artesian runs these as
+**optional, asynchronous, proposal-first** jobs (separate from normal reads):
 
 - **Reflection / consolidation** — periodically summarize recent `L0Raw`/`L1Atom` records into
-  higher-tier `L2Scenario`/`L3Project` records (Generative-Agents reflection). This is exactly
-  the short-term → long-term path in §5 and what makes recall *improve* over time.
-- **Recency/importance decay** — each record carries a score that decays with age,
-  ```math
-  S_{new} = S_{old}\cdot e^{-\lambda \Delta t}
-  ```
-  used to bias ranking and to select prune candidates (low score + rarely retrieved).
-- **Redundancy elimination** — beyond exact content-hash dedup, merge semantically near-duplicate
-  records (high cosine), keeping the highest-tier representative + `node_id` links.
-- **Triggering** — time-, event-, or resource-based; runs offline/async to avoid blocking the
-  agent. Fidelity vs. compactness is a tunable, per the references.
+  higher-tier `L2Scenario`/`L3Project` records (`consolidation.rs`, `dream.rs`; proposal-first by
+  default, human approval required for `T3`).
+- **Bounded soft decay** — computed during `VectorMemoryBackend::find` ranking (read-time scoring,
+  not destructive deletion).
+- **Redundancy elimination** — exact verified-duplicate merging within identical scope and
+  visibility boundaries; numeric/ID variants are never auto-merged.
+- **Triggering** — explicit CLI/MCP (`memory.dream`, `memory.upkeep.status`,
+  `artesian memory evict`) or `dream_on_compact`, always with `track_access = false` so
+  maintenance passes do not trigger read-side access mutations.
 
-Default stance stays non-intrusive: with consolidation off, memory is an append-and-retrieve
-store; turning it on adds curation without changing how the agent is driven.
+Default stance keeps write-path mutations append-only and optional maintenance proposal-first,
+while normal `find` reads record access counts unless explicitly disabled with `track_access = false`.
 
-> **Target `v0.8.1` note:** For the 4 orthogonal data planes, 7 Fundamental Laws, curated
+> **`v0.8.5` note:** For the 4 orthogonal data planes, 7 Fundamental Laws, curated
 > 8-predicate vocabulary (`entity_refs[]` vs `relations[]`, external `evidenced_by` vs `part_of`),
 > and copy-paste rules, see [memory-constitution.md](memory-constitution.md). For the bounded soft
 > decay formula (`[0.3×..1.5×]`, `1.0×` exempt T3 & cold start), `S_dream`, and proposal-first

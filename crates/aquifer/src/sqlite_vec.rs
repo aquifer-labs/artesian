@@ -281,8 +281,12 @@ impl VectorStore for SqliteVecVectorStore {
                        THEN json_extract(payload, '$.last_access') ELSE ?2 END)
                  WHERE id = ?1 AND json_extract(payload, '$.metadata.artesian_revision_group') IS NOT NULL"
             );
-            for hit in hits {
-                transaction.execute(&sql, params![hit.record.id.as_str(), timestamp]).map_err(sqlite_error)?;
+            {
+                let mut stmt = transaction.prepare_cached(&sql).map_err(sqlite_error)?;
+                for hit in hits {
+                    stmt.execute(params![hit.record.id.as_str(), timestamp])
+                        .map_err(sqlite_error)?;
+                }
             }
             transaction.commit().map_err(sqlite_error)?;
             Ok(())
@@ -304,12 +308,29 @@ impl VectorStore for SqliteVecVectorStore {
             let records = Tables::new(&collection)?.records;
             let state = replacement.get("state").and_then(Value::as_str);
             let metadata = serde_json::to_string(&replacement["metadata"])?;
-            connection.execute(&format!(
-                "UPDATE {records} SET payload = json_set(payload, '$.state', ?4, '$.metadata', json(?5))
-                 WHERE id = ?1 AND COALESCE(json_extract(payload, '$.state'), 'active') = ?2
-                   AND COALESCE(json_extract(payload, '$.metadata.artesian_revision_phase') = 'staged', 0) = ?3"
-            ), params![id, crate::revision::state_name(expected), staged, state, metadata])
-                .map_err(sqlite_error)?;
+            if let Some(state) = state {
+                connection
+                    .execute(
+                        &format!(
+                            "UPDATE {records} SET payload = json_set(payload, '$.state', ?4, '$.metadata', json(?5))
+                             WHERE id = ?1 AND COALESCE(json_extract(payload, '$.state'), 'active') = ?2
+                               AND COALESCE(json_extract(payload, '$.metadata.artesian_revision_phase') = 'staged', 0) = ?3"
+                        ),
+                        params![id, crate::revision::state_name(expected), staged, state, metadata],
+                    )
+                    .map_err(sqlite_error)?;
+            } else {
+                connection
+                    .execute(
+                        &format!(
+                            "UPDATE {records} SET payload = json_set(payload, '$.metadata', json(?4))
+                             WHERE id = ?1 AND COALESCE(json_extract(payload, '$.state'), 'active') = ?2
+                               AND COALESCE(json_extract(payload, '$.metadata.artesian_revision_phase') = 'staged', 0) = ?3"
+                        ),
+                        params![id, crate::revision::state_name(expected), staged, metadata],
+                    )
+                    .map_err(sqlite_error)?;
+            }
             Ok(())
         }.boxed()
     }
@@ -521,11 +542,17 @@ impl crate::control::ControlStorage for SqliteControlStorage {
                 .map_err(sqlite_error)?;
             match expected {
                 Some(value) => connection.execute(
-                    "UPDATE _artesian_control_v1 SET value = ?3 WHERE collection = ?1 AND address = ?2 AND value = ?4",
+                    &format!(
+                        "UPDATE {table} SET value = ?3 WHERE collection = ?1 AND address = ?2 AND value = ?4",
+                        table = crate::sql_common::CONTROL_TABLE_NAME
+                    ),
                     params![self.collection, address, replacement, value],
                 ),
                 None => connection.execute(
-                    "INSERT INTO _artesian_control_v1 (collection, address, value) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                    &format!(
+                        "INSERT INTO {table} (collection, address, value) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                        table = crate::sql_common::CONTROL_TABLE_NAME
+                    ),
                     params![self.collection, address, replacement],
                 ),
             }.map_err(sqlite_error)?;
@@ -550,61 +577,65 @@ impl SqliteVecVectorStore {
             // metadata reads (avoids WAL snapshot edge cases on some SQLite builds).
             let quant = collection_quantization(&connection, &collection);
             let transaction = connection.transaction().map_err(sqlite_error)?;
-            let conflict = if insert_only {
-                "DO NOTHING"
-            } else {
-                "DO UPDATE SET node_id = excluded.node_id, payload = excluded.payload"
-            };
-            for point in points {
-                let point_id = point.id;
-                let node_id = point
-                    .payload
-                    .get("node_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let content = point
-                    .payload
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let payload = serde_json::to_string(&point.payload)?;
-                let affected = transaction
-                    .execute(
-                        &format!(
-                            "INSERT INTO {records}(id, node_id, payload)
-                             VALUES (?1, ?2, ?3)
-                             ON CONFLICT(id) {conflict}",
-                            records = tables.records,
-                        ),
-                        params![&point_id, node_id, payload],
-                    )
+            let conflict = crate::sql_common::upsert_conflict_clause(insert_only, "excluded");
+            let insert_record_sql = format!(
+                "INSERT INTO {records}(id, node_id, payload)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) {conflict}",
+                records = tables.records,
+            );
+            let delete_fts_sql = format!("DELETE FROM {fts} WHERE id = ?1", fts = tables.fts);
+            let insert_fts_sql = format!(
+                "INSERT INTO {fts}(id, content) VALUES (?1, ?2)",
+                fts = tables.fts,
+            );
+            let insert_vec_sql = vector_insert_sql(quant, &tables.vectors);
+            {
+                let mut insert_record_stmt = transaction
+                    .prepare_cached(&insert_record_sql)
                     .map_err(sqlite_error)?;
-                if affected == 0 {
-                    continue;
+                let mut delete_fts_stmt = transaction
+                    .prepare_cached(&delete_fts_sql)
+                    .map_err(sqlite_error)?;
+                let mut insert_fts_stmt = transaction
+                    .prepare_cached(&insert_fts_sql)
+                    .map_err(sqlite_error)?;
+                let mut insert_vec_stmt = transaction
+                    .prepare_cached(&insert_vec_sql)
+                    .map_err(sqlite_error)?;
+                let mut blob_buf = Vec::new();
+                for point in points {
+                    let point_id = point.id;
+                    let node_id = crate::sql_common::point_node_id(&point.payload);
+                    let content = crate::sql_common::point_content(&point.payload);
+                    let payload = serde_json::to_string(&point.payload)?;
+                    let affected = insert_record_stmt
+                        .execute(params![&point_id, node_id, payload])
+                        .map_err(sqlite_error)?;
+                    if affected == 0 {
+                        continue;
+                    }
+                    delete_fts_stmt
+                        .execute(params![&point_id])
+                        .map_err(sqlite_error)?;
+                    insert_fts_stmt
+                        .execute(params![&point_id, content])
+                        .map_err(sqlite_error)?;
+                    match quant {
+                        crate::VectorQuantization::Float32 => {
+                            write_vector_blob(&point.vector, &mut blob_buf);
+                            insert_vec_stmt
+                                .execute(params![&point_id, blob_buf.as_slice()])
+                                .map_err(sqlite_error)?;
+                        }
+                        crate::VectorQuantization::Int8 => {
+                            let quantized = quantize_f32_to_i8_json(&point.vector);
+                            insert_vec_stmt
+                                .execute(params![&point_id, quantized])
+                                .map_err(sqlite_error)?;
+                        }
+                    }
                 }
-                transaction
-                    .execute(
-                        &format!("DELETE FROM {fts} WHERE id = ?1", fts = tables.fts),
-                        params![&point_id],
-                    )
-                    .map_err(sqlite_error)?;
-                transaction
-                    .execute(
-                        &format!(
-                            "INSERT INTO {fts}(id, content)
-                             VALUES (?1, ?2)",
-                            fts = tables.fts,
-                        ),
-                        params![&point_id, content],
-                    )
-                    .map_err(sqlite_error)?;
-                let (vec_sql, vec_val) =
-                    vector_insert_sql_and_value(quant, &tables.vectors, &point.vector);
-                transaction
-                    .execute(&vec_sql, params![&point_id, vec_val])
-                    .map_err(sqlite_error)?;
             }
             transaction.commit().map_err(sqlite_error)?;
             Ok(())
@@ -648,28 +679,26 @@ impl SqliteVecVectorStore {
         let tables = Tables::new(collection)?;
         let mut connection = self.lock()?;
         let tx = connection.transaction().map_err(sqlite_error)?;
-        for id in ids {
-            tx.execute(
-                &format!(
-                    "DELETE FROM {records} WHERE id = ?1",
-                    records = tables.records
-                ),
-                params![id],
-            )
-            .map_err(sqlite_error)?;
-            tx.execute(
-                &format!("DELETE FROM {fts} WHERE id = ?1", fts = tables.fts),
-                params![id],
-            )
-            .map_err(sqlite_error)?;
-            tx.execute(
-                &format!(
-                    "DELETE FROM {vectors} WHERE id = ?1",
-                    vectors = tables.vectors
-                ),
-                params![id],
-            )
-            .map_err(sqlite_error)?;
+        let del_records_sql = format!(
+            "DELETE FROM {records} WHERE id = ?1",
+            records = tables.records
+        );
+        let del_fts_sql = format!("DELETE FROM {fts} WHERE id = ?1", fts = tables.fts);
+        let del_vec_sql = format!(
+            "DELETE FROM {vectors} WHERE id = ?1",
+            vectors = tables.vectors
+        );
+        {
+            let mut del_records_stmt = tx.prepare_cached(&del_records_sql).map_err(sqlite_error)?;
+            let mut del_fts_stmt = tx.prepare_cached(&del_fts_sql).map_err(sqlite_error)?;
+            let mut del_vec_stmt = tx.prepare_cached(&del_vec_sql).map_err(sqlite_error)?;
+            for id in ids {
+                del_records_stmt
+                    .execute(params![id])
+                    .map_err(sqlite_error)?;
+                del_fts_stmt.execute(params![id]).map_err(sqlite_error)?;
+                del_vec_stmt.execute(params![id]).map_err(sqlite_error)?;
+            }
         }
         tx.commit().map_err(sqlite_error)?;
         Ok(())
@@ -726,7 +755,7 @@ fn vector_search(
         if payload_matches_filter(&point.payload, filter) {
             hits.push(VectorSearchHit {
                 point,
-                score: distance_to_score(distance),
+                score: crate::sql_common::distance_to_score(distance),
             });
         }
     }
@@ -964,11 +993,20 @@ fn sqlite_distance(distance: Distance) -> &'static str {
     }
 }
 
-fn vector_to_blob(vector: &[f32]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(std::mem::size_of_val(vector));
+fn write_vector_blob(vector: &[f32], output: &mut Vec<u8>) {
+    output.clear();
+    let byte_len = std::mem::size_of_val(vector);
+    if output.capacity() < byte_len {
+        output.reserve(byte_len - output.capacity());
+    }
     for value in vector {
         output.extend_from_slice(&value.to_ne_bytes());
     }
+}
+
+fn vector_to_blob(vector: &[f32]) -> Vec<u8> {
+    let mut output = Vec::new();
+    write_vector_blob(vector, &mut output);
     output
 }
 
@@ -1007,26 +1045,20 @@ fn collection_quantization(
     }
 }
 
-/// The SQL fragment for the vector column in an INSERT and the bound value.
+/// The SQL fragment for the vector column in an INSERT.
 ///
 /// For Float32 we bind a raw blob; sqlite-vec reads the bytes as float32.
 /// For Int8 we wrap with `vec_int8(?2)` which sets the INT8 subtype sqlite-vec requires.
-fn vector_insert_sql_and_value(
-    quant: crate::VectorQuantization,
-    vectors_table: &str,
-    vector: &[f32],
-) -> (String, rusqlite::types::Value) {
+fn vector_insert_sql(quant: crate::VectorQuantization, vectors_table: &str) -> String {
     match quant {
-        crate::VectorQuantization::Float32 => (
-            format!("INSERT OR REPLACE INTO {vectors_table}(id, embedding) VALUES (?1, ?2)"),
-            rusqlite::types::Value::Blob(vector_to_blob(vector)),
-        ),
-        crate::VectorQuantization::Int8 => (
+        crate::VectorQuantization::Float32 => {
+            format!("INSERT OR REPLACE INTO {vectors_table}(id, embedding) VALUES (?1, ?2)")
+        }
+        crate::VectorQuantization::Int8 => {
             format!(
                 "INSERT OR REPLACE INTO {vectors_table}(id, embedding) VALUES (?1, vec_int8(?2))"
-            ),
-            rusqlite::types::Value::Text(quantize_f32_to_i8_json(vector)),
-        ),
+            )
+        }
     }
 }
 
@@ -1062,10 +1094,6 @@ fn vector_match_sql_and_value(
         records = tables.records,
     );
     (sql, value)
-}
-
-fn distance_to_score(distance: f64) -> f32 {
-    (1.0 / (1.0 + distance.max(0.0))) as f32
 }
 
 fn bm25_to_score(rank: f64) -> f32 {
@@ -1170,5 +1198,69 @@ mod tests {
         for val in &parsed {
             assert!(*val >= -127 && *val <= 127, "int8 values in range: {val}");
         }
+    }
+
+    #[tokio::test]
+    async fn n3_metadata_only_compare_revision_state_preserves_active_state() {
+        let store = SqliteVecVectorStore::in_memory().expect("in-memory sqlite store");
+        store
+            .ensure_collection(crate::VectorCollection {
+                name: "n3_meta_only".into(),
+                dimensions: 4,
+                distance: Distance::Cosine,
+                quantization: Default::default(),
+            })
+            .await
+            .expect("ensure collection");
+        let mut rec = crate::MemoryRecord::new(
+            crate::MemoryId::new("n3-rec-1"),
+            "node:n3-1",
+            "active derived claim",
+            vec![],
+            std::collections::BTreeMap::new(),
+            crate::MemoryTier::L1Atom,
+        );
+        rec.state = crate::MemoryState::Active;
+        store
+            .upsert(
+                "n3_meta_only",
+                vec![VectorPoint {
+                    id: "n3-rec-1".into(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    payload: serde_json::to_value(&rec).unwrap(),
+                }],
+            )
+            .await
+            .expect("upsert");
+
+        let mut updated_meta = rec.metadata.clone();
+        updated_meta.insert("needs_revalidation".into(), "true".into());
+        store
+            .compare_revision_state(
+                "n3_meta_only",
+                "n3-rec-1",
+                crate::MemoryState::Active,
+                false,
+                serde_json::json!({ "metadata": updated_meta }),
+            )
+            .await
+            .expect("metadata-only conditional update");
+
+        let after = store
+            .get("n3_meta_only", "n3-rec-1")
+            .await
+            .expect("get")
+            .expect("record must exist");
+        assert_eq!(after.payload["state"].as_str(), Some("active"));
+        let decoded: crate::MemoryRecord =
+            serde_json::from_value(after.payload).expect("payload must deserialize cleanly");
+        assert_eq!(decoded.state, crate::MemoryState::Active);
+        assert_eq!(
+            decoded
+                .metadata
+                .get("needs_revalidation")
+                .map(String::as_str),
+            Some("true")
+        );
     }
 }

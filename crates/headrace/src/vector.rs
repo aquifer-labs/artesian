@@ -74,6 +74,7 @@ impl VectorTaskStore {
         self
     }
 
+    #[deprecated(since = "0.8.6", note = "use with_scope() instead")]
     pub fn with_collection(mut self, collection: impl Into<String>) -> Self {
         self.collection = Some(collection.into());
         self
@@ -89,6 +90,10 @@ impl VectorTaskStore {
         self
     }
 
+    #[deprecated(
+        since = "0.8.6",
+        note = "explicit memory scope override is superseded by with_scope()"
+    )]
     pub fn with_memory_scope(mut self, scope: MemoryScope) -> Self {
         self.scope = Some(scope);
         self
@@ -237,10 +242,10 @@ impl VectorTaskStore {
                 wi.status = Some(task.status.directory().to_string());
                 wi.title = Some(task.title.chars().take(240).collect());
 
-                if let Some(parent_val) = task.extra.get("parent_ref").and_then(|v| v.as_str()) {
-                    if let Some(parent_ref) = normalize_task_ref(parent_val) {
-                        wi.parent_ref = Some(parent_ref.canonical);
-                    }
+                if let Some(parent_val) = task.extra.get("parent_ref").and_then(|v| v.as_str())
+                    && let Some(parent_ref) = normalize_task_ref(parent_val)
+                {
+                    wi.parent_ref = Some(parent_ref.canonical);
                 }
                 if let Some(ext_url) = task.extra.get("external_url").and_then(|v| v.as_str()) {
                     wi.external_url = Some(ext_url.to_string());
@@ -400,12 +405,12 @@ fn merge_scope_field(
 ) -> TaskResult<Option<String>> {
     let store_trimmed = store_value.map(str::trim).filter(|s| !s.is_empty());
     let task_trimmed = task_value.map(str::trim).filter(|s| !s.is_empty());
-    if let (Some(sv), Some(tv)) = (store_trimmed, task_trimmed) {
-        if sv != tv {
-            return Err(TaskError::InvalidFile(format!(
-                "task {task_id} {field} {tv:?} conflicts with store {field} {sv:?}"
-            )));
-        }
+    if let (Some(sv), Some(tv)) = (store_trimmed, task_trimmed)
+        && sv != tv
+    {
+        return Err(TaskError::InvalidFile(format!(
+            "task {task_id} {field} {tv:?} conflicts with store {field} {sv:?}"
+        )));
     }
     Ok(store_trimmed.or(task_trimmed).map(str::to_string))
 }
@@ -466,13 +471,13 @@ fn resolve_scope_fields(
                 "ambiguous task scope: namespace {raw_project:?} is missing an organization boundary"
             )));
         }
-        if let Some(explicit_owner) = owner_trimmed {
-            if explicit_owner != ns.owner {
-                return Err(TaskError::InvalidFile(format!(
-                    "task owner {explicit_owner:?} does not match namespace owner {:?}",
-                    ns.owner
-                )));
-            }
+        if let Some(explicit_owner) = owner_trimmed
+            && explicit_owner != ns.owner
+        {
+            return Err(TaskError::InvalidFile(format!(
+                "task owner {explicit_owner:?} does not match namespace owner {:?}",
+                ns.owner
+            )));
         }
         let coll = match collection_trimmed {
             Some(explicit_coll) if explicit_coll != ns.collection => {
@@ -547,10 +552,10 @@ fn hit_matches_resolved_scope(
     if record.user_id.as_deref() != Some(expected.owner.as_str()) {
         return false;
     }
-    if let Some(actual_collection) = record.metadata.get("collection") {
-        if actual_collection != &expected.collection {
-            return false;
-        }
+    if let Some(actual_collection) = record.metadata.get("collection")
+        && actual_collection != &expected.collection
+    {
+        return false;
     }
     let has_canonical_ref = record
         .task_id

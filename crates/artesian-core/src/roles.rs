@@ -24,6 +24,7 @@ impl Role {
         }
     }
 
+    #[deprecated(note = "compatibility helper; prefer Role::as_str")]
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Master => "Master",

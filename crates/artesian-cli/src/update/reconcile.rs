@@ -20,6 +20,8 @@ use super::{
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+include!(concat!(env!("OUT_DIR"), "/embedded_plugin_md.rs"));
+
 const EMBEDDED_PLUGIN_FILES: &[(&str, &str, bool)] = &[
     (
         ".claude-plugin/hooks.json",
@@ -86,21 +88,6 @@ const EMBEDDED_PLUGIN_FILES: &[(&str, &str, bool)] = &[
         include_str!("../../../../plugins/artesian/plugin.json"),
         false,
     ),
-    (
-        "rules/artesian-memory.md",
-        include_str!("../../../../plugins/artesian/rules/artesian-memory.md"),
-        false,
-    ),
-    (
-        "skills/artesian-memory/SKILL.md",
-        include_str!("../../../../plugins/artesian/skills/artesian-memory/SKILL.md"),
-        false,
-    ),
-    (
-        "skills/artesian-setup/SKILL.md",
-        include_str!("../../../../plugins/artesian/skills/artesian-setup/SKILL.md"),
-        false,
-    ),
 ];
 
 const PLUGIN_SYNC_ASSET_PATHS: &[&str] = &[
@@ -109,9 +96,6 @@ const PLUGIN_SYNC_ASSET_PATHS: &[&str] = &[
     ".claude-plugin/hooks.json",
     ".codex-plugin/plugin.json",
     "assets/logo.svg",
-    "rules/artesian-memory.md",
-    "skills/artesian-memory/SKILL.md",
-    "skills/artesian-setup/SKILL.md",
     "hooks.json",
     "bin/artesian-mcp",
 ];
@@ -125,9 +109,77 @@ fn unique_tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()))
 }
 
+fn validate_relative_plugin_path(rel: &str) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid plugin asset path {rel:?}"),
+        ));
+    }
+    let path = Path::new(rel);
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("non-normal component in plugin asset path {rel:?}"),
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("empty plugin asset path {rel:?}"),
+        ));
+    }
+    Ok(clean)
+}
+
+fn ensure_no_symlink_under(root: &Path, rel: &Path) -> std::io::Result<()> {
+    let mut cur = root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    for (idx, component) in components.iter().enumerate() {
+        cur.push(component.as_os_str());
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to traverse symlink {}", cur.display()),
+                    ));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("non-directory path component {}", cur.display()),
+                    ));
+                }
+                if is_last && meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("plugin asset target is a directory {}", cur.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn atomic_write_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p)?;
     }
     let tmp = unique_tmp_path(path);
     let mut file = fs::OpenOptions::new()
@@ -147,16 +199,22 @@ fn atomic_write_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    crate::qdrant_ops::sync_parent_dir(parent)?;
     Ok(())
 }
 
 fn atomic_replace_symlink(path: &Path, target: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let tmp = unique_tmp_path(path);
     symlink(target, &tmp)?;
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    crate::qdrant_ops::sync_parent_dir(parent)?;
     Ok(())
 }
 
@@ -250,17 +308,27 @@ pub(super) fn reconcile_shadowed_binaries_in(
     lines
 }
 
-fn sync_embedded_plugin(dir: &Path, report_only: bool) -> Vec<String> {
-    sync_plugin_files("Antigravity", dir, EMBEDDED_PLUGIN_FILES, true, report_only)
+fn sync_embedded_plugin(dir: &Path, report_only: bool) -> (Vec<String>, bool) {
+    let files: Vec<(&str, &str, bool)> = EMBEDDED_PLUGIN_FILES
+        .iter()
+        .chain(EMBEDDED_PLUGIN_MARKDOWN.iter())
+        .copied()
+        .collect();
+    sync_plugin_files("Antigravity", dir, &files, true, report_only)
 }
 
-fn sync_plugin_assets(label: &str, dir: &Path, report_only: bool) -> Vec<String> {
+fn sync_plugin_assets(label: &str, dir: &Path, report_only: bool) -> (Vec<String>, bool) {
     let assets: Vec<(&str, &str, bool)> = EMBEDDED_PLUGIN_FILES
         .iter()
         .copied()
         .filter(|(rel, _, _)| PLUGIN_SYNC_ASSET_PATHS.contains(rel))
+        .chain(EMBEDDED_PLUGIN_MARKDOWN.iter().copied())
         .collect();
     sync_plugin_files(label, dir, &assets, false, report_only)
+}
+
+fn is_safe_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
 }
 
 fn sync_plugin_files(
@@ -269,21 +337,32 @@ fn sync_plugin_files(
     files: &[(&str, &str, bool)],
     verify_launcher: bool,
     report_only: bool,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     let Ok(meta) = fs::symlink_metadata(dir) else {
-        return lines;
+        return (lines, false);
     };
-    if meta.file_type().is_symlink() || dir.join(".git").exists() {
+    if meta.file_type().is_symlink() || !meta.is_dir() || dir.join(".git").exists() {
         lines.push(format!(
-            "  {label}: skipped {} (symlink or git checkout)",
+            "  {label}: skipped {} (symlink, non-directory, or git checkout)",
             dir.display()
         ));
-        return lines;
+        return (lines, false);
     }
     let mut updated = 0usize;
     for &(rel, body, executable) in files {
-        let dest = dir.join(rel);
+        let rel_path = match validate_relative_plugin_path(rel) {
+            Ok(p) => p,
+            Err(err) => {
+                lines.push(format!("  {label}: refused invalid path {rel:?} ({err})"));
+                return (lines, false);
+            }
+        };
+        if let Err(err) = ensure_no_symlink_under(dir, &rel_path) {
+            lines.push(format!("  {label}: refused unsafe target {rel:?} ({err})"));
+            return (lines, false);
+        }
+        let dest = dir.join(&rel_path);
         let unchanged = fs::read(&dest).ok().as_deref() == Some(body.as_bytes());
         if unchanged {
             continue;
@@ -296,19 +375,19 @@ fn sync_plugin_files(
                     "  {label}: failed to update {} ({err})",
                     dest.display()
                 ));
-                return lines;
+                return (lines, false);
             }
         }
     }
     // Remove empty stray `.artesian/locks` created by older plugin invocations.
-    let stray_locks = dir.join(".artesian/locks");
     let stray_root = dir.join(".artesian");
-    let stray_empty = stray_locks.is_dir().then(|| {
-        fs::read_dir(&stray_locks)
+    let stray_locks = stray_root.join("locks");
+    let stray_empty = is_safe_real_dir(&stray_root)
+        && is_safe_real_dir(&stray_locks)
+        && fs::read_dir(&stray_locks)
             .ok()
             .and_then(|mut it| it.next())
             .is_none()
-    }) == Some(true)
         && fs::read_dir(&stray_root)
             .ok()
             .is_some_and(|it| it.count() == 1);
@@ -338,18 +417,32 @@ fn sync_plugin_files(
             dir.display()
         ));
         if verify_launcher {
-            let launcher = dir.join("bin/artesian-mcp");
-            if launcher.is_file() {
-                lines.push(verify_plugin_launcher(label, &launcher));
+            match crate::mcp_doctor::check_regular_plugin_file(dir, "bin/artesian-mcp") {
+                Ok(_) => lines.push(verify_plugin_launcher(label, dir)),
+                Err(crate::mcp_doctor::PluginFileReadError::NotFound) => {}
+                Err(crate::mcp_doctor::PluginFileReadError::UnsafeOrUnreadable(err)) => {
+                    lines.push(format!("  {label}: refused unsafe launcher ({err})"));
+                    return (lines, false);
+                }
             }
         }
     }
-    lines
+    (lines, true)
 }
 
-fn verify_plugin_launcher(label: &str, launcher: &Path) -> String {
+fn verify_plugin_launcher(label: &str, plugin_dir: &Path) -> String {
+    let launcher =
+        match crate::mcp_doctor::check_regular_plugin_file(plugin_dir, "bin/artesian-mcp") {
+            Ok(path) => path,
+            Err(crate::mcp_doctor::PluginFileReadError::NotFound) => {
+                return format!("  {label}: launcher verify skipped (bin/artesian-mcp missing)");
+            }
+            Err(crate::mcp_doctor::PluginFileReadError::UnsafeOrUnreadable(err)) => {
+                return format!("  {label}: refused unsafe launcher ({err})");
+            }
+        };
     match Command::new("python3")
-        .arg(launcher)
+        .arg(&launcher)
         .arg("--prepare")
         .output()
     {
@@ -363,6 +456,18 @@ fn verify_plugin_launcher(label: &str, launcher: &Path) -> String {
         }
         Err(err) => format!("  {label}: launcher verify skipped ({err})"),
     }
+}
+
+fn sync_and_verify_plugin_assets(label: &str, plugin_dir: &Path, report_only: bool) -> Vec<String> {
+    let (mut lines, sync_ok) = sync_plugin_assets(label, plugin_dir, report_only);
+    if sync_ok {
+        lines.push(verify_plugin_launcher(label, plugin_dir));
+    } else {
+        lines.push(format!(
+            "  {label}: skipped launcher verify (plugin asset sync failed or refused unsafe path)"
+        ));
+    }
+    lines
 }
 
 fn is_clean_git_repo(dir: &Path) -> bool {
@@ -401,8 +506,14 @@ fn latest_codex_launcher(codex_cache: &Path) -> Option<PathBuf> {
         .flatten()
         .filter_map(|e| {
             let ver = e.file_name().to_str().and_then(Release::parse)?;
-            let launcher = e.path().join("bin/artesian-mcp");
-            launcher.is_file().then_some((ver, launcher))
+            let plugin_dir = e.path();
+            if !is_safe_real_dir(&plugin_dir) {
+                return None;
+            }
+            let launcher =
+                crate::mcp_doctor::check_regular_plugin_file(&plugin_dir, "bin/artesian-mcp")
+                    .ok()?;
+            Some((ver, launcher))
         })
         .max_by_key(|(ver, _)| *ver)
         .map(|(_, path)| path)
@@ -445,8 +556,9 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
 
     // Antigravity
     let agy_dir = home.join(".gemini/config/plugins/artesian");
-    if agy_dir.join("plugin.json").is_file() {
-        lines.extend(sync_embedded_plugin(&agy_dir, report_only));
+    if crate::mcp_doctor::check_regular_plugin_file(&agy_dir, "plugin.json").is_ok() {
+        let (agy_lines, _) = sync_embedded_plugin(&agy_dir, report_only);
+        lines.extend(agy_lines);
     }
 
     // Claude Code
@@ -500,7 +612,8 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
             lines.push("  Claude Code: `claude` CLI not found; skipped plugin update".to_string());
         }
         if let Some(claude_dir) = crate::mcp_doctor::claude_plugin_install_dir(home) {
-            lines.extend(sync_plugin_assets("Claude Code", &claude_dir, report_only));
+            let (claude_lines, _) = sync_plugin_assets("Claude Code", &claude_dir, report_only);
+            lines.extend(claude_lines);
         }
     }
 
@@ -552,8 +665,13 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
                         .as_ref()
                         .and_then(|v| v.get("installedPath"))
                         .and_then(Value::as_str)
-                        .map(|p| PathBuf::from(p).join("bin/artesian-mcp"))
-                        .filter(|p| p.is_file())
+                        .and_then(|p| {
+                            crate::mcp_doctor::check_regular_plugin_file(
+                                Path::new(p),
+                                "bin/artesian-mcp",
+                            )
+                            .ok()
+                        })
                         .or_else(|| latest_codex_launcher(&codex_cache))
                 }
                 Ok(out) => {
@@ -566,22 +684,28 @@ pub(super) fn update_harness_plugins(home: &Path, report_only: bool) -> Vec<Stri
                     latest_codex_launcher(&codex_cache)
                 }
             };
-            if let Some(launcher) = launcher {
-                if let Some(plugin_dir) = launcher.parent().and_then(Path::parent) {
-                    lines.extend(sync_plugin_assets("Codex", plugin_dir, report_only));
-                }
-                lines.push(verify_plugin_launcher("Codex", &launcher));
+            if let Some(launcher) = launcher
+                && let Some(plugin_dir) = launcher.parent().and_then(Path::parent)
+            {
+                lines.extend(sync_and_verify_plugin_assets(
+                    "Codex",
+                    plugin_dir,
+                    report_only,
+                ));
             }
         } else {
             let marketplace = codex_dir.join(".tmp/marketplaces/aquifer-labs");
             if marketplace.join(".git").exists() {
                 lines.push(pull_git_ff_only("Codex marketplace", &marketplace));
             }
-            if let Some(launcher) = latest_codex_launcher(&codex_cache) {
-                if let Some(plugin_dir) = launcher.parent().and_then(Path::parent) {
-                    lines.extend(sync_plugin_assets("Codex", plugin_dir, report_only));
-                }
-                lines.push(verify_plugin_launcher("Codex", &launcher));
+            if let Some(launcher) = latest_codex_launcher(&codex_cache)
+                && let Some(plugin_dir) = launcher.parent().and_then(Path::parent)
+            {
+                lines.extend(sync_and_verify_plugin_assets(
+                    "Codex",
+                    plugin_dir,
+                    report_only,
+                ));
             }
         }
     }
@@ -981,7 +1105,8 @@ mod tests {
         fs::create_dir_all(plugin.join(".artesian/locks")).unwrap();
         fs::write(plugin.join("plugin.json"), r#"{"version":"0.0.1"}"#).unwrap();
 
-        let out = sync_embedded_plugin(&plugin, false);
+        let (out, ok) = sync_embedded_plugin(&plugin, false);
+        assert!(ok, "{out:?}");
         assert!(out.iter().any(|l| l.contains("synced")), "{out:?}");
         assert!(!plugin.join(".artesian").exists());
         let updated: Value =
@@ -993,9 +1118,9 @@ mod tests {
             .mode();
         assert_ne!(launcher_mode & 0o111, 0);
         assert!(plugin.join("assets/logo.svg").is_file());
-        assert!(plugin.join("rules/artesian-memory.md").is_file());
-        assert!(plugin.join("skills/artesian-memory/SKILL.md").is_file());
-        assert!(plugin.join("skills/artesian-setup/SKILL.md").is_file());
+        for rel in PLUGIN_SYNC_MARKDOWN_PATHS {
+            assert!(plugin.join(rel).is_file(), "missing synced {rel}");
+        }
         let hooks: Value =
             serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap()).unwrap();
         assert!(hooks.get("artesian-memory").is_some());
@@ -1010,25 +1135,27 @@ mod tests {
             fs::create_dir_all(&plugin).unwrap();
             fs::write(plugin.join("hooks.json"), r#"{"hooks":{}}"#).unwrap();
 
-            let report = sync_plugin_assets(label, &plugin, true);
+            let (report, report_ok) = sync_plugin_assets(label, &plugin, true);
+            assert!(report_ok, "{label}: {report:?}");
             assert!(
                 report.iter().any(|l| l.contains("out of date")),
                 "{label}: {report:?}"
             );
             assert!(!plugin.join("rules/artesian-memory.md").exists());
 
-            let out = sync_plugin_assets(label, &plugin, false);
-            let expected_msg =
-                format!("synced ({} file(s) updated)", PLUGIN_SYNC_ASSET_PATHS.len());
+            let (out, out_ok) = sync_plugin_assets(label, &plugin, false);
+            assert!(out_ok, "{label}: {out:?}");
+            let expected_count = PLUGIN_SYNC_ASSET_PATHS.len() + PLUGIN_SYNC_MARKDOWN_PATHS.len();
+            let expected_msg = format!("synced ({expected_count} file(s) updated)");
             assert!(
                 out.iter().any(|l| l.contains(&expected_msg)),
                 "{label}: {out:?}"
             );
             assert!(plugin.join("plugin.json").is_file());
             assert!(plugin.join("assets/logo.svg").is_file());
-            assert!(plugin.join("rules/artesian-memory.md").is_file());
-            assert!(plugin.join("skills/artesian-memory/SKILL.md").is_file());
-            assert!(plugin.join("skills/artesian-setup/SKILL.md").is_file());
+            for rel in PLUGIN_SYNC_MARKDOWN_PATHS {
+                assert!(plugin.join(rel).is_file(), "{label}: missing {rel}");
+            }
             let hooks: Value =
                 serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap())
                     .unwrap();
@@ -1041,7 +1168,8 @@ mod tests {
             assert_ne!(mode & 0o111, 0);
 
             // Second sync is idempotent.
-            let second = sync_plugin_assets(label, &plugin, false);
+            let (second, second_ok) = sync_plugin_assets(label, &plugin, false);
+            assert!(second_ok, "{label}: {second:?}");
             assert!(
                 second
                     .iter()
@@ -1101,5 +1229,124 @@ mod tests {
         // Modifying a tracked file must still be treated as dirty.
         fs::write(repo.join("tracked.txt"), "modified\n").unwrap();
         assert!(!is_clean_git_repo(repo));
+    }
+
+    #[test]
+    fn validate_relative_plugin_path_and_symlink_guards() {
+        assert!(validate_relative_plugin_path("rules/artesian-memory.md").is_ok());
+        for bad in [
+            "",
+            "../escape.md",
+            "/abs.md",
+            "a\\b.md",
+            "./x.md",
+            "a/../b.md",
+        ] {
+            assert!(
+                validate_relative_plugin_path(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        let dir = TempDir::new("reconcile-symlink-guard");
+        let plugin = dir.path().join("plugin");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, plugin.join("rules")).unwrap();
+
+        let (lines, ok) = sync_plugin_files(
+            "Test",
+            &plugin,
+            &[("rules/artesian-memory.md", "# rules\n", false)],
+            false,
+            false,
+        );
+        assert!(!ok, "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("refused unsafe target")),
+            "{lines:?}"
+        );
+        assert!(!outside.join("artesian-memory.md").exists());
+
+        // Symlinked target file must also be refused.
+        let plugin2 = dir.path().join("plugin2");
+        fs::create_dir_all(plugin2.join("rules")).unwrap();
+        let target_file = outside.join("victim.md");
+        fs::write(&target_file, "original\n").unwrap();
+        symlink(&target_file, plugin2.join("rules/artesian-memory.md")).unwrap();
+
+        let (lines2, ok2) = sync_plugin_files(
+            "Test",
+            &plugin2,
+            &[("rules/artesian-memory.md", "# overwritten\n", false)],
+            false,
+            false,
+        );
+        assert!(!ok2, "{lines2:?}");
+        assert!(
+            lines2.iter().any(|l| l.contains("refused unsafe target")),
+            "{lines2:?}"
+        );
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "original\n");
+
+        // Symlinked `.artesian` ancestor must not cause stray external `locks/` deletion.
+        let plugin3 = dir.path().join("plugin3");
+        let external_artesian = dir.path().join("external-artesian");
+        let external_locks = external_artesian.join("locks");
+        fs::create_dir_all(&plugin3).unwrap();
+        fs::create_dir_all(&external_locks).unwrap();
+        symlink(&external_artesian, plugin3.join(".artesian")).unwrap();
+
+        let (_, ok3) = sync_plugin_files("Test", &plugin3, &[], false, false);
+        assert!(ok3);
+        assert!(external_locks.is_dir());
+        assert!(
+            plugin3
+                .join(".artesian")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Symlinked `bin/artesian-mcp` MUST be refused and NEVER executed.
+        let cache = dir.path().join("codex-cache");
+        let ver_dir = cache.join("0.8.5");
+        fs::create_dir_all(ver_dir.join("bin")).unwrap();
+        let marker = outside.join("executed.marker");
+        let evil_launcher = outside.join("evil-launcher.py");
+        fs::write(
+            &evil_launcher,
+            format!(
+                "open({:?}, 'w').write('pwned')\n",
+                marker.display().to_string()
+            ),
+        )
+        .unwrap();
+        symlink(&evil_launcher, ver_dir.join("bin/artesian-mcp")).unwrap();
+
+        assert!(latest_codex_launcher(&cache).is_none());
+        let (exec_lines, exec_ok) = sync_plugin_files("Codex", &ver_dir, &[], true, false);
+        assert!(!exec_ok, "{exec_lines:?}");
+        assert!(
+            exec_lines
+                .iter()
+                .any(|l| l.contains("refused unsafe launcher")),
+            "{exec_lines:?}"
+        );
+        let verify_msg = verify_plugin_launcher("Codex", &ver_dir);
+        assert!(
+            verify_msg.contains("refused unsafe launcher"),
+            "{verify_msg}"
+        );
+        let asset_lines = sync_and_verify_plugin_assets("Codex", &ver_dir, false);
+        assert!(
+            asset_lines
+                .iter()
+                .any(|l| l.contains("skipped launcher verify")),
+            "{asset_lines:?}"
+        );
+        assert!(!marker.exists(), "symlinked launcher must never execute");
     }
 }

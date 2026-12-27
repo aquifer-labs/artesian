@@ -51,6 +51,7 @@ vector = ["dep:fastembed", "dep:nix", "dep:socket2", "dep:block2", "dep:dispatch
 
 [dev-dependencies]
 artesian-test-support.workspace = true
+proptest.workspace = true
 
 [[test]]
 name = "qdrant_edge"
@@ -62,6 +63,10 @@ required-features = ["sqlite-vec"]
 
 [[test]]
 name = "rechunk"
+required-features = ["sqlite-vec"]
+
+[[example]]
+name = "microbench"
 required-features = ["sqlite-vec"]
 
 [lints.rust]

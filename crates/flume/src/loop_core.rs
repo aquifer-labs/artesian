@@ -444,11 +444,19 @@ pub fn wall_cap_message(
 
 /// Search the backend for memory relevant to the goal; MMR-diversify to avoid crowding from
 /// near-duplicate turn commits.
+#[deprecated(
+    since = "0.8.6",
+    note = "use loop_recall_for_query() with explicit scope filters instead"
+)]
 pub async fn loop_recall(backend: &dyn MemoryBackend, goal: &str) -> String {
     loop_recall_inner(backend, goal).await.0
 }
 
 /// Search the backend for memory relevant to the goal within a project union scope.
+#[deprecated(
+    since = "0.8.6",
+    note = "use loop_recall_for_query() with explicit scope filters instead"
+)]
 pub async fn loop_recall_for_project(
     backend: &dyn MemoryBackend,
     goal: &str,
@@ -465,7 +473,7 @@ pub async fn loop_recall_for_query(backend: &dyn MemoryBackend, mut query: Memor
     loop_recall_query(backend, query).await.0
 }
 
-/// Like [`loop_recall`] but also returns `(baseline_tokens, returned_tokens)` for savings
+/// Like `loop_recall_for_query` but also returns `(baseline_tokens, returned_tokens)` for savings
 /// accounting.  `baseline_tokens` is the sum of full record content token counts for each
 /// MMR-selected hit.  `returned_tokens` is the token count of the formatted output (each
 /// record truncated to 280 chars).
@@ -530,6 +538,10 @@ pub async fn assemble_goal_packet(
 }
 
 /// Assemble a bounded goal packet with tagged sections constrained to a project union scope.
+#[deprecated(
+    since = "0.8.6",
+    note = "use assemble_goal_packet_for_query() with explicit scope filters instead"
+)]
 pub async fn assemble_goal_packet_with_project(
     backend: Option<&dyn MemoryBackend>,
     goal: &str,
@@ -1091,23 +1103,22 @@ pub async fn run_loop_core(
             );
         }
         if goal_met {
-            if options.learn {
-                if let Some(backend) = backend {
-                    if let Some(cmd) = &options.worker_cmd {
-                        loop_store_skill(backend, &options.goal, cmd, turn).await;
-                    }
-                    loop_store_spec(backend, &options.goal, options.worker_cmd.as_deref(), turn)
-                        .await;
-                    // The auto-invariants capture each failure->fix pair as a structured lesson so
-                    // future runs avoid repeating the same mistake.
-                    loop_store_auto_invariants(
-                        backend,
-                        &options.goal,
-                        options.worker_cmd.as_deref(),
-                        &corrected_failures,
-                    )
-                    .await;
+            if options.learn
+                && let Some(backend) = backend
+            {
+                if let Some(cmd) = &options.worker_cmd {
+                    loop_store_skill(backend, &options.goal, cmd, turn).await;
                 }
+                loop_store_spec(backend, &options.goal, options.worker_cmd.as_deref(), turn).await;
+                // The auto-invariants capture each failure->fix pair as a structured lesson so
+                // future runs avoid repeating the same mistake.
+                loop_store_auto_invariants(
+                    backend,
+                    &options.goal,
+                    options.worker_cmd.as_deref(),
+                    &corrected_failures,
+                )
+                .await;
             }
             log.write_summary(
                 &options.run_id,

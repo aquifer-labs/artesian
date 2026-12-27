@@ -3,7 +3,7 @@
 # Memory Constitution — 4 Orthogonal Data Planes & 7 Laws
 
 This document defines the canonical write, linking, provenance, and recall rules enforced by
-Artesian across all backends, CLI commands, MCP tools, plugins, and sibling tools (`arisoo v0.5.0`,
+Artesian across all backends, CLI commands, MCP tools, plugins, and sibling tools (`arisoo v0.5.4`,
 `artesian-langchain v0.2.0`).
 
 ---

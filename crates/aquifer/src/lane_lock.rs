@@ -20,16 +20,26 @@ use crate::{MemoryError, MemoryResult};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SessionLaneLock {
     root: PathBuf,
+    anchor: Option<PathBuf>,
     timeout: Duration,
 }
+
+impl PartialEq for SessionLaneLock {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root && self.timeout == other.timeout
+    }
+}
+
+impl Eq for SessionLaneLock {}
 
 impl SessionLaneLock {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            anchor: None,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -39,7 +49,18 @@ impl SessionLaneLock {
     }
 
     pub fn for_root(root: impl AsRef<Path>) -> Self {
-        Self::new(resolve_lock_dir(Some(root.as_ref())))
+        let anchor = root.as_ref();
+        let lock_dir = resolve_lock_dir(Some(anchor));
+        let anchor = if lock_dir.starts_with(anchor) && !anchor.as_os_str().is_empty() {
+            Some(anchor.to_path_buf())
+        } else {
+            None
+        };
+        Self {
+            root: lock_dir,
+            anchor,
+            timeout: DEFAULT_TIMEOUT,
+        }
     }
 
     pub fn default_rooted() -> Self {
@@ -57,8 +78,9 @@ impl SessionLaneLock {
     /// contend on the exact same inode via the OS kernel advisory lock (`fs2::FileExt`).
     pub fn try_acquire_lane(&self, lane: &str) -> MemoryResult<Option<SessionLaneGuard>> {
         let lane = sanitize_lane_part(lane);
-        fs::create_dir_all(&self.root)?;
+        ensure_lock_dir_no_symlink(self.anchor.as_deref(), &self.root)?;
         let path = self.root.join(format!("{lane}.lock"));
+        verify_not_symlink(&path)?;
         try_lock_file(&path)
     }
 
@@ -68,10 +90,12 @@ impl SessionLaneLock {
         session_id: Option<&str>,
     ) -> MemoryResult<SessionLaneGuard> {
         let lane = lane_name(collection, session_id);
-        fs::create_dir_all(&self.root)?;
+        ensure_lock_dir_no_symlink(self.anchor.as_deref(), &self.root)?;
         let path = self.root.join(format!("{lane}.lock"));
+        verify_not_symlink(&path)?;
         let started = Instant::now();
         loop {
+            verify_not_symlink(&path)?;
             if let Some(guard) = try_lock_file(&path)? {
                 return Ok(guard);
             }
@@ -86,17 +110,70 @@ impl SessionLaneLock {
     }
 }
 
+fn verify_not_symlink(path: &Path) -> MemoryResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(MemoryError::InvalidFile(format!(
+            "refusing symlinked lane lock path: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn ensure_lock_dir_no_symlink(anchor: Option<&Path>, dir: &Path) -> MemoryResult<()> {
+    if let Some(anchor) = anchor
+        && let Ok(rel) = dir.strip_prefix(anchor)
+    {
+        let mut cur = anchor.to_path_buf();
+        verify_not_symlink(&cur)?;
+        for component in rel.components() {
+            cur.push(component);
+            verify_not_symlink(&cur)?;
+        }
+    }
+    verify_not_symlink(dir)?;
+    fs::create_dir_all(dir)?;
+    verify_not_symlink(dir)?;
+    if let Some(anchor) = anchor
+        && let Ok(rel) = dir.strip_prefix(anchor)
+    {
+        let mut cur = anchor.to_path_buf();
+        for component in rel.components() {
+            cur.push(component);
+            verify_not_symlink(&cur)?;
+        }
+    }
+    Ok(())
+}
+
 fn try_lock_file(path: &Path) -> MemoryResult<Option<SessionLaneGuard>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    verify_not_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let file = opts.open(path)?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(SessionLaneGuard { file: Some(file) })),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+fn libc_o_nofollow() -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+    {
+        0o400000
     }
 }
 
@@ -298,5 +375,37 @@ mod tests {
                 .is_some()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m12_lane_lock_rejects_symlinked_dir_and_leaf() {
+        let base =
+            std::env::temp_dir().join(format!("artesian-lane-lock-m12-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("collection");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let symlink_locks = root.join("locks");
+        std::os::unix::fs::symlink(&outside, &symlink_locks).unwrap();
+        let lock = SessionLaneLock::for_root(&root);
+        assert!(
+            lock.try_acquire_lane("lane-a").is_err(),
+            "M-12: symlinked locks dir must be rejected"
+        );
+        fs::remove_file(&symlink_locks).unwrap();
+
+        fs::create_dir_all(&symlink_locks).unwrap();
+        let target_file = outside.join("target.lock");
+        fs::write(&target_file, b"").unwrap();
+        let symlink_leaf = symlink_locks.join("lane-b.lock");
+        std::os::unix::fs::symlink(&target_file, &symlink_leaf).unwrap();
+        assert!(
+            lock.try_acquire_lane("lane-b").is_err(),
+            "M-12: symlinked lock leaf must be rejected"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

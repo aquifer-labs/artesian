@@ -14,6 +14,7 @@ chrono.workspace = true
 artesian-process-agent = { path = "../artesian-process-agent" }
 clap.workspace = true
 flume.workspace = true
+fs2 = "0.4.3"
 sandbox = { path = "../sandbox" }
 aquifer = { path = "../aquifer", default-features = false, features = ["vector"] }
 artesian-mcp = { path = "../artesian-mcp", default-features = false }
@@ -58,6 +59,7 @@ nix = { workspace = true, features = ["event"] }
 
 [dev-dependencies]
 artesian-test-support.workspace = true
+proptest.workspace = true
 rusqlite.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

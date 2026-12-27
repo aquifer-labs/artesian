@@ -11,7 +11,7 @@ license.workspace = true
 anyhow.workspace = true
 artesian-core = { path = "../artesian-core" }
 artesian-process-agent = { path = "../artesian-process-agent" }
-aquifer = { path = "../aquifer" }
+aquifer = { path = "../aquifer", default-features = false }
 chrono.workspace = true
 headgate = { path = "../headgate" }
 headrace = { path = "../headrace" }

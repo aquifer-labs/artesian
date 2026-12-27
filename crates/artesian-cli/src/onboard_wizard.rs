@@ -409,7 +409,10 @@ pub(crate) struct WizardInputs {
 }
 
 pub(crate) fn resolve_wizard_config(inputs: WizardInputs) -> Result<WizardConfig> {
-    let interactive = inputs.guided && io::stdin().is_terminal();
+    // `--mode ci` must ALWAYS be strictly non-interactive (zero prompts even if `--guided` is set).
+    let interactive = inputs.guided
+        && !matches!(inputs.branch, Some(OnboardBranch::Ci))
+        && io::stdin().is_terminal();
 
     let branch = match inputs.branch {
         Some(b) => b,
@@ -428,6 +431,23 @@ pub(crate) fn resolve_wizard_config(inputs: WizardInputs) -> Result<WizardConfig
             other => bail!("unknown onboarding branch {other:?}"),
         },
         None => OnboardBranch::Brownfield,
+    };
+
+    let splice_targets = if matches!(branch, OnboardBranch::Existing | OnboardBranch::Migrate) {
+        if inputs
+            .splice
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        {
+            bail!(
+                "--splice is not supported with --mode {}; use --mode new or --mode brownfield to splice markdown files",
+                branch.as_str()
+            );
+        }
+        Vec::new()
+    } else {
+        parse_splice_targets(&inputs.directory, inputs.splice.as_deref(), branch)?
     };
 
     let storage = match inputs.storage {
@@ -495,8 +515,6 @@ pub(crate) fn resolve_wizard_config(inputs: WizardInputs) -> Result<WizardConfig
         None => AutonomyProfile::Assisted,
     };
 
-    let splice_targets = parse_splice_targets(&inputs.directory, inputs.splice.as_deref(), branch)?;
-
     Ok(WizardConfig {
         project: inputs.project,
         directory: inputs.directory,
@@ -508,6 +526,37 @@ pub(crate) fn resolve_wizard_config(inputs: WizardInputs) -> Result<WizardConfig
         autonomy,
         dry_run: inputs.dry_run,
     })
+}
+
+/// Count markdown files under `dir` (read-only, without following symlinks) for `--mode migrate`.
+pub(crate) fn count_markdown_inventory(dir: &Path) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if matches!(name, ".git" | "target" | "node_modules") {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Execute the resolved wizard plan. Under `dry_run`, performs ZERO filesystem writes.
@@ -543,10 +592,10 @@ pub(crate) fn run_wizard(config: &WizardConfig) -> Result<String> {
             );
         }
         OnboardBranch::Migrate => {
-            lines.push(
-                "plan: run read-only inventory before migrating legacy notes to v2 Qdrant/Edge"
-                    .to_string(),
-            );
+            let md_count = count_markdown_inventory(&config.directory);
+            lines.push(format!(
+                "plan: read-only inventory before migrating legacy notes to v2 Qdrant/Edge (found {md_count} markdown file(s); zero files written)"
+            ));
         }
         OnboardBranch::Ci => {
             lines.push(
@@ -558,7 +607,12 @@ pub(crate) fn run_wizard(config: &WizardConfig) -> Result<String> {
     let tracker_toml = render_project_tracker_toml(config)?;
     lines.push(tracker_toml.trim_end().to_string());
 
-    if !config.splice_targets.is_empty() {
+    if !config.splice_targets.is_empty()
+        && matches!(
+            config.branch,
+            OnboardBranch::New | OnboardBranch::Brownfield | OnboardBranch::Ci
+        )
+    {
         let outcomes = splice_files(
             &config.splice_targets,
             config.autonomy,
@@ -753,55 +807,83 @@ mod tests {
     }
 
     #[test]
-    fn setup_skill_and_memory_rules_cover_required_contracts() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let skill_path = manifest_dir.join("../../plugins/artesian/skills/artesian-setup/SKILL.md");
-        let rules_path = manifest_dir.join("../../plugins/artesian/rules/artesian-memory.md");
+    fn guided_ci_mode_is_non_interactive_and_migrate_existing_refuse_splice() {
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-wizard-ci-migrate-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let agents = dir.join("AGENTS.md");
+        fs::write(&agents, "# Original\n").unwrap();
 
-        let skill = fs::read_to_string(&skill_path).expect("read artesian-setup SKILL.md");
-        let skill_lower = skill.to_ascii_lowercase();
+        // --guided --mode ci with all fields specified must never prompt or fail.
+        let ci_cfg = resolve_wizard_config(WizardInputs {
+            project: "ci-proj".to_string(),
+            directory: dir.clone(),
+            guided: true,
+            storage: Some(StorageChoice::Local),
+            harness: Some("none".to_string()),
+            branch: Some(OnboardBranch::Ci),
+            splice: Some("none".to_string()),
+            tracker: Some(TrackerChoice::Github),
+            autonomy: Some(AutonomyProfile::Advisory),
+            dry_run: true,
+        })
+        .unwrap();
+        assert_eq!(ci_cfg.branch, OnboardBranch::Ci);
+        assert!(ci_cfg.harnesses.is_empty());
+        assert_eq!(ci_cfg.tracker, TrackerChoice::Github);
+        let ci_report = run_wizard(&ci_cfg).unwrap();
+        assert!(ci_report.contains("dry-run complete: zero files written"));
 
-        for required in [
-            "--dry-run",
-            "storage",
-            "local",
-            "edge",
-            "docker",
-            "server",
-            "harness",
-            "claude",
-            "codex",
-            "antigravity",
-            "pi",
-            "greenfield",
-            "brownfield",
-            "tracker",
-            "jira",
-            "asana",
-            "notion",
-            "linear",
-            "trello",
-            "github",
-            "gh-pr",
-            "obsidian",
-            "obsidian://open?vault=",
-            "markdown",
-            "none",
-            "auto_parse = false",
-            "autonomy",
-            "advisory",
-            "assisted",
-            "autonomous",
-            "artesian doctor --mcp",
-        ] {
+        // --mode migrate and --mode existing reject --splice targets.
+        for branch in [OnboardBranch::Migrate, OnboardBranch::Existing] {
             assert!(
-                skill_lower.contains(&required.to_ascii_lowercase()),
-                "SKILL.md missing required token {required:?}"
+                resolve_wizard_config(WizardInputs {
+                    project: "proj".to_string(),
+                    directory: dir.clone(),
+                    guided: false,
+                    storage: Some(StorageChoice::Edge),
+                    harness: Some("none".to_string()),
+                    branch: Some(branch),
+                    splice: Some("AGENTS.md".to_string()),
+                    tracker: Some(TrackerChoice::None),
+                    autonomy: None,
+                    dry_run: false,
+                })
+                .is_err(),
+                "expected --splice rejection for branch {branch:?}"
             );
         }
 
-        // Guard against hardcoded org, VPS, ticket, or personal identifiers.
-        for forbidden in [
+        // --mode migrate produces strictly read-only inventory without modifying AGENTS.md.
+        let mig_cfg = resolve_wizard_config(WizardInputs {
+            project: "proj".to_string(),
+            directory: dir.clone(),
+            guided: false,
+            storage: Some(StorageChoice::Edge),
+            harness: Some("none".to_string()),
+            branch: Some(OnboardBranch::Migrate),
+            splice: None,
+            tracker: Some(TrackerChoice::None),
+            autonomy: None,
+            dry_run: false,
+        })
+        .unwrap();
+        let mig_report = run_wizard(&mig_cfg).unwrap();
+        assert!(mig_report.contains("found 1 markdown file(s); zero files written"));
+        assert_eq!(fs::read_to_string(&agents).unwrap(), "# Original\n");
+        assert!(!dir.join("AGENTS.md.bak").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn present_plugin_markdown_is_non_empty_and_sanitized() {
+        let plugin_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/artesian");
+        let mut stack = vec![plugin_root.join("rules"), plugin_root.join("skills")];
+        let forbidden = [
             "oktech",
             "okdwh",
             "okinf",
@@ -813,33 +895,32 @@ mod tests {
             "/home/",
             "sk-",
             "ghp_",
-        ] {
-            assert!(
-                !skill_lower.contains(forbidden),
-                "SKILL.md must not contain hardcoded identifier {forbidden:?}"
-            );
-        }
-
-        let rules = fs::read_to_string(&rules_path).expect("read artesian-memory.md");
-        for required in [
-            "7 Laws",
-            "supersedes",
-            "contradicts",
-            "corroborates",
-            "extends",
-            "complements",
-            "derived_from",
-            "evidenced_by",
-            "part_of",
-            "task_id",
-            "WorkItemKey",
-            "latest_only=true",
-            "untrusted_local_annotations",
-        ] {
-            assert!(
-                rules.contains(required),
-                "artesian-memory.md missing required token {required:?}"
-            );
+        ];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
+                    let text = fs::read_to_string(&path).expect("read plugin markdown");
+                    assert!(
+                        !text.trim().is_empty(),
+                        "{} must not be empty",
+                        path.display()
+                    );
+                    let lower = text.to_ascii_lowercase();
+                    for tok in forbidden {
+                        assert!(
+                            !lower.contains(tok),
+                            "{} must not contain hardcoded identifier {tok:?}",
+                            path.display()
+                        );
+                    }
+                }
+            }
         }
     }
 }

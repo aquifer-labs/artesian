@@ -2,15 +2,15 @@
 
 # Artesian Roadmap — Memory Control for Agent Loops
 
-> Status: updated for the **`v0.8.1`** release line.
-> Sibling targets: **`arisoo v0.5.0`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**,
+> Status: updated for the **`v0.8.5`** release line.
+> Sibling targets: **`arisoo v0.5.4`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**,
 > **`artesian-langchain v0.2.0`**.
 > Upstream pins (`crates/aquifer/okf-upstream.lock.toml`): `open-knowledge-format v0.3` @
 > `527e81aff55992be21507e97004286789126f88c`,
 > `spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`,
 > Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
 
-## `v0.8.1` Architecture & Benchmark Decisions
+## `v0.8.5` Architecture & Benchmark Decisions
 
 - **4 orthogonal data planes & 7 Laws:** Enforced across writes, links, and recall — see
   [memory-constitution.md](memory-constitution.md).
@@ -23,10 +23,10 @@
   - **`ART-23`: `DEFERRED`** (swap `6.15 / 7.17 GiB`, `9,837 MiB` available; candidate models not
     cached; stays pinned to `intfloat/multilingual-e5-small` 384d). See
     [qdrant-schema.md](qdrant-schema.md).
-- **MCP registry (`crates/artesian-mcp/src/lib.rs`):** `Minimal = 2`, `Memory = 41` (`4` Core
+- **MCP registry (`crates/artesian-mcp/src/lib.rs`):** `Minimal = 2`, `Core = 8`, `Memory = 41` (`4` Core
   Eager + `37` Secondary Lazy), `Full = 61`.
 - **CLI defaults:** `artesian init` = `Files`, `artesian onboard` = `Qdrant`.
-- **Brand identity:** **Headgate Spillway** ([brand/DESIGN.md](brand/DESIGN.md)).
+- **Brand identity:** **Spillway Profile** ([brand/DESIGN.md](brand/DESIGN.md)).
 
 ## Vision (one paragraph)
 

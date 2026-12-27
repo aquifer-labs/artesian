@@ -198,7 +198,11 @@ pub struct MemoryRecord {
     /// Writer identity/provenance. Distinct from `scope`, `user_id`, and project routing keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_finite_f32"
+    )]
     pub confidence: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<Relation>,
@@ -224,6 +228,8 @@ pub struct MemoryRecord {
     pub state: MemoryState,
 }
 
+/// Invariant: `confidence` is validated to be finite and within `0.0..=1.0` on write via
+/// `validate_confidence()`. IEEE `-0.0 == 0.0` holds under `PartialEq`.
 impl Eq for MemoryRecord {}
 
 impl MemoryRecord {
@@ -293,7 +299,11 @@ pub struct StoreMemory {
     /// Writer identity/provenance. Distinct from `scope`, `user_id`, and project routing keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_finite_f32"
+    )]
     pub confidence: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<Relation>,
@@ -305,6 +315,8 @@ pub struct StoreMemory {
     pub supersedes_id: Option<String>,
 }
 
+/// Invariant: `confidence` is validated to be finite and within `0.0..=1.0` on write via
+/// `validate_confidence()`. IEEE `-0.0 == 0.0` holds under `PartialEq`.
 impl Eq for StoreMemory {}
 
 impl StoreMemory {
@@ -370,13 +382,28 @@ impl StoreMemory {
     }
 
     pub fn validate_confidence(&self) -> MemoryResult<()> {
-        if let Some(confidence) = self.confidence {
-            if !(0.0..=1.0).contains(&confidence) {
-                return Err(MemoryError::InvalidConfidence(confidence));
-            }
+        if let Some(confidence) = self.confidence
+            && !(0.0..=1.0).contains(&confidence)
+        {
+            return Err(MemoryError::InvalidConfidence(confidence));
         }
         Ok(())
     }
+}
+
+fn deserialize_opt_finite_f32<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<f32>::deserialize(deserializer)?;
+    if let Some(v) = value
+        && !v.is_finite()
+    {
+        return Err(serde::de::Error::custom(format!(
+            "confidence must be finite, got {v}"
+        )));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,6 +560,9 @@ impl MemoryQuery {
     }
 
     /// Returns `true` when this query should restrict results to current/active non-T4 records.
+    #[deprecated(
+        note = "use record_matches_history or check `self.latest_only && !self.include_history` directly"
+    )]
     pub fn enforces_latest_only(&self) -> bool {
         self.latest_only && !self.include_history
     }
@@ -542,6 +572,11 @@ impl MemoryQuery {
     pub fn record_matches_history(&self, record: &MemoryRecord) -> bool {
         if self.include_history || !self.latest_only {
             return true;
+        }
+        if crate::graph::is_retraction_tombstone(record)
+            && !(self.include_archived || self.include_retracted)
+        {
+            return false;
         }
         let state_ok = match record.state {
             MemoryState::Active => true,
@@ -811,5 +846,27 @@ mod tests {
                 .validate_record_semantics()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn m3_serde_rejects_non_finite_confidence() {
+        let mut store = StoreMemory::atom("hello");
+        store.confidence = Some(0.5);
+        let mut val = serde_json::to_value(&store).unwrap();
+        val["confidence"] = serde_json::json!(0.5);
+        assert!(serde_json::from_value::<StoreMemory>(val).is_ok());
+
+        // TOML supports literal `nan` / `inf` floats directly.
+        let toml_nan = "content = \"hello\"\ntier = \"l1_atom\"\nconfidence = nan\n";
+        assert!(toml::from_str::<StoreMemory>(toml_nan).is_err());
+
+        let toml_inf = "content = \"hello\"\ntier = \"l1_atom\"\nconfidence = inf\n";
+        assert!(toml::from_str::<StoreMemory>(toml_inf).is_err());
+
+        let rec_nan = format!(
+            "id = \"r1\"\nnode_id = \"n1\"\ncontent = \"hello\"\ntags = []\ntier = \"l1_atom\"\ncreated_at = \"{}\"\nconfidence = nan\n[metadata]\n",
+            chrono::Utc::now().to_rfc3339()
+        );
+        assert!(toml::from_str::<MemoryRecord>(&rec_nan).is_err());
     }
 }

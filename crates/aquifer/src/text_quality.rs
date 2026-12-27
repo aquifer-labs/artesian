@@ -593,36 +593,37 @@ pub(crate) fn is_chat_header_line(line: &str) -> bool {
     }
     let rest = t.trim_start_matches('#').trim();
     // Pattern 1: `[68] assistant 14:22` or `[1] user 09:05:11`
-    if let Some(after_open) = rest.strip_prefix('[') {
-        if let Some((num, after_close)) = after_open.split_once(']') {
-            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
-                let tail = after_close.trim();
-                let mut parts = tail.split_whitespace();
-                if let Some(role) = parts.next() {
-                    let role_clean = role.trim_end_matches(':').to_ascii_lowercase();
-                    if matches!(
-                        role_clean.as_str(),
-                        "user" | "assistant" | "system" | "tool"
-                    ) {
-                        return parts.next().is_none_or(has_timestamp_token) || tail.contains(':');
-                    }
-                }
-            }
-        }
-    }
-    // Pattern 2: `000001 User Timestamp: 2026-...`
-    let mut parts = rest.split_whitespace();
-    if let (Some(num), Some(role)) = (parts.next(), parts.next()) {
-        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+    if let Some(after_open) = rest.strip_prefix('[')
+        && let Some((num, after_close)) = after_open.split_once(']')
+        && !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        let tail = after_close.trim();
+        let mut parts = tail.split_whitespace();
+        if let Some(role) = parts.next() {
             let role_clean = role.trim_end_matches(':').to_ascii_lowercase();
             if matches!(
                 role_clean.as_str(),
                 "user" | "assistant" | "system" | "tool"
             ) {
-                let lower = rest.to_ascii_lowercase();
-                if lower.contains("timestamp:") || has_timestamp_token(rest) {
-                    return true;
-                }
+                return parts.next().is_none_or(has_timestamp_token) || tail.contains(':');
+            }
+        }
+    }
+    // Pattern 2: `000001 User Timestamp: 2026-...`
+    let mut parts = rest.split_whitespace();
+    if let (Some(num), Some(role)) = (parts.next(), parts.next())
+        && !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+    {
+        let role_clean = role.trim_end_matches(':').to_ascii_lowercase();
+        if matches!(
+            role_clean.as_str(),
+            "user" | "assistant" | "system" | "tool"
+        ) {
+            let lower = rest.to_ascii_lowercase();
+            if lower.contains("timestamp:") || has_timestamp_token(rest) {
+                return true;
             }
         }
     }
@@ -952,7 +953,7 @@ mod tests {
     fn allows_normal_english_russian_cjk_urls_paths_and_code() {
         let ok_notes = [
             "Keep the Qdrant server invariant on Mac Studio. See https://example.com/very/long/path/with/many/segments/without/spaces for details.",
-            "Настроить маршрутизацию через локальный конфиг /Users/principalwater/Documents/homelab/core/inventory.yaml и проверить состояние.",
+            "Настроить маршрутизацию через локальный конфиг /Users/alice/Documents/project/core/inventory.yaml и проверить состояние.",
             "```rust\nlet verylongidentifierwithoutanyspacesinthiscodeblockexample = 42;\n```",
             "日本語のテキストは空白なしでも正常な文章として扱われます。システムの設定を確認して問題がなければ続行してください。",
             "Commit hash 0123456789abcdef0123456789abcdef0123456789abcdef and snake_case_identifier_that_is_very_long_indeed.",

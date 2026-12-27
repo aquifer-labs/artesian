@@ -57,6 +57,8 @@ mod rrf;
 mod scope;
 mod semantic_cache;
 mod session;
+#[cfg(any(feature = "sqlite-vec", feature = "pgvector"))]
+mod sql_common;
 #[cfg(feature = "sqlite-vec")]
 mod sqlite_vec;
 mod tag_counts;
@@ -90,7 +92,8 @@ pub use enrichment::{
     COMPLEMENTS_STRONG_THRESHOLD, DEFAULT_MIN_LINK_SCORE, EXTENDS_LINK_THRESHOLD,
     EnrichmentSummary, LinkCandidate, OKF_TYPES, TITLE_MAX_CHARS, auto_link_candidates, dedup_key,
     derive_clean_title, enrich_record_metadata, extract_clean_entity_refs, extract_event_start,
-    infer_memory_class, infer_okf_type, infer_record_kind, is_dirty_title, parse_chunk_parent,
+    format_node_endpoint, infer_memory_class, infer_okf_type, infer_record_kind, is_dirty_title,
+    parse_chunk_parent,
 };
 pub use entity::{EntityIndex, extract_entities};
 pub use episode::EpisodeIndex;
@@ -106,10 +109,11 @@ pub use graph::{
     CURATED_PREDICATES, ComputedWorkItemEdge, DEFAULT_GRAPH_HOPS, FallbackMatch,
     FallbackMatchReason, FallbackPageRequest, GRAPH_EXPANSION_LIMIT, GRAPH_SCAN_LIMIT,
     MAX_GRAPH_HOPS, MAX_RELATIONS_PER_RECORD, Relation, WORK_ITEM_PREDICATES, WorkItemFallbackPage,
-    expand_hits_with_neighbors, expand_scoped_neighbors, expand_scoped_neighbors_with_options,
-    inverse_work_item_predicate, is_curated_predicate, is_work_item_predicate, is_work_item_record,
-    scan_work_item_refs_page, validate_curated_predicate, validate_two_layer_relation,
-    work_item_edges_for_key,
+    direct_target_candidates, expand_hits_with_neighbors, expand_scoped_neighbors,
+    expand_scoped_neighbors_with_options, inverse_work_item_predicate, is_curated_predicate,
+    is_retraction_tombstone, is_work_item_predicate, is_work_item_record, neighbor_node_ids,
+    node_link_endpoint, scan_work_item_refs_page, try_node_link_endpoint,
+    validate_curated_predicate, validate_two_layer_relation, work_item_edges_for_key,
 };
 pub use graphrag::{
     COMMUNITY_UUID_NAMESPACE, CommunityAssignment, CommunityBuildResult, CommunityReport,

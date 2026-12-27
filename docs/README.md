@@ -2,8 +2,8 @@
 
 # Artesian Documentation
 
-Artesian is the **Headgate Spillway** context governor and boundary-isolated memory engine from
-**Aquifer Labs** (target release **`v0.8.1`**; sibling ecosystem: `arisoo v0.5.1`, `ocf v0.2.1`,
+Artesian is the **Spillway Profile** context governor and boundary-isolated memory engine from
+**Aquifer Labs** (release **`v0.8.5`**; sibling ecosystem: `arisoo v0.5.4`, `ocf v0.2.1`,
 `piaduct v0.0.7`, `artesian-langchain v0.2.0`).
 
 New here? Start with **[onboarding.md](onboarding.md)**, then
@@ -53,13 +53,13 @@ New here? Start with **[onboarding.md](onboarding.md)**, then
 | [pi.md](pi.md) | Pi extension and 7-hook lifecycle |
 | [mcp-troubleshooting.md](mcp-troubleshooting.md) | Diagnosing MCP connections, auth, and toolsets |
 | [development.md](development.md) | Build, test, and contribution workflow |
-| [roadmap.md](roadmap.md) | Target `v0.8.1` release roadmap and benchmark verdicts |
+| [roadmap.md](roadmap.md) | `v0.8.5` release roadmap and benchmark verdicts |
 
 ### Brand & Reference
 
 | Doc | What it covers |
 | --- | --- |
-| [brand/DESIGN.md](brand/DESIGN.md) | **Headgate Spillway** visual identity, Liquid Glass dual-tier assets, WCAG 2.2 AA/AAA contrast matrix |
+| [brand/DESIGN.md](brand/DESIGN.md) | **Spillway Profile** visual identity, dual-tier assets, WCAG 2.2 AA/AAA contrast matrix |
 | [diagrams/README.md](diagrams/README.md) | Diagram sources and rendering |
 | [Benchmarks (GitHub)](https://github.com/aquifer-labs/artesian/blob/main/benchmarks/README.md) | Retrieval benchmark: method, results, reproduce |
 

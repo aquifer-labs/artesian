@@ -114,14 +114,16 @@ mod okf;
 mod okf_upstream;
 mod onboard_splice;
 mod onboard_wizard;
+mod qdrant_ops;
 mod rebuild;
 mod runs;
 mod runtime;
 mod update;
 use import::{HarnessImportOptions, ImportOptions, import_directory, import_harness};
 use runtime::{
-    build_orchestrator, ensure_memory_collection, load_config, open_memory_backend,
-    open_memory_backend_with_relations, process_supervisor_from_config, shutdown_signal,
+    build_orchestrator, ensure_memory_collection, ensure_qdrant_edge_collection, load_config,
+    open_memory_backend, open_memory_backend_with_relations, open_qdrant_edge_backend,
+    process_supervisor_from_config, shutdown_signal,
 };
 
 #[derive(Debug, Parser)]
@@ -136,8 +138,10 @@ struct Cli {
 }
 
 struct InitOptions {
+    config_path: PathBuf,
     memory_root: PathBuf,
     backend: BackendArg,
+    force_edge: bool,
     collection: String,
     project: String,
     explicit_project: bool,
@@ -147,6 +151,9 @@ struct InitOptions {
     qdrant_api_key_env: String,
     qdrant_api_key_file: Option<String>,
     register_mcp: bool,
+    mcp_harnesses: Option<Vec<String>>,
+    write_routing_snippets: bool,
+    tracker: Option<onboard_wizard::TrackerChoice>,
     claude_desktop: bool,
     force: bool,
 }
@@ -2000,8 +2007,93 @@ fn warn_deprecated_cli_aliases(args: &[OsString]) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+static PRELOADED_HOOK_INPUT: std::sync::Mutex<Option<HookInput>> = std::sync::Mutex::new(None);
+
+fn parse_fast_hook_harness(args: &[OsString]) -> Option<&'static str> {
+    if args.get(1)?.to_str()? != "hooks" {
+        return None;
+    }
+    let harness = match args.get(2)?.to_str()? {
+        "claude" => "claude-code",
+        "codex" => "codex",
+        "antigravity" => "antigravity",
+        _ => return None,
+    };
+    if args.get(3)?.to_str()? != "prompt-submit" {
+        return None;
+    }
+    let mut seen_config = false;
+    let mut seen_root = false;
+    let mut seen_backend = false;
+    let mut i = 4;
+    while i < args.len() {
+        match args[i].to_str()? {
+            "--config" => {
+                let value = args.get(i + 1)?.to_str()?;
+                if seen_config || value.is_empty() || value.starts_with('-') {
+                    return None;
+                }
+                seen_config = true;
+                i += 2;
+            }
+            "--root" => {
+                let value = args.get(i + 1)?.to_str()?;
+                if seen_root || value.is_empty() || value.starts_with('-') {
+                    return None;
+                }
+                seen_root = true;
+                i += 2;
+            }
+            "--backend" => {
+                if seen_backend || i + 1 >= args.len() {
+                    return None;
+                }
+                match args[i + 1].to_str()? {
+                    "files" | "okf" | "sqlite-vec" | "qdrant" => {}
+                    _ => return None,
+                }
+                seen_backend = true;
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some(harness)
+}
+
+fn try_fast_prompt_submit_skip(raw_args: &[OsString]) -> Result<bool> {
+    let Some(harness_name) = parse_fast_hook_harness(raw_args) else {
+        return Ok(false);
+    };
+    let started = std::time::Instant::now();
+    let input = read_hook_input().unwrap_or_default();
+    let should_skip =
+        should_debounce_pre_invocation(harness_name, &input) || is_subagent_input(&input) || {
+            let raw_prompt = input.last_user_input.as_deref().unwrap_or("");
+            let cleaned = hook_filters::strip_host_prompt_wrappers(raw_prompt);
+            cleaned.is_empty()
+                || hook_filters::is_trivial_ack(&cleaned)
+                || hook_filters::is_non_anchor_prompt(&cleaned)
+        };
+    if should_skip {
+        record_hook_telemetry(
+            harness_name,
+            "prompt-submit",
+            None,
+            false,
+            true,
+            hook_elapsed_ms(started),
+        );
+        println!("{{}}");
+        return Ok(true);
+    }
+    if let Ok(mut slot) = PRELOADED_HOOK_INPUT.lock() {
+        *slot = Some(input);
+    }
+    Ok(false)
+}
+
+fn main() -> Result<()> {
     #[cfg(unix)]
     if std::env::args_os()
         .skip(1)
@@ -2009,6 +2101,19 @@ async fn main() -> Result<()> {
     {
         return Ok(aquifer::run_inference_worker(headgate::count_tokens)?);
     }
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if !matches!(invoked_as().as_deref(), Some("artesian-mcp" | "artesiand"))
+        && try_fast_prompt_submit_skip(&raw_args)?
+    {
+        return Ok(());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(raw_args))
+}
+
+async fn async_main(raw_args: Vec<OsString>) -> Result<()> {
     aquifer::enable_shared_inference();
     // Multi-call binary: a single executable installed once and symlinked, so the MCP server and
     // the daemon don't each ship a second copy of the runtime (and ONNX Runtime).
@@ -2017,7 +2122,6 @@ async fn main() -> Result<()> {
         Some("artesiand") => return artesiand::run().await,
         _ => {}
     }
-    let raw_args: Vec<OsString> = std::env::args_os().collect();
     warn_deprecated_cli_aliases(&raw_args);
     let cli = Cli::parse_from(raw_args.clone());
     match cli.command {
@@ -2044,8 +2148,10 @@ async fn main() -> Result<()> {
             let collection = project_collection(collection, None);
             init(
                 InitOptions {
+                    config_path: PathBuf::from(DEFAULT_CONFIG),
                     memory_root,
                     backend,
+                    force_edge: false,
                     collection,
                     project,
                     explicit_project,
@@ -2055,6 +2161,9 @@ async fn main() -> Result<()> {
                     qdrant_api_key_env,
                     qdrant_api_key_file,
                     register_mcp: register_mcp && !no_register_mcp,
+                    mcp_harnesses: None,
+                    write_routing_snippets: true,
+                    tracker: None,
                     claude_desktop,
                     force,
                 },
@@ -2205,79 +2314,164 @@ async fn main() -> Result<()> {
                 || tracker.is_some()
                 || autonomy.is_some()
                 || dry_run;
-            if wizard_requested {
+            let implicit_preview = !wizard_requested && project_or_directory.is_none();
+            if implicit_preview {
+                eprintln!(
+                    "note: no target specified; running non-destructive guided preview (`artesian onboard --guided --dry-run`). Pass --guided to apply or <PROJECT_OR_DIRECTORY> to onboard a repo."
+                );
+            }
+            if wizard_requested || implicit_preview {
                 let raw_target = project_or_directory.unwrap_or_else(|| ".".to_string());
                 let target = onboard_target(raw_target, directory, default_project);
                 let cfg = onboard_wizard::resolve_wizard_config(onboard_wizard::WizardInputs {
                     project: target.project.clone(),
                     directory: target.directory.clone(),
-                    guided,
+                    guided: guided || implicit_preview,
                     storage,
                     harness,
                     branch: onboard_mode,
                     splice,
                     tracker,
                     autonomy,
-                    dry_run,
+                    dry_run: dry_run || implicit_preview,
                 })?;
+                // Pre-validate the actual config merge BEFORE any wizard splice_files side effects
+                // and during --dry-run whenever an existing config exists at the resolved path.
+                let prevalidated_opts = match cfg.branch {
+                    onboard_wizard::OnboardBranch::New
+                    | onboard_wizard::OnboardBranch::Brownfield
+                    | onboard_wizard::OnboardBranch::Ci => {
+                        let resolved_projects =
+                            normalize_known_projects(projects.clone(), &cfg.project);
+                        let resolved_memory_root = project_memory_root(memory_root.clone(), None);
+                        let resolved_collection = project_collection(collection.clone(), None);
+                        let (
+                            effective_backend,
+                            effective_qdrant_url,
+                            effective_qdrant_rest_url,
+                            force_edge,
+                        ) = resolve_onboard_storage_options(
+                            cfg.storage,
+                            qdrant_url.clone(),
+                            qdrant_rest_url.clone(),
+                        );
+                        let existing_raw = if config.exists() {
+                            Some(fs::read_to_string(&config).with_context(|| {
+                                format!("read existing config {}", config.display())
+                            })?)
+                        } else {
+                            None
+                        };
+                        if !cfg.dry_run || existing_raw.is_some() {
+                            let candidate = build_candidate_onboard_config(
+                                effective_backend,
+                                &resolved_memory_root,
+                                resolved_collection.clone(),
+                                &cfg.project,
+                                force_edge,
+                                effective_qdrant_url.clone(),
+                                effective_qdrant_rest_url.clone(),
+                                &qdrant_api_key_env,
+                                qdrant_api_key_file.clone(),
+                            );
+                            merge_config_toml(
+                                &config,
+                                existing_raw.as_deref(),
+                                &candidate,
+                                force_edge,
+                                Some(cfg.tracker),
+                                &cfg.project,
+                            )?;
+                        }
+                        Some((
+                            resolved_projects,
+                            resolved_memory_root,
+                            resolved_collection,
+                            effective_backend,
+                            effective_qdrant_url,
+                            effective_qdrant_rest_url,
+                            force_edge,
+                        ))
+                    }
+                    onboard_wizard::OnboardBranch::Existing => {
+                        if cfg.dry_run && config.exists() {
+                            let raw = fs::read_to_string(&config).with_context(|| {
+                                format!("read existing config {}", config.display())
+                            })?;
+                            ArtesianConfig::from_toml_validated(&raw).map_err(|e| {
+                                anyhow::anyhow!(
+                                    "existing config {} is invalid: {e}",
+                                    config.display()
+                                )
+                            })?;
+                        }
+                        None
+                    }
+                    onboard_wizard::OnboardBranch::Migrate => None,
+                };
                 let report = onboard_wizard::run_wizard(&cfg)?;
                 println!("{report}");
-                if !cfg.dry_run
-                    && matches!(
-                        cfg.branch,
+                if !cfg.dry_run {
+                    match cfg.branch {
+                        onboard_wizard::OnboardBranch::Migrate => {
+                            // Strictly read-only inventory (already printed above).
+                        }
+                        onboard_wizard::OnboardBranch::Existing => {
+                            attach_existing_config(&config, &cfg.project, &cfg.directory)?;
+                        }
                         onboard_wizard::OnboardBranch::New
-                            | onboard_wizard::OnboardBranch::Brownfield
-                            | onboard_wizard::OnboardBranch::Ci
-                    )
-                    && matches!(
-                        cfg.storage,
-                        onboard_wizard::StorageChoice::Local
-                            | onboard_wizard::StorageChoice::Edge
-                            | onboard_wizard::StorageChoice::Docker
-                            | onboard_wizard::StorageChoice::Server
-                    )
-                {
-                    let projects = normalize_known_projects(projects, &cfg.project);
-                    let memory_root = project_memory_root(memory_root, None);
-                    let collection = project_collection(collection, None);
-                    let effective_backend = match cfg.storage {
-                        onboard_wizard::StorageChoice::Local => BackendArg::Files,
-                        onboard_wizard::StorageChoice::Edge
-                        | onboard_wizard::StorageChoice::Docker
-                        | onboard_wizard::StorageChoice::Server => backend,
-                    };
-                    onboard(
-                        cfg.project.clone(),
-                        cfg.directory,
-                        InitOptions {
-                            memory_root,
-                            backend: effective_backend,
-                            collection,
-                            qdrant_url,
-                            qdrant_rest_url,
-                            qdrant_api_key_env,
-                            qdrant_api_key_file,
-                            register_mcp: true,
-                            claude_desktop: false,
-                            force: false,
-                            project: cfg.project,
-                            explicit_project: true,
-                            projects,
-                        },
-                        config,
-                        user_id,
-                        no_link,
-                        consolidate,
-                    )
-                    .await?;
+                        | onboard_wizard::OnboardBranch::Brownfield
+                        | onboard_wizard::OnboardBranch::Ci => {
+                            let (
+                                projects,
+                                memory_root,
+                                collection,
+                                effective_backend,
+                                effective_qdrant_url,
+                                effective_qdrant_rest_url,
+                                force_edge,
+                            ) = prevalidated_opts
+                                .expect("prevalidated opts set for New/Brownfield/Ci");
+                            let register_mcp = !cfg.harnesses.is_empty();
+                            let mcp_harnesses = Some(cfg.harnesses.clone());
+                            let write_routing_snippets =
+                                should_write_routing_snippets(&cfg.harnesses, &cfg.splice_targets);
+                            onboard(
+                                cfg.project.clone(),
+                                cfg.directory,
+                                InitOptions {
+                                    config_path: config.clone(),
+                                    memory_root,
+                                    backend: effective_backend,
+                                    force_edge,
+                                    collection,
+                                    qdrant_url: effective_qdrant_url,
+                                    qdrant_rest_url: effective_qdrant_rest_url,
+                                    qdrant_api_key_env,
+                                    qdrant_api_key_file,
+                                    register_mcp,
+                                    mcp_harnesses,
+                                    write_routing_snippets,
+                                    tracker: Some(cfg.tracker),
+                                    claude_desktop: false,
+                                    force: false,
+                                    project: cfg.project,
+                                    explicit_project: true,
+                                    projects,
+                                },
+                                config,
+                                user_id,
+                                no_link,
+                                consolidate,
+                            )
+                            .await?;
+                        }
+                    }
                 }
                 Ok(())
             } else {
-                let Some(project_or_directory) = project_or_directory else {
-                    bail!(
-                        "missing <PROJECT_OR_DIRECTORY>; pass a directory/project or use --guided"
-                    );
-                };
+                let project_or_directory = project_or_directory
+                    .expect("bare onboard without target handled as implicit preview");
                 let target = onboard_target(project_or_directory, directory, default_project);
                 let projects = normalize_known_projects(projects, &target.project);
                 let memory_root = project_memory_root(memory_root, None);
@@ -2286,14 +2480,19 @@ async fn main() -> Result<()> {
                     target.project.clone(),
                     target.directory,
                     InitOptions {
+                        config_path: config.clone(),
                         memory_root,
                         backend,
+                        force_edge: false,
                         collection,
                         qdrant_url,
                         qdrant_rest_url,
                         qdrant_api_key_env,
                         qdrant_api_key_file,
                         register_mcp: true,
+                        mcp_harnesses: None,
+                        write_routing_snippets: true,
+                        tracker: None,
                         claude_desktop: false,
                         force: false,
                         project: target.project,
@@ -3162,7 +3361,7 @@ async fn doctor(
     mcp: bool,
 ) -> Result<()> {
     if mcp {
-        return mcp_doctor::run(&env::current_dir()?).await;
+        return mcp_doctor::run(&env::current_dir()?, config_path.as_deref()).await;
     }
     println!("artesian doctor (v{})", env!("CARGO_PKG_VERSION"));
 
@@ -3639,30 +3838,217 @@ fn ensure_ephemeral_team(runtime: &mut TeamRuntime, team_id: &str) {
     });
 }
 
-async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
-    if options.backend != BackendArg::Okf {
-        fs::create_dir_all(options.memory_root.join("memory"))
-            .with_context(|| format!("create memory root {}", options.memory_root.display()))?;
+fn resolve_onboard_storage_options(
+    storage: onboard_wizard::StorageChoice,
+    qdrant_url: Option<String>,
+    qdrant_rest_url: Option<String>,
+) -> (BackendArg, Option<String>, Option<String>, bool) {
+    match storage {
+        onboard_wizard::StorageChoice::Local => (BackendArg::Files, None, None, false),
+        onboard_wizard::StorageChoice::Edge => {
+            // Explicitly ignore inherited QDRANT_URL / QDRANT_REST_URL env vars.
+            (BackendArg::Qdrant, None, None, true)
+        }
+        onboard_wizard::StorageChoice::Docker | onboard_wizard::StorageChoice::Server => {
+            (BackendArg::Qdrant, qdrant_url, qdrant_rest_url, false)
+        }
     }
+}
+
+fn backend_kind_toml_str(kind: MemoryBackendKind) -> &'static str {
+    match kind {
+        MemoryBackendKind::Files => "files",
+        MemoryBackendKind::Okf => "okf",
+        MemoryBackendKind::SqliteVec => "sqlite-vec",
+        MemoryBackendKind::Qdrant => "qdrant",
+        MemoryBackendKind::TencentDb => "tencent-db",
+    }
+}
+
+fn should_write_routing_snippets(harnesses: &[String], splice_targets: &[PathBuf]) -> bool {
+    !harnesses.is_empty() || !splice_targets.is_empty()
+}
+
+fn open_options_restrictive_new() -> fs::OpenOptions {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts
+}
+
+fn atomic_write_config_file(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p)
+            .with_context(|| format!("create config directory {}", p.display()))?;
+    }
+    let orig_perms = match fs::metadata(path) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("stat existing config file {}", path.display()));
+        }
+    };
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artesian.toml");
+    let mut opened = None;
+    for _ in 0..1024 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        match open_options_restrictive_new().open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("create temporary config file {}", candidate.display())
+                });
+            }
+        }
+    }
+    let (tmp, mut file) =
+        opened.with_context(|| format!("allocate unique temporary file for {}", path.display()))?;
+    let write_res = file.write_all(content.as_bytes()).and_then(|()| {
+        if let Some(ref perms) = orig_perms {
+            file.set_permissions(perms.clone())?;
+        }
+        file.sync_all()
+    });
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("write temporary config file {}", tmp.display()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replace config file {}", path.display()));
+    }
+    qdrant_ops::sync_parent_dir(parent)
+        .with_context(|| format!("sync config parent directory {}", parent.display()))?;
+    Ok(())
+}
+
+fn ensure_config_backup(config_path: &Path) -> Result<Option<PathBuf>> {
+    use std::io::Write as _;
+    let backup = PathBuf::from(format!("{}.bak", config_path.display()));
+    if backup.exists() {
+        return Ok(None);
+    }
+    let orig_perms = fs::metadata(config_path)
+        .with_context(|| format!("stat existing config {} for backup", config_path.display()))?
+        .permissions();
+    let raw = fs::read(config_path)
+        .with_context(|| format!("read existing config {} for backup", config_path.display()))?;
+    match open_options_restrictive_new().open(&backup) {
+        Ok(mut file) => {
+            let write_res = file.write_all(&raw).and_then(|()| {
+                file.set_permissions(orig_perms)?;
+                file.sync_all()
+            });
+            if let Err(err) = write_res {
+                drop(file);
+                let _ = fs::remove_file(&backup);
+                return Err(err)
+                    .with_context(|| format!("write config backup {}", backup.display()));
+            }
+            drop(file);
+            let parent = backup
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            qdrant_ops::sync_parent_dir(parent)
+                .with_context(|| format!("sync backup directory {}", parent.display()))?;
+            Ok(Some(backup))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("create config backup {}", backup.display())),
+    }
+}
+
+/// Ensure `parent[key]` exists as a standard `toml_edit::Table`, converting inline tables
+/// losslessly (preserving all existing keys/values) and rejecting non-table values.
+fn ensure_table_mut<'a>(
+    parent: &'a mut toml_edit::Table,
+    key: &str,
+    label: &str,
+) -> Result<&'a mut toml_edit::Table> {
+    if !parent.contains_key(key) {
+        parent.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let item = parent
+        .get_mut(key)
+        .ok_or_else(|| anyhow::anyhow!("{label} missing after insert"))?;
+    if item.is_inline_table() {
+        let converted = item
+            .as_inline_table()
+            .expect("checked is_inline_table")
+            .clone()
+            .into_table();
+        *item = toml_edit::Item::Table(converted);
+    }
+    item.as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("{label} must be a table or inline table"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_candidate_onboard_config(
+    backend: BackendArg,
+    memory_root: &Path,
+    collection: String,
+    project: &str,
+    force_edge: bool,
+    qdrant_url: Option<String>,
+    qdrant_rest_url: Option<String>,
+    qdrant_api_key_env: &str,
+    qdrant_api_key_file: Option<String>,
+) -> ArtesianConfig {
     let mut agents = detect_agents();
     prefill_models_from_catalog(&mut agents);
-    let config = ArtesianConfig {
+    ArtesianConfig {
         mode: artesian_core::Mode::Memory,
         plugin_toolset: None,
         projects: std::collections::BTreeMap::new(),
         memory: MemoryConfig {
-            backend: options.backend.into(),
-            root: options.memory_root.display().to_string(),
-            collection: options.collection,
+            backend: backend.into(),
+            root: memory_root.display().to_string(),
+            collection,
             collections: std::collections::BTreeMap::new(),
             collections_discovery: Default::default(),
-            project: Some(options.project.clone()),
-            qdrant_url: options.qdrant_url,
-            qdrant_rest_url: options.qdrant_rest_url,
-            qdrant_fallback_url: env::var("QDRANT_FALLBACK_URL").ok(),
-            qdrant_fallback_rest_url: env::var("QDRANT_FALLBACK_REST_URL").ok(),
-            qdrant_api_key_env: Some(options.qdrant_api_key_env),
-            qdrant_api_key_file: options.qdrant_api_key_file,
+            project: Some(project.to_string()),
+            qdrant_url: if force_edge {
+                Some(String::new())
+            } else {
+                qdrant_url
+            },
+            qdrant_rest_url: if force_edge { None } else { qdrant_rest_url },
+            qdrant_fallback_url: if force_edge {
+                None
+            } else {
+                env::var("QDRANT_FALLBACK_URL").ok()
+            },
+            qdrant_fallback_rest_url: if force_edge {
+                None
+            } else {
+                env::var("QDRANT_FALLBACK_REST_URL").ok()
+            },
+            qdrant_api_key_env: Some(qdrant_api_key_env.to_string()),
+            qdrant_api_key_file,
             qdrant_no_proxy: false,
             local_rerank_enabled: true,
             hyde_enabled: false,
@@ -3687,22 +4073,206 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
         acc: Default::default(),
         dream_on_compact: false,
         stop_memory_nudge: false,
+    }
+}
+
+fn merge_config_toml(
+    config_path: &Path,
+    existing_raw: Option<&str>,
+    candidate: &ArtesianConfig,
+    force_edge: bool,
+    tracker: Option<onboard_wizard::TrackerChoice>,
+    project: &str,
+) -> Result<(String, ArtesianConfig)> {
+    let rendered = if let Some(existing_raw) = existing_raw {
+        let mut doc = existing_raw
+            .parse::<toml_edit::DocumentMut>()
+            .with_context(|| format!("parse existing config {}", config_path.display()))?;
+        let memory_label = format!("[memory] in {}", config_path.display());
+        let memory_tbl = ensure_table_mut(doc.as_table_mut(), "memory", &memory_label)?;
+        memory_tbl.insert(
+            "backend",
+            toml_edit::value(backend_kind_toml_str(candidate.memory.backend)),
+        );
+        memory_tbl.insert("root", toml_edit::value(candidate.memory.root.as_str()));
+        memory_tbl.insert(
+            "collection",
+            toml_edit::value(candidate.memory.collection.as_str()),
+        );
+        if let Some(proj) = candidate.memory.project.as_deref() {
+            memory_tbl.insert("project", toml_edit::value(proj));
+        }
+        if force_edge {
+            // Persist explicit empty string so subsequent opens override ambient QDRANT_URL.
+            memory_tbl.insert("qdrant_url", toml_edit::value(""));
+            memory_tbl.remove("qdrant_rest_url");
+            memory_tbl.remove("qdrant_fallback_url");
+            memory_tbl.remove("qdrant_fallback_rest_url");
+        } else {
+            if let Some(url) = candidate.memory.qdrant_url.as_deref() {
+                memory_tbl.insert("qdrant_url", toml_edit::value(url));
+            }
+            if let Some(rest_url) = candidate.memory.qdrant_rest_url.as_deref() {
+                memory_tbl.insert("qdrant_rest_url", toml_edit::value(rest_url));
+            }
+        }
+        if let Some(choice) = tracker {
+            let tracker_cfg = onboard_wizard::build_tracker_config(choice, project, None)?;
+            let serialized = toml::to_string_pretty(&tracker_cfg)?;
+            let tracker_doc = serialized.parse::<toml_edit::DocumentMut>()?;
+            let projects_label = format!("[projects] in {}", config_path.display());
+            let projects_tbl = ensure_table_mut(doc.as_table_mut(), "projects", &projects_label)?;
+            let project_label = format!("[projects.{project}] in {}", config_path.display());
+            let project_tbl = ensure_table_mut(projects_tbl, project, &project_label)?;
+            // Validate existing tracker shape BEFORE replacing it so invalid scalars fail loudly.
+            if let Some(existing_tracker) = project_tbl.get("tracker")
+                && !existing_tracker.is_table()
+                && !existing_tracker.is_inline_table()
+            {
+                bail!(
+                    "[projects.{project}.tracker] in {} must be a table or inline table",
+                    config_path.display()
+                );
+            }
+            project_tbl.insert(
+                "tracker",
+                toml_edit::Item::Table(tracker_doc.as_table().clone()),
+            );
+        }
+        let rendered = doc.to_string();
+        ArtesianConfig::from_toml_validated(&rendered).map_err(|e| {
+            anyhow::anyhow!(
+                "merged config {} failed validation: {e}",
+                config_path.display()
+            )
+        })?;
+        rendered
+    } else {
+        let mut fresh = candidate.clone();
+        if let Some(choice) = tracker {
+            let tracker_cfg = onboard_wizard::build_tracker_config(choice, project, None)?;
+            fresh.projects.insert(
+                project.to_string(),
+                artesian_core::ProjectConfig {
+                    tracker: Some(tracker_cfg),
+                },
+            );
+        }
+        let rendered = fresh.to_toml()?;
+        ArtesianConfig::from_toml_validated(&rendered).map_err(|e| {
+            anyhow::anyhow!(
+                "new config {} failed validation: {e}",
+                config_path.display()
+            )
+        })?;
+        rendered
     };
-    if config.memory.backend == MemoryBackendKind::Qdrant {
+    let parsed = ArtesianConfig::from_toml_validated(&rendered)
+        .map_err(|e| anyhow::anyhow!("config validation failed: {e}"))?;
+    Ok((rendered, parsed))
+}
+
+fn merge_and_write_config(
+    config_path: &Path,
+    candidate: &ArtesianConfig,
+    force_edge: bool,
+    tracker: Option<onboard_wizard::TrackerChoice>,
+    project: &str,
+) -> Result<ArtesianConfig> {
+    let existing_raw = if config_path.exists() {
+        Some(
+            fs::read_to_string(config_path)
+                .with_context(|| format!("read existing config {}", config_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let had_existing = existing_raw.is_some();
+    let (merged_toml, parsed) = merge_config_toml(
+        config_path,
+        existing_raw.as_deref(),
+        candidate,
+        force_edge,
+        tracker,
+        project,
+    )?;
+    if had_existing {
+        ensure_config_backup(config_path)?;
+    }
+    atomic_write_config_file(config_path, &merged_toml)?;
+    Ok(parsed)
+}
+
+fn attach_existing_config(config_path: &Path, project: &str, directory: &Path) -> Result<()> {
+    if !config_path.is_file() {
+        bail!(
+            "--mode existing requires an existing config at {}; pass --config <path> or use --mode brownfield/new",
+            config_path.display()
+        );
+    }
+    let cfg = ArtesianConfig::from_toml_validated(
+        &fs::read_to_string(config_path)
+            .with_context(|| format!("read config {}", config_path.display()))?,
+    )
+    .map_err(|e| anyhow::anyhow!("existing config {} is invalid: {e}", config_path.display()))?;
+    println!(
+        "attached existing config {} (project={project} dir={} backend={} collection={})",
+        config_path.display(),
+        directory.display(),
+        backend_kind_toml_str(cfg.memory.backend),
+        cfg.memory.collection
+    );
+    Ok(())
+}
+
+async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
+    if options.backend != BackendArg::Okf {
+        fs::create_dir_all(options.memory_root.join("memory"))
+            .with_context(|| format!("create memory root {}", options.memory_root.display()))?;
+    }
+    let config = build_candidate_onboard_config(
+        options.backend,
+        &options.memory_root,
+        options.collection,
+        &options.project,
+        options.force_edge,
+        options.qdrant_url,
+        options.qdrant_rest_url,
+        &options.qdrant_api_key_env,
+        options.qdrant_api_key_file,
+    );
+    if !options.force_edge && config.memory.backend == MemoryBackendKind::Qdrant {
         preflight_qdrant_memory(&config.memory).await?;
     }
-    let config_path = Path::new(DEFAULT_CONFIG);
+    let config_path = options.config_path.as_path();
     let effective_config = if !config_path.exists() || options.explicit_project {
-        fs::write(config_path, config.to_toml()?)?;
-        config
+        merge_and_write_config(
+            config_path,
+            &config,
+            options.force_edge,
+            options.tracker,
+            &options.project,
+        )?
     } else {
-        ArtesianConfig::from_toml(&fs::read_to_string(config_path)?)?
+        ArtesianConfig::from_toml_validated(&fs::read_to_string(config_path)?).map_err(|e| {
+            anyhow::anyhow!("existing config {} is invalid: {e}", config_path.display())
+        })?
     };
-    ensure_memory_collection(&effective_config.memory).await?;
+    if options.force_edge {
+        ensure_qdrant_edge_collection(&effective_config.memory).await?;
+    } else {
+        ensure_memory_collection(&effective_config.memory).await?;
+    }
+    let resolved_config_path = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        env::current_dir()?.join(config_path)
+    };
     if options.register_mcp {
         write_mcp_registrations(
-            &env::current_dir()?.join(config_path),
+            &resolved_config_path,
             &effective_config.memory,
+            options.mcp_harnesses.as_deref(),
         )?;
         println!(
             "           tip: see docs/mcp-troubleshooting.md#recommended-client-tool-approvals for Codex/Claude approval presets"
@@ -3710,14 +4280,20 @@ async fn init(options: InitOptions, _non_interactive: bool) -> Result<()> {
     }
     if options.claude_desktop {
         register_claude_desktop(
-            &env::current_dir()?.join(config_path),
+            &resolved_config_path,
             &effective_config.memory,
             options.force,
         )?;
     }
-    let cwd = env::current_dir()?;
-    write_memory_routing_snippets(&cwd, &options.project, &options.projects)?;
-    if claude_code_detected(&effective_config.agents) {
+    if options.write_routing_snippets {
+        let cwd = env::current_dir()?;
+        write_memory_routing_snippets(&cwd, &options.project, &options.projects)?;
+    }
+    let allow_claude_hooks = match options.mcp_harnesses.as_deref() {
+        Some(hs) => hs.iter().any(|h| h == "claude"),
+        None => true,
+    };
+    if allow_claude_hooks && claude_code_detected(&effective_config.agents) {
         let report = install_claude_hooks(HookScope::Project, None)?;
         print_claude_hooks_report(&report)?;
     }
@@ -4159,9 +4735,11 @@ fn resolve_hook_binary_path() -> String {
         .ok()
         .filter(|p| p.is_absolute())
         .map(|exe| {
-            const CELLAR_MARKER: &str = "/Cellar/artesian/";
             const CELLAR_STABLE_BIN: &str = "/opt/homebrew/opt/artesian/bin/artesian";
-            if exe.display().to_string().contains(CELLAR_MARKER)
+            if exe
+                .display()
+                .to_string()
+                .contains(mcp_doctor::CELLAR_MARKER)
                 && Path::new(CELLAR_STABLE_BIN).is_file()
             {
                 PathBuf::from(CELLAR_STABLE_BIN)
@@ -4401,11 +4979,12 @@ fn ensure_hook_command_with_matcher(
                     .unwrap_or_default();
                 if existing == command && matcher_matches {
                     found_exact = true;
-                } else if existing.starts_with(replace_prefix) && matcher_matches {
-                    if let Some(obj) = handler.as_object_mut() {
-                        obj.insert("command".to_string(), Value::String(command.to_string()));
-                        replaced = true;
-                    }
+                } else if existing.starts_with(replace_prefix)
+                    && matcher_matches
+                    && let Some(obj) = handler.as_object_mut()
+                {
+                    obj.insert("command".to_string(), Value::String(command.to_string()));
+                    replaced = true;
                 }
             }
         }
@@ -6097,10 +6676,10 @@ async fn memory_evict(args: EvictArgs) -> Result<()> {
         return Ok(());
     }
 
-    if !pending_log.is_empty() {
-        if let Err(error) = append_eviction_log(&pending_log) {
-            eprintln!("warning: failed to write eviction log: {error}");
-        }
+    if !pending_log.is_empty()
+        && let Err(error) = append_eviction_log(&pending_log)
+    {
+        eprintln!("warning: failed to write eviction log: {error}");
     }
 
     println!(
@@ -6141,8 +6720,6 @@ struct HookInput {
     root_session_id: Option<String>,
     cwd: Option<String>,
     source: Option<String>,
-    #[allow(dead_code)]
-    trigger: Option<String>,
     #[serde(alias = "transcriptPath")]
     transcript_path: Option<String>,
     #[serde(alias = "prompt", alias = "lastUserInput")]
@@ -6158,7 +6735,7 @@ struct HookInput {
     continuation_active: Option<bool>,
     #[serde(alias = "terminationReason")]
     termination_reason: Option<String>,
-    #[allow(dead_code)]
+    #[cfg(test)]
     #[serde(alias = "artifactDirectoryPath")]
     artifact_dir: Option<String>,
 }
@@ -6204,9 +6781,7 @@ fn is_subagent_input(input: &HookInput) -> bool {
     }
 }
 
-fn is_non_anchor_prompt(text: &str) -> bool {
-    hook_filters::is_non_anchor_prompt(text)
-}
+use hook_filters::is_non_anchor_prompt;
 
 fn apply_v2_store_metadata(
     metadata: &mut BTreeMap<String, String>,
@@ -7291,12 +7866,11 @@ fn pre_compact_dream_enabled(config: &Path, env_override: Option<&str>) -> bool 
         _ => {}
     }
     // Fall back to the config file flag.
-    if config.exists() {
-        if let Ok(text) = fs::read_to_string(config) {
-            if let Ok(ac) = ArtesianConfig::from_toml(&text) {
-                return ac.dream_on_compact;
-            }
-        }
+    if config.exists()
+        && let Ok(text) = fs::read_to_string(config)
+        && let Ok(ac) = ArtesianConfig::from_toml(&text)
+    {
+        return ac.dream_on_compact;
     }
     false
 }
@@ -7411,6 +7985,11 @@ fn dirs_home() -> Option<PathBuf> {
 }
 
 fn read_hook_input() -> Result<HookInput> {
+    if let Ok(mut slot) = PRELOADED_HOOK_INPUT.lock()
+        && let Some(input) = slot.take()
+    {
+        return Ok(input);
+    }
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
     if text.trim().is_empty() {
@@ -7803,10 +8382,10 @@ fn format_memory_hit(hit: &SearchHit, native_okf: bool) -> String {
     if let Some(confidence) = hit.record.confidence {
         fields.push(format!("confidence={confidence}"));
     }
-    if let Some(okf) = aquifer::okf_context(&hit.record, native_okf) {
-        if let Ok(value) = serde_json::to_string(&okf) {
-            fields.push(format!("okf={value}"));
-        }
+    if let Some(okf) = aquifer::okf_context(&hit.record, native_okf)
+        && let Ok(value) = serde_json::to_string(&okf)
+    {
+        fields.push(format!("okf={value}"));
     }
     fields.join("\t")
 }
@@ -8188,13 +8767,13 @@ fn resolve_cli_task_scope(
         if ns.boundary_id.is_none() {
             bail!("task namespace {project:?} is ambiguous: missing organization boundary");
         }
-        if let Some(explicit_owner) = owner_from_flag_or_env.as_deref() {
-            if explicit_owner != ns.owner {
-                bail!(
-                    "task owner {explicit_owner:?} does not match namespace owner {:?}",
-                    ns.owner
-                );
-            }
+        if let Some(explicit_owner) = owner_from_flag_or_env.as_deref()
+            && explicit_owner != ns.owner
+        {
+            bail!(
+                "task owner {explicit_owner:?} does not match namespace owner {:?}",
+                ns.owner
+            );
         }
         let configured_collection = memory.collection.trim();
         if !configured_collection.is_empty() && configured_collection != ns.collection {
@@ -8403,17 +8982,15 @@ async fn onboard(
     no_link: bool,
     run_consolidate: bool,
 ) -> Result<()> {
+    let force_edge = options.force_edge;
     init(options, true).await?;
     let memory = load_config(&config_path)
-        .map(|config| config.memory)
-        .unwrap_or_else(|_| {
-            let text = fs::read_to_string(DEFAULT_CONFIG).expect("init wrote artesian.toml");
-            ArtesianConfig::from_toml(&text)
-                .expect("init config should parse")
-                .memory
-        });
+        .with_context(|| format!("load config {}", config_path.display()))?
+        .memory;
     // Deterministic relation extraction is on by default (cheap, no LLM).  --no-link opts out.
-    let backend = if no_link {
+    let backend = if force_edge {
+        open_qdrant_edge_backend(&memory, !no_link)?
+    } else if no_link {
         open_memory_backend(&memory)?
     } else {
         open_memory_backend_with_relations(&memory)?
@@ -8907,10 +9484,10 @@ fn resolve_hook_config_path_with(
         return config;
     }
     // 2. $ARTESIAN_CONFIG takes precedence over project-local files so hooks never shadow Qdrant.
-    if let Some(explicit) = env_config {
-        if explicit.exists() {
-            return explicit.to_path_buf();
-        }
+    if let Some(explicit) = env_config
+        && explicit.exists()
+    {
+        return explicit.to_path_buf();
     }
     // 3. Nearest ancestor artesian.toml walking up from payload cwd.
     if let Some(start) = cwd {
@@ -9245,7 +9822,34 @@ fn register_claude_desktop(config_path: &Path, memory: &MemoryConfig, force: boo
     Ok(())
 }
 
-fn write_mcp_registrations(config_path: &Path, memory: &MemoryConfig) -> Result<()> {
+fn registration_matches_harnesses(
+    kind: mcp_doctor::RegistrationKind,
+    harnesses: Option<&[String]>,
+) -> bool {
+    let Some(selected) = harnesses else {
+        return true;
+    };
+    if selected.is_empty() {
+        return false;
+    }
+    match kind {
+        mcp_doctor::RegistrationKind::ClaudeProject | mcp_doctor::RegistrationKind::ClaudeUser => {
+            selected.iter().any(|h| h == "claude")
+        }
+        mcp_doctor::RegistrationKind::Codex => selected.iter().any(|h| h == "codex"),
+        mcp_doctor::RegistrationKind::Antigravity => selected.iter().any(|h| h == "antigravity"),
+        mcp_doctor::RegistrationKind::Zed | mcp_doctor::RegistrationKind::ClaudeDesktop => false,
+    }
+}
+
+fn write_mcp_registrations(
+    config_path: &Path,
+    memory: &MemoryConfig,
+    harnesses: Option<&[String]>,
+) -> Result<()> {
+    if matches!(harnesses, Some(selected) if selected.is_empty()) {
+        return Ok(());
+    }
     let config_path = config_path
         .canonicalize()
         .unwrap_or_else(|_| config_path.to_path_buf());
@@ -9255,6 +9859,9 @@ fn write_mcp_registrations(config_path: &Path, memory: &MemoryConfig) -> Result<
     // Claude Desktop is opt-in via `--claude-desktop` and never touched silently.
     for source in mcp_doctor::registration_sources() {
         if source.kind == mcp_doctor::RegistrationKind::ClaudeDesktop {
+            continue;
+        }
+        if !registration_matches_harnesses(source.kind, harnesses) {
             continue;
         }
         apply_registration_hygiene(&source, &command, config_path.as_path())?;
@@ -9274,13 +9881,11 @@ fn apply_registration_hygiene(
     match mcp_doctor::plan_registration(existing.as_deref(), command) {
         mcp_doctor::RegistrationAction::Write { replaced_stale } => {
             write_registration(source, command, config_path)?;
-            if replaced_stale {
-                if let Some(previous) = existing {
-                    println!(
-                        "mcp: {}: repointed stale registration ({previous} -> {command})",
-                        source.label
-                    );
-                }
+            if replaced_stale && let Some(previous) = existing {
+                println!(
+                    "mcp: {}: repointed stale registration ({previous} -> {command})",
+                    source.label
+                );
             }
         }
         mcp_doctor::RegistrationAction::Skip { existing_command } => {
@@ -12154,5 +12759,322 @@ agent = "claude-code"
         assert!(rendered.contains("claude=ok"), "{rendered}");
         assert!(rendered.contains("codex=missing"), "{rendered}");
         assert!(rendered.contains("7 pending entries"), "{rendered}");
+    }
+
+    #[test]
+    fn fast_hook_parser_rejects_empty_config_and_root_values() {
+        let with_empty_root: Vec<OsString> =
+            ["artesian", "hooks", "claude", "prompt-submit", "--root", ""]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+        assert_eq!(parse_fast_hook_harness(&with_empty_root), None);
+
+        let with_empty_config: Vec<OsString> = [
+            "artesian",
+            "hooks",
+            "codex",
+            "prompt-submit",
+            "--config",
+            "",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(parse_fast_hook_harness(&with_empty_config), None);
+
+        let valid: Vec<OsString> = [
+            "artesian",
+            "hooks",
+            "claude",
+            "prompt-submit",
+            "--root",
+            ".artesian",
+            "--config",
+            "artesian.toml",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(parse_fast_hook_harness(&valid), Some("claude-code"));
+    }
+
+    #[test]
+    fn merge_and_write_config_preserves_existing_sections_creates_bak_and_persists_tracker() {
+        let dir = artesian_test_support::TempDir::new("onboard-merge-config");
+        let cfg_path = dir.path().join("custom.toml");
+        let bak_path = PathBuf::from(format!("{}.bak", cfg_path.display()));
+        let original = r#"mode = "memory"
+agents = []
+
+[memory]
+backend = "files"
+root = ".existing-root"
+collection = "existing-col"
+qdrant_url = "http://stale-remote:6334"
+qdrant_rest_url = "http://stale-remote:6333"
+require_user_id = true
+
+[memory.collections.shared]
+root = ".shared"
+access = "read-only"
+
+[custom_section]
+keep_me = "preserved"
+"#;
+        fs::write(&cfg_path, original).unwrap();
+
+        let candidate = ArtesianConfig::from_toml_validated(
+            r#"mode = "memory"
+agents = []
+[memory]
+backend = "qdrant"
+root = ".artesian"
+collection = "new-col"
+project = "demo"
+"#,
+        )
+        .unwrap();
+
+        // Force edge removes qdrant_url/qdrant_rest_url and persists [projects.demo.tracker].
+        let merged = merge_and_write_config(
+            &cfg_path,
+            &candidate,
+            true,
+            Some(onboard_wizard::TrackerChoice::Github),
+            "demo",
+        )
+        .unwrap();
+        assert_eq!(merged.memory.backend, MemoryBackendKind::Qdrant);
+        assert_eq!(merged.memory.qdrant_url.as_deref(), Some(""));
+        assert_eq!(merged.memory.resolve_qdrant_url(), None);
+        assert_eq!(merged.memory.qdrant_rest_url, None);
+        assert!(merged.memory.require_user_id);
+        assert!(merged.memory.collections.contains_key("shared"));
+        assert_eq!(
+            merged
+                .projects
+                .get("demo")
+                .and_then(|p| p.tracker.as_ref())
+                .map(|t| t.provider.as_str()),
+            Some("gh")
+        );
+
+        let disk = fs::read_to_string(&cfg_path).unwrap();
+        assert!(disk.contains("[custom_section]"), "{disk}");
+        assert!(disk.contains("keep_me = \"preserved\""), "{disk}");
+        assert!(disk.contains("qdrant_url = \"\""), "{disk}");
+        assert!(!disk.contains("qdrant_rest_url"), "{disk}");
+        assert!(disk.contains("[projects.demo.tracker]"), "{disk}");
+        assert!(bak_path.exists());
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), original);
+
+        // Second write must preserve the original .bak file.
+        merge_and_write_config(
+            &cfg_path,
+            &candidate,
+            true,
+            Some(onboard_wizard::TrackerChoice::Linear),
+            "demo",
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), original);
+
+        // cwd artesian.toml was never touched.
+        assert!(!dir.path().join("artesian.toml").exists());
+    }
+
+    #[test]
+    fn merge_and_write_config_preserves_inline_tables_and_rejects_non_tables() {
+        let dir = artesian_test_support::TempDir::new("onboard-merge-inline");
+        let cfg_path = dir.path().join("inline.toml");
+        let original = r#"mode = "memory"
+agents = []
+memory = { backend = "files", root = ".r", collection = "c", require_user_id = true, require_tags_prefix = ["team:"], collections = { shared = { root = ".s", access = "read-only" } } }
+projects = { other = { tracker = { provider = "jira", base_url = "https://jira.example.com" } }, demo = { tracker = { provider = "local" } } }
+"#;
+        fs::write(&cfg_path, original).unwrap();
+
+        let candidate = ArtesianConfig::from_toml_validated(
+            r#"mode = "memory"
+agents = []
+[memory]
+backend = "qdrant"
+root = ".artesian"
+collection = "new-col"
+project = "demo"
+"#,
+        )
+        .unwrap();
+
+        let merged = merge_and_write_config(
+            &cfg_path,
+            &candidate,
+            true,
+            Some(onboard_wizard::TrackerChoice::Github),
+            "demo",
+        )
+        .unwrap();
+        assert!(merged.memory.require_user_id);
+        assert_eq!(merged.memory.require_tags_prefix, vec!["team:".to_string()]);
+        assert!(merged.memory.collections.contains_key("shared"));
+        assert_eq!(merged.memory.qdrant_url.as_deref(), Some(""));
+        assert_eq!(
+            merged
+                .projects
+                .get("other")
+                .and_then(|p| p.tracker.as_ref())
+                .map(|t| t.provider.as_str()),
+            Some("jira")
+        );
+        assert_eq!(
+            merged
+                .projects
+                .get("demo")
+                .and_then(|p| p.tracker.as_ref())
+                .map(|t| t.provider.as_str()),
+            Some("gh")
+        );
+
+        // Non-table memory/projects must fail before writing or creating a backup.
+        let bad_path = dir.path().join("bad.toml");
+        let bad_raw = "mode = \"memory\"\nagents = []\nmemory = \"not-a-table\"\n";
+        fs::write(&bad_path, bad_raw).unwrap();
+        assert!(merge_and_write_config(&bad_path, &candidate, true, None, "demo").is_err());
+        assert_eq!(fs::read_to_string(&bad_path).unwrap(), bad_raw);
+        assert!(!PathBuf::from(format!("{}.bak", bad_path.display())).exists());
+
+        // Non-table existing [projects.<project>.tracker] (e.g. scalar 42) must fail BEFORE replacement.
+        let bad_tracker_path = dir.path().join("bad-tracker.toml");
+        let bad_tracker_raw = "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = \".r\"\n[projects.demo]\ntracker = 42\n";
+        fs::write(&bad_tracker_path, bad_tracker_raw).unwrap();
+        let err = merge_and_write_config(
+            &bad_tracker_path,
+            &candidate,
+            true,
+            Some(onboard_wizard::TrackerChoice::Github),
+            "demo",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tracker"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&bad_tracker_path).unwrap(),
+            bad_tracker_raw
+        );
+        assert!(!PathBuf::from(format!("{}.bak", bad_tracker_path.display())).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_and_write_config_preserves_restrictive_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = artesian_test_support::TempDir::new("onboard-merge-perms");
+        let cfg_path = dir.path().join("secret.toml");
+        let bak_path = PathBuf::from(format!("{}.bak", cfg_path.display()));
+        fs::write(
+            &cfg_path,
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = \".r\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let candidate = ArtesianConfig::from_toml_validated(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\ncollection = \"c\"\n",
+        )
+        .unwrap();
+        merge_and_write_config(&cfg_path, &candidate, true, None, "demo").unwrap();
+
+        let cfg_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        let bak_mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cfg_mode, 0o600, "config permissions widened: {cfg_mode:o}");
+        assert_eq!(bak_mode, 0o600, "backup permissions widened: {bak_mode:o}");
+    }
+
+    #[test]
+    fn should_write_routing_snippets_respects_harness_and_splice_none() {
+        assert!(!should_write_routing_snippets(&[], &[]));
+        assert!(should_write_routing_snippets(&["claude".into()], &[]));
+        assert!(should_write_routing_snippets(
+            &[],
+            &[PathBuf::from("AGENTS.md")]
+        ));
+    }
+
+    #[test]
+    fn registration_matches_harnesses_scopes_correctly() {
+        use mcp_doctor::RegistrationKind;
+        let none: Vec<String> = Vec::new();
+        assert!(!registration_matches_harnesses(
+            RegistrationKind::ClaudeUser,
+            Some(&none)
+        ));
+        assert!(!registration_matches_harnesses(
+            RegistrationKind::Codex,
+            Some(&none)
+        ));
+        let codex_only = vec!["codex".to_string()];
+        assert!(!registration_matches_harnesses(
+            RegistrationKind::ClaudeProject,
+            Some(&codex_only)
+        ));
+        assert!(registration_matches_harnesses(
+            RegistrationKind::Codex,
+            Some(&codex_only)
+        ));
+        assert!(!registration_matches_harnesses(
+            RegistrationKind::Antigravity,
+            Some(&codex_only)
+        ));
+        assert!(registration_matches_harnesses(
+            RegistrationKind::ClaudeUser,
+            None
+        ));
+    }
+
+    #[test]
+    fn attach_existing_config_requires_valid_file_without_mutating() {
+        let dir = artesian_test_support::TempDir::new("onboard-existing-attach");
+        let missing = dir.path().join("missing.toml");
+        assert!(attach_existing_config(&missing, "proj", dir.path()).is_err());
+
+        let existing = dir.path().join("artesian.toml");
+        let raw =
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"files\"\nroot = \".artesian\"\n";
+        fs::write(&existing, raw).unwrap();
+        assert!(attach_existing_config(&existing, "proj", dir.path()).is_ok());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), raw);
+    }
+
+    #[test]
+    fn resolve_onboard_storage_options_edge_ignores_qdrant_url() {
+        let (backend, url, rest, force_edge) = resolve_onboard_storage_options(
+            onboard_wizard::StorageChoice::Edge,
+            Some("http://inherited-env:6334".to_string()),
+            Some("http://inherited-env:6333".to_string()),
+        );
+        assert_eq!(backend, BackendArg::Qdrant);
+        assert_eq!(url, None);
+        assert_eq!(rest, None);
+        assert!(force_edge);
+
+        let (local_backend, local_url, local_rest, local_edge) = resolve_onboard_storage_options(
+            onboard_wizard::StorageChoice::Local,
+            Some("http://ignored:6334".to_string()),
+            None,
+        );
+        assert_eq!(local_backend, BackendArg::Files);
+        assert_eq!(local_url, None);
+        assert_eq!(local_rest, None);
+        assert!(!local_edge);
+
+        let (srv_backend, srv_url, srv_rest, srv_edge) = resolve_onboard_storage_options(
+            onboard_wizard::StorageChoice::Server,
+            Some("http://remote:6334".to_string()),
+            Some("http://remote:6333".to_string()),
+        );
+        assert_eq!(srv_backend, BackendArg::Qdrant);
+        assert_eq!(srv_url.as_deref(), Some("http://remote:6334"));
+        assert_eq!(srv_rest.as_deref(), Some("http://remote:6333"));
+        assert!(!srv_edge);
     }
 }

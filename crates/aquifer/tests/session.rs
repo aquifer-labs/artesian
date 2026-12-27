@@ -128,3 +128,105 @@ async fn default_session_key_round_trips_when_identity_is_unset() {
         "default session state"
     );
 }
+
+#[tokio::test]
+async fn session_key_prevents_nul_collision_and_reads_legacy_checkpoint() {
+    use aquifer::{
+        MemoryBackend, MemoryScope, MemoryTier, SESSION_RECORD_SOURCE, SESSION_RECORD_TAG,
+        StoreMemory,
+    };
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let key_a = SessionKey::new(Some("a\0b".into()), Some("c".into()), Some("d".into()));
+    let key_b = SessionKey::new(Some("a".into()), Some("b\0c".into()), Some("d".into()));
+    assert_ne!(key_a.node_id(), key_b.node_id());
+
+    let tempdir = TempDir::new("session-legacy-and-nul");
+    let backend = Arc::new(FilesBackend::new(tempdir.path()));
+    let store = SessionStore::new(backend.clone());
+
+    assert!(
+        store
+            .store(session_record(key_a, "codex", "nul rejected"))
+            .await
+            .is_err(),
+        "new writes must reject NUL bytes in session key components"
+    );
+
+    // Seed a pre-upgrade checkpoint using the old NUL-delimited SHA256 node_id.
+    let key = SessionKey::new(
+        Some("alice".into()),
+        Some("sess-legacy".into()),
+        Some("task-legacy".into()),
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(key.user_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(key.session_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(key.task_id.as_bytes());
+    let legacy_node_id = format!("session:{:x}", hasher.finalize());
+    assert_ne!(legacy_node_id, key.node_id());
+
+    let session = session_record(key.clone(), "claude-code", "legacy checkpoint");
+    backend
+        .store(StoreMemory {
+            content: serde_json::to_string(&session).unwrap(),
+            tags: vec![SESSION_RECORD_TAG.to_string()],
+            metadata: BTreeMap::from([
+                ("record_type".to_string(), SESSION_RECORD_TAG.to_string()),
+                ("session_format".to_string(), "ocf-json".to_string()),
+            ]),
+            tier: MemoryTier::L2Scenario,
+            node_id: Some(legacy_node_id.clone()),
+            created_at: Some(session.updated_at),
+            scope: Some(MemoryScope::Session),
+            agent_id: None,
+            session_id: Some(key.session_id.clone()),
+            task_id: Some(key.task_id.clone()),
+            user_id: Some(key.user_id.clone()),
+            project: None,
+            source: Some(SESSION_RECORD_SOURCE.to_string()),
+            author_id: None,
+            confidence: Some(1.0),
+            record_kind: None,
+            evidence_ref: None,
+            supersedes_id: None,
+            relations: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let loaded = store
+        .load(&key)
+        .await
+        .expect("legacy load ok")
+        .expect("legacy checkpoint should load");
+    assert_eq!(loaded.key, key);
+    assert_eq!(
+        loaded.snapshot["entries"][0]["content"],
+        "legacy checkpoint"
+    );
+
+    let listed = store
+        .list_with_node_ids(SessionListFilter::default())
+        .await
+        .expect("legacy list ok");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0.key, key);
+    let legacy_id = legacy_node_id;
+    assert_eq!(
+        listed[0].1.as_str(),
+        legacy_id.as_str(),
+        "list_with_node_ids() must preserve the loaded legacy checkpoint node_id"
+    );
+    let (loaded_with_id, actual_node_id) = store
+        .load_with_node_id(&key)
+        .await
+        .expect("legacy load_with_node_id ok")
+        .expect("legacy checkpoint should load");
+    assert_eq!(loaded_with_id.key, key);
+    assert_eq!(actual_node_id, legacy_id);
+    assert_ne!(actual_node_id, key.node_id());
+}

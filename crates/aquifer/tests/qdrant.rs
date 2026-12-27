@@ -214,11 +214,25 @@ async fn live_qdrant_doctor_checks_access_without_writes() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable local Qdrant instance and QDRANT_URL"]
+#[ignore = "requires a disposable local Qdrant instance via ARTESIAN_TEST_QDRANT_URL"]
 async fn live_qdrant_distinct_payload_values_preserve_scalar_projects() {
-    let mut config =
-        QdrantVectorStoreConfig::new(env::var("QDRANT_URL").expect("disposable Qdrant URL"));
-    config.rest_url = env::var("QDRANT_REST_URL").ok();
+    let (url, rest_url, api_key) = if let Ok(url) = env::var("ARTESIAN_TEST_QDRANT_URL") {
+        (
+            url,
+            env::var("ARTESIAN_TEST_QDRANT_REST_URL").ok(),
+            env::var("ARTESIAN_TEST_QDRANT_API_KEY").ok(),
+        )
+    } else {
+        (
+            env::var("QDRANT_URL")
+                .expect("ARTESIAN_TEST_QDRANT_URL must point to a disposable Qdrant instance"),
+            env::var("QDRANT_REST_URL").ok(),
+            env::var("QDRANT_API_KEY").ok(),
+        )
+    };
+    let mut config = QdrantVectorStoreConfig::new(url);
+    config.rest_url = rest_url;
+    config.api_key = api_key;
     let store = QdrantVectorStore::connect(config).expect("connect to Qdrant");
     let collection = format!("artesian_test_projects_{}", Utc::now().timestamp_millis());
     let backend = VectorMemoryBackend::with_embedder(
@@ -370,8 +384,8 @@ async fn live_qdrant_distinct_payload_values_preserve_scalar_projects() {
 async fn live_qdrant_keyword_search_ranks_late_matches() {
     let url = env::var("QDRANT_URL").expect("QDRANT_URL must point to a disposable database");
     let mut config = QdrantVectorStoreConfig::new(url);
-    config.api_key = env::var("QDRANT_API_KEY").ok();
     config.rest_url = env::var("QDRANT_REST_URL").ok();
+    config.api_key = env::var("QDRANT_API_KEY").ok();
     let store = QdrantVectorStore::connect(config).expect("connect to Qdrant");
     let collection = format!("artesian_test_keywords_{}", Utc::now().timestamp_millis());
     store
@@ -806,6 +820,7 @@ async fn live_qdrant_vector_backend_satisfies_memory_contract() {
         return;
     };
     let mut config = QdrantVectorStoreConfig::new(url);
+    config.rest_url = env::var("QDRANT_REST_URL").ok();
     config.api_key = env::var("QDRANT_API_KEY").ok();
     let collection = format!("artesian_test_{}", Utc::now().timestamp_millis());
     let store = QdrantVectorStore::connect(config).expect("Qdrant store should connect");
@@ -861,10 +876,9 @@ async fn live_qdrant_vector_backend_satisfies_memory_contract() {
         .await
         .expect("second store should succeed");
 
-    let found = backend
-        .find(MemoryQuery::new("durable context").with_limit(5))
-        .await
-        .expect("find should succeed");
+    let mut find_query = MemoryQuery::new("durable context").with_limit(5);
+    find_query.track_access = Some(false);
+    let found = backend.find(find_query).await.expect("find should succeed");
     let drill_down = backend
         .get_node("node:qdrant")
         .await
@@ -912,8 +926,8 @@ async fn live_qdrant_small_to_big_expands_and_reconstructs() {
         return;
     };
     let mut config = QdrantVectorStoreConfig::new(url);
-    config.api_key = env::var("QDRANT_API_KEY").ok();
     config.rest_url = env::var("QDRANT_REST_URL").ok();
+    config.api_key = env::var("QDRANT_API_KEY").ok();
     let collection = format!("artesian_test_s2b_{}", Utc::now().timestamp_millis());
     let store = QdrantVectorStore::connect(config).expect("Qdrant store should connect");
     let backend = VectorMemoryBackend::new(store, VectorMemoryConfig::new(collection.clone()))
@@ -1010,8 +1024,10 @@ async fn live_qdrant_collections_isolate_two_projects() {
     };
     let collection_suffix = Utc::now().timestamp_millis();
     let mut config_a = QdrantVectorStoreConfig::new(url.clone());
+    config_a.rest_url = env::var("QDRANT_REST_URL").ok();
     config_a.api_key = env::var("QDRANT_API_KEY").ok();
     let mut config_b = QdrantVectorStoreConfig::new(url);
+    config_b.rest_url = env::var("QDRANT_REST_URL").ok();
     config_b.api_key = env::var("QDRANT_API_KEY").ok();
     let project_a = VectorMemoryBackend::new(
         QdrantVectorStore::connect(config_a).expect("project A Qdrant should connect"),
@@ -1107,6 +1123,7 @@ async fn live_qdrant_project_union_prevents_cross_project_leaks() {
         return;
     };
     let mut config = QdrantVectorStoreConfig::new(url);
+    config.rest_url = env::var("QDRANT_REST_URL").ok();
     config.api_key = env::var("QDRANT_API_KEY").ok();
     let collection = format!("artesian_project_union_{}", Utc::now().timestamp_millis());
     let backend = VectorMemoryBackend::new(
@@ -1303,4 +1320,96 @@ async fn live_qdrant_scoped_hybrid_and_evidence_projection() {
     ));
     assert!(info.payload_schema.contains_key("tenant_partition"));
     store.client().delete_collection(collection).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires live Qdrant via ARTESIAN_TEST_QDRANT_URL (and optional ARTESIAN_TEST_QDRANT_REST_URL / ARTESIAN_TEST_QDRANT_API_KEY)"]
+async fn live_qdrant_concurrent_record_access_increments_both() {
+    use aquifer::{
+        MemoryId, MemoryRecord, MemoryTier, QdrantVectorStore, QdrantVectorStoreConfig, SearchHit,
+        SearchSource, VectorCollection, VectorPoint, VectorStore,
+    };
+    use chrono::Utc;
+    use std::collections::BTreeMap;
+
+    let (url, rest_url, api_key) = if let Ok(url) = env::var("ARTESIAN_TEST_QDRANT_URL") {
+        (
+            url,
+            env::var("ARTESIAN_TEST_QDRANT_REST_URL").ok(),
+            env::var("ARTESIAN_TEST_QDRANT_API_KEY").ok(),
+        )
+    } else {
+        (
+            env::var("QDRANT_URL")
+                .expect("ARTESIAN_TEST_QDRANT_URL must point to a disposable Qdrant instance"),
+            env::var("QDRANT_REST_URL").ok(),
+            env::var("QDRANT_API_KEY").ok(),
+        )
+    };
+    let mut config = QdrantVectorStoreConfig::new(url);
+    config.rest_url = rest_url;
+    config.api_key = api_key;
+    let store_a = QdrantVectorStore::connect(config.clone()).unwrap();
+    let store_b = QdrantVectorStore::connect(config).unwrap();
+    let collection = format!("artesian_m3_{}", Utc::now().timestamp_nanos_opt().unwrap());
+    store_a
+        .ensure_collection(VectorCollection {
+            name: collection.clone(),
+            dimensions: 3,
+            distance: aquifer::Distance::Cosine,
+            quantization: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    let mut rec = MemoryRecord::new(
+        MemoryId::new("m3-cas-test-id"),
+        "node:m3-cas",
+        "concurrent access test",
+        vec![],
+        BTreeMap::new(),
+        MemoryTier::L1Atom,
+    );
+    rec.access_count = 7;
+    rec.last_access = Some(Utc::now() - chrono::Duration::seconds(60));
+    let initial = rec.access_count;
+    store_a
+        .upsert(
+            &collection,
+            vec![VectorPoint {
+                id: rec.id.to_string(),
+                vector: vec![1.0, 0.0, 0.0],
+                payload: serde_json::to_value(&rec).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Both callers pass the exact same stale hit snapshot concurrently.
+    let stale_hit = SearchHit {
+        record: rec.clone(),
+        score: 1.0,
+        source: SearchSource::Vector,
+        telemetry: Default::default(),
+    };
+    let at = Utc::now();
+    let (res_a, res_b) = tokio::join!(
+        store_a.record_access(&collection, std::slice::from_ref(&stale_hit), at),
+        store_b.record_access(&collection, std::slice::from_ref(&stale_hit), at),
+    );
+    res_a.unwrap();
+    res_b.unwrap();
+
+    let after = store_a
+        .get(&collection, rec.id.as_str())
+        .await
+        .unwrap()
+        .expect("point must remain present");
+    let count = after.payload["access_count"].as_u64().unwrap() as u32;
+    store_a
+        .client()
+        .delete_collection(&collection)
+        .await
+        .unwrap();
+    assert_eq!(count, initial + 2);
 }

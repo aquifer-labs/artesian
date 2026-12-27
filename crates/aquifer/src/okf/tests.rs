@@ -446,3 +446,40 @@ fn file_directory_and_case_collisions_are_preflighted_on_the_destination() {
         "---\ntype: note\n---\nUser's own concept."
     );
 }
+
+#[tokio::test]
+async fn m14_local_annotated_okf_doc_can_be_marked_used_and_retracted() {
+    let temp = TempDir::new("okf-m14-annotated-local");
+    let backend = OkfBackend::new(temp.path());
+    backend.initialize().unwrap();
+
+    let mut memory = StoreMemory::atom("Local record with private annotation.");
+    memory.node_id = Some("node:m14-local".into());
+    memory.metadata.insert(
+        crate::v2_ext::V2_EXT_METADATA_KEY.into(),
+        r#"{"v":2,"annotations":[{"body":"local note","created_at":"2026-01-01T00:00:00Z","trusted":false}]}"#.into(),
+    );
+    let stored = backend.store(memory).await.expect("store annotated local");
+
+    let used = backend
+        .mark_used(&stored.node_id)
+        .await
+        .expect("mark_used on annotated local doc must succeed")
+        .expect("record exists");
+    assert_eq!(used.useful_count, 1);
+    assert!(
+        used.metadata
+            .contains_key(crate::v2_ext::V2_EXT_METADATA_KEY)
+    );
+
+    let retracted = backend
+        .retract(&stored.node_id)
+        .await
+        .expect("retract on annotated local doc must succeed")
+        .expect("record retracted");
+    assert_eq!(retracted.retracted.state, MemoryState::Retracted);
+    assert!(
+        crate::v2_ext::validate_v2_ext_for_export(&retracted.retracted.metadata).is_err(),
+        "export validator must still reject annotated records"
+    );
+}

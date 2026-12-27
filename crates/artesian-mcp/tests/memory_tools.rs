@@ -2134,8 +2134,11 @@ async fn team_run_cancellation_aborts_promptly_and_reaps_workers() {
         .with_bindings(team_bindings(&script, "printf 'judge-ok\\n'"));
     let ct = CancellationToken::new();
     let cancel = ct.clone();
+    let trigger_parent = parent_pid_file.clone();
+    let trigger_child = child_pid_file.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
+        let _ = read_pid(&trigger_parent);
+        let _ = read_pid(&trigger_child);
         cancel.cancel();
     });
 
@@ -2543,24 +2546,17 @@ fn test_embedding(text: &str) -> Vec<f32> {
 
 #[cfg(unix)]
 fn read_pid(path: &std::path::Path) -> u32 {
-    wait_for_file(path);
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
-        .trim()
-        .parse()
-        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
-}
-
-#[cfg(unix)]
-fn wait_for_file(path: &std::path::Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if path.exists() {
-            return;
+        if let Ok(contents) = fs::read_to_string(path)
+            && let Ok(pid) = contents.trim().parse::<u32>()
+        {
+            return pid;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("{} was not written", path.display());
+    let contents = fs::read_to_string(path).unwrap_or_default();
+    panic!("parse {}: {contents:?}", path.display());
 }
 
 #[cfg(unix)]

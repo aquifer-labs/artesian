@@ -207,6 +207,35 @@ pub trait MemoryBackend: Send + Sync {
         async { Ok(None) }.boxed()
     }
 
+    /// Mark only the exact authorized physical record matching `(expected_id, project, user_id)`
+    /// as used downstream.
+    fn mark_used_expected(
+        &self,
+        expected_id: &MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+        let expected_id = expected_id.clone();
+        let expected_project = expected_project.map(str::to_string);
+        let expected_user_id = expected_user_id.map(str::to_string);
+        async move {
+            let Some(current) = self.get_node(expected_id.as_str()).await? else {
+                return Ok(None);
+            };
+            if current.id != expected_id
+                || current.project.as_deref() != expected_project.as_deref()
+                || current.user_id.as_deref() != expected_user_id.as_deref()
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to mark_used {:?}: ownership or record identity changed before mutation",
+                    current.node_id
+                )));
+            }
+            self.mark_used(expected_id.as_str()).await
+        }
+        .boxed()
+    }
+
     /// Retract a memory without hard-deleting it.
     ///
     /// Implementations should mark the original record `Retracted` and emit an auditable
@@ -225,10 +254,85 @@ pub trait MemoryBackend: Send + Sync {
         self.retract(node_id)
     }
 
+    /// Retract only the exact authorized physical record matching `(expected_id, project, user_id)`.
+    /// Backends that hold a write lock override this so concurrent retracts cannot jump to another
+    /// tenant's record sharing the same `node_id`.
+    fn retract_expected(
+        &self,
+        expected_id: &MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+        reason: Option<&str>,
+        superseded_by: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
+        let expected_id = expected_id.clone();
+        let expected_project = expected_project.map(str::to_string);
+        let expected_user_id = expected_user_id.map(str::to_string);
+        let reason = reason.map(str::to_string);
+        let superseded_by = superseded_by.map(str::to_string);
+        async move {
+            let Some(current) = self.get_node(expected_id.as_str()).await? else {
+                return Ok(None);
+            };
+            if current.id != expected_id
+                || current.project.as_deref() != expected_project.as_deref()
+                || current.user_id.as_deref() != expected_user_id.as_deref()
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to retract {:?}: ownership or record identity changed before mutation",
+                    current.node_id
+                )));
+            }
+            self.retract_with_details(
+                expected_id.as_str(),
+                reason.as_deref(),
+                superseded_by.as_deref(),
+            )
+            .await
+        }
+        .boxed()
+    }
+
     /// Hard-delete a specific memory node (all chunks/revisions) and record a content-free audit
     /// entry.
     fn forget(&self, _node_id: &str, _reason: &str) -> BoxFuture<'_, MemoryResult<ForgetReport>> {
         async { Err(MemoryError::BackendUnavailable("memory forget".into())) }.boxed()
+    }
+
+    /// Hard-delete only the exact authorized record family matching
+    /// `(expected_id, expected_project, expected_user_id)`.
+    fn forget_expected(
+        &self,
+        expected_id: &MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+        reason: &str,
+    ) -> BoxFuture<'_, MemoryResult<ForgetReport>> {
+        let expected_id = expected_id.clone();
+        let expected_project = expected_project.map(str::to_string);
+        let expected_user_id = expected_user_id.map(str::to_string);
+        let reason = reason.to_string();
+        async move {
+            let Some(current) = self.get_node(expected_id.as_str()).await? else {
+                return Ok(ForgetReport {
+                    node_id: expected_id.to_string(),
+                    deleted_points: 0,
+                    scrubbed_artifacts: 0,
+                    audit_recorded: false,
+                });
+            };
+            if current.id != expected_id
+                || current.project.as_deref() != expected_project.as_deref()
+                || current.user_id.as_deref() != expected_user_id.as_deref()
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to forget {:?}: ownership or record identity changed before mutation",
+                    current.node_id
+                )));
+            }
+            self.forget(expected_id.as_str(), &reason).await
+        }
+        .boxed()
     }
 
     /// Atomically delete a single archived record by exact storage `record_id` under one lock
@@ -285,6 +389,57 @@ pub trait MemoryBackend: Send + Sync {
         _to_node_id: &str,
     ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         async { Err(MemoryError::BackendUnavailable("memory linking".into())) }.boxed()
+    }
+
+    /// Add a direct relation binding exact source and target physical identities and owners.
+    #[allow(clippy::too_many_arguments)]
+    fn link_expected(
+        &self,
+        from_id: &MemoryId,
+        from_project: Option<&str>,
+        from_user_id: Option<&str>,
+        predicate: &str,
+        to_id: &MemoryId,
+        to_project: Option<&str>,
+        to_user_id: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+        let from_id = from_id.clone();
+        let from_project = from_project.map(str::to_string);
+        let from_user_id = from_user_id.map(str::to_string);
+        let predicate = predicate.to_string();
+        let to_id = to_id.clone();
+        let to_project = to_project.map(str::to_string);
+        let to_user_id = to_user_id.map(str::to_string);
+        async move {
+            let source = self
+                .get_node(from_id.as_str())
+                .await?
+                .ok_or_else(|| MemoryError::InvalidFile(format!("source node {from_id:?} not found")))?;
+            if source.id != from_id
+                || source.project.as_deref() != from_project.as_deref()
+                || source.user_id.as_deref() != from_user_id.as_deref()
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to link {:?}: source ownership or record identity changed before mutation",
+                    source.node_id
+                )));
+            }
+            let target = self
+                .get_node(to_id.as_str())
+                .await?
+                .ok_or_else(|| MemoryError::InvalidFile(format!("target node {to_id:?} not found")))?;
+            if target.id != to_id
+                || target.project.as_deref() != to_project.as_deref()
+                || target.user_id.as_deref() != to_user_id.as_deref()
+            {
+                return Err(MemoryError::InvalidFile(format!(
+                    "refusing to link {:?}: target ownership or record identity changed before mutation",
+                    target.node_id
+                )));
+            }
+            self.link(from_id.as_str(), &predicate, to_id.as_str()).await
+        }
+        .boxed()
     }
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {
@@ -417,6 +572,15 @@ impl<T: MemoryBackend + ?Sized> MemoryBackend for std::sync::Arc<T> {
         (**self).mark_used(node_id)
     }
 
+    fn mark_used_expected(
+        &self,
+        expected_id: &MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<MemoryRecord>>> {
+        (**self).mark_used_expected(expected_id, expected_project, expected_user_id)
+    }
+
     fn retract(&self, node_id: &str) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
         (**self).retract(node_id)
     }
@@ -430,8 +594,35 @@ impl<T: MemoryBackend + ?Sized> MemoryBackend for std::sync::Arc<T> {
         (**self).retract_with_details(node_id, reason, superseded_by)
     }
 
+    fn retract_expected(
+        &self,
+        expected_id: &MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+        reason: Option<&str>,
+        superseded_by: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<Option<RetractReport>>> {
+        (**self).retract_expected(
+            expected_id,
+            expected_project,
+            expected_user_id,
+            reason,
+            superseded_by,
+        )
+    }
+
     fn forget(&self, node_id: &str, reason: &str) -> BoxFuture<'_, MemoryResult<ForgetReport>> {
         (**self).forget(node_id, reason)
+    }
+
+    fn forget_expected(
+        &self,
+        expected_id: &MemoryId,
+        expected_project: Option<&str>,
+        expected_user_id: Option<&str>,
+        reason: &str,
+    ) -> BoxFuture<'_, MemoryResult<ForgetReport>> {
+        (**self).forget_expected(expected_id, expected_project, expected_user_id, reason)
     }
 
     fn forget_archived_record(&self, record_id: &MemoryId) -> BoxFuture<'_, MemoryResult<bool>> {
@@ -474,6 +665,27 @@ impl<T: MemoryBackend + ?Sized> MemoryBackend for std::sync::Arc<T> {
         to_node_id: &str,
     ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
         (**self).link(from_node_id, predicate, to_node_id)
+    }
+
+    fn link_expected(
+        &self,
+        from_id: &MemoryId,
+        from_project: Option<&str>,
+        from_user_id: Option<&str>,
+        predicate: &str,
+        to_id: &MemoryId,
+        to_project: Option<&str>,
+        to_user_id: Option<&str>,
+    ) -> BoxFuture<'_, MemoryResult<MemoryRecord>> {
+        (**self).link_expected(
+            from_id,
+            from_project,
+            from_user_id,
+            predicate,
+            to_id,
+            to_project,
+            to_user_id,
+        )
     }
 
     fn projects(&self) -> BoxFuture<'_, MemoryResult<Vec<String>>> {

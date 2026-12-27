@@ -433,6 +433,32 @@ pub(crate) async fn probe_existing_qdrant_memory(
         .await
 }
 
+#[cfg(feature = "qdrant-edge")]
+pub fn open_qdrant_edge_backend(
+    config: &MemoryConfig,
+    relation_extraction: bool,
+) -> Result<Arc<dyn MemoryBackend>> {
+    open_vector_backend(open_qdrant_edge_store(config), config, relation_extraction)
+}
+
+#[cfg(not(feature = "qdrant-edge"))]
+pub fn open_qdrant_edge_backend(
+    _config: &MemoryConfig,
+    _relation_extraction: bool,
+) -> Result<Arc<dyn MemoryBackend>> {
+    bail!("embedded Qdrant requires building artesian-cli with the qdrant-edge feature")
+}
+
+#[cfg(feature = "qdrant-edge")]
+pub async fn ensure_qdrant_edge_collection(config: &MemoryConfig) -> Result<()> {
+    ensure_vector_collection(&open_qdrant_edge_store(config), config).await
+}
+
+#[cfg(not(feature = "qdrant-edge"))]
+pub async fn ensure_qdrant_edge_collection(_config: &MemoryConfig) -> Result<()> {
+    bail!("embedded Qdrant requires building artesian-cli with the qdrant-edge feature")
+}
+
 async fn ensure_qdrant_memory_collection(config: &MemoryConfig) -> Result<()> {
     if config.resolve_qdrant_url().is_some() {
         #[cfg(feature = "qdrant")]

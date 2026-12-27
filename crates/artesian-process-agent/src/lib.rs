@@ -944,6 +944,10 @@ impl ProcessSupervisor {
         Ok(self.entries()?.into_iter().find(|entry| entry.id == id))
     }
 
+    #[deprecated(
+        since = "0.8.6",
+        note = "use terminate_current_owner to avoid terminating processes owned by other supervisors"
+    )]
     pub fn terminate_all_tracked(&self) -> io::Result<ReapReport> {
         self.terminate_where(|_| true)
     }

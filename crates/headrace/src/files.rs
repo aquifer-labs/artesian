@@ -373,9 +373,8 @@ struct FileLockGuard {
 }
 
 impl Drop for FileLockGuard {
-    #[allow(clippy::incompatible_msrv)]
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let _ = fs2::FileExt::unlock(&self.file);
     }
 }
 
@@ -503,10 +502,10 @@ impl FilesTaskStore {
                         max_n = max_n.max(n);
                     }
                 }
-                if let Ok(task) = Self::read_task_at(&path) {
-                    if let Some(n) = parse_local_number(&task.id) {
-                        max_n = max_n.max(n);
-                    }
+                if let Ok(task) = Self::read_task_at(&path)
+                    && let Some(n) = parse_local_number(&task.id)
+                {
+                    max_n = max_n.max(n);
                 }
             }
         }
@@ -556,7 +555,10 @@ impl FilesTaskStore {
         )))
     }
 
-    /// Mint and permanently reserve the next canonical `local:T-NNN` ID across processes.
+    #[deprecated(
+        since = "0.8.6",
+        note = "create_task mints and reserves local IDs atomically under the store lock"
+    )]
     pub fn mint_next_local_id(&self) -> TaskResult<String> {
         let _thread_guard = self
             .mutation_lock
