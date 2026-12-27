@@ -62,7 +62,7 @@ ambiguous `tenant_partition` values via `artesian memory migrate-v2 --dry-run`.
 
 ## 3. Unconditional Payload Indexes (`REQUIRED_PAYLOAD_INDEXES`)
 
-`ensure_ready()` in `crates/aquifer/src/vector_memory.rs` provisions **28 unconditional payload
+`ensure_ready()` in `crates/aquifer/src/vector_memory.rs` provisions **29 unconditional payload
 indexes**, with explicit Qdrant field types mapped in `crates/aquifer/src/qdrant.rs`:
 
 | Group | Indexed Payload Fields | Qdrant Type |
