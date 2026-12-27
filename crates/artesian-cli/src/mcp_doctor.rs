@@ -1824,6 +1824,175 @@ fn backend_kind_label(kind: artesian_core::MemoryBackendKind) -> &'static str {
     }
 }
 
+fn classify_qdrant_probe_status(display_url: &str, status: reqwest::StatusCode) -> String {
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        format!(
+            "{display_url} rejected authentication (HTTP {status}; check API key env var — value not shown)"
+        )
+    } else {
+        format!("{display_url} returned HTTP {status}")
+    }
+}
+
+fn classify_qdrant_probe_error(display_url: &str, err: reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("{display_url} timed out: {}", err.without_url())
+    } else if err.is_connect() {
+        format!("{display_url} connection refused/unreachable: {}", err.without_url())
+    } else {
+        format!("{display_url} unreachable: {}", err.without_url())
+    }
+}
+
+fn resolve_explicit_qdrant_api_key(memory: &artesian_core::MemoryConfig) -> Option<String> {
+    let var_name = memory.qdrant_api_key_env.as_deref()?.trim();
+    if var_name.is_empty() {
+        return None;
+    }
+    std::env::var(var_name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+async fn probe_qdrant_collection_read_only(
+    base_url: &str,
+    collection: &str,
+    api_key: Option<&str>,
+) -> Vec<(Level, String, Option<&'static str>)> {
+    let mut findings = Vec::new();
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            findings.push((
+                Level::Fail,
+                format!("qdrant collection probe client failed: {e}"),
+                None,
+            ));
+            return findings;
+        }
+    };
+    let display_base = artesian_core::sanitize_url_for_display(base_url);
+    let col_url = format!("{base_url}/collections/{collection}");
+    let display_col = format!("{display_base}/collections/{collection}");
+    let mut req = client.get(&col_url);
+    if let Some(key) = api_key {
+        req = req.header("api-key", key);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            findings.push((
+                Level::Ok,
+                format!("qdrant collection '{collection}' reachable ({display_col})"),
+                None,
+            ));
+            if let Ok(body) = resp.json::<Value>().await {
+                let schema = body
+                    .pointer("/result/payload_schema")
+                    .and_then(Value::as_object);
+                let missing: Vec<&str> = aquifer::REQUIRED_PAYLOAD_INDEXES
+                    .iter()
+                    .copied()
+                    .filter(|field| {
+                        let native = crate::migrate_v2::qdrant_native_field(field);
+                        schema.is_none_or(|s| !s.contains_key(native))
+                    })
+                    .collect();
+                if missing.is_empty() {
+                    findings.push((
+                        Level::Ok,
+                        format!(
+                            "qdrant collection '{collection}' has all {} required payload indexes",
+                            aquifer::REQUIRED_PAYLOAD_INDEXES.len()
+                        ),
+                        None,
+                    ));
+                } else {
+                    findings.push((
+                        Level::Warn,
+                        format!(
+                            "qdrant collection '{collection}' missing {} required payload index(es): {}",
+                            missing.len(),
+                            missing.join(", ")
+                        ),
+                        Some("run `artesian memory migrate-v2 --apply --collection <name>`"),
+                    ));
+                }
+            }
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            findings.push((
+                Level::Warn,
+                format!("qdrant collection '{collection}' not found ({display_col})"),
+                Some("initialize the collection or run `artesian onboard`"),
+            ));
+            return findings;
+        }
+        Ok(resp) => {
+            findings.push((
+                Level::Fail,
+                classify_qdrant_probe_status(&display_col, resp.status()),
+                Some("verify Qdrant API key env var and collection read permissions"),
+            ));
+            return findings;
+        }
+        Err(err) => {
+            findings.push((
+                Level::Fail,
+                classify_qdrant_probe_error(&display_col, err),
+                Some("verify Qdrant endpoint reachability and timeout"),
+            ));
+            return findings;
+        }
+    }
+
+    let compat_uuid = crate::migrate_v2::compat_qdrant_point_id();
+    let compat_url = format!("{base_url}/collections/{collection}/points/{compat_uuid}");
+    let display_compat = format!("{display_base}/collections/{collection}/points/{compat_uuid}");
+    let mut compat_req = client.get(&compat_url);
+    if let Some(key) = api_key {
+        compat_req = compat_req.header("api-key", key);
+    }
+    match compat_req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            findings.push((
+                Level::Ok,
+                format!("qdrant collection '{collection}' has __artesian_compat sentinel"),
+                None,
+            ));
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            findings.push((
+                Level::Warn,
+                format!("qdrant collection '{collection}' is missing __artesian_compat sentinel"),
+                Some("run `artesian memory migrate-v2 --apply --collection <name>` to repair"),
+            ));
+        }
+        Ok(resp) => {
+            findings.push((
+                Level::Fail,
+                classify_qdrant_probe_status(&display_compat, resp.status()),
+                Some("verify Qdrant API key env var and point read permissions"),
+            ));
+        }
+        Err(err) => {
+            findings.push((
+                Level::Fail,
+                classify_qdrant_probe_error(&display_compat, err),
+                Some("verify Qdrant endpoint reachability and timeout"),
+            ));
+        }
+    }
+    findings
+}
+
 async fn probe_backend_read_only(
     cfg_path: &Path,
     memory: &artesian_core::MemoryConfig,
@@ -1920,10 +2089,10 @@ async fn probe_backend_read_only(
                             ));
                         }
                         Ok(resp) => {
-                            last_err = format!("{display_url} returned HTTP {}", resp.status());
+                            last_err = classify_qdrant_probe_status(&display_url, resp.status());
                         }
                         Err(err) => {
-                            last_err = format!("{display_url} unreachable: {}", err.without_url());
+                            last_err = classify_qdrant_probe_error(&display_url, err);
                         }
                     }
                 }
@@ -1968,6 +2137,7 @@ async fn check_backend_config_readiness(
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
     let home = home_dir().ok();
+    println!("[config]");
     let Some(cfg_path) = resolve_doctor_config_path_with(
         cwd,
         explicit_config.or(env_config.as_deref()),
@@ -2009,6 +2179,7 @@ async fn check_backend_config_readiness(
             return;
         }
     };
+    println!("[backend-probe]");
     match probe_backend_read_only(&cfg_path, &config.memory).await {
         Ok((level, msg)) => report(
             level,
@@ -2022,6 +2193,21 @@ async fn check_backend_config_readiness(
             Some("verify storage root permissions or remote Qdrant endpoint"),
             problems,
         ),
+    }
+    // Only send credentials on an explicitly passed --config (never on repo-discovered auto-config).
+    if explicit_config.is_some()
+        && config.memory.backend == artesian_core::MemoryBackendKind::Qdrant
+        && let Ok(Some(base_url)) = derive_qdrant_rest_probe_url(&config.memory)
+    {
+        let api_key = resolve_explicit_qdrant_api_key(&config.memory);
+        let collection = config.memory.collection.trim();
+        if !collection.is_empty() {
+            for (level, msg, fix) in
+                probe_qdrant_collection_read_only(&base_url, collection, api_key.as_deref()).await
+            {
+                report(level, &msg, fix, problems);
+            }
+        }
     }
 }
 
@@ -2112,8 +2298,10 @@ fn empty_registrations_finding(
     } else {
         (
             Level::Warn,
-            "registrations: no artesian MCP registrations found",
-            Some("run `artesian init --register-mcp`"),
+            "registrations: no artesian MCP registrations found locally",
+            Some(
+                "run `artesian init --register-mcp`; on a headless server, verify remote clients with tools/list over SSH stdio",
+            ),
         )
     }
 }
@@ -2204,6 +2392,7 @@ pub(crate) async fn run(cwd: &Path, explicit_config: Option<&Path>) -> Result<()
     println!("artesian doctor --mcp (v{})", env!("CARGO_PKG_VERSION"));
     let mut problems = 0usize;
 
+    println!("[registrations]");
     let native = home_dir()
         .ok()
         .map(|home| detect_native_plugins(&home))
@@ -2233,6 +2422,7 @@ pub(crate) async fn run(cwd: &Path, explicit_config: Option<&Path>) -> Result<()
         }
     }
 
+    println!("[binary]");
     for reg in &registrations {
         check_path_health(reg, &mut problems);
     }
@@ -2803,7 +2993,9 @@ mod tests {
         let (level, msg, fix) = empty_registrations_finding(&NativePlugins::default());
         assert_eq!(level, Level::Warn);
         assert!(msg.contains("no artesian MCP registrations found"));
-        assert_eq!(fix, Some("run `artesian init --register-mcp`"));
+        let fix = fix.expect("expected fix hint");
+        assert!(fix.contains("run `artesian init --register-mcp`"), "{fix}");
+        assert!(fix.contains("tools/list over SSH stdio"), "{fix}");
 
         let (level, msg, fix) = empty_registrations_finding(&NativePlugins {
             codex: Some("0.6.2".to_string()),
@@ -3294,5 +3486,101 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_registrations_finding_includes_headless_ssh_hint() {
+        let (level, line, fix) = empty_registrations_finding(&NativePlugins::default());
+        assert_eq!(level, Level::Warn);
+        assert!(line.contains("registrations:"), "{line}");
+        let fix = fix.expect("expected fix hint");
+        assert!(fix.contains("headless server"), "{fix}");
+        assert!(fix.contains("tools/list over SSH stdio"), "{fix}");
+    }
+
+    #[test]
+    fn classify_qdrant_probe_status_distinguishes_auth_rejection() {
+        let m401 = classify_qdrant_probe_status("http://127.0.0.1:6333/healthz", reqwest::StatusCode::UNAUTHORIZED);
+        assert!(m401.contains("rejected authentication"), "{m401}");
+        assert!(m401.contains("401"), "{m401}");
+
+        let m403 = classify_qdrant_probe_status("http://127.0.0.1:6333/healthz", reqwest::StatusCode::FORBIDDEN);
+        assert!(m403.contains("rejected authentication"), "{m403}");
+        assert!(m403.contains("403"), "{m403}");
+
+        let m500 = classify_qdrant_probe_status("http://127.0.0.1:6333/healthz", reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!m500.contains("authentication"), "{m500}");
+        assert!(m500.contains("500"), "{m500}");
+    }
+
+    #[tokio::test]
+    async fn explicit_qdrant_collection_probe_checks_auth_compat_and_indexes() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let compat_uuid = crate::migrate_v2::compat_qdrant_point_id();
+        let compat_path = format!("/collections/demo/points/{compat_uuid}");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains(&compat_path) {
+                    ("404 Not Found", r#"{"status":"error"}"#)
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"result":{"payload_schema":{"node_id":{"data_type":"keyword"}}}}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let findings =
+            probe_qdrant_collection_read_only(&format!("http://127.0.0.1:{port}"), "demo", None)
+                .await;
+        server.join().unwrap();
+        assert!(
+            findings.iter().any(|(lvl, msg, _)| *lvl == Level::Ok && msg.contains("reachable")),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|(lvl, msg, _)| *lvl == Level::Warn && msg.contains("metadata.artesian_revision_group")),
+            "{findings:?}"
+        );
+        assert!(
+            findings.iter().any(|(lvl, msg, _)| *lvl == Level::Warn && msg.contains("__artesian_compat")),
+            "{findings:?}"
+        );
+
+        // Verify 401 auth rejection is classified explicitly and never leaks the secret value.
+        let auth_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let auth_port = auth_listener.local_addr().unwrap().port();
+        let auth_server = std::thread::spawn(move || {
+            let (mut stream, _) = auth_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        });
+        let secret = "super-secret-api-key-value";
+        let auth_findings = probe_qdrant_collection_read_only(
+            &format!("http://127.0.0.1:{auth_port}"),
+            "demo",
+            Some(secret),
+        )
+        .await;
+        auth_server.join().unwrap();
+        assert_eq!(auth_findings.len(), 1);
+        assert_eq!(auth_findings[0].0, Level::Fail);
+        assert!(auth_findings[0].1.contains("rejected authentication"));
+        assert!(!auth_findings[0].1.contains(secret));
     }
 }

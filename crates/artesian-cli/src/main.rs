@@ -130,7 +130,13 @@ use runtime::{
 #[command(
     name = "artesian",
     about = "Multi-agent context orchestration",
-    version
+    version,
+    after_help = "Common task workflows:\n  \
+        artesian onboard                 Interactive setup wizard (config, backend, MCP registration)\n  \
+        artesian backfill                Index or import existing notes and docs into memory\n  \
+        artesian mcp                     Run the MCP stdio server (same as `artesian-mcp`)\n  \
+        artesian doctor --mcp            Diagnose MCP registrations, binaries, handshakes, and backend config\n  \
+        artesian doctor --config <path>  Probe a specific artesian.toml and Qdrant collection"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -1983,13 +1989,38 @@ impl From<BackendArg> for MemoryBackendKind {
     }
 }
 
+/// Normalize an executable basename for multi-call dispatch, stripping `.exe` case-insensitively.
+fn normalize_invoked_name(arg0: &std::ffi::OsStr) -> Option<String> {
+    let name = std::path::Path::new(arg0).file_name()?.to_string_lossy();
+    let stripped =
+        if name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
+            &name[..name.len() - 4]
+        } else {
+            &name
+        };
+    if stripped.eq_ignore_ascii_case("artesian-mcp") {
+        Some("artesian-mcp".to_string())
+    } else if stripped.eq_ignore_ascii_case("artesiand") {
+        Some("artesiand".to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
 /// The basename this binary was invoked as, for multi-call dispatch.
 fn invoked_as() -> Option<String> {
-    std::env::args_os().next().and_then(|arg0| {
-        std::path::Path::new(&arg0)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-    })
+    std::env::args_os()
+        .next()
+        .and_then(|arg0| normalize_invoked_name(&arg0))
+}
+
+fn unknown_subcommand_hint(raw_args: &[OsString]) -> Option<&'static str> {
+    match raw_args.get(1).and_then(|s| s.to_str()) {
+        Some("import" | "index" | "sync") => Some(
+            "hint: use `artesian backfill` to index/import existing files, or `artesian onboard` for initial setup",
+        ),
+        _ => None,
+    }
 }
 
 fn warn_deprecated_cli_aliases(args: &[OsString]) {
@@ -2123,7 +2154,18 @@ async fn async_main(raw_args: Vec<OsString>) -> Result<()> {
         _ => {}
     }
     warn_deprecated_cli_aliases(&raw_args);
-    let cli = Cli::parse_from(raw_args.clone());
+    let cli = match Cli::try_parse_from(raw_args.clone()) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            if err.kind() == clap::error::ErrorKind::InvalidSubcommand
+                && let Some(hint) = unknown_subcommand_hint(&raw_args)
+            {
+                eprintln!("{hint}");
+            }
+            std::process::exit(err.exit_code());
+        }
+    };
     match cli.command {
         Command::Init {
             memory_root,
@@ -3364,6 +3406,10 @@ async fn doctor(
         return mcp_doctor::run(&env::current_dir()?, config_path.as_deref()).await;
     }
     println!("artesian doctor (v{})", env!("CARGO_PKG_VERSION"));
+    println!("[binary]");
+    if let Ok(exe) = env::current_exe() {
+        println!("  exe:     {} (v{})", exe.display(), env!("CARGO_PKG_VERSION"));
+    }
 
     let explicit = config_path.is_some();
     let config_path = config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
@@ -3386,6 +3432,7 @@ async fn doctor(
         config_path.display().to_string()
     };
     let memory_config = resolve_command_memory_config(file, root, backend)?;
+    println!("[config]");
     println!(
         "  config:  {source} — backend={:?}, root={}, collection={}",
         memory_config.backend, memory_config.root, memory_config.collection
@@ -3397,6 +3444,7 @@ async fn doctor(
         );
     }
 
+    println!("[backend-probe]");
     let problems =
         if memory_config.collections.is_empty() && !memory_config.collections_discovery.enabled {
             match memory_config.backend {
@@ -3410,6 +3458,7 @@ async fn doctor(
             doctor_collections(&memory_config).await
         };
 
+    println!("[registrations]");
     let registrations = mcp_registration_status();
     let registered: Vec<&str> = registrations
         .iter()
@@ -3418,7 +3467,9 @@ async fn doctor(
         .collect();
     if registered.is_empty() {
         println!("  mcp:     not registered for any agent");
-        println!("           fix: `artesian init --register-mcp` (or `artesian onboard …`)");
+        println!(
+            "           fix: `artesian init --register-mcp` (or `artesian onboard …`); on a headless server, verify remote clients with tools/list over SSH stdio"
+        );
     } else {
         println!("  mcp:     registered for {}", registered.join(", "));
     }
@@ -13076,5 +13127,55 @@ project = "demo"
         assert_eq!(srv_url.as_deref(), Some("http://remote:6334"));
         assert_eq!(srv_rest.as_deref(), Some("http://remote:6333"));
         assert!(!srv_edge);
+    }
+
+    #[test]
+    fn normalize_invoked_name_strips_exe_case_insensitively() {
+        assert_eq!(
+            normalize_invoked_name(std::ffi::OsStr::new("artesian-mcp.exe")).as_deref(),
+            Some("artesian-mcp")
+        );
+        assert_eq!(
+            normalize_invoked_name(std::ffi::OsStr::new("ARTESIAN-MCP.EXE")).as_deref(),
+            Some("artesian-mcp")
+        );
+        assert_eq!(
+            normalize_invoked_name(std::ffi::OsStr::new("artesiand.exe")).as_deref(),
+            Some("artesiand")
+        );
+        assert_eq!(
+            normalize_invoked_name(std::ffi::OsStr::new("ARTESIAND.EXE")).as_deref(),
+            Some("artesiand")
+        );
+        assert_eq!(
+            normalize_invoked_name(std::ffi::OsStr::new("/usr/local/bin/artesian-mcp")).as_deref(),
+            Some("artesian-mcp")
+        );
+        assert_eq!(
+            normalize_invoked_name(std::ffi::OsStr::new("artesian.exe")).as_deref(),
+            Some("artesian")
+        );
+    }
+
+    #[test]
+    fn unknown_subcommand_hints_guide_guessed_commands() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                for guessed in ["import", "index", "sync"] {
+                    let args = vec![OsString::from("artesian"), OsString::from(guessed)];
+                    let hint = unknown_subcommand_hint(&args).expect("expected hint");
+                    assert!(hint.contains("artesian backfill"), "{hint}");
+                    assert!(hint.contains("artesian onboard"), "{hint}");
+                    let err = Cli::try_parse_from(&args).unwrap_err();
+                    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+                    assert_ne!(err.exit_code(), 0);
+                }
+                let other = vec![OsString::from("artesian"), OsString::from("frobnicate")];
+                assert_eq!(unknown_subcommand_hint(&other), None);
+            })
+            .expect("spawn cli parser test thread")
+            .join()
+            .expect("cli parser test thread panicked");
     }
 }

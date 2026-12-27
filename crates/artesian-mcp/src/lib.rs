@@ -482,6 +482,26 @@ fn spawn_progress_heartbeat(
     })
 }
 
+/// Look up a memory node for `mark_used`, tolerating missing or extra `node:` prefix.
+async fn resolve_node_for_mark_used(
+    backend: &dyn MemoryBackend,
+    raw_id: &str,
+) -> aquifer::MemoryResult<Option<MemoryRecord>> {
+    let id = raw_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    if let Some(record) = backend.get_node(id).await? {
+        return Ok(Some(record));
+    }
+    let alt = match id.strip_prefix("node:") {
+        Some(stripped) if !stripped.is_empty() => stripped.to_string(),
+        Some(_) => return Ok(None),
+        None => format!("node:{id}"),
+    };
+    backend.get_node(&alt).await
+}
+
 impl MemoryServer {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
@@ -865,14 +885,19 @@ impl MemoryServer {
         let req_project = project.map(str::trim).filter(|s| !s.is_empty());
         let req_user = user_id.map(str::trim).filter(|s| !s.is_empty());
         let mut seen = BTreeSet::new();
+        let mut seen_record_ids = BTreeSet::new();
         for raw in ids {
             let id = raw.trim();
             if id.is_empty() || !seen.insert(id) {
                 continue;
             }
-            let Ok(Some(existing)) = slot.backend.get_node(id).await else {
+            let Ok(Some(existing)) = resolve_node_for_mark_used(slot.backend.as_ref(), id).await
+            else {
                 continue;
             };
+            if !seen_record_ids.insert(existing.id.as_str().to_string()) {
+                continue;
+            }
             if enforce_record_tenancy(slot, &existing, req_project, req_user, "memory.mark_used")
                 .is_err()
             {
@@ -8124,16 +8149,25 @@ verified skill + spec + auto-invariants to memory. Brakes: max_turns (default 10
         let req_project = trimmed_non_empty(request.project.as_deref());
         let req_user = trimmed_non_empty(request.user_id.as_deref());
         let node_id = request.node_id.trim();
-        let (slot, existing) = self
-            .resolve_scoped_node(
+        if node_id.is_empty() {
+            return Err(invalid_params(
+                "memory.mark_used requires a non-empty node_id",
+            ));
+        }
+        let slot = self
+            .resolve_scoped_collection(
                 request.collection.as_deref(),
                 true,
                 req_project,
                 req_user,
-                node_id,
                 "memory.mark_used",
             )
             .await?;
+        let existing = resolve_node_for_mark_used(slot.backend.as_ref(), node_id)
+            .await
+            .map_err(internal_err)?
+            .ok_or_else(|| invalid_params(format!("memory node {node_id:?} not found")))?;
+        enforce_record_tenancy(&slot, &existing, req_project, req_user, "memory.mark_used")?;
         let record = slot
             .backend
             .mark_used_expected(
@@ -13020,5 +13054,190 @@ mod tests {
         .0;
         holder.await.unwrap();
         assert!(ann.fenced_xml.contains("safe annotation"));
+    }
+
+    #[tokio::test]
+    async fn mark_used_and_piggyback_normalize_node_prefix_and_keep_tenancy() {
+        use std::sync::Mutex;
+
+        struct PrefixBackend {
+            records: Mutex<BTreeMap<String, MemoryRecord>>,
+        }
+
+        impl PrefixBackend {
+            fn find_exact(&self, key: &str) -> Option<MemoryRecord> {
+                self.records
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .find(|r| r.node_id == key || r.id.as_str() == key)
+                    .cloned()
+            }
+        }
+
+        impl MemoryBackend for PrefixBackend {
+            fn store(
+                &self,
+                _memory: StoreMemory,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = aquifer::MemoryResult<MemoryRecord>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Err(aquifer::MemoryError::Backend("unsupported".into())) })
+            }
+
+            fn get_node(
+                &self,
+                node_id: &str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = aquifer::MemoryResult<Option<MemoryRecord>>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                let rec = self.find_exact(node_id);
+                Box::pin(async move { Ok(rec) })
+            }
+
+            fn neighbors(
+                &self,
+                _node_id: &str,
+                _hops: usize,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = aquifer::MemoryResult<Vec<MemoryRecord>>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn find(
+                &self,
+                _query: MemoryQuery,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = aquifer::MemoryResult<Vec<aquifer::SearchHit>>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn mark_used_expected(
+                &self,
+                id: &aquifer::MemoryId,
+                expected_project: Option<&str>,
+                expected_user_id: Option<&str>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = aquifer::MemoryResult<Option<MemoryRecord>>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                let mut map = self.records.lock().unwrap();
+                let updated = map.get_mut(id.as_str()).and_then(|rec| {
+                    if rec.project.as_deref() == expected_project
+                        && rec.user_id.as_deref() == expected_user_id
+                    {
+                        rec.useful_count += 1;
+                        Some(rec.clone())
+                    } else {
+                        None
+                    }
+                });
+                Box::pin(async move { Ok(updated) })
+            }
+        }
+
+        let mut bare = MemoryRecord::new(
+            aquifer::MemoryId::new("bare-id"),
+            "bare-node",
+            "stored without node prefix",
+            vec![],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        bare.project = Some("proj-a".to_string());
+
+        let mut prefixed = MemoryRecord::new(
+            aquifer::MemoryId::new("pref-id"),
+            "node:pref-node",
+            "stored with node prefix",
+            vec![],
+            BTreeMap::new(),
+            MemoryTier::L1Atom,
+        );
+        prefixed.project = Some("proj-a".to_string());
+
+        let records = BTreeMap::from([
+            (bare.id.as_str().to_string(), bare),
+            (prefixed.id.as_str().to_string(), prefixed),
+        ]);
+        let backend: Arc<dyn MemoryBackend> = Arc::new(PrefixBackend {
+            records: Mutex::new(records),
+        });
+        let server = MemoryServer::with_backend(backend.clone());
+
+        // `node:bare-node` resolves to stored `bare-node`.
+        let Json(m1) = server
+            .memory_mark_used(Parameters(MarkUsedRequest {
+                collection: None,
+                project: Some("proj-a".to_string()),
+                user_id: None,
+                node_id: "node:bare-node".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(m1.node_id, "bare-node");
+        assert_eq!(m1.useful_count, 1);
+
+        // `pref-node` resolves to stored `node:pref-node`.
+        let Json(m2) = server
+            .memory_mark_used(Parameters(MarkUsedRequest {
+                collection: None,
+                project: Some("proj-a".to_string()),
+                user_id: None,
+                node_id: "pref-node".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(m2.node_id, "node:pref-node");
+        assert_eq!(m2.useful_count, 1);
+
+        // Wrong project must still be rejected by enforce_record_tenancy.
+        let denied = server
+            .memory_mark_used(Parameters(MarkUsedRequest {
+                collection: None,
+                project: Some("proj-b".to_string()),
+                user_id: None,
+                node_id: "node:bare-node".to_string(),
+            }))
+            .await;
+        assert!(denied.is_err());
+
+        // Piggyback `used_ids` normalizes both directions and deduplicates aliases.
+        let slot = server.default_slot().clone();
+        let ids = vec![
+            "node:bare-node".to_string(),
+            "bare-node".to_string(),
+            "pref-node".to_string(),
+            "node:pref-node".to_string(),
+        ];
+        server
+            .apply_piggyback_used_ids(&slot, Some(&ids), Some("proj-a"), None, None)
+            .await;
+        assert_eq!(backend.get_node("bare-node").await.unwrap().unwrap().useful_count, 2);
+        assert_eq!(
+            backend.get_node("node:pref-node").await.unwrap().unwrap().useful_count,
+            2
+        );
     }
 }

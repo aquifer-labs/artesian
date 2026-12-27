@@ -23,13 +23,14 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use aquifer::{
-    REQUIRED_PAYLOAD_INDEXES,
+    COMPAT_POINT_ID, CollectionCompat, PINNED_FASTEMBED_DIMENSIONS, REQUIRED_PAYLOAD_INDEXES,
     v2_ext::{V2_EXT_METADATA_KEY, V2Ext},
 };
 use clap::Args as ClapArgs;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::qdrant_ops::{
     CheckpointState, apply_auth, is_compat_point, is_control_point, load_checkpoint, non_empty_str,
@@ -71,6 +72,10 @@ pub(super) struct Args {
     /// Emit a machine-readable JSON report.
     #[arg(long)]
     pub(super) json: bool,
+
+    /// Exit non-zero if unresolved ambiguous tenants, missing/mismatched indexes, or invalid artesian.v2.ext rows remain.
+    #[arg(long)]
+    pub(super) strict: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +117,11 @@ pub struct CollectionMigrationReport {
     pub tenant_partition_repaired_boundary: usize,
     pub tenant_partition_repaired_canonical: usize,
     pub tenant_partition_ambiguous: Vec<AmbiguousTenantReport>,
+    pub flat_legacy_count: usize,
+    pub flat_legacy_note: Option<String>,
+    pub compat_present: bool,
+    pub compat_repaired: bool,
+    pub compat_skipped_reason: Option<String>,
     pub mentions_points: usize,
     pub mentions_edges_moved: usize,
     pub mentions_edges_kept_node_ref: usize,
@@ -149,6 +159,7 @@ pub struct PointTransformOutcome {
     pub tenant_repaired_boundary: bool,
     pub tenant_repaired_canonical: bool,
     pub ambiguous_tenant: Option<AmbiguousTenantReport>,
+    pub is_flat_legacy: bool,
     pub mentions_edges_moved: usize,
     pub mentions_edges_kept_node_ref: usize,
     pub revision_of_edges_preserved: usize,
@@ -160,6 +171,115 @@ impl PointTransformOutcome {
     pub fn has_changes(&self) -> bool {
         !self.patch.is_empty()
     }
+}
+
+pub(crate) fn compat_qdrant_point_id() -> String {
+    let hex = format!("{:x}", Sha256::digest(COMPAT_POINT_ID.as_bytes()));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompatVectorLayout {
+    NamedDense,
+    UnnamedDense,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CompatSentinelPayload {
+    kind: &'static str,
+    id: &'static str,
+    node_id: &'static str,
+    #[serde(flatten)]
+    compat: CollectionCompat,
+}
+
+fn is_expected_dense_params(obj: &Map<String, Value>) -> bool {
+    let size_ok = obj.get("size").and_then(Value::as_u64) == Some(PINNED_FASTEMBED_DIMENSIONS as u64);
+    let dist_ok = obj
+        .get("distance")
+        .and_then(Value::as_str)
+        .is_some_and(|d| d.eq_ignore_ascii_case("cosine"));
+    size_ok && dist_ok
+}
+
+fn classify_compat_vector_layout(vectors: Option<&Value>) -> std::result::Result<CompatVectorLayout, String> {
+    let Some(obj) = vectors.and_then(Value::as_object) else {
+        return Err("collection vector schema is missing or non-object".to_string());
+    };
+    if let Some(dense) = obj.get("dense").and_then(Value::as_object) {
+        if is_expected_dense_params(dense) {
+            return Ok(CompatVectorLayout::NamedDense);
+        }
+        return Err(format!(
+            "named vector `dense` does not match {PINNED_FASTEMBED_DIMENSIONS}d Cosine"
+        ));
+    }
+    if obj.contains_key("size") && obj.contains_key("distance") {
+        if is_expected_dense_params(obj) {
+            return Ok(CompatVectorLayout::UnnamedDense);
+        }
+        return Err(format!(
+            "unnamed vector config does not match {PINNED_FASTEMBED_DIMENSIONS}d Cosine"
+        ));
+    }
+    Err(format!(
+        "collection vector schema does not contain a {PINNED_FASTEMBED_DIMENSIONS}d Cosine `dense` vector"
+    ))
+}
+
+fn build_compat_sentinel_point(layout: CompatVectorLayout) -> Value {
+    let zeros = vec![0.0f32; PINNED_FASTEMBED_DIMENSIONS];
+    let vector = match layout {
+        CompatVectorLayout::NamedDense => json!({ "dense": zeros }),
+        CompatVectorLayout::UnnamedDense => json!(zeros),
+    };
+    let payload = CompatSentinelPayload {
+        kind: "artesian.compat",
+        id: COMPAT_POINT_ID,
+        node_id: COMPAT_POINT_ID,
+        compat: CollectionCompat::current(),
+    };
+    json!({
+        "id": compat_qdrant_point_id(),
+        "vector": vector,
+        "payload": payload,
+    })
+}
+
+/// True when a record uses a flat single-owner legacy project name without `/`,
+/// has `entity_kind == "memory"` (or absent), and carries no `boundary_id`.
+pub fn is_flat_legacy_project(payload: &Map<String, Value>) -> bool {
+    let entity_kind = non_empty_str(payload.get("entity_kind"));
+    let kind_ok = entity_kind.is_none() || entity_kind == Some("memory");
+    let has_boundary = non_empty_str(payload.get("boundary_id")).is_some();
+    let flat_project = non_empty_str(payload.get("project")).is_some_and(|p| !p.contains('/'));
+    kind_ok && !has_boundary && flat_project
+}
+
+const FLAT_LEGACY_NOTE: &str = "flat single-owner legacy projects use a bare `project` name without `/`, whereas hierarchical namespaces use `collection/owner/personal/<project>` (or explicit `boundary_id`); migrate-v2 remains fail-closed and never invents tenant_partition";
+
+fn strict_violation_summary(report: &MigrationRunReport) -> Option<String> {
+    let mut violations = Vec::new();
+    for c in &report.collections {
+        let unresolved_missing = c.missing_indexes.len().saturating_sub(c.created_indexes.len());
+        let ambiguous = c.tenant_partition_ambiguous.len();
+        let mismatched = c.mismatched_indexes.len();
+        let invalid_v2_ext = c.skipped_invalid_v2_ext.len();
+        if ambiguous > 0 || unresolved_missing > 0 || mismatched > 0 || invalid_v2_ext > 0 {
+            violations.push(format!(
+                "{}(ambiguous={}, missing_indexes={}, mismatched_indexes={}, invalid_v2_ext={})",
+                c.collection, ambiguous, unresolved_missing, mismatched, invalid_v2_ext
+            ));
+        }
+    }
+    (!violations.is_empty()).then(|| format!("migrate-v2 --strict failed: {}", violations.join(", ")))
 }
 
 pub fn qdrant_native_field(field: &str) -> &str {
@@ -328,6 +448,7 @@ pub fn plan_point_transform(
     // 1. Schema-aware `tenant_partition` repair (never blanket-backfill ambiguous points).
     let has_tenant_partition = non_empty_str(payload.get("tenant_partition")).is_some();
     if !has_tenant_partition {
+        let flat_legacy = is_flat_legacy_project(payload);
         if entity_kind == Some("memory") {
             if let Some(boundary) = non_empty_str(payload.get("boundary_id")) {
                 outcome.patch.insert(
@@ -341,26 +462,39 @@ pub fn plan_point_transform(
                     .insert("tenant_partition".to_string(), Value::String(tp));
                 outcome.tenant_repaired_canonical = true;
             } else {
+                outcome.is_flat_legacy = flat_legacy;
+                let reason = if flat_legacy {
+                    "flat legacy single-owner project without boundary_id (not auto-backfilled; use collection/owner/personal/<project> or explicit boundary_id)"
+                } else {
+                    "missing boundary_id and canonical scoped namespace path"
+                };
                 outcome.ambiguous_tenant = Some(AmbiguousTenantReport {
                     id: point_id.to_string(),
                     node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
                     project: non_empty_str(payload.get("project")).map(str::to_string),
                     scope: non_empty_str(payload.get("scope")).map(str::to_string),
                     agent_id: non_empty_str(payload.get("agent_id")).map(str::to_string),
-                    reason: "missing boundary_id and canonical scoped namespace path".to_string(),
+                    reason: reason.to_string(),
                 });
             }
         } else {
+            outcome.is_flat_legacy = flat_legacy;
+            let reason = if flat_legacy {
+                "flat legacy single-owner project (entity_kind absent) without boundary_id"
+                    .to_string()
+            } else {
+                format!(
+                    "non-memory entity_kind ({}) missing tenant_partition",
+                    entity_kind.unwrap_or("<absent>")
+                )
+            };
             outcome.ambiguous_tenant = Some(AmbiguousTenantReport {
                 id: point_id.to_string(),
                 node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
                 project: non_empty_str(payload.get("project")).map(str::to_string),
                 scope: non_empty_str(payload.get("scope")).map(str::to_string),
                 agent_id: non_empty_str(payload.get("agent_id")).map(str::to_string),
-                reason: format!(
-                    "non-memory entity_kind ({}) missing tenant_partition",
-                    entity_kind.unwrap_or("<absent>")
-                ),
+                reason,
             });
         }
     }
@@ -564,12 +698,12 @@ fn resolve_api_key(explicit_env: Option<&str>, is_apply: bool) -> Result<Option<
     Ok(None)
 }
 
-async fn get_collection_payload_schema(
+async fn get_collection_info(
     client: &Client,
     base_url: &str,
     collection: &str,
     api_key: Option<&str>,
-) -> Result<Map<String, Value>> {
+) -> Result<(Map<String, Value>, Option<Value>)> {
     let url = format!("{base_url}/collections/{collection}");
     let resp = apply_auth(client.get(&url), api_key)
         .send()
@@ -583,11 +717,58 @@ async fn get_collection_payload_schema(
     if !status.is_success() {
         bail!("GET {url} returned HTTP {status}");
     }
-    Ok(body
+    let payload_schema = body
         .pointer("/result/payload_schema")
         .and_then(Value::as_object)
         .cloned()
-        .unwrap_or_default())
+        .unwrap_or_default();
+    let vectors = body.pointer("/result/config/params/vectors").cloned();
+    Ok((payload_schema, vectors))
+}
+
+async fn check_compat_point_present(
+    client: &Client,
+    base_url: &str,
+    collection: &str,
+    api_key: Option<&str>,
+) -> Result<bool> {
+    let id = compat_qdrant_point_id();
+    let url = format!("{base_url}/collections/{collection}/points/{id}");
+    let resp = apply_auth(client.get(&url), api_key)
+        .send()
+        .await
+        .with_context(|| format!("GET {url} failed"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(true);
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    bail!("GET {url} returned HTTP {status}");
+}
+
+async fn write_compat_sentinel_point(
+    client: &Client,
+    base_url: &str,
+    collection: &str,
+    layout: CompatVectorLayout,
+    api_key: Option<&str>,
+) -> Result<()> {
+    let url = format!("{base_url}/collections/{collection}/points?wait=true");
+    let body = json!({
+        "points": [build_compat_sentinel_point(layout)],
+    });
+    let resp = apply_auth(client.put(&url).json(&body), api_key)
+        .send()
+        .await
+        .with_context(|| format!("PUT {url} for {COMPAT_POINT_ID} failed"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_text = resp.text().await.unwrap_or_default();
+        bail!("PUT {url} for {COMPAT_POINT_ID} returned HTTP {status}: {err_text}");
+    }
+    Ok(())
 }
 
 async fn create_payload_index(
@@ -671,7 +852,9 @@ async fn migrate_collection(
     };
 
     // 1. Audit and (in --apply mode) provision missing REQUIRED_PAYLOAD_INDEXES.
-    let schema = get_collection_payload_schema(client, base_url, collection, api_key).await?;
+    let (schema, vectors_config) =
+        get_collection_info(client, base_url, collection, api_key).await?;
+    report.compat_present = check_compat_point_present(client, base_url, collection, api_key).await?;
     for req_field in REQUIRED_PAYLOAD_INDEXES {
         let native = qdrant_native_field(req_field);
         let expected = expected_schema_type(native);
@@ -801,6 +984,9 @@ async fn migrate_collection(
             if let Some(amb) = outcome.ambiguous_tenant.clone() {
                 report.tenant_partition_ambiguous.push(amb);
             }
+            if outcome.is_flat_legacy {
+                report.flat_legacy_count += 1;
+            }
             if outcome.mentions_edges_moved > 0 {
                 report.mentions_points += 1;
                 report.mentions_edges_moved += outcome.mentions_edges_moved;
@@ -846,6 +1032,30 @@ async fn migrate_collection(
         }
     }
 
+    if report.skipped_compat > 0 {
+        report.compat_present = true;
+    }
+    if report.flat_legacy_count > 0 {
+        report.flat_legacy_note = Some(FLAT_LEGACY_NOTE.to_string());
+    }
+    if !report.compat_present {
+        match classify_compat_vector_layout(vectors_config.as_ref()) {
+            Ok(layout) if is_apply => {
+                write_compat_sentinel_point(client, base_url, collection, layout, api_key).await?;
+                report.compat_repaired = true;
+            }
+            Ok(_) => {}
+            Err(reason) => {
+                if is_apply {
+                    eprintln!(
+                        "warning: skipping {COMPAT_POINT_ID} repair for collection {collection}: {reason}"
+                    );
+                }
+                report.compat_skipped_reason = Some(reason);
+            }
+        }
+    }
+
     Ok(report)
 }
 
@@ -888,7 +1098,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
     } else {
         for c in &run_report.collections {
             println!(
-                "migrate-v2 [{}] collection={} scanned={} pending={} updated={} skipped(ctrl={} compat={} quar={} evchunk={} invalid_v2_ext={}) tp(boundary={} canonical={} ambiguous={}) mentions(pts={} moved={} kept_ref={}) revision_of_kept={} audit(filler_lt45={} chunks={}) indexes(missing={} created={} mismatched={})",
+                "migrate-v2 [{}] collection={} scanned={} pending={} updated={} skipped(ctrl={} compat={} quar={} evchunk={} invalid_v2_ext={}) tp(boundary={} canonical={} ambiguous={} flat_legacy={}) compat(present={} repaired={}) mentions(pts={} moved={} kept_ref={}) revision_of_kept={} audit(filler_lt45={} chunks={}) indexes(missing={} created={} mismatched={})",
                 c.mode,
                 c.collection,
                 c.points_scanned,
@@ -902,6 +1112,9 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 c.tenant_partition_repaired_boundary,
                 c.tenant_partition_repaired_canonical,
                 c.tenant_partition_ambiguous.len(),
+                c.flat_legacy_count,
+                c.compat_present,
+                c.compat_repaired,
                 c.mentions_points,
                 c.mentions_edges_moved,
                 c.mentions_edges_kept_node_ref,
@@ -912,6 +1125,12 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 c.created_indexes.len(),
                 c.mismatched_indexes.len(),
             );
+            if let Some(ref reason) = c.compat_skipped_reason {
+                println!("  compat_skipped: {reason}");
+            }
+            if let Some(ref note) = c.flat_legacy_note {
+                println!("  flat_legacy_note ({}): {note}", c.flat_legacy_count);
+            }
             if !c.task_refs_index_note.is_empty() {
                 println!("  note: {}", c.task_refs_index_note);
             }
@@ -951,6 +1170,12 @@ pub(super) async fn run(args: Args) -> Result<()> {
                 );
             }
         }
+    }
+
+    if args.strict
+        && let Some(msg) = strict_violation_summary(&run_report)
+    {
+        bail!("{msg}");
     }
 
     Ok(())
@@ -1334,5 +1559,135 @@ mod tests {
             qdrant_native_field("relations.object"),
             "relations[].object"
         );
+    }
+
+    #[test]
+    fn strict_mode_fails_on_unresolved_issues_and_passes_when_clean() {
+        let clean = MigrationRunReport {
+            mode: "apply".to_string(),
+            qdrant_url: "http://127.0.0.1:6333".to_string(),
+            collections: vec![CollectionMigrationReport {
+                collection: "demo".to_string(),
+                missing_indexes: vec!["metadata.artesian_revision_group".to_string()],
+                created_indexes: vec!["metadata.artesian_revision_group".to_string()],
+                ..Default::default()
+            }],
+        };
+        assert_eq!(strict_violation_summary(&clean), None);
+
+        let with_ambiguous = MigrationRunReport {
+            mode: "dry-run".to_string(),
+            qdrant_url: "http://127.0.0.1:6333".to_string(),
+            collections: vec![CollectionMigrationReport {
+                collection: "demo".to_string(),
+                tenant_partition_ambiguous: vec![AmbiguousTenantReport {
+                    id: "p1".to_string(),
+                    reason: "missing".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let msg = strict_violation_summary(&with_ambiguous).expect("expected strict failure");
+        assert!(msg.contains("ambiguous=1"), "{msg}");
+
+        let with_missing = MigrationRunReport {
+            mode: "dry-run".to_string(),
+            qdrant_url: "http://127.0.0.1:6333".to_string(),
+            collections: vec![CollectionMigrationReport {
+                collection: "demo".to_string(),
+                missing_indexes: vec!["task_refs".to_string()],
+                ..Default::default()
+            }],
+        };
+        assert!(
+            strict_violation_summary(&with_missing)
+                .unwrap()
+                .contains("missing_indexes=1")
+        );
+
+        let with_invalid = MigrationRunReport {
+            mode: "apply".to_string(),
+            qdrant_url: "http://127.0.0.1:6333".to_string(),
+            collections: vec![CollectionMigrationReport {
+                collection: "demo".to_string(),
+                skipped_invalid_v2_ext: vec![InvalidV2ExtReport {
+                    id: "bad1".to_string(),
+                    node_id: None,
+                    reason: "bad json".to_string(),
+                }],
+                ..Default::default()
+            }],
+        };
+        assert!(
+            strict_violation_summary(&with_invalid)
+                .unwrap()
+                .contains("invalid_v2_ext=1")
+        );
+    }
+
+    #[test]
+    fn flat_legacy_projects_are_classified_separately_and_stay_fail_closed() {
+        let flat_mem = map_from(json!({
+            "entity_kind": "memory",
+            "project": "notes",
+            "content": "Flat single-owner legacy record with plenty of text to pass filler check."
+        }));
+        let out_mem = plan_point_transform("personal", "f1", &flat_mem);
+        assert!(out_mem.is_flat_legacy);
+        assert!(!out_mem.has_changes());
+        assert!(out_mem.ambiguous_tenant.is_some());
+
+        let flat_absent_kind = map_from(json!({
+            "project": "notes",
+            "content": "Legacy record without entity_kind and without boundary_id."
+        }));
+        let out_absent = plan_point_transform("personal", "f2", &flat_absent_kind);
+        assert!(out_absent.is_flat_legacy);
+        assert!(!out_absent.has_changes());
+        assert!(out_absent.ambiguous_tenant.is_some());
+
+        let hierarchical = map_from(json!({
+            "entity_kind": "memory",
+            "project": "personal/alice/work",
+            "content": "Hierarchical path lacking org is ambiguous but not flat legacy."
+        }));
+        let out_hier = plan_point_transform("personal", "h1", &hierarchical);
+        assert!(!out_hier.is_flat_legacy);
+        assert!(out_hier.ambiguous_tenant.is_some());
+    }
+
+    #[test]
+    fn compat_vector_layout_and_sentinel_point_match_contract() {
+        let named = json!({
+            "dense": { "size": 384, "distance": "Cosine" },
+        });
+        assert_eq!(
+            classify_compat_vector_layout(Some(&named)).unwrap(),
+            CompatVectorLayout::NamedDense
+        );
+        let pt_named = build_compat_sentinel_point(CompatVectorLayout::NamedDense);
+        assert_eq!(pt_named["id"], compat_qdrant_point_id());
+        assert_eq!(pt_named["vector"]["dense"].as_array().unwrap().len(), 384);
+        assert_eq!(pt_named["payload"]["kind"], "artesian.compat");
+        assert_eq!(pt_named["payload"]["node_id"], COMPAT_POINT_ID);
+        assert_eq!(pt_named["payload"]["dimensions"], 384);
+        assert_eq!(pt_named["payload"]["distance"], "cosine");
+
+        let unnamed = json!({ "size": 384, "distance": "Cosine" });
+        assert_eq!(
+            classify_compat_vector_layout(Some(&unnamed)).unwrap(),
+            CompatVectorLayout::UnnamedDense
+        );
+        let pt_unnamed = build_compat_sentinel_point(CompatVectorLayout::UnnamedDense);
+        assert_eq!(pt_unnamed["vector"].as_array().unwrap().len(), 384);
+
+        let wrong_dim = json!({ "dense": { "size": 768, "distance": "Cosine" } });
+        assert!(classify_compat_vector_layout(Some(&wrong_dim)).is_err());
+
+        let wrong_dist = json!({ "dense": { "size": 384, "distance": "Dot" } });
+        assert!(classify_compat_vector_layout(Some(&wrong_dist)).is_err());
+
+        assert!(classify_compat_vector_layout(None).is_err());
     }
 }

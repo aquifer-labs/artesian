@@ -79,6 +79,8 @@ pub const REQUIRED_PAYLOAD_INDEXES: &[&str] = &[
     // Indexed so small-to-big sibling lookups (filter by parent) hit an index
     // instead of scanning the whole collection.
     "metadata.parent_node",
+    // Indexed so revision-group lookups avoid full collection scans.
+    "metadata.artesian_revision_group",
     // Indexed so graph entity/link expansion queries avoid full collection scans.
     "relations.subject",
     "relations.object",

@@ -131,11 +131,12 @@ fn l9_required_payload_indexes_are_complete_and_unique() {
     );
     assert_eq!(
         REQUIRED_PAYLOAD_INDEXES.len(),
-        28,
+        29,
         "REQUIRED_PAYLOAD_INDEXES count changed; update schema docs and this lint deliberately"
     );
     assert!(unique.contains("tenant_partition"));
     assert!(unique.contains("task_refs"));
+    assert!(unique.contains("metadata.artesian_revision_group"));
     for dt in ["created_at", "event_start", "stale_after", "expires_at"] {
         assert!(unique.contains(dt), "missing datetime clock index {dt}");
     }
