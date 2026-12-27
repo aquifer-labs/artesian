@@ -30,7 +30,7 @@ Replaces the retired `Rising Spring` (`v2.1.0`) purple/lavender-adjacent rounded
 | Brand | Domain & Role | Silhouette / Mark | Dominant Hue | Secondary Signal | Surface Character |
 |---|---|---|---|---|---|
 | **Aquifer Labs** *(Parent Studio)* | Open-source local-first knowledge & data systems | Horizontal saturated aquifer band with 3 suspended droplets between caprock & bedrock, gentle surface seep above | Glacial Cerulean `#0B7FA0` | Specular Cyan `#1FAAC7` | Travertine limestone & slate |
-| **Artesian** *(Memory Engine, `v0.8.5`)* | Boundary-isolated context governor & agent memory (`Rust 2024` / `OKF 0.3` / `GraphRAG` / `Qdrant`) | **Spillway Profile:** Concrete dam cross-section (head-deck + Creager ogee + steep chute + footing + upturned flip-bucket lip) paired with a separated pressurized water ribbon launching into an aerodynamic plume | **Alpine Glacial Cerulean-Teal** (`#0B7FA0 -> #1FAAC7` light / `#25B8D9 -> #6FE0F2` dark; `#096D8C` AA text) | **Matte Concrete** (`#2E3338` light / `#D4D8DC` dark) + chamfer bevel (`#474E56` / `#E8EBEE`) + anchor footing (`#1B1F23` / `#8A949E`) | **Warm Travertine-Limestone** (`#F6F5F1`) & **Deep Basalt-Slate** (`#111315`) |
+| **Artesian** *(Memory Engine, `v0.8.6`)* | Boundary-isolated context governor & agent memory (`Rust 2024` / `OKF 0.3` / `GraphRAG` / `Qdrant`) | **Spillway Profile:** Concrete dam cross-section (head-deck + Creager ogee + steep chute + footing + upturned flip-bucket lip) paired with a separated pressurized water ribbon launching into an aerodynamic plume | **Alpine Glacial Cerulean-Teal** (`#0B7FA0 -> #1FAAC7` light / `#25B8D9 -> #6FE0F2` dark; `#096D8C` AA text) | **Matte Concrete** (`#2E3338` light / `#D4D8DC` dark) + chamfer bevel (`#474E56` / `#E8EBEE`) + anchor footing (`#1B1F23` / `#8A949E`) | **Warm Travertine-Limestone** (`#F6F5F1`) & **Deep Basalt-Slate** (`#111315`) |
 | **Arisoo** *(Lakehouse & Observatory, `v0.5.4`)* | Native `Swift` DuckDB/DuckLake engine, LLM Wiki & read-only Memory Observatory | Continuous **Han River S-estuary curves** clipped inside a rounded square | **Royal Cobalt** (`#1D56B8 -> #0047A0`) | **Mineral Crimson** (`#CD2E3A` top-right crest) | Cool porcelain (`#FCFDFE` / `#EBF0F6`) |
 
 ### Strict Negative Constraints
@@ -64,10 +64,10 @@ All vector marks, diagrams, OG cards, and `1024×1024` app icons derive determin
 | `artesian-headgate-mark.svg` | Tier B | Canonical Spillway Profile `v3.0.0` responsive mark (`@media (prefers-color-scheme: dark)` shift; filename retained for existing doc/site links) |
 | `artesian-mark.svg` | Tier B | Synced canonical Spillway Profile `v3.0.0` responsive mark |
 | `artesian-mark-mono.svg` | Tier B | `currentColor` monochrome template (`1.0` water ribbon, `0.88` anchor footing, `0.58` concrete spillway mass) |
-| `artesian-hero-light.svg` / `artesian-hero-dark.svg` | Tier B | GitHub README `<picture>` hero banners (`1200×280`, blueprint grid, faint elevation watermark, `v0.8.5` pill) |
-| `artesian-badges.svg` / `artesian-badges-dark.svg` | Tier B | Compact status pill strip (`704×28`, `v0.8.5` pill) |
-| `artesian-architecture.svg` / `artesian-architecture-dark.svg` | Tier B | Boundary-isolated 4-column architecture diagram (`1080×390`, Spillway Profile header mark, Hybrid Vector + GraphRAG, `v0.8.5`) |
-| `aquifer-labs-family.svg` | Tier B | Sibling lockup: `Aquifer Labs` parent + `Artesian` Spillway Profile (`v0.8.5`) + `Arisoo` Han River S-estuary (`v0.5.4`) |
+| `artesian-hero-light.svg` / `artesian-hero-dark.svg` | Tier B | GitHub README `<picture>` hero banners (`1200×280`, blueprint grid, faint elevation watermark, `v0.8.6` pill) |
+| `artesian-badges.svg` / `artesian-badges-dark.svg` | Tier B | Compact status pill strip (`704×28`, `v0.8.6` pill) |
+| `artesian-architecture.svg` / `artesian-architecture-dark.svg` | Tier B | Boundary-isolated 4-column architecture diagram (`1080×390`, Spillway Profile header mark, Hybrid Vector + GraphRAG, `v0.8.6`) |
+| `aquifer-labs-family.svg` | Tier B | Sibling lockup: `Aquifer Labs` parent + `Artesian` Spillway Profile (`v0.8.6`) + `Arisoo` Han River S-estuary (`v0.5.4`) |
 | `social-og-light.png` / `social-og-dark.png` | Tier A/B | `1200×630` Open Graph launch cards featuring Swiss editorial frame, version pill (rendered at `v0.8.2`), and right Spillway Profile elevation plate |
 | `tokens.css` | Tokens | Canonical CSS custom properties (`:root`, `[data-theme="dark"]`, `prefers-color-scheme: dark`) — zero violet/purple/indigo/lavender |
 
@@ -94,7 +94,7 @@ All ratios below were computed using the WCAG 2.2 relative luminance formula (`s
 | `water-start` (`cerulean` UI) / `bg` | `#0B7FA0` | `#F6F5F1` | **4.22:1** | 1.4.11 UI |
 | `water-start` (`cerulean` UI) / `surface` | `#0B7FA0` | `#ECEAE3` | **3.83:1** | 1.4.11 UI |
 | `water-end` *(tip highlight / large formats only)* | `#1FAAC7` | `#F6F5F1` | **2.52:1** | Tip-only |
-| `v0.8.5` pill text / bg | `#075E78` | `#E1F1F5` | **6.28:1** | AA |
+| `v0.8.6` pill text / bg | `#075E78` | `#E1F1F5` | **6.28:1** | AA |
 | `accent-contrast` / `water-deep` | `#FFFFFF` | `#096D8C` | **5.87:1** | AA |
 
 ### Dark Mode (`#111315` basalt ground, `#191D20` surface)
@@ -111,7 +111,7 @@ All ratios below were computed using the WCAG 2.2 relative luminance formula (`s
 | `water-start` (`cerulean`) / `bg` | `#25B8D9` | `#111315` | **7.92:1** | AAA |
 | `water-start` (`cerulean`) / `surface` | `#25B8D9` | `#191D20` | **7.22:1** | AAA |
 | `water-end` / `bg` | `#6FE0F2` | `#111315` | **12.08:1** | AAA |
-| `v0.8.5` pill text / bg | `#82E6F5` | `#0F2B34` | **10.31:1** | AAA |
+| `v0.8.6` pill text / bg | `#82E6F5` | `#0F2B34` | **10.31:1** | AAA |
 | `accent-contrast` / `water-start` | `#082028` | `#25B8D9` | **7.16:1** | AAA |
 
 ### Semantic Memory Tier Chips (`T0`–`T4`)
