@@ -13234,9 +13234,22 @@ mod tests {
         server
             .apply_piggyback_used_ids(&slot, Some(&ids), Some("proj-a"), None, None)
             .await;
-        assert_eq!(backend.get_node("bare-node").await.unwrap().unwrap().useful_count, 2);
         assert_eq!(
-            backend.get_node("node:pref-node").await.unwrap().unwrap().useful_count,
+            backend
+                .get_node("bare-node")
+                .await
+                .unwrap()
+                .unwrap()
+                .useful_count,
+            2
+        );
+        assert_eq!(
+            backend
+                .get_node("node:pref-node")
+                .await
+                .unwrap()
+                .unwrap()
+                .useful_count,
             2
         );
     }

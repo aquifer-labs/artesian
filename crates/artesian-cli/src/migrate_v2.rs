@@ -201,7 +201,8 @@ struct CompatSentinelPayload {
 }
 
 fn is_expected_dense_params(obj: &Map<String, Value>) -> bool {
-    let size_ok = obj.get("size").and_then(Value::as_u64) == Some(PINNED_FASTEMBED_DIMENSIONS as u64);
+    let size_ok =
+        obj.get("size").and_then(Value::as_u64) == Some(PINNED_FASTEMBED_DIMENSIONS as u64);
     let dist_ok = obj
         .get("distance")
         .and_then(Value::as_str)
@@ -209,7 +210,9 @@ fn is_expected_dense_params(obj: &Map<String, Value>) -> bool {
     size_ok && dist_ok
 }
 
-fn classify_compat_vector_layout(vectors: Option<&Value>) -> std::result::Result<CompatVectorLayout, String> {
+fn classify_compat_vector_layout(
+    vectors: Option<&Value>,
+) -> std::result::Result<CompatVectorLayout, String> {
     let Some(obj) = vectors.and_then(Value::as_object) else {
         return Err("collection vector schema is missing or non-object".to_string());
     };
@@ -268,7 +271,10 @@ const FLAT_LEGACY_NOTE: &str = "flat single-owner legacy projects use a bare `pr
 fn strict_violation_summary(report: &MigrationRunReport) -> Option<String> {
     let mut violations = Vec::new();
     for c in &report.collections {
-        let unresolved_missing = c.missing_indexes.len().saturating_sub(c.created_indexes.len());
+        let unresolved_missing = c
+            .missing_indexes
+            .len()
+            .saturating_sub(c.created_indexes.len());
         let ambiguous = c.tenant_partition_ambiguous.len();
         let mismatched = c.mismatched_indexes.len();
         let invalid_v2_ext = c.skipped_invalid_v2_ext.len();
@@ -279,7 +285,8 @@ fn strict_violation_summary(report: &MigrationRunReport) -> Option<String> {
             ));
         }
     }
-    (!violations.is_empty()).then(|| format!("migrate-v2 --strict failed: {}", violations.join(", ")))
+    (!violations.is_empty())
+        .then(|| format!("migrate-v2 --strict failed: {}", violations.join(", ")))
 }
 
 pub fn qdrant_native_field(field: &str) -> &str {
@@ -854,7 +861,8 @@ async fn migrate_collection(
     // 1. Audit and (in --apply mode) provision missing REQUIRED_PAYLOAD_INDEXES.
     let (schema, vectors_config) =
         get_collection_info(client, base_url, collection, api_key).await?;
-    report.compat_present = check_compat_point_present(client, base_url, collection, api_key).await?;
+    report.compat_present =
+        check_compat_point_present(client, base_url, collection, api_key).await?;
     for req_field in REQUIRED_PAYLOAD_INDEXES {
         let native = qdrant_native_field(req_field);
         let expected = expected_schema_type(native);

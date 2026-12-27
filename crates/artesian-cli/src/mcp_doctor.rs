@@ -1841,7 +1841,10 @@ fn classify_qdrant_probe_error(display_url: &str, err: reqwest::Error) -> String
     if err.is_timeout() {
         format!("{display_url} timed out: {}", err.without_url())
     } else if err.is_connect() {
-        format!("{display_url} connection refused/unreachable: {}", err.without_url())
+        format!(
+            "{display_url} connection refused/unreachable: {}",
+            err.without_url()
+        )
     } else {
         format!("{display_url} unreachable: {}", err.without_url())
     }
@@ -3500,15 +3503,24 @@ mod tests {
 
     #[test]
     fn classify_qdrant_probe_status_distinguishes_auth_rejection() {
-        let m401 = classify_qdrant_probe_status("http://127.0.0.1:6333/healthz", reqwest::StatusCode::UNAUTHORIZED);
+        let m401 = classify_qdrant_probe_status(
+            "http://127.0.0.1:6333/healthz",
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
         assert!(m401.contains("rejected authentication"), "{m401}");
         assert!(m401.contains("401"), "{m401}");
 
-        let m403 = classify_qdrant_probe_status("http://127.0.0.1:6333/healthz", reqwest::StatusCode::FORBIDDEN);
+        let m403 = classify_qdrant_probe_status(
+            "http://127.0.0.1:6333/healthz",
+            reqwest::StatusCode::FORBIDDEN,
+        );
         assert!(m403.contains("rejected authentication"), "{m403}");
         assert!(m403.contains("403"), "{m403}");
 
-        let m500 = classify_qdrant_probe_status("http://127.0.0.1:6333/healthz", reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        let m500 = classify_qdrant_probe_status(
+            "http://127.0.0.1:6333/healthz",
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        );
         assert!(!m500.contains("authentication"), "{m500}");
         assert!(m500.contains("500"), "{m500}");
     }
@@ -3549,15 +3561,20 @@ mod tests {
                 .await;
         server.join().unwrap();
         assert!(
-            findings.iter().any(|(lvl, msg, _)| *lvl == Level::Ok && msg.contains("reachable")),
+            findings
+                .iter()
+                .any(|(lvl, msg, _)| *lvl == Level::Ok && msg.contains("reachable")),
             "{findings:?}"
         );
         assert!(
-            findings.iter().any(|(lvl, msg, _)| *lvl == Level::Warn && msg.contains("metadata.artesian_revision_group")),
+            findings.iter().any(|(lvl, msg, _)| *lvl == Level::Warn
+                && msg.contains("metadata.artesian_revision_group")),
             "{findings:?}"
         );
         assert!(
-            findings.iter().any(|(lvl, msg, _)| *lvl == Level::Warn && msg.contains("__artesian_compat")),
+            findings
+                .iter()
+                .any(|(lvl, msg, _)| *lvl == Level::Warn && msg.contains("__artesian_compat")),
             "{findings:?}"
         );
 

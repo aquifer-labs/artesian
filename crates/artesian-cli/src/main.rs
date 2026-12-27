@@ -3408,7 +3408,11 @@ async fn doctor(
     println!("artesian doctor (v{})", env!("CARGO_PKG_VERSION"));
     println!("[binary]");
     if let Ok(exe) = env::current_exe() {
-        println!("  exe:     {} (v{})", exe.display(), env!("CARGO_PKG_VERSION"));
+        println!(
+            "  exe:     {} (v{})",
+            exe.display(),
+            env!("CARGO_PKG_VERSION")
+        );
     }
 
     let explicit = config_path.is_some();
