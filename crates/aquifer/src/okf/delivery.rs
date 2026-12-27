@@ -475,6 +475,9 @@ fn content_revision(record: &MemoryRecord) -> MemoryResult<Checksum> {
     let mut record = normalized(record);
     // The receipt compares and journals lifecycle independently. Keep the content
     // checksum stable so a lifecycle-only change can replace the managed file.
+    record
+        .metadata
+        .remove(crate::v2_ext::LIFECYCLE_STATE_METADATA_KEY);
     if record.state == MemoryState::Retracted {
         record.state = MemoryState::Active;
         record.metadata.remove("retracted_at");

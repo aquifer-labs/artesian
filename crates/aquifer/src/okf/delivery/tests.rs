@@ -287,24 +287,36 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
     fragmented.node_id = Some("fragmented-procedure".into());
     backend.store(fragmented).await.unwrap();
 
+    // Upsert one incomplete orphan chunk so delivery still proves partial chunk groups are skipped.
+    let mut orphan = StoreMemory::atom("Synthetic incomplete orphan fragment.");
+    orphan.project = Some("team".into());
+    orphan.node_id = Some("orphan-fragmented-0".into());
+    orphan
+        .metadata
+        .insert("parent_node".into(), "orphan-fragmented".into());
+    orphan.metadata.insert("chunk_index".into(), "0".into());
+    orphan.metadata.insert("chunk_count".into(), "3".into());
+    let orphan_record = backend.store(orphan).await.unwrap();
+    let _ = orphan_record;
+
     let run = |dry| deliver_qdrant_okf(&store, &collection, "team", &destination, &journal, dry);
     let unavailable = run(false).await.unwrap();
     assert!(unavailable.unavailable.is_some());
-    assert_eq!(unavailable.pending, 2);
-    assert!(unavailable.skipped_chunk_parents["fragmented-procedure"] > 1);
+    assert_eq!(unavailable.pending, 3);
+    assert_eq!(unavailable.skipped_chunk_parents["orphan-fragmented"], 1);
     assert_eq!(
         unavailable.skipped["chunk"],
-        unavailable.skipped_chunk_parents["fragmented-procedure"]
+        unavailable.skipped_chunk_parents["orphan-fragmented"]
     );
     assert!(!journal.exists());
     fs::create_dir(&destination).unwrap();
     let dry = run(true).await.unwrap();
-    assert_eq!((dry.pending, dry.delivered), (2, 0));
+    assert_eq!((dry.pending, dry.delivered), (3, 0));
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
     assert!(!journal.exists());
 
     let delivered = run(false).await.unwrap();
-    assert_eq!((delivered.pending, delivered.delivered), (0, 2));
+    assert_eq!((delivered.pending, delivered.delivered), (0, 3));
     let stage = OkfBackend::new(&destination);
     let staged = stage.get_node(original.id.as_str()).await.unwrap().unwrap();
     assert_eq!(staged.content, original.content);
@@ -330,7 +342,7 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
     assert_eq!(conflict.conflicting.len(), 1, "{conflict:?}");
     assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     fs::write(&path, valid).unwrap();
-    assert_eq!(run(false).await.unwrap().delivered, 2);
+    assert_eq!(run(false).await.unwrap().delivered, 3);
     let withdrawn = stage.get_node(original.id.as_str()).await.unwrap().unwrap();
     assert_eq!(withdrawn.state, MemoryState::Retracted);
     assert_eq!(withdrawn.content, original.content);
@@ -360,11 +372,11 @@ async fn live_qdrant_delivery_recovers_committed_writes_and_retractions() {
             false,
         )
     };
-    assert_eq!(catch_up().await.unwrap().pending, 2);
+    assert_eq!(catch_up().await.unwrap().pending, 3);
     fs::create_dir(&restored_destination).unwrap();
     let (one, two) = tokio::join!(catch_up(), catch_up());
     for delivery in [one.unwrap(), two.unwrap()] {
-        assert_eq!((delivery.pending, delivery.delivered), (0, 2));
+        assert_eq!((delivery.pending, delivery.delivered), (0, 3));
         assert!(delivery.conflicting.is_empty());
     }
     let restored = OkfBackend::new(&restored_destination);
