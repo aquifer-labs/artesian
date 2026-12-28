@@ -57,6 +57,11 @@ const EMBEDDED_PLUGIN_FILES: &[(&str, &str, bool)] = &[
         true,
     ),
     (
+        "bin/run-launcher.mjs",
+        include_str!("../../../../plugins/artesian/bin/run-launcher.mjs"),
+        false,
+    ),
+    (
         "hooks.json",
         include_str!("../../../../plugins/artesian/hooks.json"),
         false,
@@ -100,7 +105,10 @@ const PLUGIN_SYNC_ASSET_PATHS: &[&str] = &[
     ".codex-plugin/plugin.json",
     "assets/logo.svg",
     "hooks.json",
+    "mcp.json",
+    "mcp_config.json",
     "bin/artesian-mcp",
+    "bin/run-launcher.mjs",
 ];
 
 fn unique_tmp_path(path: &Path) -> PathBuf {
@@ -1155,6 +1163,46 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(plugin.join("hooks.json")).unwrap()).unwrap();
         assert!(hooks.get("artesian-memory").is_some());
         assert!(hooks.get("hooks").is_none());
+        let expected_launcher = include_str!("../../../../plugins/artesian/bin/run-launcher.mjs");
+        assert_eq!(
+            fs::read_to_string(plugin.join("bin/run-launcher.mjs")).unwrap(),
+            expected_launcher
+        );
+    }
+
+    #[test]
+    fn embedded_plugin_json_bin_references_are_all_embedded() {
+        let embedded_paths: BTreeSet<&str> = EMBEDDED_PLUGIN_FILES
+            .iter()
+            .map(|(rel, _, _)| *rel)
+            .collect();
+        let mut checked = 0usize;
+        for (rel, content, _) in EMBEDDED_PLUGIN_FILES {
+            if !rel.ends_with(".json") {
+                continue;
+            }
+            let mut rest = *content;
+            while let Some(idx) = rest.find("bin/") {
+                let after = &rest[idx + 4..];
+                let end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+                    .unwrap_or(after.len());
+                let name = &after[..end];
+                if !name.is_empty() {
+                    let target = format!("bin/{name}");
+                    assert!(
+                        embedded_paths.contains(target.as_str()),
+                        "{rel} references {target}, which is missing from EMBEDDED_PLUGIN_FILES"
+                    );
+                    checked += 1;
+                }
+                rest = &after[end..];
+            }
+        }
+        assert!(
+            checked > 0,
+            "expected at least one bin/ reference in embedded plugin JSONs"
+        );
     }
 
     #[test]

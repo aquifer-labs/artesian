@@ -1645,6 +1645,24 @@ pub(crate) fn validate_plugin_bundle(plugin_dir: &Path) -> Vec<String> {
         }
     }
 
+    let references_run_launcher = ["mcp_config.json", "mcp.json", "hooks.json"]
+        .into_iter()
+        .any(|rel| {
+            read_regular_plugin_file(plugin_dir, rel)
+                .is_ok_and(|text| text.contains("run-launcher.mjs"))
+        });
+    if references_run_launcher {
+        match check_regular_plugin_file(plugin_dir, "bin/run-launcher.mjs") {
+            Ok(_) => {}
+            Err(PluginFileReadError::NotFound) => {
+                issues.push("missing bin/run-launcher.mjs launcher".to_string());
+            }
+            Err(PluginFileReadError::UnsafeOrUnreadable(msg)) => {
+                issues.push(msg);
+            }
+        }
+    }
+
     issues
 }
 
@@ -3470,6 +3488,45 @@ approval_mode = "approve"
                 .any(|i| i.contains("missing plugin markdown file: skills/artesian-setup/SKILL.md")),
             "{missing:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_plugin_bundle_requires_run_launcher_when_referenced() {
+        let dir = tempdir();
+        let plugin = dir.join("artesian");
+        fs::create_dir_all(plugin.join("rules")).unwrap();
+        fs::create_dir_all(plugin.join("skills/artesian-setup")).unwrap();
+        fs::create_dir_all(plugin.join("bin")).unwrap();
+        fs::write(
+            plugin.join("plugin.json"),
+            r#"{"name":"artesian","version":"0.9.1"}"#,
+        )
+        .unwrap();
+        fs::write(plugin.join("rules/artesian-memory.md"), "# Rules\n").unwrap();
+        fs::write(plugin.join("skills/artesian-setup/SKILL.md"), "# Setup\n").unwrap();
+        fs::write(
+            plugin.join("hooks.json"),
+            r#"{"artesian-memory":{"SessionStart":[{"type":"command","command":"node bin/run-launcher.mjs artesian hooks antigravity session-start"}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugin.join("mcp_config.json"),
+            r#"{"mcpServers":{"artesian-memory":{"command":"node","args":["${PLUGIN_ROOT}/bin/run-launcher.mjs","artesian-mcp"]}}}"#,
+        )
+        .unwrap();
+        fs::write(plugin.join("bin/artesian-mcp"), "VERSION = \"0.9.1\"\n").unwrap();
+
+        let missing = validate_plugin_bundle(&plugin);
+        assert!(
+            missing.iter().any(|i| i.contains("bin/run-launcher.mjs")),
+            "expected missing run-launcher.mjs issue, got {missing:?}"
+        );
+
+        fs::write(plugin.join("bin/run-launcher.mjs"), "// launcher\n").unwrap();
+        let present = validate_plugin_bundle(&plugin);
+        assert!(present.is_empty(), "expected 0 issues, got {present:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }
