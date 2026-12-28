@@ -971,7 +971,7 @@ fn round_one(value: f64) -> f64 {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from)
+    artesian_pal::home_dir()
 }
 
 #[cfg(test)]

@@ -518,6 +518,10 @@ def main(args=()):
 def exec_cli(args=()):
     if not is_windows():
         os.umask(0o077)
+    if not os.environ.get("ARTESIAN_CONFIG"):
+        default_cfg = default_config_home(Path.home()) / "artesian/artesian.toml"
+        if default_cfg.is_file():
+            os.environ["ARTESIAN_CONFIG"] = str(default_cfg)
     binary, _version, source = resolve_binary(prepare=False)
     if is_windows():
         sys.exit(subprocess.call([str(binary), *args]))

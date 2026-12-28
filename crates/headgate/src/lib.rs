@@ -72,7 +72,7 @@ pub use position::{
 pub use recall::{MemoryRecallStore, RecallItem, RecallStore, StaticRecallStore};
 pub use savings::{
     ARTESIAN_STATS_DIR_ENV, HarnessTelemetry, JudgeCostSavings, JudgeTokenCost, OpSavings,
-    SessionTelemetry, TELEMETRY_V2_LOG, TELEMETRY_V2_ROLLUP, TELEMETRY_V2_VERSION,
+    SessionTelemetry, SkipReason, TELEMETRY_V2_LOG, TELEMETRY_V2_ROLLUP, TELEMETRY_V2_VERSION,
     TelemetryEventKind, TelemetryV2Entry, TelemetryV2Rollup, TokenSavingsEntry,
     TokenSavingsMetadata, TokenSavingsRollup, XDG_STATE_HOME_ENV, compute_recall_to_use_ratio,
     detect_harness, hash_session_id, load_savings_rollup, load_savings_rollup_for_collection,

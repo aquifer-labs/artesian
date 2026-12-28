@@ -262,15 +262,11 @@ fn resolve_lock_dir_with(
     {
         return local.join("artesian").join("locks");
     }
-    let home = env_var("HOME")
+    let home = env_var("ARTESIAN_HOME")
+        .or_else(|| env_var("HOME"))
+        .or_else(|| env_var("USERPROFILE"))
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    #[cfg(not(unix))]
-    let home = home.or_else(|| {
-        env_var("USERPROFILE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    });
     if let Some(home) = home.or_else(home_dir).filter(|path| path.is_absolute()) {
         return home.join(".cache").join("artesian").join("locks");
     }

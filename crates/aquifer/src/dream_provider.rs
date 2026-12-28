@@ -384,8 +384,12 @@ pub fn run_configured_dream(
             } else {
                 filter_24h_delta(records, config.now)
             };
+            let endpoint_label = config
+                .llm_endpoint
+                .as_deref()
+                .unwrap_or(DEFAULT_LOCAL_LLM_ENDPOINTS[0]);
             full.fallback_reason = Some(format!(
-                "hybrid pass: full_sweep={} delta_24h={}",
+                "hybrid pass: full_sweep={} delta_24h={} endpoint={endpoint_label}",
                 records.len(),
                 delta_records.len()
             ));

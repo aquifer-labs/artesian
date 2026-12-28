@@ -496,6 +496,10 @@ pub struct MemoryQuery {
     pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// When `true`, maintenance scans (`upkeep`) traverse all projects inside the collection
+    /// instead of defaulting `project: None` to `"shared"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_projects: bool,
     /// Require this exact knowledge layer; unclassified records do not match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_kind: Option<RecordKind>,
@@ -547,6 +551,7 @@ impl MemoryQuery {
             task_id: None,
             user_id: None,
             project: None,
+            all_projects: false,
             record_kind: None,
             include_archived: false,
             include_retracted: false,

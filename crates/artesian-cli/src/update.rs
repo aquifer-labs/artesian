@@ -33,7 +33,7 @@ pub(crate) fn update(restart_stale: bool, report_only: bool, skip_brew: bool) ->
     let cache = env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+        .or_else(|| artesian_pal::home_dir().map(|home| home.join(".cache")));
     let brew = BrewInstall::detect();
     let before = (!report_only && !skip_brew && brew.is_some())
         .then(|| ReleaseCatalog::read(brew.as_ref(), None));

@@ -207,14 +207,20 @@ fn resolve_plugin_toolset(
     if let Some(toolset) = cli.map(PluginToolset::from).or(config) {
         return Ok(toolset);
     }
-    let config_home = env::var_os("XDG_CONFIG_HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".config")));
-    let Some(config_home) = config_home else {
+    let config_candidates = artesian_pal::PlatformDefaults::config_search_paths(None);
+    let Some(toolset_path) = config_candidates
+        .iter()
+        .find_map(|p| p.parent().map(|d| d.join("plugin-toolset")))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            config_candidates
+                .first()
+                .and_then(|p| p.parent().map(|d| d.join("plugin-toolset")))
+        })
+    else {
         return Ok(PluginToolset::default());
     };
-    let path = config_home.join("artesian/plugin-toolset");
+    let path = toolset_path;
     let expected = || {
         format!(
             "expected minimal, core, memory, or full in {}",

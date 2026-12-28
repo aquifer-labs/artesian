@@ -509,6 +509,7 @@ pub async fn run_upkeep<B: MemoryBackend + ?Sized>(
     let result: MemoryResult<()> = async {
         let mut query = MemoryQuery::new("");
         query.project = options.project.clone();
+        query.all_projects = options.project.is_none();
         query.track_access = Some(false);
         let mut all_records: Vec<_> = backend
             .scan_scoped_records(query, UPKEEP_BATCH_SIZE)
@@ -594,14 +595,14 @@ pub async fn run_upkeep<B: MemoryBackend + ?Sized>(
             }
 
             if let Some(root) = options.headwater_root.as_deref() {
-                let dream_opts = DreamOptions {
-                    diary: true,
-                    ..DreamOptions::default()
-                };
-                match dream(&records, &dream_opts, None) {
-                    Ok(dream_res) => {
-                        report.dream_entries = dream_res.entries.len();
-                        if !options.dry_run && effective_mode != UpkeepEvictMode::DryRun {
+                if !options.dry_run && effective_mode != UpkeepEvictMode::DryRun {
+                    let dream_opts = DreamOptions {
+                        diary: true,
+                        ..DreamOptions::default()
+                    };
+                    match dream(&records, &dream_opts, None) {
+                        Ok(dream_res) => {
+                            report.dream_entries = dream_res.entries.len();
                             let upkeep_dir = root.join("upkeep");
                             fs::create_dir_all(&upkeep_dir)?;
                             let stamp = format!(
@@ -630,10 +631,12 @@ pub async fn run_upkeep<B: MemoryBackend + ?Sized>(
                             );
                             fs::rename(&stage_dir, &final_dir)?;
                         }
+                        Err(err) => {
+                            report.notes.push(format!("dream skipped: {err}"));
+                        }
                     }
-                    Err(err) => {
-                        report.notes.push(format!("dream skipped: {err}"));
-                    }
+                } else {
+                    report.dream_entries = provider_out.claims.len();
                 }
             } else {
                 report.dream_entries = provider_out.claims.len();
@@ -662,6 +665,7 @@ pub async fn run_upkeep<B: MemoryBackend + ?Sized>(
 
             let mut session_query = MemoryQuery::new("");
             session_query.project = options.project.clone();
+            session_query.all_projects = options.project.is_none();
             session_query.tags = vec![SESSION_RECORD_TAG.into()];
             session_query.track_access = Some(false);
             let session_records: Vec<_> = backend
@@ -886,6 +890,56 @@ mod tests {
             MemoryState::Active
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upkeep_without_project_scans_across_all_projects() {
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-upkeep-all-proj-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let backend = FilesBackend::new(&dir);
+        for (id, proj) in [
+            ("n-alpha", "proj-alpha"),
+            ("n-beta", "proj-beta"),
+            ("n-shared", "shared"),
+        ] {
+            let mut mem = StoreMemory::atom(format!("durable record for {proj} project"));
+            mem.node_id = Some(id.into());
+            mem.project = Some(proj.into());
+            backend.store(mem).await.expect("store");
+        }
+        let policy = UpkeepPolicy {
+            enabled: true,
+            run_dream: true,
+            run_consolidate: false,
+            run_evict: false,
+            ..UpkeepPolicy::default()
+        };
+        let out = run_upkeep(
+            &backend,
+            &policy,
+            &dir.join(UPKEEP_STATE_FILE),
+            UpkeepRunOptions {
+                collection: "multi".into(),
+                project: None,
+                dry_run: true,
+                force: true,
+                lock_root: Some(dir.join("locks")),
+                ..UpkeepRunOptions::default()
+            },
+        )
+        .await
+        .expect("upkeep");
+        let report = out.state.last_report.expect("report");
+        assert_eq!(
+            report.records_scanned, 3,
+            "upkeep with project=None must scan all projects, not only 'shared'"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

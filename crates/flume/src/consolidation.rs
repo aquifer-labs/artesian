@@ -87,7 +87,7 @@ pub struct HarvestConfig {
 impl Default for HarvestConfig {
     fn default() -> Self {
         Self {
-            home_dir: std::env::var_os("HOME").map(PathBuf::from),
+            home_dir: artesian_pal::home_dir(),
             claude_history_path: None,
             codex_session_roots: Vec::new(),
             max_ocf_sessions: 128,

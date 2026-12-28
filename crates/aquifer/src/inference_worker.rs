@@ -513,8 +513,7 @@ fn spawn_worker(dir: &Path) -> io::Result<()> {
     if let Some((name, path)) = cache {
         cmd.env(name, path);
     } else {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
+        let home = artesian_pal::home_dir()
             .filter(|p| p.is_absolute())
             .ok_or_else(|| invalid("inference worker requires HOME or an absolute model cache"))?;
         let base = home.join(".cache/artesian");

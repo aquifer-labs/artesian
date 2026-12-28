@@ -18,10 +18,19 @@ use crate::{
 /// Render Windows Task Scheduler XML (`StartWhenAvailable=true`, `Priority=7`).
 pub fn render_windows_task_xml(spec: &SchedulerSpec) -> io::Result<String> {
     let (hour, minute) = SchedulerSpec::parse_schedule_time(&spec.schedule_time)?;
-    let cmd = xml_escape(&spec.program.display().to_string());
-    let args = xml_escape(&spec.args.join(" "));
+    let cmd = xml_escape(&crate::quote_windows_arg(
+        &spec.program.display().to_string(),
+    ));
+    let args = xml_escape(
+        &spec
+            .args
+            .iter()
+            .map(|a| crate::quote_windows_arg(a))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <CalendarTrigger>

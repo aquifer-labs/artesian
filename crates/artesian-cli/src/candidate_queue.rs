@@ -104,10 +104,8 @@ pub(crate) fn resolve_queue_dir() -> Result<PathBuf> {
     {
         return Ok(PathBuf::from(xdg).join("artesian").join("candidates"));
     }
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .context("could not resolve home directory for candidate queue")?;
+    let home =
+        artesian_pal::home_dir().context("could not resolve home directory for candidate queue")?;
     Ok(home.join(".artesian").join("candidates"))
 }
 

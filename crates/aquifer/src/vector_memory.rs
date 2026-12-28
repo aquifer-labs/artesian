@@ -5832,7 +5832,9 @@ fn recall_filter(query: &MemoryQuery) -> Filter {
                 .collect(),
         });
     }
-    filter.add_project_union(query.effective_project());
+    if !query.all_projects {
+        filter.add_project_union(query.effective_project());
+    }
     filter.must.push(FilterCondition::Exists {
         field: "metadata.needs_revalidation".into(),
     });

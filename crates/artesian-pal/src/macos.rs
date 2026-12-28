@@ -24,6 +24,14 @@ pub fn launch_agent_path() -> io::Result<PathBuf> {
 
 /// Render a deterministic `launchd` property list for background upkeep.
 pub fn render_launchd_plist(spec: &SchedulerSpec) -> io::Result<String> {
+    render_launchd_plist_with_env(spec, &crate::scheduler_env_vars())
+}
+
+/// Render a `launchd` plist with explicit environment variables forwarded.
+pub fn render_launchd_plist_with_env(
+    spec: &SchedulerSpec,
+    env_vars: &[(String, String)],
+) -> io::Result<String> {
     let (hour, minute) = SchedulerSpec::parse_schedule_time(&spec.schedule_time)?;
     let mut program_args = String::new();
     program_args.push_str(&format!(
@@ -33,6 +41,20 @@ pub fn render_launchd_plist(spec: &SchedulerSpec) -> io::Result<String> {
     for arg in &spec.args {
         program_args.push_str(&format!("    <string>{}</string>\n", xml_escape(arg)));
     }
+    let env_block = if env_vars.is_empty() {
+        String::new()
+    } else {
+        let mut block = String::from("  <key>EnvironmentVariables</key>\n  <dict>\n");
+        for (k, v) in env_vars {
+            block.push_str(&format!(
+                "    <key>{}</key>\n    <string>{}</string>\n",
+                xml_escape(k),
+                xml_escape(v)
+            ));
+        }
+        block.push_str("  </dict>\n");
+        block
+    };
     let stdout_log = xml_escape(&spec.log_dir.join("upkeep.stdout.log").display().to_string());
     let stderr_log = xml_escape(&spec.log_dir.join("upkeep.stderr.log").display().to_string());
     let label = xml_escape(&spec.label);
@@ -46,7 +68,7 @@ pub fn render_launchd_plist(spec: &SchedulerSpec) -> io::Result<String> {
   <key>ProgramArguments</key>
   <array>
 {program_args}  </array>
-  <key>StartCalendarInterval</key>
+{env_block}  <key>StartCalendarInterval</key>
   <dict>
     <key>Hour</key>
     <integer>{hour}</integer>

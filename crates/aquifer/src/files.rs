@@ -2785,7 +2785,7 @@ pub(crate) fn matches_tenancy_with_work_items(
             .is_none_or(|user_id| record.user_id.as_ref() == Some(user_id))
         && entity_ok
         && !record.metadata.contains_key("needs_revalidation")
-        && crate::scope::matches_project(record, query.effective_project())
+        && (query.all_projects || crate::scope::matches_project(record, query.effective_project()))
 }
 
 pub(crate) fn score_record(

@@ -102,6 +102,79 @@ impl PlatformDefaults {
     pub fn log_dir() -> Option<PathBuf> {
         Self::state_dir().map(|d| d.join("logs"))
     }
+
+    /// Canonical ordered config discovery search paths (excluding explicit `--config` and `$ARTESIAN_CONFIG`
+    /// which always win when present).
+    pub fn config_search_paths(cwd: Option<&Path>) -> Vec<PathBuf> {
+        let xdg_flatpak = non_empty_env("FLATPAK_XDG_CONFIG_HOME").map(PathBuf::from);
+        let xdg = non_empty_env("XDG_CONFIG_HOME").map(PathBuf::from);
+        let appdata = non_empty_env("APPDATA").map(PathBuf::from);
+        let home = home_dir();
+        Self::config_search_paths_with(
+            cwd,
+            xdg_flatpak.as_deref(),
+            xdg.as_deref(),
+            appdata.as_deref(),
+            home.as_deref(),
+        )
+    }
+
+    /// Pure cross-platform config search path builder (used directly by unit tests).
+    pub fn config_search_paths_with(
+        cwd: Option<&Path>,
+        flatpak_xdg_config_home: Option<&Path>,
+        xdg_config_home: Option<&Path>,
+        appdata: Option<&Path>,
+        home: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(start) = cwd {
+            for ancestor in start.ancestors() {
+                paths.push(ancestor.join("artesian.toml"));
+            }
+        }
+        if let Some(base) = flatpak_xdg_config_home.or(xdg_config_home) {
+            paths.push(base.join("artesian").join("artesian.toml"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(base) = appdata {
+                paths.push(base.join("artesian").join("artesian.toml"));
+            }
+            if let Some(h) = home {
+                paths.push(h.join(".config").join("artesian").join("artesian.toml"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = appdata;
+            if let Some(h) = home {
+                paths.push(h.join(".config").join("artesian").join("artesian.toml"));
+                paths.push(
+                    h.join("Library")
+                        .join("Application Support")
+                        .join("artesian")
+                        .join("artesian.toml"),
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = appdata;
+            if let Some(h) = home {
+                paths.push(h.join(".config").join("artesian").join("artesian.toml"));
+            }
+            paths.push(PathBuf::from("/etc/artesian/artesian.toml"));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = appdata;
+            if let Some(h) = home {
+                paths.push(h.join(".config").join("artesian").join("artesian.toml"));
+            }
+        }
+        paths
+    }
 }
 
 /// Configuration for installing an OS-native scheduled upkeep job.
@@ -351,10 +424,53 @@ pub(crate) fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
     env::var_os(name).filter(|v| !v.is_empty())
 }
 
-pub(crate) fn home_dir() -> Option<PathBuf> {
-    non_empty_env("HOME")
+/// Canonical cross-platform home directory resolution:
+/// `ARTESIAN_HOME` -> `HOME` -> `USERPROFILE`, skipping empty values.
+pub fn home_dir() -> Option<PathBuf> {
+    non_empty_env("ARTESIAN_HOME")
+        .or_else(|| non_empty_env("HOME"))
         .or_else(|| non_empty_env("USERPROFILE"))
         .map(PathBuf::from)
+}
+
+/// Environment variables forwarded into OS-native scheduler manifests (launchd / systemd).
+pub fn scheduler_env_vars() -> Vec<(String, String)> {
+    const KEYS: &[&str] = &[
+        "HOME",
+        "ARTESIAN_CONFIG",
+        "ARTESIAN_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    ];
+    let mut vars = Vec::new();
+    for key in KEYS {
+        if let Some(val) = non_empty_env(key) {
+            vars.push(((*key).to_string(), val.to_string_lossy().into_owned()));
+        }
+    }
+    vars
+}
+
+/// Quote a single systemd `ExecStart=` argument when it contains whitespace or quotes.
+pub fn quote_systemd_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return arg.to_string();
+    }
+    let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Quote a Windows command argument when it contains whitespace or quotes.
+pub fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        return arg.to_string();
+    }
+    let escaped = arg.replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 pub(crate) fn xml_escape(raw: &str) -> String {
@@ -525,28 +641,72 @@ mod tests {
 
     #[test]
     fn renders_all_three_os_scheduler_manifests() {
-        let spec = sample_spec();
+        let mut spec = sample_spec();
+        spec.args = vec![
+            "upkeep".into(),
+            "--config".into(),
+            "/Users/demo/My Config/artesian.toml".into(),
+        ];
 
-        let plist = macos::render_launchd_plist(&spec).expect("plist");
+        let plist = macos::render_launchd_plist_with_env(
+            &spec,
+            &[
+                ("HOME".into(), "/Users/demo".into()),
+                (
+                    "ARTESIAN_CONFIG".into(),
+                    "/Users/demo/My Config/artesian.toml".into(),
+                ),
+            ],
+        )
+        .expect("plist");
         assert!(plist.contains("io.aquiferlabs.artesian.upkeep"));
         assert!(plist.contains("<key>StartCalendarInterval</key>"));
         assert!(plist.contains("<integer>3</integer>"));
         assert!(plist.contains("<integer>30</integer>"));
         assert!(plist.contains("<string>Background</string>"));
         assert!(plist.contains("<key>LowPriorityIO</key>\n  <true/>"));
+        assert!(plist.contains("<key>EnvironmentVariables</key>"));
+        assert!(plist.contains("<key>ARTESIAN_CONFIG</key>"));
 
-        let service = linux::render_systemd_service(&spec);
+        let service = linux::render_systemd_service_with_env(
+            &spec,
+            &[(
+                "ARTESIAN_CONFIG".into(),
+                "/home/demo/My Config/artesian.toml".into(),
+            )],
+        );
         assert!(service.contains("Nice=15"));
         assert!(service.contains("IOSchedulingClass=idle"));
         assert!(service.contains("MemoryHigh=1024M"));
+        assert!(service.contains("\"/Users/demo/My Config/artesian.toml\""));
+        assert!(
+            service.contains("Environment=\"ARTESIAN_CONFIG=/home/demo/My Config/artesian.toml\"")
+        );
 
         let timer = linux::render_systemd_timer(&spec).expect("timer");
         assert!(timer.contains("Persistent=true"));
         assert!(timer.contains("OnCalendar=*-*-* 03:30:00"));
 
         let xml = windows::render_windows_task_xml(&spec).expect("xml");
+        assert!(xml.contains("encoding=\"UTF-8\""));
+        assert!(!xml.contains("encoding=\"UTF-16\""));
         assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
         assert!(xml.contains("<Priority>7</Priority>"));
+        assert!(xml.contains("&quot;/Users/demo/My Config/artesian.toml&quot;"));
+    }
+
+    #[test]
+    fn config_search_paths_follow_canonical_order() {
+        let paths = PlatformDefaults::config_search_paths_with(
+            Some(Path::new("/tmp/ws/sub")),
+            None,
+            Some(Path::new("/tmp/xdg")),
+            Some(Path::new("/tmp/appdata")),
+            Some(Path::new("/tmp/home")),
+        );
+        assert_eq!(paths[0], PathBuf::from("/tmp/ws/sub/artesian.toml"));
+        assert!(paths.contains(&PathBuf::from("/tmp/ws/artesian.toml")));
+        assert!(paths.contains(&PathBuf::from("/tmp/xdg/artesian/artesian.toml")));
     }
 
     #[test]

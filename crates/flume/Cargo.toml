@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 artesian-core = { path = "../artesian-core" }
+artesian-pal = { path = "../artesian-pal" }
 artesian-process-agent = { path = "../artesian-process-agent" }
 aquifer = { path = "../aquifer", default-features = false }
 chrono.workspace = true

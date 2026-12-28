@@ -4792,9 +4792,10 @@ impl MemoryServer {
             "memory.find",
             true,
         )?;
-        if query.text.trim().is_empty() && !query.has_explicit_filter() {
+        let allow_empty_sorted = query.sort_by.is_some() && !project.trim().is_empty();
+        if query.text.trim().is_empty() && !query.has_explicit_filter() && !allow_empty_sorted {
             return Err(ErrorData::invalid_params(
-                "memory.find requires a non-empty query or an explicit filter (node_id, node_ids, tags_all, tags_any, user_id, scope, agent_id, session_id, task_id, or record_kind)",
+                "memory.find requires a non-empty query, an explicit filter (node_id, node_ids, tags_all, tags_any, user_id, scope, agent_id, session_id, task_id, or record_kind), or sort_by with project",
                 None,
             ));
         }

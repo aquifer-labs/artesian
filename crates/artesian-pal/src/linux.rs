@@ -19,15 +19,33 @@ pub fn systemd_user_dir() -> io::Result<PathBuf> {
 }
 
 pub fn render_systemd_service(spec: &SchedulerSpec) -> String {
-    let mut exec = spec.program.display().to_string();
+    render_systemd_service_with_env(spec, &crate::scheduler_env_vars())
+}
+
+pub fn render_systemd_service_with_env(
+    spec: &SchedulerSpec,
+    env_vars: &[(String, String)],
+) -> String {
+    let mut exec = crate::quote_systemd_arg(&spec.program.display().to_string());
     for arg in &spec.args {
         exec.push(' ');
-        exec.push_str(arg);
+        exec.push_str(&crate::quote_systemd_arg(arg));
+    }
+    let mut env_lines = String::new();
+    for (k, v) in env_vars {
+        if k == "HOME" {
+            continue;
+        }
+        let pair = format!("{k}={v}");
+        env_lines.push_str(&format!(
+            "Environment={}\n",
+            crate::quote_systemd_arg(&pair)
+        ));
     }
     let mem_high = spec.memory_high_mb.max(256);
     format!(
         "[Unit]\nDescription=Artesian autonomous memory upkeep\n\n\
-[Service]\nType=oneshot\nExecStart={exec}\nNice=15\nIOSchedulingClass=idle\nMemoryHigh={mem_high}M\n"
+[Service]\nType=oneshot\n{env_lines}ExecStart={exec}\nNice=15\nIOSchedulingClass=idle\nMemoryHigh={mem_high}M\n"
     )
 }
 

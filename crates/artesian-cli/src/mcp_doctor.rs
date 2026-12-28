@@ -2593,6 +2593,15 @@ pub(crate) async fn run(cwd: &Path, explicit_config: Option<&Path>) -> Result<()
     )
     .await;
     check_stale_resume(cwd, &mut problems);
+    let rollup = crate::load_telemetry_v2_rollup();
+    if let Some(count) = rollup.by_skip_reason.get("fallback_empty_backend")
+        && *count > 0
+    {
+        println!(
+            "  [warn] telemetry: fallback_empty_backend={count} — hooks fell back to an empty local backend; verify ARTESIAN_CONFIG"
+        );
+        problems += 1;
+    }
 
     println!();
     if problems == 0 {

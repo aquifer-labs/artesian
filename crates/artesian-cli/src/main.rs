@@ -9713,21 +9713,14 @@ fn resolve_hook_config_path_with(
     {
         return explicit.to_path_buf();
     }
-    // 3. Nearest ancestor artesian.toml walking up from payload cwd.
-    if let Some(start) = cwd {
-        for ancestor in start.ancestors() {
-            let candidate = ancestor.join(DEFAULT_CONFIG);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    // 4. $XDG_CONFIG_HOME/artesian/artesian.toml or ~/.config/artesian/artesian.toml.
-    let config_home = xdg_config_home
-        .map(Path::to_path_buf)
-        .or_else(|| home.map(|h| h.join(".config")));
-    if let Some(base) = config_home {
-        let candidate = base.join("artesian").join(DEFAULT_CONFIG);
+    // 3-4. Canonical cross-platform config search paths via artesian-pal.
+    for candidate in artesian_pal::PlatformDefaults::config_search_paths_with(
+        cwd,
+        None,
+        xdg_config_home,
+        None,
+        home,
+    ) {
         if candidate.is_file() {
             return candidate;
         }
@@ -9951,6 +9944,15 @@ async fn upkeep_subcommand(sub: UpkeepSubcommand) -> Result<()> {
     match sub {
         UpkeepSubcommand::Schedule { action } => match action {
             UpkeepScheduleAction::Install { time, config, json } => {
+                let abs_config = fs::canonicalize(&config).unwrap_or_else(|_| {
+                    if config.is_absolute() {
+                        config
+                    } else {
+                        env::current_dir()
+                            .map(|cwd| cwd.join(&config))
+                            .unwrap_or(config)
+                    }
+                });
                 let program = env::current_exe().unwrap_or_else(|_| PathBuf::from("artesian"));
                 let log_dir = PlatformDefaults::log_dir().unwrap_or_else(env::temp_dir);
                 let spec = SchedulerSpec {
@@ -9958,7 +9960,7 @@ async fn upkeep_subcommand(sub: UpkeepSubcommand) -> Result<()> {
                     args: vec![
                         "upkeep".into(),
                         "--config".into(),
-                        config.display().to_string(),
+                        abs_config.display().to_string(),
                     ],
                     schedule_time: time,
                     label: PlatformDefaults::launch_agent_label().to_string(),
@@ -10582,10 +10584,7 @@ fn ensure_toml_table(document: &mut DocumentMut, key: &str) {
 }
 
 pub(crate) fn home_dir() -> Result<PathBuf> {
-    if let Some(home) = env::var_os("ARTESIAN_HOME").or_else(|| env::var_os("HOME")) {
-        return Ok(PathBuf::from(home));
-    }
-    bail!("HOME is not set")
+    artesian_pal::home_dir().context("HOME/USERPROFILE is not set")
 }
 
 fn zed_settings_path() -> Result<PathBuf> {
@@ -10775,6 +10774,22 @@ fn format_telemetry_v2_report(
         format_optional_ms(rollup.hook_latency_ms_p50),
         format_optional_ms(rollup.hook_latency_ms_p95)
     );
+    if !rollup.by_skip_reason.is_empty() {
+        let reasons: Vec<String> = rollup
+            .by_skip_reason
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let _ = writeln!(out, "  skip_reasons: {}", reasons.join(" "));
+    }
+    if let Some(count) = rollup.by_skip_reason.get("fallback_empty_backend")
+        && *count > 0
+    {
+        let _ = writeln!(
+            out,
+            "  WARNING: fallback_empty_backend={count} — hooks fell back to an empty local backend; check ARTESIAN_CONFIG / default config discovery"
+        );
+    }
     let _ = writeln!(
         out,
         "  tokens: returned={} baseline={} saved={}",

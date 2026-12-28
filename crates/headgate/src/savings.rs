@@ -154,6 +154,7 @@ pub struct TokenSavingsMetadata {
     pub embed_ms: Option<u64>,
     pub search_ms: Option<u64>,
     pub rerank_ms: Option<u64>,
+    pub skip_reason: Option<SkipReason>,
 }
 
 impl TokenSavingsMetadata {
@@ -234,6 +235,38 @@ impl TokenSavingsMetadata {
     pub fn with_rerank_ms(mut self, rerank_ms: u64) -> Self {
         self.rerank_ms = Some(rerank_ms);
         self
+    }
+
+    pub fn with_skip_reason(mut self, reason: SkipReason) -> Self {
+        self.skip_reason = Some(reason);
+        self
+    }
+}
+
+/// Structured reason explaining why a hook or recall event skipped/fell back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    Debounced,
+    Subagent,
+    TrivialAck,
+    NoHits,
+    NoRecalledMatch,
+    FallbackEmptyBackend,
+    Cooldown,
+}
+
+impl SkipReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debounced => "debounced",
+            Self::Subagent => "subagent",
+            Self::TrivialAck => "trivial_ack",
+            Self::NoHits => "no_hits",
+            Self::NoRecalledMatch => "no_recalled_match",
+            Self::FallbackEmptyBackend => "fallback_empty_backend",
+            Self::Cooldown => "cooldown",
+        }
     }
 }
 
@@ -471,6 +504,8 @@ pub struct TelemetryV2Entry {
     pub search_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<SkipReason>,
 }
 
 /// Per-harness aggregate inside `telemetry_v2.json`.
@@ -549,6 +584,8 @@ pub struct TelemetryV2Rollup {
     pub by_session: std::collections::BTreeMap<String, SessionTelemetry>,
     #[serde(default)]
     pub by_op: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub by_skip_reason: std::collections::BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_ts: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -578,6 +615,7 @@ impl Default for TelemetryV2Rollup {
             by_harness: std::collections::BTreeMap::new(),
             by_session: std::collections::BTreeMap::new(),
             by_op: std::collections::BTreeMap::new(),
+            by_skip_reason: std::collections::BTreeMap::new(),
             first_ts: None,
             last_ts: None,
         }
@@ -758,6 +796,7 @@ fn build_telemetry_v2_entry(
         embed_ms: metadata.embed_ms,
         search_ms: metadata.search_ms,
         rerank_ms: metadata.rerank_ms,
+        skip_reason: metadata.skip_reason,
     }
 }
 
@@ -799,6 +838,12 @@ fn apply_v2_entry_to_rollup(rollup: &mut TelemetryV2Rollup, entry: &TelemetryV2E
     }
     rollup.last_ts = Some(entry.ts);
     *rollup.by_op.entry(entry.op.clone()).or_insert(0) += 1;
+    if let Some(reason) = entry.skip_reason {
+        *rollup
+            .by_skip_reason
+            .entry(reason.as_str().to_owned())
+            .or_insert(0) += 1;
+    }
 
     let has_hits = entry.hits_count.is_some_and(|h| h > 0);
     match entry.kind {
@@ -2132,5 +2177,30 @@ mod tests {
 
         let fallback = detect_harness_from(|_| None, |_| false);
         assert_eq!(fallback, "unknown");
+    }
+
+    #[test]
+    fn skip_reason_tracks_fallback_empty_backend_in_rollup() {
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-skip-reason-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let meta = TokenSavingsMetadata::default()
+            .with_harness("codex")
+            .with_event_kind(TelemetryEventKind::HookSkipped)
+            .with_skip_reason(SkipReason::FallbackEmptyBackend);
+        let entry = build_telemetry_v2_entry(&dir, Utc::now(), "hook.start", "hooks", 0, 0, &meta);
+        assert_eq!(entry.skip_reason, Some(SkipReason::FallbackEmptyBackend));
+        let mut rollup = TelemetryV2Rollup::default();
+        apply_v2_entry_to_rollup(&mut rollup, &entry);
+        assert_eq!(
+            rollup.by_skip_reason.get("fallback_empty_backend"),
+            Some(&1)
+        );
+        assert_eq!(rollup.hook_skipped, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

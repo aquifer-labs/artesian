@@ -139,10 +139,11 @@ pub fn is_pre_init_notification(error: &anyhow::Error) -> bool {
 }
 
 fn default_log_path() -> Option<PathBuf> {
-    let home = resolve_home_dir_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))?;
+    let home = artesian_pal::home_dir()?;
     default_log_path_under(&home)
 }
 
+#[cfg(test)]
 fn resolve_home_dir_from(
     home: Option<std::ffi::OsString>,
     userprofile: Option<std::ffi::OsString>,
