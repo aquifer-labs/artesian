@@ -2256,6 +2256,68 @@ fn check_installed_plugin_bundles(home: &Path, codex_dir: &Path, problems: &mut 
     }
 }
 
+fn camel_to_snake(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            let prev_is_boundary = i > 0
+                && chars[i - 1] != '_'
+                && (!chars[i - 1].is_ascii_uppercase()
+                    || chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase()));
+            if prev_is_boundary {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Extract Codex `[hooks.state]` path-indexed keys for Artesian hooks declared in `hooks.json`.
+///
+/// Codex tracks entries in `~/.codex/config.toml` under `[hooks.state]` using
+/// `"<hooks_json_path>:<event_snake>:<group_idx>:<hook_idx>"`.
+fn codex_hooks_json_artesian_keys(codex_dir: &Path) -> Vec<String> {
+    let hooks_json_path = codex_dir.join("hooks.json");
+    let Ok(raw) = fs::read_to_string(&hooks_json_path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(hooks_map) = doc.get("hooks").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let path_display = hooks_json_path.display();
+    let mut keys = Vec::new();
+    for (event_name, groups_val) in hooks_map {
+        let Some(groups) = groups_val.as_array() else {
+            continue;
+        };
+        let event_snake = camel_to_snake(event_name);
+        for (group_idx, group) in groups.iter().enumerate() {
+            let Some(hooks) = group.get("hooks").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for (hook_idx, hook) in hooks.iter().enumerate() {
+                let is_artesian = hook
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|c| c.to_ascii_lowercase().contains("artesian"));
+                if is_artesian {
+                    keys.push(format!(
+                        "{path_display}:{event_snake}:{group_idx}:{hook_idx}"
+                    ));
+                }
+            }
+        }
+    }
+    keys
+}
+
 /// Inspect `~/.codex/config.toml` for missing/disabled Artesian `[hooks.state]` entries
 /// and missing/unapproved `[mcp_servers.artesian-memory]` configuration for headless `codex exec`.
 pub(crate) fn codex_config_warnings(codex_dir: &Path) -> Vec<String> {
@@ -2272,14 +2334,22 @@ pub(crate) fn codex_config_warnings(codex_dir: &Path) -> Vec<String> {
     };
     let mut warnings = Vec::new();
 
+    let artesian_hook_keys = codex_hooks_json_artesian_keys(codex_dir);
+    let artesian_hook_key_set: std::collections::HashSet<&str> =
+        artesian_hook_keys.iter().map(String::as_str).collect();
     let hooks_state = doc
         .get("hooks")
         .and_then(|h| h.get("state"))
         .and_then(toml::Value::as_table);
-    let artesian_hooks_enabled = hooks_state.is_some_and(|table| {
-        let mut saw_artesian = false;
-        let mut all_enabled = true;
+
+    let hooks_json_prefix = format!("{}:", codex_dir.join("hooks.json").display());
+    let mut saw_named_artesian = false;
+    let mut named_artesian_enabled = false;
+    if let Some(table) = hooks_state {
         for (key, val) in table {
+            if key.starts_with(&hooks_json_prefix) || artesian_hook_key_set.contains(key.as_str()) {
+                continue;
+            }
             let key_lower = key.to_ascii_lowercase();
             let mentions_artesian = key_lower.contains("artesian")
                 || val
@@ -2287,9 +2357,29 @@ pub(crate) fn codex_config_warnings(codex_dir: &Path) -> Vec<String> {
                     .and_then(toml::Value::as_str)
                     .is_some_and(|c| c.to_ascii_lowercase().contains("artesian"));
             if mentions_artesian {
-                saw_artesian = true;
+                saw_named_artesian = true;
                 let enabled = val
                     .get("enabled")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                if enabled {
+                    named_artesian_enabled = true;
+                } else {
+                    warnings.push(format!(
+                        "Codex [hooks.state.{key}] is missing `enabled = true` in {}; run `artesian hooks codex install` and enable it in Codex",
+                        config_path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    if !named_artesian_enabled {
+        if !artesian_hook_keys.is_empty() {
+            for key in &artesian_hook_keys {
+                let enabled = hooks_state
+                    .and_then(|t| t.get(key))
+                    .and_then(|v| v.get("enabled"))
                     .and_then(toml::Value::as_bool)
                     .unwrap_or(false);
                 if !enabled {
@@ -2297,15 +2387,12 @@ pub(crate) fn codex_config_warnings(codex_dir: &Path) -> Vec<String> {
                         "Codex [hooks.state.{key}] is missing `enabled = true` in {}; run `artesian hooks codex install` and enable it in Codex",
                         config_path.display()
                     ));
-                    all_enabled = false;
                 }
             }
-        }
-        saw_artesian && all_enabled
-    });
-    if hooks_state.is_none() || !artesian_hooks_enabled && warnings.is_empty() {
-        let has_hooks_json = codex_dir.join("hooks.json").exists();
-        if has_hooks_json {
+        } else if !saw_named_artesian
+            && warnings.is_empty()
+            && codex_dir.join("hooks.json").exists()
+        {
             warnings.push(format!(
                 "Codex {} has no enabled Artesian entry under [hooks.state]; add `enabled = true` for Artesian hooks so Codex invokes them",
                 config_path.display()
@@ -3046,6 +3133,125 @@ approval_mode = "approve"
         )
         .unwrap();
         assert!(codex_config_warnings(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_config_warnings_warns_when_artesian_hook_state_missing_alongside_orca() {
+        let dir = tempdir();
+        let hooks_path = dir.join("hooks.json");
+        fs::write(
+            &hooks_path,
+            r#"{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "/bin/sh ~/.orca/agent-hooks/codex-hook.sh" }] },
+      { "matcher": "startup|compact|clear", "hooks": [{ "type": "command", "command": "/opt/homebrew/bin/artesian hooks codex session-start" }] }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let orca_key = format!("{}:session_start:0:0", hooks_path.display());
+        let artesian_key = format!("{}:session_start:1:0", hooks_path.display());
+        fs::write(
+            dir.join("config.toml"),
+            format!(
+                r#"
+[hooks.state."{orca_key}"]
+enabled = true
+
+[mcp_servers.artesian-memory]
+command = "artesian-mcp"
+approval_mode = "approve"
+"#
+            ),
+        )
+        .unwrap();
+        let warnings = codex_config_warnings(&dir);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains(&format!("[hooks.state.{artesian_key}]"))),
+            "expected warning naming {artesian_key}, got {warnings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_config_warnings_accepts_enabled_path_indexed_artesian_hook() {
+        let dir = tempdir();
+        let hooks_path = dir.join("hooks.json");
+        fs::write(
+            &hooks_path,
+            r#"{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "/bin/sh ~/.orca/agent-hooks/codex-hook.sh" }] },
+      { "matcher": "startup|compact|clear", "hooks": [{ "type": "command", "command": "/opt/homebrew/bin/artesian hooks codex session-start" }] }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let artesian_key = format!("{}:session_start:1:0", hooks_path.display());
+        fs::write(
+            dir.join("config.toml"),
+            format!(
+                r#"
+[hooks.state."{artesian_key}"]
+enabled = true
+
+[mcp_servers.artesian-memory]
+command = "artesian-mcp"
+approval_mode = "approve"
+"#
+            ),
+        )
+        .unwrap();
+        let warnings = codex_config_warnings(&dir);
+        assert!(warnings.is_empty(), "expected 0 warnings, got {warnings:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_config_warnings_warns_when_path_indexed_artesian_hook_disabled() {
+        let dir = tempdir();
+        let hooks_path = dir.join("hooks.json");
+        fs::write(
+            &hooks_path,
+            r#"{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "/bin/sh ~/.orca/agent-hooks/codex-hook.sh" }] },
+      { "matcher": "startup|compact|clear", "hooks": [{ "type": "command", "command": "/opt/homebrew/bin/artesian hooks codex session-start" }] }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let artesian_key = format!("{}:session_start:1:0", hooks_path.display());
+        fs::write(
+            dir.join("config.toml"),
+            format!(
+                r#"
+[hooks.state."{artesian_key}"]
+enabled = false
+
+[mcp_servers.artesian-memory]
+command = "artesian-mcp"
+approval_mode = "approve"
+"#
+            ),
+        )
+        .unwrap();
+        let warnings = codex_config_warnings(&dir);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains(&format!("[hooks.state.{artesian_key}]"))),
+            "expected warning naming {artesian_key}, got {warnings:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
