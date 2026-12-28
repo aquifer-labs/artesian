@@ -1,0 +1,12 @@
+{
+  "status": "same_version_content_drift",
+  "review_required": true,
+  "lockfile": "crates/aquifer/okf-upstream.lock.toml",
+  "pinned_version": "0.3",
+  "pinned_commit": "527e81aff55992be21507e97004286789126f88c",
+  "pinned_spec_sha256": "a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1",
+  "candidate_version": null,
+  "candidate_commit": "dfef2d1572aba0f9a1b7d305f6cf02836b62cce1",
+  "candidate_spec_sha256": "d7fbbc4e69dd0ff272904c06c3c4c16b745652a58f87755ee3fa51ac4e843985",
+  "message": "OKF spec 0.3 content drifted (pinned sha256 a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1, candidate d7fbbc4e69dd0ff272904c06c3c4c16b745652a58f87755ee3fa51ac4e843985); manual review required"
+}
