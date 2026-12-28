@@ -49,6 +49,10 @@ const {
 const stateMod = await import(new URL("./plugins/artesian/pi/state-store.ts", root));
 const { pruneDreamDirectories } = stateMod;
 
+async function rmTempDir(dir) {
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
 function withEnv(overrides, fn) {
   const previous = {};
   for (const key of Object.keys(overrides)) {
@@ -120,7 +124,15 @@ test("the Pi package defers discovery except for direct find, context, store, sk
   assert.equal(registrations.length, 1);
   const [{ name, config }] = registrations;
   assert.equal(name, "artesian-memory");
-  assert.equal(config.command, fileURLToPath(new URL("plugins/artesian/bin/artesian-mcp", root)));
+  const expectedCmd = resolvePluginMcpCommand(
+    process.platform,
+    fileURLToPath(new URL("plugins/artesian/bin/artesian-mcp", root)),
+    process.env,
+  );
+  assert.equal(config.command, expectedCmd.command);
+  if ("args" in expectedCmd) {
+    assert.deepEqual(config.args, expectedCmd.args);
+  }
   assert.equal(config.exposure, "deferred");
   assert.deepEqual(config.toolExposure, {
     "memory.find": "direct",
@@ -411,7 +423,7 @@ if (args[0] === "memory" && args[1] === "anchor" && args[2] === "get") {
           }
           await new Promise((r) => setTimeout(r, 25));
         }
-        assert.ok(dreamMarker.includes(`--out ${dreamDir}/`));
+        assert.ok(dreamMarker.includes(`--out ${dreamDir}${path.sep}`));
         assert.ok(dreamMarker.includes("--diary"));
         assert.ok(dreamMarker.includes("--config /tmp/custom-artesian.toml"));
 
@@ -956,7 +968,7 @@ if (args[0] === "memory" && args[1] === "context") {
       },
     );
   } finally {
-    await rm(tmpDir, { recursive: true, force: true });
+    await rmTempDir(tmpDir);
   }
 });
 
@@ -1191,7 +1203,7 @@ test("scoped anchors and the persisted compaction governor isolate employers and
     assert.equal(store.advanceCompaction(acme, summary, "verified-generation").last_progress_epoch, 6);
     store.close();
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rmTempDir(dir);
   }
 });
 
@@ -1200,8 +1212,11 @@ test("the Pi lifecycle emits a non-retryable failure and cancels the next compac
   const handlers = new Map();
   const failures = [];
   try {
+    const noopBin = path.join(dir, "noop-artesian.mjs");
+    await writeFile(noopBin, "process.exit(0);\n", "utf8");
+    await chmod(noopBin, 0o755);
     await withEnv({
-      ARTESIAN_BIN: "/bin/true",
+      ARTESIAN_BIN: noopBin,
       ARTESIAN_PI_NO_MCP: "1",
       ARTESIAN_PI_LIFECYCLE: "1",
       ARTESIAN_BOUNDARY_ID: "alice:work:acme",
@@ -1228,7 +1243,7 @@ test("the Pi lifecycle emits a non-retryable failure and cancels the next compac
       handlers.get("session_shutdown")();
     });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rmTempDir(dir);
   }
 });
 
@@ -1344,7 +1359,7 @@ test("TRIG-04: scoped 0600 candidate queue parity, secret drop, caps, and dedup"
     assert.equal(lines.length, 200);
     assert.equal(lines.some((e) => e.content.includes("stale expired")), false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rmTempDir(dir);
   }
 });
 
@@ -1396,8 +1411,8 @@ test("TRIG-04: before_agent_start empty-suppresses, caps at 350 tokens, fails op
     assert.equal(sent.length, 0);
 
     // Non-empty recall injects bounded artesian-prompt-recall message
-    const fakeBin = path.join(dir, "fake-artesian.sh");
-    await writeFile(fakeBin, "#!/bin/sh\necho 'Invariant: always pass project on recall.'\n", "utf8");
+    const fakeBin = path.join(dir, "fake-artesian.mjs");
+    await writeFile(fakeBin, "#!/usr/bin/env node\nconsole.log('Invariant: always pass project on recall.');\n", "utf8");
     await chmod(fakeBin, 0o755);
     const hitSent = [];
     const hitHandlers = new Map();
@@ -1423,7 +1438,7 @@ test("TRIG-04: before_agent_start empty-suppresses, caps at 350 tokens, fails op
     assert.equal(hitSent[0].customType, "artesian-prompt-recall");
     assert.ok(hitSent[0].content.includes("always pass project"));
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rmTempDir(dir);
   }
 });
 
@@ -1503,8 +1518,8 @@ test("P1 #17: candidate queue resolves active artesian.toml or skips when scope 
 
     // Verify lifecycle hook writes ZERO candidate files when scope is unresolved.
     const handlers = new Map();
-    const fakeBin = path.join(dir, "fake-artesian.sh");
-    await writeFile(fakeBin, "#!/bin/sh\necho ''\n", "utf8");
+    const fakeBin = path.join(dir, "fake-artesian.mjs");
+    await writeFile(fakeBin, "#!/usr/bin/env node\nconsole.log('');\n", "utf8");
     await chmod(fakeBin, 0o755);
     await withEnv(
       {
@@ -1536,7 +1551,7 @@ test("P1 #17: candidate queue resolves active artesian.toml or skips when scope 
     }
     assert.equal(hasCandidates, false);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rmTempDir(dir);
   }
 });
 
@@ -1638,7 +1653,7 @@ console.log("Invariant: scope recall to project.");
       },
     );
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rmTempDir(dir);
   }
 });
 

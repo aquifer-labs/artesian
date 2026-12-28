@@ -214,15 +214,6 @@ impl QdrantVectorStore {
         }
     }
 
-    async fn get_payload_only(
-        &self,
-        collection: &str,
-        point_id: &str,
-    ) -> MemoryResult<Option<VectorPoint>> {
-        self.get_point_with_options(collection, point_id, false)
-            .await
-    }
-
     #[allow(dead_code)]
     async fn get_payload_by_filter(
         &self,
@@ -325,6 +316,50 @@ impl QdrantVectorStore {
     ) -> Result<ScrollResponse, RetryFailure<QdrantError>> {
         self.retry_request(|client| client.scroll(builder.clone()))
             .await
+    }
+
+    async fn existing_payload_index_fields(
+        &self,
+        collection: &str,
+    ) -> MemoryResult<BTreeSet<String>> {
+        let collection = collection.to_string();
+        let response = self
+            .retry_request(|client| client.collection_info(collection.clone()))
+            .await
+            .map_err(qdrant_error)?;
+        Ok(response
+            .result
+            .map(|info| info.payload_schema.into_keys().collect())
+            .unwrap_or_default())
+    }
+
+    async fn create_payload_index_rpc(
+        &self,
+        collection: &str,
+        index: PayloadIndex,
+    ) -> MemoryResult<()> {
+        let field_type = payload_index_field_type(&index.field);
+        let native_field = ensure_qdrant_field_name(&index.field);
+        let mut builder = CreateFieldIndexCollectionBuilder::new(
+            collection.to_string(),
+            native_field,
+            field_type,
+        )
+        .wait(true);
+        if index.field == "tenant_partition" {
+            builder = builder.field_index_params(qdrant_client::qdrant::KeywordIndexParams {
+                is_tenant: Some(true),
+                ..Default::default()
+            });
+        }
+        let result = self
+            .retry_request(|client| client.create_field_index(builder.clone()))
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.to_string().contains("already exists") => Ok(()),
+            Err(error) => Err(qdrant_error(error)),
+        }
     }
 
     async fn collection_query_limit(&self, collection: &str) -> MemoryResult<Option<u32>> {
@@ -966,6 +1001,29 @@ impl VectorStore for QdrantVectorStore {
         .boxed()
     }
 
+    fn ensure_payload_indexes<'a>(
+        &'a self,
+        collection: &'a str,
+        indexes: &'a [PayloadIndex],
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            if indexes.is_empty() {
+                return Ok(());
+            }
+            let existing = self.existing_payload_index_fields(collection).await?;
+            for index in indexes {
+                let native = ensure_qdrant_field_name(&index.field);
+                if existing.contains(&native) || existing.contains(index.field.as_str()) {
+                    continue;
+                }
+                self.create_payload_index_rpc(collection, index.clone())
+                    .await?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn ensure_payload_index(
         &self,
         collection: &str,
@@ -973,25 +1031,12 @@ impl VectorStore for QdrantVectorStore {
     ) -> BoxFuture<'_, MemoryResult<()>> {
         let collection = collection.to_string();
         async move {
-            let field_type = payload_index_field_type(&index.field);
-            let native_field = ensure_qdrant_field_name(&index.field);
-            let mut builder =
-                CreateFieldIndexCollectionBuilder::new(collection, native_field, field_type)
-                    .wait(true);
-            if index.field == "tenant_partition" {
-                builder = builder.field_index_params(qdrant_client::qdrant::KeywordIndexParams {
-                    is_tenant: Some(true),
-                    ..Default::default()
-                });
+            let existing = self.existing_payload_index_fields(&collection).await?;
+            let native = ensure_qdrant_field_name(&index.field);
+            if existing.contains(&native) || existing.contains(index.field.as_str()) {
+                return Ok(());
             }
-            let result = self
-                .retry_request(|client| client.create_field_index(builder.clone()))
-                .await;
-            match result {
-                Ok(_) => Ok(()),
-                Err(error) if error.to_string().contains("already exists") => Ok(()),
-                Err(error) => Err(qdrant_error(error)),
-            }
+            self.create_payload_index_rpc(&collection, index).await
         }
         .boxed()
     }
@@ -1162,86 +1207,95 @@ impl VectorStore for QdrantVectorStore {
         hits: &'a [crate::SearchHit],
         at: chrono::DateTime<chrono::Utc>,
     ) -> BoxFuture<'a, MemoryResult<()>> {
+        use futures_util::stream::{self, StreamExt};
         use qdrant_client::qdrant::{
             Condition, DatetimeRange, ScrollPointsBuilder, SetPayloadPointsBuilder, Timestamp,
         };
         static CAS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        const MAX_CONCURRENCY: usize = 8;
         async move {
-            const MAX_CAS_ATTEMPTS: usize = 16;
+            if hits.is_empty() {
+                return Ok(());
+            }
+            // Single batched payload-only GET replaces the old 2xN sequential GET loop.
+            let lookup_ids: Vec<PointId> = hits
+                .iter()
+                .map(|hit| resolve_lookup_point_id(hit.record.id.as_str()))
+                .collect();
+            let batch_builder = GetPointsBuilder::new(collection, lookup_ids)
+                .with_payload(true)
+                .with_vectors(false);
+            let batch_resp = self
+                .retry_request(|client| client.get_points(batch_builder.clone()))
+                .await
+                .map_err(qdrant_error)?;
+            let mut by_id: HashMap<String, VectorPoint> =
+                HashMap::with_capacity(batch_resp.result.len());
+            for raw in batch_resp.result {
+                if let Some(point) = retrieved_memory_point(raw)? {
+                    if let Some(logical) = point.payload.get("id").and_then(JsonValue::as_str) {
+                        by_id.insert(logical.to_owned(), point.clone());
+                    }
+                    by_id.entry(point.id.clone()).or_insert(point);
+                }
+            }
+
+            let mut targets = Vec::with_capacity(hits.len());
             for hit in hits {
                 let record = &hit.record;
                 let id_str = record.id.to_string();
-                let scope = record.project.as_ref().map_or_else(
-                    || Condition::is_empty("project"),
-                    |p| Condition::matches("project", p.clone()),
-                );
-                let identity_filter = Filter::must([
-                    Condition::matches("node_id", record.node_id.clone()),
-                    Condition::matches("id", id_str.clone()),
-                    scope,
-                ]);
-                let (physical_key, physical_id) = match self
-                    .get_payload_only(collection, &id_str)
-                    .await?
-                {
-                    Some(point) => {
-                        let key = point
-                            .payload
-                            .get(PHYSICAL_ID_FIELD)
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or(&id_str)
-                            .to_owned();
-                        let pid = resolve_lookup_point_id(&key);
-                        (key, pid)
-                    }
-                    None => {
-                        let response = self
-                            .retry_request(|client| {
-                                client.scroll(
-                                    ScrollPointsBuilder::new(collection)
-                                        .filter(identity_filter.clone())
-                                        .limit(2)
-                                        .with_payload(true)
-                                        .with_vectors(false),
-                                )
-                            })
-                            .await
-                            .map_err(qdrant_error)?;
-                        match response.result.len() {
-                            0 => continue,
-                            1 => {
-                                let raw = response.result.into_iter().next().expect("len == 1");
-                                let Some(point) = retrieved_memory_point(raw)? else {
-                                    continue;
-                                };
-                                let key = point
-                                    .payload
-                                    .get(PHYSICAL_ID_FIELD)
-                                    .and_then(JsonValue::as_str)
-                                    .unwrap_or(&id_str)
-                                    .to_owned();
-                                let pid = resolve_lookup_point_id(&key);
-                                (key, pid)
-                            }
-                            _ => {
-                                return Err(MemoryError::Backend(format!(
-                                    "ambiguous access_count update for {id_str}: multiple points matched logical selector"
-                                )));
-                            }
+                let point = if let Some(found) = by_id.remove(&id_str) {
+                    Some(found)
+                } else {
+                    let scope = record.project.as_ref().map_or_else(
+                        || Condition::is_empty("project"),
+                        |p| Condition::matches("project", p.clone()),
+                    );
+                    let identity_filter = Filter::must([
+                        Condition::matches("node_id", record.node_id.clone()),
+                        Condition::matches("id", id_str.clone()),
+                        scope,
+                    ]);
+                    let response = self
+                        .retry_request(|client| {
+                            client.scroll(
+                                ScrollPointsBuilder::new(collection)
+                                    .filter(identity_filter.clone())
+                                    .limit(2)
+                                    .with_payload(true)
+                                    .with_vectors(false),
+                            )
+                        })
+                        .await
+                        .map_err(qdrant_error)?;
+                    match response.result.len() {
+                        0 => None,
+                        1 => {
+                            let raw = response.result.into_iter().next().expect("len == 1");
+                            retrieved_memory_point(raw)?
+                        }
+                        _ => {
+                            return Err(MemoryError::Backend(format!(
+                                "ambiguous access_count update for {id_str}: multiple points matched logical selector"
+                            )));
                         }
                     }
                 };
+                if let Some(point) = point {
+                    let key = point
+                        .payload
+                        .get(PHYSICAL_ID_FIELD)
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or(&id_str)
+                        .to_owned();
+                    let pid = resolve_lookup_point_id(&key);
+                    targets.push((key, pid, point));
+                }
+            }
 
-                let _guard = counter_stripe_lock(collection, &physical_key).lock().await;
-                let mut updated = false;
-                for _attempt in 0..MAX_CAS_ATTEMPTS {
-                    let Some(fresh) = self
-                        .get_point_with_options(collection, &physical_key, false)
-                        .await?
-                    else {
-                        updated = true;
-                        break;
-                    };
+            let results: Vec<MemoryResult<()>> = stream::iter(targets)
+                .map(|(physical_key, physical_id, fresh)| async move {
+                    let _guard = counter_stripe_lock(collection, &physical_key).lock().await;
                     let observed_count = fresh.payload["access_count"]
                         .as_u64()
                         .and_then(|v| u32::try_from(v).ok())
@@ -1291,7 +1345,7 @@ impl VectorStore for QdrantVectorStore {
                         None => Condition::is_empty("last_access"),
                     };
                     let selector = Filter::must([
-                        Condition::has_id([physical_id.clone()]),
+                        Condition::has_id([physical_id]),
                         count_match,
                         exact_last_match,
                     ]);
@@ -1304,37 +1358,18 @@ impl VectorStore for QdrantVectorStore {
                         client.set_payload(
                             SetPayloadPointsBuilder::new(collection, payload.clone())
                                 .points_selector(selector.clone())
-                                .wait(true),
+                                .wait(false),
                         )
                     })
                     .await
                     .map_err(qdrant_error)?;
-
-                    let Some(after) = self
-                        .get_point_with_options(collection, &physical_key, false)
-                        .await?
-                    else {
-                        updated = true;
-                        break;
-                    };
-                    let after_count = after.payload["access_count"]
-                        .as_u64()
-                        .and_then(|v| u32::try_from(v).ok())
-                        .unwrap_or(0);
-                    let after_last = after.payload["last_access"]
-                        .as_str()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&chrono::Utc));
-                    if after_count == next_count && after_last == Some(when) {
-                        updated = true;
-                        break;
-                    }
-                }
-                if !updated {
-                    return Err(MemoryError::Backend(format!(
-                        "access_count CAS update contended after {MAX_CAS_ATTEMPTS} attempts for {id_str}"
-                    )));
-                }
+                    Ok(())
+                })
+                .buffer_unordered(MAX_CONCURRENCY)
+                .collect()
+                .await;
+            for result in results {
+                result?;
             }
             Ok(())
         }
@@ -2564,6 +2599,7 @@ fn build_qdrant_client(url: &str, api_key: Option<&str>) -> Result<Qdrant, Qdran
     let mut builder = Qdrant::from_url(url)
         .connect_timeout(QDRANT_CONNECT_TIMEOUT)
         .timeout(QDRANT_REQUEST_TIMEOUT)
+        .keep_alive_while_idle()
         .skip_compatibility_check();
     if let Some(api_key) = api_key {
         builder = builder.api_key(api_key.to_string());

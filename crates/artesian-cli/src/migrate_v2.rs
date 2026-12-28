@@ -76,6 +76,10 @@ pub(super) struct Args {
     /// Exit non-zero if unresolved ambiguous tenants, missing/mismatched indexes, or invalid artesian.v2.ext rows remain.
     #[arg(long)]
     pub(super) strict: bool,
+
+    /// With --strict, also exit non-zero if flat single-owner legacy points without boundary_id remain.
+    #[arg(long)]
+    pub(super) strict_flat: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,7 +272,7 @@ pub fn is_flat_legacy_project(payload: &Map<String, Value>) -> bool {
 
 const FLAT_LEGACY_NOTE: &str = "flat single-owner legacy projects use a bare `project` name without `/`, whereas hierarchical namespaces use `collection/owner/personal/<project>` (or explicit `boundary_id`); migrate-v2 remains fail-closed and never invents tenant_partition";
 
-fn strict_violation_summary(report: &MigrationRunReport) -> Option<String> {
+fn strict_violation_summary(report: &MigrationRunReport, strict_flat: bool) -> Option<String> {
     let mut violations = Vec::new();
     for c in &report.collections {
         let unresolved_missing = c
@@ -278,10 +282,21 @@ fn strict_violation_summary(report: &MigrationRunReport) -> Option<String> {
         let ambiguous = c.tenant_partition_ambiguous.len();
         let mismatched = c.mismatched_indexes.len();
         let invalid_v2_ext = c.skipped_invalid_v2_ext.len();
-        if ambiguous > 0 || unresolved_missing > 0 || mismatched > 0 || invalid_v2_ext > 0 {
+        let flat_legacy = if strict_flat { c.flat_legacy_count } else { 0 };
+        if ambiguous > 0
+            || unresolved_missing > 0
+            || mismatched > 0
+            || invalid_v2_ext > 0
+            || flat_legacy > 0
+        {
             violations.push(format!(
-                "{}(ambiguous={}, missing_indexes={}, mismatched_indexes={}, invalid_v2_ext={})",
-                c.collection, ambiguous, unresolved_missing, mismatched, invalid_v2_ext
+                "{}(ambiguous={}, flat_legacy={}, missing_indexes={}, mismatched_indexes={}, invalid_v2_ext={})",
+                c.collection,
+                ambiguous,
+                c.flat_legacy_count,
+                unresolved_missing,
+                mismatched,
+                invalid_v2_ext
             ));
         }
     }
@@ -468,40 +483,33 @@ pub fn plan_point_transform(
                     .patch
                     .insert("tenant_partition".to_string(), Value::String(tp));
                 outcome.tenant_repaired_canonical = true;
+            } else if flat_legacy {
+                // Keep flat single-owner legacy records separate from actionable ambiguous rows;
+                // never fabricate tenant_partition on them.
+                outcome.is_flat_legacy = true;
             } else {
-                outcome.is_flat_legacy = flat_legacy;
-                let reason = if flat_legacy {
-                    "flat legacy single-owner project without boundary_id (not auto-backfilled; use collection/owner/personal/<project> or explicit boundary_id)"
-                } else {
-                    "missing boundary_id and canonical scoped namespace path"
-                };
                 outcome.ambiguous_tenant = Some(AmbiguousTenantReport {
                     id: point_id.to_string(),
                     node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
                     project: non_empty_str(payload.get("project")).map(str::to_string),
                     scope: non_empty_str(payload.get("scope")).map(str::to_string),
                     agent_id: non_empty_str(payload.get("agent_id")).map(str::to_string),
-                    reason: reason.to_string(),
+                    reason: "missing boundary_id and canonical scoped namespace path".to_string(),
                 });
             }
+        } else if flat_legacy {
+            outcome.is_flat_legacy = true;
         } else {
-            outcome.is_flat_legacy = flat_legacy;
-            let reason = if flat_legacy {
-                "flat legacy single-owner project (entity_kind absent) without boundary_id"
-                    .to_string()
-            } else {
-                format!(
-                    "non-memory entity_kind ({}) missing tenant_partition",
-                    entity_kind.unwrap_or("<absent>")
-                )
-            };
             outcome.ambiguous_tenant = Some(AmbiguousTenantReport {
                 id: point_id.to_string(),
                 node_id: non_empty_str(payload.get("node_id")).map(str::to_string),
                 project: non_empty_str(payload.get("project")).map(str::to_string),
                 scope: non_empty_str(payload.get("scope")).map(str::to_string),
                 agent_id: non_empty_str(payload.get("agent_id")).map(str::to_string),
-                reason,
+                reason: format!(
+                    "non-memory entity_kind ({}) missing tenant_partition",
+                    entity_kind.unwrap_or("<absent>")
+                ),
             });
         }
     }
@@ -1181,7 +1189,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
     }
 
     if args.strict
-        && let Some(msg) = strict_violation_summary(&run_report)
+        && let Some(msg) = strict_violation_summary(&run_report, args.strict_flat)
     {
         bail!("{msg}");
     }
@@ -1373,7 +1381,8 @@ mod tests {
         }));
         let out_a = plan_point_transform("homelab", "a1", &ambiguous);
         assert!(!out_a.has_changes(), "ambiguous point must not be mutated");
-        assert!(out_a.ambiguous_tenant.is_some());
+        assert!(out_a.is_flat_legacy);
+        assert!(out_a.ambiguous_tenant.is_none());
 
         // M1: org-scoped work namespaces must produce distinct org-qualified partitions.
         let acme = map_from(json!({
@@ -1581,7 +1590,26 @@ mod tests {
                 ..Default::default()
             }],
         };
-        assert_eq!(strict_violation_summary(&clean), None);
+        assert_eq!(strict_violation_summary(&clean, false), None);
+
+        let with_flat_only = MigrationRunReport {
+            mode: "dry-run".to_string(),
+            qdrant_url: "http://127.0.0.1:6333".to_string(),
+            collections: vec![CollectionMigrationReport {
+                collection: "flat-proj".to_string(),
+                flat_legacy_count: 10,
+                flat_legacy_note: Some(FLAT_LEGACY_NOTE.to_string()),
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            strict_violation_summary(&with_flat_only, false),
+            None,
+            "default --strict must pass when only clean flat_legacy records remain"
+        );
+        let flat_msg = strict_violation_summary(&with_flat_only, true)
+            .expect("--strict-flat must fail when flat_legacy records remain");
+        assert!(flat_msg.contains("flat_legacy=10"), "{flat_msg}");
 
         let with_ambiguous = MigrationRunReport {
             mode: "dry-run".to_string(),
@@ -1596,7 +1624,8 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let msg = strict_violation_summary(&with_ambiguous).expect("expected strict failure");
+        let msg =
+            strict_violation_summary(&with_ambiguous, false).expect("expected strict failure");
         assert!(msg.contains("ambiguous=1"), "{msg}");
 
         let with_missing = MigrationRunReport {
@@ -1609,7 +1638,7 @@ mod tests {
             }],
         };
         assert!(
-            strict_violation_summary(&with_missing)
+            strict_violation_summary(&with_missing, false)
                 .unwrap()
                 .contains("missing_indexes=1")
         );
@@ -1628,7 +1657,7 @@ mod tests {
             }],
         };
         assert!(
-            strict_violation_summary(&with_invalid)
+            strict_violation_summary(&with_invalid, false)
                 .unwrap()
                 .contains("invalid_v2_ext=1")
         );
@@ -1644,7 +1673,7 @@ mod tests {
         let out_mem = plan_point_transform("personal", "f1", &flat_mem);
         assert!(out_mem.is_flat_legacy);
         assert!(!out_mem.has_changes());
-        assert!(out_mem.ambiguous_tenant.is_some());
+        assert!(out_mem.ambiguous_tenant.is_none());
 
         let flat_absent_kind = map_from(json!({
             "project": "notes",
@@ -1653,7 +1682,7 @@ mod tests {
         let out_absent = plan_point_transform("personal", "f2", &flat_absent_kind);
         assert!(out_absent.is_flat_legacy);
         assert!(!out_absent.has_changes());
-        assert!(out_absent.ambiguous_tenant.is_some());
+        assert!(out_absent.ambiguous_tenant.is_none());
 
         let hierarchical = map_from(json!({
             "entity_kind": "memory",

@@ -1038,6 +1038,11 @@ impl MemoryServer {
         ))
     }
 
+    pub fn with_guards(mut self, guards: artesian_core::MemoryGuardsConfig) -> Self {
+        self.guards = guards;
+        self
+    }
+
     pub fn from_config(config: &MemoryConfig) -> anyhow::Result<Self> {
         let resolved = config.resolved_collections().map_err(anyhow::Error::msg)?;
         #[cfg(any(feature = "qdrant", feature = "qdrant-edge"))]
@@ -1349,6 +1354,14 @@ pub struct FindRequest {
     /// When `true`, include `Retracted` records. Default `false`.
     #[serde(default)]
     pub include_retracted: Option<bool>,
+    /// When `true` (default), return only the latest active version of each logical node.
+    /// Set to `false` to include superseded/historical versions.
+    #[serde(default)]
+    pub latest_only: Option<bool>,
+    /// When `true`, include full version/lifecycle history (`Archived`, `Retracted`, superseded).
+    /// Default `false`.
+    #[serde(default)]
+    pub include_history: Option<bool>,
     /// Per-call override for access-count write-back. `false` makes recall strictly read-only.
     #[serde(default)]
     pub track_access: Option<bool>,
@@ -1628,7 +1641,7 @@ pub struct StoreRequest {
     #[serde(default)]
     pub collection: Option<String>,
     pub content: String,
-    /// Optional kind of knowledge, e.g. Decision, Reference or Runbook.
+    /// Optional kind of knowledge, e.g. Decision, Reference or Runbook (accepts alias `okf_type`).
     #[serde(alias = "okf_type")]
     pub concept_type: Option<String>,
     /// Optional human-readable concept title.
@@ -1651,6 +1664,27 @@ pub struct StoreRequest {
     pub evidence_ref: Option<String>,
     /// ID of a previous record this write supersedes; does not change its lifecycle.
     pub supersedes_id: Option<String>,
+    /// Optional mutable state key (e.g. `service.status`) used for latest-state lookups.
+    #[serde(default)]
+    pub state_key: Option<String>,
+    /// Optional cognitive memory class: `semantic`, `episodic`, or `procedural`.
+    #[serde(default)]
+    pub memory_class: Option<String>,
+    /// Optional hard expiration timestamp (RFC3339, e.g. `2027-01-31T00:00:00Z`).
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// Optional event start timestamp (RFC3339).
+    #[serde(default)]
+    pub event_start: Option<String>,
+    /// Optional event end timestamp (RFC3339).
+    #[serde(default)]
+    pub event_end: Option<String>,
+    /// Optional precision for `event_start`/`event_end` (e.g. `day`, `hour`, `second`).
+    #[serde(default)]
+    pub event_precision: Option<String>,
+    /// Optional normalized entity references stored losslessly in `artesian.v2.ext`.
+    #[serde(default)]
+    pub entity_refs: Option<Vec<String>>,
     /// Optional text production mode (`extract` or `verbatim`). Pass `verbatim` with a
     /// non-empty `evidence_ref` to store raw excerpts past the write-time hygiene guard.
     #[serde(default)]
@@ -4733,6 +4767,10 @@ impl MemoryServer {
         query.record_kind = request.record_kind;
         query.include_archived = request.include_archived.unwrap_or(false);
         query.include_retracted = request.include_retracted.unwrap_or(false);
+        if let Some(latest_only) = request.latest_only {
+            query.latest_only = latest_only;
+        }
+        query.include_history = request.include_history.unwrap_or(false);
         query.track_access = request.track_access;
         let with_annotations = request.with_annotations.unwrap_or(false);
         query.with_annotations = with_annotations;
@@ -5161,11 +5199,84 @@ impl MemoryServer {
         let is_session_scope = matches!(request.scope, Some(ScopeRequest::Session));
         let mut metadata = std::collections::BTreeMap::new();
         self.stamp_server_provenance("mcp:memory.store", &mut metadata, !is_session_scope);
-        if let Some(mode) = request.infer_mode {
+        if let Some(key) = request
+            .state_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            metadata.insert(aquifer::STATE_KEY_METADATA_KEY.to_string(), key.to_string());
+        }
+        if let Some(raw) = request
+            .event_start
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed = aquifer::v2_ext::validate_rfc3339(aquifer::EVENT_START_METADATA_KEY, raw)
+                .map_err(invalid_params)?;
+            metadata.insert(
+                aquifer::EVENT_START_METADATA_KEY.to_string(),
+                parsed.to_rfc3339(),
+            );
+        }
+        if let Some(raw) = request
+            .event_end
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed =
+                aquifer::v2_ext::validate_rfc3339("event_end", raw).map_err(invalid_params)?;
+            metadata.insert("event_end".to_string(), parsed.to_rfc3339());
+        }
+        if let Some(raw) = request
+            .expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed = aquifer::v2_ext::validate_rfc3339(aquifer::EXPIRES_AT_METADATA_KEY, raw)
+                .map_err(invalid_params)?;
+            metadata.insert(
+                aquifer::EXPIRES_AT_METADATA_KEY.to_string(),
+                parsed.to_rfc3339(),
+            );
+        }
+        let has_v2_ext_fields = request.infer_mode.is_some()
+            || request.memory_class.is_some()
+            || request.event_precision.is_some()
+            || request.entity_refs.as_ref().is_some_and(|r| !r.is_empty());
+        if has_v2_ext_fields {
             let mut ext = aquifer::V2Ext::from_metadata(&metadata)
                 .map_err(invalid_params)?
                 .unwrap_or_default();
-            ext.infer_mode = Some(mode);
+            if let Some(mode) = request.infer_mode {
+                ext.infer_mode = Some(mode);
+            }
+            if let Some(class) = request
+                .memory_class
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ext.memory_class = Some(class.to_string());
+            }
+            if let Some(precision) = request
+                .event_precision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ext.event_precision = Some(precision.to_string());
+            }
+            if let Some(refs) = request.entity_refs.as_ref() {
+                for r in refs.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    if !ext.entity_refs.iter().any(|existing| existing == r) {
+                        ext.entity_refs.push(r.to_string());
+                    }
+                }
+            }
             ext.apply_to_metadata(&mut metadata)
                 .map_err(invalid_params)?;
         }
@@ -11276,6 +11387,9 @@ mod tests {
                 compact: None,
                 max_chars: None,
                 used_ids: None,
+
+                latest_only: None,
+                include_history: None,
             }))
             .await
             .unwrap()
@@ -11328,6 +11442,14 @@ mod tests {
                 task_id: None,
                 user_id: None,
                 project: None,
+
+                state_key: None,
+                memory_class: None,
+                expires_at: None,
+                event_start: None,
+                event_end: None,
+                event_precision: None,
+                entity_refs: None,
             }))
             .await
             .err()
@@ -11372,6 +11494,14 @@ mod tests {
                 task_id: None,
                 user_id: None,
                 project: None,
+
+                state_key: None,
+                memory_class: None,
+                expires_at: None,
+                event_start: None,
+                event_end: None,
+                event_precision: None,
+                entity_refs: None,
             }))
             .await
             .unwrap();
@@ -11403,6 +11533,9 @@ mod tests {
                 compact: None,
                 max_chars: None,
                 used_ids: None,
+
+                latest_only: None,
+                include_history: None,
             }))
             .await
             .err()
@@ -11435,6 +11568,9 @@ mod tests {
                 compact: None,
                 max_chars: None,
                 used_ids: None,
+
+                latest_only: None,
+                include_history: None,
             }))
             .await
             .err()
@@ -11551,6 +11687,14 @@ mod tests {
                 task_id: None,
                 user_id: None,
                 project: None,
+
+                state_key: None,
+                memory_class: None,
+                expires_at: None,
+                event_start: None,
+                event_end: None,
+                event_precision: None,
+                entity_refs: None,
             }))
             .await
             .err()
@@ -11582,6 +11726,14 @@ mod tests {
                 task_id: None,
                 user_id: None,
                 project: None,
+
+                state_key: None,
+                memory_class: None,
+                expires_at: None,
+                event_start: None,
+                event_end: None,
+                event_precision: None,
+                entity_refs: None,
             }))
             .await
             .unwrap();
@@ -11667,6 +11819,14 @@ mod tests {
                     task_id: None,
                     user_id: None,
                     project: None,
+
+                    state_key: None,
+                    memory_class: None,
+                    expires_at: None,
+                    event_start: None,
+                    event_end: None,
+                    event_precision: None,
+                    entity_refs: None,
                 }))
                 .await
                 .unwrap();
@@ -11698,6 +11858,9 @@ mod tests {
                 task_id: None,
                 user_id: None,
                 project: None,
+
+                latest_only: None,
+                include_history: None,
             }))
             .await
             .unwrap()
@@ -11775,6 +11938,14 @@ mod tests {
                 used_ids: None,
                 concept_type: None,
                 title: None,
+
+                state_key: None,
+                memory_class: None,
+                expires_at: None,
+                event_start: None,
+                event_end: None,
+                event_precision: None,
+                entity_refs: None,
             }))
             .await
             .unwrap()
@@ -11832,6 +12003,9 @@ mod tests {
                 task_id: None,
                 user_id: None,
                 project: Some("proj".to_string()),
+
+                latest_only: None,
+                include_history: None,
             }))
             .await
             .unwrap()
@@ -11866,6 +12040,9 @@ mod tests {
                 task_id: None,
                 user_id: None,
                 project: Some("proj".to_string()),
+
+                latest_only: None,
+                include_history: None,
             }))
             .await
             .unwrap()
@@ -12600,7 +12777,9 @@ mod tests {
     #[tokio::test]
     async fn forget_rejects_padded_id_belonging_to_other_project() {
         let dir = artesian_test_support::TempDir::new("mcp-forget-trimmed");
-        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let backend: Arc<dyn MemoryBackend> = Arc::new(
+            FilesBackend::new(dir.path()).with_eviction_log_path(dir.path().join("eviction.jsonl")),
+        );
         let server = MemoryServer::with_backend(backend.clone());
 
         let mut mem = StoreMemory::atom("protected B record");
@@ -12721,7 +12900,9 @@ mod tests {
             .unwrap();
         }
 
-        let backend: Arc<dyn MemoryBackend> = Arc::new(FilesBackend::new(dir.path()));
+        let backend: Arc<dyn MemoryBackend> = Arc::new(
+            FilesBackend::new(dir.path()).with_eviction_log_path(dir.path().join("eviction.jsonl")),
+        );
         let mut server = MemoryServer::with_backend(backend.clone());
         server.guards.allow_forget = true;
 
@@ -13014,6 +13195,14 @@ mod tests {
                 used_ids: None,
                 concept_type: None,
                 title: None,
+
+                state_key: None,
+                memory_class: None,
+                expires_at: None,
+                event_start: None,
+                event_end: None,
+                event_precision: None,
+                entity_refs: None,
             }))
             .await
             .unwrap();
@@ -13252,5 +13441,90 @@ mod tests {
                 .useful_count,
             2
         );
+    }
+
+    #[test]
+    fn p0_5_mcp_tool_descriptions_match_generated_json_schema() {
+        let find_schema =
+            serde_json::to_value(schemars::schema_for!(FindRequest)).expect("FindRequest schema");
+        let find_props = find_schema["properties"]
+            .as_object()
+            .expect("FindRequest properties");
+        for field in [
+            "query",
+            "project",
+            "task_id",
+            "node_id",
+            "node_ids",
+            "tags_all",
+            "tags_any",
+            "latest_only",
+            "include_history",
+            "include_archived",
+            "include_retracted",
+        ] {
+            assert!(
+                find_props.contains_key(field),
+                "FindRequest schema missing documented field `{field}`"
+            );
+        }
+
+        let store_schema =
+            serde_json::to_value(schemars::schema_for!(StoreRequest)).expect("StoreRequest schema");
+        let store_props = store_schema["properties"]
+            .as_object()
+            .expect("StoreRequest properties");
+        for field in [
+            "content",
+            "concept_type",
+            "title",
+            "tags",
+            "project",
+            "task_id",
+            "record_kind",
+            "evidence_ref",
+            "supersedes_id",
+            "state_key",
+            "memory_class",
+            "expires_at",
+            "event_start",
+            "event_end",
+            "event_precision",
+            "entity_refs",
+            "infer_mode",
+            "auto_enrich",
+        ] {
+            assert!(
+                store_props.contains_key(field),
+                "StoreRequest schema missing documented field `{field}`"
+            );
+        }
+        let concept_desc = store_props["concept_type"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            concept_desc.contains("okf_type"),
+            "concept_type schema description must document okf_type alias: {concept_desc:?}"
+        );
+
+        // Contract check: verify `param=value` tokens cited in core tool descriptions exist in schema.
+        let router = MemoryServer::mode_tool_router(Mode::Memory);
+        for (tool_name, props) in [("memory.find", find_props), ("memory.store", store_props)] {
+            let route = router
+                .get(tool_name)
+                .unwrap_or_else(|| panic!("missing core tool {tool_name}"));
+            let desc = route.description.as_deref().unwrap_or("");
+            for token in desc.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '=') {
+                if let Some((param, _val)) = token.split_once('=')
+                    && !param.is_empty()
+                    && param.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                {
+                    assert!(
+                        props.contains_key(param),
+                        "tool {tool_name} description references `{token}` but schema lacks `{param}`"
+                    );
+                }
+            }
+        }
     }
 }

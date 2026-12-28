@@ -117,8 +117,8 @@ Query `memory.context` / `memory.find` with `project=\"{project}\"`; persist ato
             ),
             AutonomyProfile::Autonomous => format!(
                 "## Artesian Memory (Autonomous)\n\n\
-- Start non-trivial tasks with `memory.context` (`project=\"{project}\"`, `task_id` when available) and targeted lookups via `memory.find` (`latest_only=true`).\n\
-- Immediately after a durable learning (decision, invariant, verified fix, rejected approach, exact config/number), call `memory.store` with one atomic claim (`<=1,500` chars), `project=\"{project}\"`, `tags`, and `task_id`.\n\
+- Start non-trivial tasks with `memory.context` (`project=\"{project}\"`, `task_id` when available) and targeted lookups via `memory.find` (`latest_only=true`, `include_history=false`).\n\
+- Immediately after a durable learning (decision, invariant, verified fix, rejected approach, exact config/number), call `memory.store` with one atomic claim (`<=1,500` chars), `project=\"{project}\"`, `tags`, `task_id`, and optional v2 metadata (`concept_type` / `okf_type`, `state_key`, `memory_class`, `expires_at`, `event_start`, `event_end`, `event_precision`, `entity_refs`).\n\
 - When an existing exact node is superseded or corrected, call `memory.revise` with `expected_generation_id`, stable `request_id`, `project=\"{project}\"`, and `task_id`.\n\
 - Before Stop or handoff, ensure key durable facts are persisted; never store secrets or dump raw transcripts."
             ),

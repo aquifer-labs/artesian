@@ -433,7 +433,7 @@ pub(crate) fn resolve_wizard_config(inputs: WizardInputs) -> Result<WizardConfig
         None => OnboardBranch::Brownfield,
     };
 
-    let splice_targets = if matches!(branch, OnboardBranch::Existing | OnboardBranch::Migrate) {
+    let splice_targets = if matches!(branch, OnboardBranch::Migrate) {
         if inputs
             .splice
             .as_deref()
@@ -441,7 +441,7 @@ pub(crate) fn resolve_wizard_config(inputs: WizardInputs) -> Result<WizardConfig
             .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
         {
             bail!(
-                "--splice is not supported with --mode {}; use --mode new or --mode brownfield to splice markdown files",
+                "--splice is not supported with --mode {}; use --mode new, --mode brownfield, or --mode existing to splice markdown files",
                 branch.as_str()
             );
         }
@@ -837,25 +837,39 @@ mod tests {
         let ci_report = run_wizard(&ci_cfg).unwrap();
         assert!(ci_report.contains("dry-run complete: zero files written"));
 
-        // --mode migrate and --mode existing reject --splice targets.
-        for branch in [OnboardBranch::Migrate, OnboardBranch::Existing] {
-            assert!(
-                resolve_wizard_config(WizardInputs {
-                    project: "proj".to_string(),
-                    directory: dir.clone(),
-                    guided: false,
-                    storage: Some(StorageChoice::Edge),
-                    harness: Some("none".to_string()),
-                    branch: Some(branch),
-                    splice: Some("AGENTS.md".to_string()),
-                    tracker: Some(TrackerChoice::None),
-                    autonomy: None,
-                    dry_run: false,
-                })
-                .is_err(),
-                "expected --splice rejection for branch {branch:?}"
-            );
-        }
+        // --mode migrate rejects --splice targets (read-only inventory).
+        assert!(
+            resolve_wizard_config(WizardInputs {
+                project: "proj".to_string(),
+                directory: dir.clone(),
+                guided: false,
+                storage: Some(StorageChoice::Edge),
+                harness: Some("none".to_string()),
+                branch: Some(OnboardBranch::Migrate),
+                splice: Some("AGENTS.md".to_string()),
+                tracker: Some(TrackerChoice::None),
+                autonomy: None,
+                dry_run: false,
+            })
+            .is_err(),
+            "expected --splice rejection for branch Migrate"
+        );
+
+        // --mode existing accepts --splice targets (P1-4).
+        let existing_cfg = resolve_wizard_config(WizardInputs {
+            project: "proj".to_string(),
+            directory: dir.clone(),
+            guided: false,
+            storage: Some(StorageChoice::Edge),
+            harness: Some("none".to_string()),
+            branch: Some(OnboardBranch::Existing),
+            splice: Some("AGENTS.md".to_string()),
+            tracker: Some(TrackerChoice::None),
+            autonomy: None,
+            dry_run: true,
+        })
+        .expect("--mode existing must accept --splice");
+        assert_eq!(existing_cfg.splice_targets.len(), 1);
 
         // --mode migrate produces strictly read-only inventory without modifying AGENTS.md.
         let mig_cfg = resolve_wizard_config(WizardInputs {

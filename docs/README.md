@@ -3,7 +3,7 @@
 # Artesian Documentation
 
 Artesian is the **Spillway Profile** context governor and boundary-isolated memory engine from
-**Aquifer Labs** (release **`v0.8.7`**; sibling ecosystem: `arisoo v0.5.4`, `ocf v0.2.1`,
+**Aquifer Labs** (release **`v0.8.8`**; sibling ecosystem: `arisoo v0.5.4`, `ocf v0.2.1`,
 `piaduct v0.0.7`, `artesian-langchain v0.2.0`).
 
 New here? Start with **[onboarding.md](onboarding.md)**, then
@@ -53,7 +53,7 @@ New here? Start with **[onboarding.md](onboarding.md)**, then
 | [pi.md](pi.md) | Pi extension and 7-hook lifecycle |
 | [mcp-troubleshooting.md](mcp-troubleshooting.md) | Diagnosing MCP connections, auth, and toolsets |
 | [development.md](development.md) | Build, test, and contribution workflow |
-| [roadmap.md](roadmap.md) | `v0.8.7` release roadmap and benchmark verdicts |
+| [roadmap.md](roadmap.md) | `v0.8.8` release roadmap and benchmark verdicts |
 
 ### Brand & Reference
 

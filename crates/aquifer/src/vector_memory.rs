@@ -601,6 +601,8 @@ pub struct VectorMemoryBackend<V: VectorStore> {
     episode_index: Arc<Mutex<EpisodeIndex>>,
     parent_samples: Arc<Mutex<ParentSizeSamples>>,
     last_find_timings: Arc<Mutex<Option<FindPhaseTimings>>>,
+    ready: tokio::sync::OnceCell<()>,
+    eviction_log_path: Option<PathBuf>,
 }
 
 impl<V: VectorStore> VectorMemoryBackend<V> {
@@ -624,7 +626,21 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
             episode_index: Arc::new(Mutex::new(EpisodeIndex::new())),
             parent_samples: Arc::new(Mutex::new(ParentSizeSamples::default())),
             last_find_timings: Arc::new(Mutex::new(None)),
+            ready: tokio::sync::OnceCell::new(),
+            eviction_log_path: None,
         })
+    }
+
+    /// Override the eviction audit log path used by `forget` operations on this backend.
+    pub fn with_eviction_log_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.eviction_log_path = Some(path.into());
+        self
+    }
+
+    /// Clear cached collection-readiness state so the next operation re-verifies the collection
+    /// and its required payload indexes (e.g. after recreating or resetting the collection).
+    pub fn invalidate_ready(&mut self) {
+        self.ready.take();
     }
 
     /// Return wall-clock phase timings from the most recent `find` call on this backend instance.
@@ -725,26 +741,37 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
     }
 
     async fn ensure_ready(&self) -> MemoryResult<()> {
-        self.store
-            .ensure_collection(VectorCollection {
-                name: self.config.collection.clone(),
-                dimensions: self.config.dimensions,
-                distance: self.config.distance,
-                quantization: self.config.quantization,
+        self.ready
+            .get_or_try_init(|| async {
+                self.store
+                    .ensure_collection(VectorCollection {
+                        name: self.config.collection.clone(),
+                        dimensions: self.config.dimensions,
+                        distance: self.config.distance,
+                        quantization: self.config.quantization,
+                    })
+                    .await?;
+                let required_indexes: Vec<PayloadIndex> = REQUIRED_PAYLOAD_INDEXES
+                    .iter()
+                    .map(|field| PayloadIndex {
+                        field: (*field).to_string(),
+                    })
+                    .collect();
+                self.store
+                    .ensure_payload_indexes(&self.config.collection, &required_indexes)
+                    .await?;
+                self.ensure_compat_metadata().await?;
+                Ok::<(), MemoryError>(())
             })
             .await?;
-        for field in REQUIRED_PAYLOAD_INDEXES {
-            self.store
-                .ensure_payload_index(
-                    &self.config.collection,
-                    PayloadIndex {
-                        field: (*field).to_string(),
-                    },
-                )
-                .await?;
-        }
-        self.ensure_compat_metadata().await?;
         Ok(())
+    }
+
+    async fn ensure_existing_ready(&self) -> MemoryResult<bool> {
+        if self.ready.initialized() {
+            return Ok(true);
+        }
+        self.prepare_existing_read().await
     }
 
     async fn check_compat_metadata(&self, expected: &CollectionCompat) -> MemoryResult<bool> {
@@ -1517,7 +1544,9 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
         &self,
         node_id: &str,
     ) -> MemoryResult<Vec<(VectorPoint, MemoryRecord)>> {
-        self.ensure_ready().await?;
+        if !self.ensure_existing_ready().await? {
+            return Ok(Vec::new());
+        }
         let mut points = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
 
@@ -2290,23 +2319,48 @@ impl<V: VectorStore> VectorMemoryBackend<V> {
                 continue;
             };
 
+            const MAX_SIBLING_CAP: usize = 10_000;
+            const LEGACY_SIBLING_CAP_FLOOR: usize = 4_096;
             let cap = group
                 .record
                 .metadata
                 .get("chunk_count")
                 .and_then(|value| value.parse::<usize>().ok())
-                .map_or(256, |count| count.clamp(1, 10_000).saturating_add(1));
+                .map_or(LEGACY_SIBLING_CAP_FLOOR, |count| {
+                    count
+                        .clamp(1, MAX_SIBLING_CAP)
+                        .saturating_add(1)
+                        .clamp(LEGACY_SIBLING_CAP_FLOOR, MAX_SIBLING_CAP)
+                });
             let generation = group.record.metadata.get(GROUP);
             let mut filter = scoped_recall_filter(query);
             if let Some(generation) = generation {
                 filter.must_eq(format!("metadata.{GROUP}"), generation);
             }
-            let siblings: Vec<_> = self
-                .fetch_siblings(&parent_node, cap, filter)
-                .await?
+            let fetched = match self.fetch_siblings(&parent_node, cap, filter).await {
+                Ok(records) => records,
+                Err(error) => {
+                    eprintln!(
+                        "warning: skipping small-to-big expansion for parent node {parent_node:?}: {error}"
+                    );
+                    out.push(SearchHit {
+                        score: group.score,
+                        record: group.record,
+                        source: group.source,
+                        telemetry: Default::default(),
+                    });
+                    continue;
+                }
+            };
+            let siblings: Vec<_> = fetched
                 .into_iter()
                 .filter(|record| record.metadata.get(GROUP) == generation)
                 .collect();
+            let siblings = if generation.is_none() {
+                select_legacy_sibling_family(siblings, &group.record)
+            } else {
+                siblings
+            };
             if siblings.is_empty() {
                 out.push(SearchHit {
                     score: group.score,
@@ -2412,6 +2466,62 @@ fn chunk_index_of(record: &MemoryRecord) -> usize {
         .get("chunk_index")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0)
+}
+
+/// Choose a single coherent legacy sibling family when `artesian_revision_group` is absent.
+///
+/// Unmanaged legacy writes can leave two active chunk sets sharing the same `parent_node`
+/// (e.g. a 2-chunk write and a 3-chunk write). We keep records matching the anchor's
+/// `chunk_count` when available, then pick the newest record per `chunk_index` so chunks from
+/// different writes are never interleaved inside the reconstructed parent window.
+fn select_legacy_sibling_family(
+    siblings: Vec<MemoryRecord>,
+    anchor: &MemoryRecord,
+) -> Vec<MemoryRecord> {
+    let anchor_count = anchor
+        .metadata
+        .get("chunk_count")
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    let filtered: Vec<MemoryRecord> = match anchor_count {
+        Some(expected) => {
+            let matching: Vec<MemoryRecord> = siblings
+                .iter()
+                .filter(|record| {
+                    record
+                        .metadata
+                        .get("chunk_count")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        == Some(expected)
+                })
+                .cloned()
+                .collect();
+            if matching.is_empty() {
+                siblings
+            } else {
+                matching
+            }
+        }
+        None => siblings,
+    };
+
+    let mut by_index: std::collections::BTreeMap<usize, MemoryRecord> =
+        std::collections::BTreeMap::new();
+    for record in filtered {
+        let idx = chunk_index_of(&record);
+        match by_index.get(&idx) {
+            Some(existing) => {
+                let candidate_key = (record.created_at, record.id.as_str());
+                let existing_key = (existing.created_at, existing.id.as_str());
+                if candidate_key > existing_key {
+                    by_index.insert(idx, record);
+                }
+            }
+            None => {
+                by_index.insert(idx, record);
+            }
+        }
+    }
+    by_index.into_values().collect()
 }
 
 /// Append `next` to `acc`, removing up to `max_overlap` characters of duplicated
@@ -3561,7 +3671,10 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         )
                     })
                     .collect();
-                crate::eviction::append_eviction_log(&entries)?;
+                crate::eviction::append_eviction_log_for(
+                    self.eviction_log_path.as_deref(),
+                    &entries,
+                )?;
                 true
             } else {
                 false
@@ -3693,7 +3806,10 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                         )
                     })
                     .collect();
-                crate::eviction::append_eviction_log(&entries)?;
+                crate::eviction::append_eviction_log_for(
+                    self.eviction_log_path.as_deref(),
+                    &entries,
+                )?;
                 true
             } else {
                 false
@@ -3856,7 +3972,10 @@ impl<V: VectorStore> MemoryBackend for VectorMemoryBackend<V> {
                     target.node_id,
                     "exact archived eviction".to_string(),
                 );
-                crate::eviction::append_eviction_log(&[entry])?;
+                crate::eviction::append_eviction_log_for(
+                    self.eviction_log_path.as_deref(),
+                    &[entry],
+                )?;
                 Ok(true)
             } else {
                 Ok(false)
@@ -6384,8 +6503,10 @@ mod tests {
         let mut config = VectorMemoryConfig::new("graph-test");
         config.dimensions = 4;
         config.relation_extraction = false;
+        let isolation_dir = artesian_test_support::TempDir::new("vm-custom-c-eviction");
         let backend = VectorMemoryBackend::with_embedder(store.clone(), config, embedder.clone())
-            .expect("backend");
+            .expect("backend")
+            .with_eviction_log_path(isolation_dir.path().join("eviction.jsonl"));
 
         // Insert 600 unrelated records to blow past the old 512-point scan cap.
         for i in 0..600 {
@@ -8107,9 +8228,11 @@ mod tests {
         let mut cfg = VectorMemoryConfig::new("r2-suite");
         cfg.dimensions = 3;
         cfg.embedding_model = "fixed".into();
+        let isolation_dir = artesian_test_support::TempDir::new("vm-r2-eviction");
         let backend =
             VectorMemoryBackend::with_embedder(store.clone(), cfg, Arc::new(ConstEmbedder))
-                .unwrap();
+                .unwrap()
+                .with_eviction_log_path(isolation_dir.path().join("eviction.jsonl"));
 
         // --- P0 #3: archived node ID == active record storage ID ---
         let mut active_mem = StoreMemory::atom("active victim");
@@ -9220,8 +9343,10 @@ mod tests {
         cfg.entity_linking = true;
         cfg.track_access = true;
         cfg.parent_context_chars = 4000;
-        let backend =
-            VectorMemoryBackend::with_embedder(store, cfg, Arc::new(TestEmbedder)).unwrap();
+        let eviction_dir = artesian_test_support::TempDir::new("vm-b1-eviction");
+        let backend = VectorMemoryBackend::with_embedder(store, cfg, Arc::new(TestEmbedder))
+            .unwrap()
+            .with_eviction_log_path(eviction_dir.path().join("eviction.jsonl"));
 
         // B1: Tenant A owns physical record id == X (node:foo); Tenant B owns node_id == X.
         let mut mem_a = StoreMemory::atom("tenant A ProductionDatabase");
@@ -9464,6 +9589,7 @@ mod tests {
         let points = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let mut cfg = VectorMemoryConfig::new("pc3_test");
         cfg.dimensions = 4;
+        let eviction_dir = artesian_test_support::TempDir::new("vm-m2-n7-eviction");
         let backend = VectorMemoryBackend::with_embedder(
             MemStore {
                 points: Arc::clone(&points),
@@ -9471,7 +9597,8 @@ mod tests {
             cfg,
             Arc::new(TestEmbedder),
         )
-        .unwrap();
+        .unwrap()
+        .with_eviction_log_path(eviction_dir.path().join("eviction.jsonl"));
 
         // M2: get_node resolves legacy numeric point by payload ID and fails closed on ambiguity.
         let mut leg = MemoryRecord::new(
@@ -9790,6 +9917,7 @@ mod tests {
         let points = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let mut cfg = VectorMemoryConfig::new("pc4_test");
         cfg.dimensions = 4;
+        let eviction_dir = artesian_test_support::TempDir::new("vm-pc4-eviction");
         let backend = VectorMemoryBackend::with_embedder(
             TestStore {
                 points: Arc::clone(&points),
@@ -9798,7 +9926,8 @@ mod tests {
             cfg.clone(),
             Arc::new(DummyEmbedder),
         )
-        .unwrap();
+        .unwrap()
+        .with_eviction_log_path(eviction_dir.path().join("eviction.jsonl"));
 
         // B-03: forgetting standalone "D#chunk-1" leaves chunked doc "D" untouched.
         let mut standalone = MemoryRecord::new(
@@ -9964,5 +10093,218 @@ mod tests {
             .is_ok(),
             "M-04: contiguous (1, 2) without chunk_count must succeed"
         );
+    }
+
+    #[tokio::test]
+    async fn p0_0_legacy_multi_chunk_parent_expands_without_interleaving_or_crashing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct LegacyStore {
+            points: Mutex<std::collections::BTreeMap<String, VectorPoint>>,
+            index_batch_calls: AtomicUsize,
+            index_single_calls: AtomicUsize,
+            fail_sibling_scroll: std::sync::atomic::AtomicBool,
+        }
+
+        impl VectorStore for LegacyStore {
+            fn ensure_collection(&self, _: VectorCollection) -> BoxFuture<'_, MemoryResult<()>> {
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_index(
+                &self,
+                _: &str,
+                _: PayloadIndex,
+            ) -> BoxFuture<'_, MemoryResult<()>> {
+                self.index_single_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }.boxed()
+            }
+            fn ensure_payload_indexes<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [PayloadIndex],
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                self.index_batch_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }.boxed()
+            }
+            fn upsert(&self, _: &str, points: Vec<VectorPoint>) -> BoxFuture<'_, MemoryResult<()>> {
+                let mut guard = self.points.lock().unwrap();
+                for point in points {
+                    guard.insert(point.id.clone(), point);
+                }
+                async { Ok(()) }.boxed()
+            }
+            fn search(
+                &self,
+                _: &str,
+                search: VectorSearch,
+            ) -> BoxFuture<'_, MemoryResult<Vec<VectorSearchHit>>> {
+                let guard = self.points.lock().unwrap();
+                let mut hits: Vec<VectorSearchHit> = guard
+                    .values()
+                    .filter(|p| p.id != COMPAT_POINT_ID)
+                    .map(|p| VectorSearchHit {
+                        point: p.clone(),
+                        score: if p.id == "legacy-b-2" { 0.99 } else { 0.5 },
+                    })
+                    .collect();
+                hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+                hits.truncate(search.limit);
+                async move { Ok(hits) }.boxed()
+            }
+            fn get(&self, _: &str, id: &str) -> BoxFuture<'_, MemoryResult<Option<VectorPoint>>> {
+                let out = self.points.lock().unwrap().get(id).cloned();
+                async move { Ok(out) }.boxed()
+            }
+            fn visit_payloads<'a>(
+                &'a self,
+                _: &str,
+                filter: Filter,
+                visit: &'a mut (dyn FnMut(VectorPoint) -> MemoryResult<()> + Send),
+            ) -> BoxFuture<'a, MemoryResult<()>> {
+                let is_sibling_lookup = filter.must.iter().any(|c| {
+                    matches!(c, FilterCondition::Eq { field, .. } if field == "metadata.parent_node")
+                });
+                if is_sibling_lookup && self.fail_sibling_scroll.load(Ordering::SeqCst) {
+                    return async {
+                        Err(MemoryError::InvalidFile(
+                            "simulated sibling cap overflow".to_string(),
+                        ))
+                    }
+                    .boxed();
+                }
+                let snapshot: Vec<VectorPoint> = self
+                    .points
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|p| crate::vector::payload_matches_filter(&p.payload, &filter))
+                    .cloned()
+                    .collect();
+                async move {
+                    for point in snapshot {
+                        visit(point)?;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+            fn capabilities(&self) -> crate::VectorStoreCapabilities {
+                crate::VectorStoreCapabilities::default()
+            }
+        }
+
+        struct FixedEmbedder;
+        impl TextEmbedder for FixedEmbedder {
+            fn embed_query(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+            fn embed_passage(&self, _: &str) -> MemoryResult<Vec<f32>> {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        }
+
+        let store = Arc::new(LegacyStore::default());
+        let mut cfg = VectorMemoryConfig::new("legacy-multi-chunk");
+        cfg.dimensions = 4;
+        cfg.embedding_model = "fixed".into();
+        cfg.parent_context_chars = 4096;
+        cfg.parent_context_auto = false;
+        let backend =
+            VectorMemoryBackend::with_embedder(store.clone(), cfg, Arc::new(FixedEmbedder))
+                .unwrap();
+
+        let parent = "node:legacy-multi";
+        let now = Utc::now();
+        // Write A: unmanaged 2-chunk family (no artesian_revision_group).
+        for i in 1..=2 {
+            let mut rec = MemoryRecord::new(
+                MemoryId::new(format!("legacy-a-{i}")),
+                format!("{parent}#chunk-{i}"),
+                format!("WRITE_A_CHUNK_{i}"),
+                vec![],
+                BTreeMap::from([
+                    ("parent_node".into(), parent.into()),
+                    ("chunk_index".into(), i.to_string()),
+                    ("chunk_count".into(), "2".into()),
+                ]),
+                MemoryTier::L1Atom,
+            );
+            rec.created_at = now - chrono::Duration::hours(2);
+            store.points.lock().unwrap().insert(
+                rec.id.to_string(),
+                VectorPoint {
+                    id: rec.id.to_string(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    payload: serde_json::to_value(MemoryPayload::from(&rec)).unwrap(),
+                },
+            );
+        }
+        // Write B: unmanaged 3-chunk family (5 total active chunks sharing parent_node).
+        for i in 1..=3 {
+            let mut rec = MemoryRecord::new(
+                MemoryId::new(format!("legacy-b-{i}")),
+                format!("{parent}#chunk-{i}"),
+                format!("WRITE_B_CHUNK_{i}"),
+                vec![],
+                BTreeMap::from([
+                    ("parent_node".into(), parent.into()),
+                    ("chunk_index".into(), i.to_string()),
+                    ("chunk_count".into(), "3".into()),
+                ]),
+                MemoryTier::L1Atom,
+            );
+            rec.created_at = now - chrono::Duration::minutes(10);
+            store.points.lock().unwrap().insert(
+                rec.id.to_string(),
+                VectorPoint {
+                    id: rec.id.to_string(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    payload: serde_json::to_value(MemoryPayload::from(&rec)).unwrap(),
+                },
+            );
+        }
+
+        // First find succeeds, selects ONLY Write B's 3-chunk family without interleaving Write A.
+        let hits = backend
+            .find(MemoryQuery::new("legacy").with_limit(5))
+            .await
+            .expect("P0-0: legacy 5-chunk parent must not crash find()");
+        assert_eq!(hits.len(), 1);
+        let content = &hits[0].record.content;
+        assert!(content.contains("WRITE_B_CHUNK_1"), "content={content}");
+        assert!(content.contains("WRITE_B_CHUNK_2"), "content={content}");
+        assert!(content.contains("WRITE_B_CHUNK_3"), "content={content}");
+        assert!(
+            !content.contains("WRITE_A_CHUNK_"),
+            "must not interleave Write A into Write B: {content}"
+        );
+
+        // P0-1: Second find() and raw lookup perform ZERO additional ensure_ready/index RPCs.
+        assert_eq!(store.index_batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.index_single_calls.load(Ordering::SeqCst), 0);
+        let _ = backend
+            .find(MemoryQuery::new("legacy").with_limit(5))
+            .await
+            .expect("second find");
+        let _ = backend
+            .all_raw_points_for_node_or_parent("legacy-b-2")
+            .await
+            .expect("raw lookup");
+        assert_eq!(
+            store.index_batch_calls.load(Ordering::SeqCst),
+            1,
+            "P0-1: cached readiness must run ensure_payload_indexes only once"
+        );
+        assert_eq!(store.index_single_calls.load(Ordering::SeqCst), 0);
+
+        // P0-0 fail-open: simulated sibling cap overflow falls back to unexpanded hit.
+        store.fail_sibling_scroll.store(true, Ordering::SeqCst);
+        let fallback_hits = backend
+            .find(MemoryQuery::new("legacy").with_limit(5))
+            .await
+            .expect("P0-0: sibling overflow must fail open per hit");
+        assert_eq!(fallback_hits.len(), 1);
+        assert_eq!(fallback_hits[0].record.content, "WRITE_B_CHUNK_2");
     }
 }

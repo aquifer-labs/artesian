@@ -331,6 +331,24 @@ pub trait VectorStore: Send + Sync {
         index: PayloadIndex,
     ) -> BoxFuture<'_, MemoryResult<()>>;
 
+    /// Ensure multiple payload indexes exist in one call.
+    ///
+    /// Backends that can inspect existing schema in a single RPC (e.g. Qdrant) override this to
+    /// create only missing indexes instead of issuing one RPC per field.
+    fn ensure_payload_indexes<'a>(
+        &'a self,
+        collection: &'a str,
+        indexes: &'a [PayloadIndex],
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        async move {
+            for index in indexes {
+                self.ensure_payload_index(collection, index.clone()).await?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn upsert(&self, collection: &str, points: Vec<VectorPoint>)
     -> BoxFuture<'_, MemoryResult<()>>;
 
@@ -615,6 +633,14 @@ impl<T: VectorStore + ?Sized> VectorStore for &T {
         (**self).ensure_payload_index(collection, index)
     }
 
+    fn ensure_payload_indexes<'a>(
+        &'a self,
+        collection: &'a str,
+        indexes: &'a [PayloadIndex],
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        (**self).ensure_payload_indexes(collection, indexes)
+    }
+
     fn upsert(
         &self,
         collection: &str,
@@ -761,6 +787,14 @@ impl<T: VectorStore + ?Sized> VectorStore for Arc<T> {
         index: PayloadIndex,
     ) -> BoxFuture<'_, MemoryResult<()>> {
         (**self).ensure_payload_index(collection, index)
+    }
+
+    fn ensure_payload_indexes<'a>(
+        &'a self,
+        collection: &'a str,
+        indexes: &'a [PayloadIndex],
+    ) -> BoxFuture<'a, MemoryResult<()>> {
+        (**self).ensure_payload_indexes(collection, indexes)
     }
 
     fn upsert(

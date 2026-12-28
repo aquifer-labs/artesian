@@ -253,6 +253,8 @@ pub struct FilesBackend {
     decay_config: DecayConfig,
     /// Metadata-validated (`mtime` + `len` + `ino`/`ctime`) in-memory record cache & ID index.
     cache: Arc<Mutex<FileCache>>,
+    /// Optional override for the eviction audit log path (used by tests to stay isolated).
+    eviction_log_path: Option<PathBuf>,
 }
 
 impl FilesBackend {
@@ -262,7 +264,14 @@ impl FilesBackend {
             track_access: true,
             decay_config: DecayConfig::default(),
             cache: Arc::new(Mutex::new(FileCache::default())),
+            eviction_log_path: None,
         }
+    }
+
+    /// Override the eviction audit log path used by `forget` operations on this backend.
+    pub fn with_eviction_log_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.eviction_log_path = Some(path.into());
+        self
     }
 
     /// Disable or enable access tracking for this backend instance.
@@ -1261,7 +1270,7 @@ impl MemoryBackend for FilesBackend {
                     reason
                 },
             );
-            crate::eviction::append_eviction_log(&[entry])?;
+            crate::eviction::append_eviction_log_for(self.eviction_log_path.as_deref(), &[entry])?;
             Ok(crate::ForgetReport {
                 node_id,
                 deleted_points: 1,
@@ -1410,7 +1419,7 @@ impl MemoryBackend for FilesBackend {
                     reason
                 },
             );
-            crate::eviction::append_eviction_log(&[entry])?;
+            crate::eviction::append_eviction_log_for(self.eviction_log_path.as_deref(), &[entry])?;
             Ok(crate::ForgetReport {
                 node_id,
                 deleted_points: 1,
@@ -1563,7 +1572,7 @@ impl MemoryBackend for FilesBackend {
                 target.node_id,
                 "exact archived eviction".to_string(),
             );
-            crate::eviction::append_eviction_log(&[entry])?;
+            crate::eviction::append_eviction_log_for(self.eviction_log_path.as_deref(), &[entry])?;
             Ok(true)
         }
         .boxed()
@@ -2865,7 +2874,9 @@ mod r2_tests {
     #[tokio::test]
     async fn p0_3_files_forget_archived_record_rejects_collisions_and_active() {
         let dir = TempDir::new("files-p0-3-archived");
-        let backend = FilesBackend::new(dir.path()).with_track_access(false);
+        let backend = FilesBackend::new(dir.path())
+            .with_track_access(false)
+            .with_eviction_log_path(dir.path().join("eviction.jsonl"));
 
         let mut active = StoreMemory::atom("active target");
         active.node_id = Some("active-node".into());
@@ -3033,7 +3044,9 @@ mod r2_tests {
     #[tokio::test]
     async fn partial_cache_refresh_does_not_delete_replaced_record() {
         let dir = TempDir::new("files-transactional-cache");
-        let backend = FilesBackend::new(dir.path()).with_track_access(false);
+        let backend = FilesBackend::new(dir.path())
+            .with_track_access(false)
+            .with_eviction_log_path(dir.path().join("eviction.jsonl"));
 
         let mut mem_a = StoreMemory::atom("record A content");
         mem_a.node_id = Some("node:a".into());
@@ -3282,7 +3295,9 @@ mod r2_tests {
     async fn forget_archived_skips_symlinked_dirs_and_write_never_truncates_symlink() {
         let dir = TempDir::new("files-symlink-evict");
         let outside = TempDir::new("files-symlink-evict-outside");
-        let backend = FilesBackend::new(dir.path()).with_track_access(false);
+        let backend = FilesBackend::new(dir.path())
+            .with_track_access(false)
+            .with_eviction_log_path(dir.path().join("eviction.jsonl"));
         std::fs::create_dir_all(backend.memory_dir()).unwrap();
 
         let mut archived = MemoryRecord::new(
@@ -3331,7 +3346,9 @@ mod r2_tests {
     #[tokio::test]
     async fn b1_m5_m20_files_expected_mutations_annotations_and_symlinks() {
         let dir = TempDir::new("files-b1-m5-m20");
-        let backend = FilesBackend::new(dir.path()).with_track_access(false);
+        let backend = FilesBackend::new(dir.path())
+            .with_track_access(false)
+            .with_eviction_log_path(dir.path().join("eviction.jsonl"));
 
         let mut mem = StoreMemory::atom("visible content");
         mem.project = Some("proj-a".into());
@@ -3450,7 +3467,8 @@ mod r2_tests {
     #[tokio::test]
     async fn b1_forget_expected_log_scrub_is_record_id_qualified() {
         let dir = TempDir::new("files-b1-log-scrub");
-        let backend = FilesBackend::new(dir.path());
+        let backend =
+            FilesBackend::new(dir.path()).with_eviction_log_path(dir.path().join("eviction.jsonl"));
         let mut mem_a = StoreMemory::atom("tenant a note");
         mem_a.node_id = Some("node:shared".into());
         mem_a.project = Some("proj-a".into());
@@ -3752,7 +3770,9 @@ mod r2_tests {
             "node_id=legacy-x project=p user_id=u\nnode_id=legacy-xyz project=prod user_id=user2\n",
         )
         .unwrap();
-        let backend = FilesBackend::new(dir.path()).with_track_access(false);
+        let backend = FilesBackend::new(dir.path())
+            .with_track_access(false)
+            .with_eviction_log_path(dir.path().join("eviction.jsonl"));
         let report = backend
             .forget_expected(&rec.id, Some("p"), Some("u"), "cleanup")
             .await

@@ -825,6 +825,16 @@ function buildAnchorRecoverArgs(limit: number, configPath?: string): string[] {
   ];
 }
 
+function resolveCliInvocation(
+  binary: string,
+  args: readonly string[],
+): { command: string; args: string[] } {
+  if (process.platform === "win32" && /\.(mjs|cjs|js)$/i.test(binary)) {
+    return { command: process.execPath, args: [binary, ...args] };
+  }
+  return { command: binary, args: [...args] };
+}
+
 export function runArtesianCli(
   binary: string,
   args: readonly string[],
@@ -841,9 +851,10 @@ export function runArtesianCli(
   }
   return new Promise((resolve) => {
     try {
+      const invocation = resolveCliInvocation(binary, args);
       execFile(
-        binary,
-        [...args],
+        invocation.command,
+        invocation.args,
         { timeout: timeoutMs, maxBuffer: DEFAULT_MAX_BUFFER, encoding: "utf8", env },
         (error, stdout) => {
           const out = typeof stdout === "string" ? stdout : "";
@@ -1102,7 +1113,8 @@ function summarizeAgentEndMessages(
 
 function spawnDetachedDream(binary: string, args: readonly string[]): void {
   try {
-    const child = spawn(binary, [...args], {
+    const invocation = resolveCliInvocation(binary, args);
+    const child = spawn(invocation.command, invocation.args, {
       detached: true,
       stdio: "ignore",
     });

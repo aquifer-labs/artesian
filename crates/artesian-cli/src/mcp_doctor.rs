@@ -2128,9 +2128,30 @@ async fn probe_backend_read_only(
     }
 }
 
+fn registered_absolute_config_path(registrations: &[McpRegistrationEntry]) -> Option<PathBuf> {
+    for reg in registrations {
+        let mut args = reg.entry.args.iter();
+        while let Some(arg) = args.next() {
+            let candidate = if arg == "--config" {
+                args.next().map(String::as_str)
+            } else {
+                arg.strip_prefix("--config=")
+            };
+            if let Some(raw) = candidate {
+                let path = Path::new(raw);
+                if path.is_absolute() && path.is_file() {
+                    return Some(path.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn check_backend_config_readiness(
     cwd: &Path,
     explicit_config: Option<&Path>,
+    registered_config: Option<&Path>,
     problems: &mut usize,
 ) {
     let env_config = std::env::var_os("ARTESIAN_CONFIG")
@@ -2143,7 +2164,9 @@ async fn check_backend_config_readiness(
     println!("[config]");
     let Some(cfg_path) = resolve_doctor_config_path_with(
         cwd,
-        explicit_config.or(env_config.as_deref()),
+        explicit_config
+            .or(env_config.as_deref())
+            .or(registered_config),
         xdg_config_home.as_deref(),
         home.as_deref(),
     ) else {
@@ -2460,7 +2483,14 @@ pub(crate) async fn run(cwd: &Path, explicit_config: Option<&Path>) -> Result<()
     if let Ok(home) = home_dir() {
         check_installed_plugin_bundles(&home, &codex_home(&home), &mut problems);
     }
-    check_backend_config_readiness(cwd, explicit_config, &mut problems).await;
+    let registered_config = registered_absolute_config_path(&registrations);
+    check_backend_config_readiness(
+        cwd,
+        explicit_config,
+        registered_config.as_deref(),
+        &mut problems,
+    )
+    .await;
     check_stale_resume(cwd, &mut problems);
 
     println!();

@@ -81,7 +81,7 @@ const HOOK_PROMPT_RECALL_MAX_TOKENS: usize = 400;
 const HOOK_PROMPT_RECALL_TIMEOUT_MS: u64 = 2500;
 const HOOK_STARTUP_MEMORY_MAX_TOKENS: usize = 300;
 const HOOK_STARTUP_MEMORY_TIMEOUT_MS: u64 = 600;
-const HOOK_STOP_MARK_USED_TIMEOUT_MS: u64 = 1000;
+const HOOK_STOP_MARK_USED_TIMEOUT_MS: u64 = 2500;
 const HOOK_TRANSCRIPT_TAIL_BYTES: u64 = 65_536;
 const HOOK_WORKSPACE_ANCHOR_MAX_AGE_SECS: i64 = 86_400;
 const CLAUDE_ARTESIAN_LOOP_SKILL: &str = r#"---
@@ -3096,6 +3096,44 @@ fn qdrant_api_key_env_name(config: &MemoryConfig) -> &str {
         .unwrap_or("QDRANT_API_KEY")
 }
 
+fn qdrant_api_key_config_warnings(config: &MemoryConfig) -> Vec<String> {
+    if config.backend != MemoryBackendKind::Qdrant {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    let has_env = config
+        .qdrant_api_key_env
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let key_file = config
+        .qdrant_api_key_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match key_file {
+        None if has_env => warnings.push(
+            "qdrant_api_key_env is set without qdrant_api_key_file; GUI/plugin launchers (Claude/Codex/AGY) do not inherit shell rc exports — store the key in a chmod 0600 file such as ~/.config/artesian/qdrant.env and set qdrant_api_key_file"
+                .to_string(),
+        ),
+        Some(file) => {
+            let file_name = Path::new(file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if matches!(
+                file_name,
+                ".zshrc" | ".bashrc" | ".zprofile" | ".bash_profile" | ".profile"
+            ) {
+                warnings.push(format!(
+                    "qdrant_api_key_file points to shell rc file `{file}`; move the key into a dedicated chmod 0600 file such as ~/.config/artesian/qdrant.env"
+                ));
+            }
+        }
+        None => {}
+    }
+    warnings
+}
+
 fn qdrant_api_key_fix(config: &MemoryConfig) -> String {
     let env_name = qdrant_api_key_env_name(config);
     if let Some(file) = config
@@ -3446,6 +3484,9 @@ async fn doctor(
         println!(
             "  scope:  local settings only; use `artesian doctor --config <registered-config>` to check a registered MCP backend"
         );
+    }
+    for warning in qdrant_api_key_config_warnings(&memory_config) {
+        println!("  warning: {warning}");
     }
 
     println!("[backend-probe]");
@@ -4753,7 +4794,7 @@ fn install_codex_hooks_at(hooks_path: &Path, config: Option<&Path>) -> Result<bo
     ensure_hook_command_with_matcher(
         &mut root,
         "SessionStart",
-        Some("compact"),
+        Some("startup|compact|clear"),
         "artesian hooks codex session-start",
         &start_cmd,
     )?;
@@ -6796,7 +6837,7 @@ struct HookInput {
 }
 
 impl HookInput {
-    fn assistant_message_text(&self) -> Option<&str> {
+    fn assistant_message_text(&self) -> Option<String> {
         [
             self.assistant_message.as_ref(),
             self.last_assistant_message.as_ref(),
@@ -6804,8 +6845,36 @@ impl HookInput {
         ]
         .into_iter()
         .flatten()
-        .filter_map(serde_json::Value::as_str)
+        .filter_map(extract_assistant_text_from_value)
         .find(|text| !text.trim().is_empty())
+    }
+}
+
+fn extract_assistant_text_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| s.clone())
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(extract_assistant_text_from_value)
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        Value::Object(map) => {
+            for key in ["text", "content", "message", "parts"] {
+                if let Some(val) = map.get(key)
+                    && let Some(text) = extract_assistant_text_from_value(val)
+                {
+                    return Some(text);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -7438,40 +7507,76 @@ async fn fetch_startup_project_memory(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassiveMarkUsedOutcome {
+    Skipped,
+    Marked(usize),
+    TimedOut,
+    Errored,
+}
+
+async fn passive_mark_used_from_matched(
+    backend: Option<&Arc<dyn MemoryBackend>>,
+    state: &mut hook_filters::HookSessionState,
+    matched: &[String],
+) -> PassiveMarkUsedOutcome {
+    if matched.is_empty() {
+        return PassiveMarkUsedOutcome::Skipped;
+    }
+    let Some(backend) = backend else {
+        return PassiveMarkUsedOutcome::Errored;
+    };
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(HOOK_STOP_MARK_USED_TIMEOUT_MS);
+    let mut marked_count = 0usize;
+    let mut timed_out = false;
+    let mut errored = false;
+    for node_id in matched {
+        if tokio::time::Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        match tokio::time::timeout_at(deadline, backend.mark_used(node_id)).await {
+            Ok(Ok(Some(_))) => {
+                if let Some(hint) = state
+                    .recalled_hints
+                    .iter_mut()
+                    .find(|h| h.node_id == *node_id)
+                {
+                    hint.used = true;
+                }
+                marked_count += 1;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(_)) => errored = true,
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    if marked_count > 0 {
+        PassiveMarkUsedOutcome::Marked(marked_count)
+    } else if timed_out {
+        PassiveMarkUsedOutcome::TimedOut
+    } else if errored {
+        PassiveMarkUsedOutcome::Errored
+    } else {
+        PassiveMarkUsedOutcome::Skipped
+    }
+}
+
+#[cfg(test)]
 async fn passive_mark_used_from_turn(
     backend: Option<&Arc<dyn MemoryBackend>>,
     state: &mut hook_filters::HookSessionState,
     assistant_text: &str,
 ) -> usize {
     let matched = hook_filters::match_recalled_hints(&state.recalled_hints, assistant_text);
-    if matched.is_empty() {
-        return 0;
+    match passive_mark_used_from_matched(backend, state, &matched).await {
+        PassiveMarkUsedOutcome::Marked(count) => count,
+        _ => 0,
     }
-    let Some(backend) = backend else {
-        return 0;
-    };
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(HOOK_STOP_MARK_USED_TIMEOUT_MS);
-    let mut marked_count = 0usize;
-    for node_id in matched {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        if matches!(
-            tokio::time::timeout_at(deadline, backend.mark_used(&node_id)).await,
-            Ok(Ok(Some(_)))
-        ) {
-            if let Some(hint) = state
-                .recalled_hints
-                .iter_mut()
-                .find(|h| h.node_id == node_id)
-            {
-                hint.used = true;
-            }
-            marked_count += 1;
-        }
-    }
-    marked_count
 }
 
 async fn harness_prompt_submit(
@@ -7674,18 +7779,27 @@ async fn run_smart_stop(
         .map(|tail| hook_filters::extract_assistant_turn_from_transcript_tail(&tail))
         .unwrap_or_default();
     let assistant_text = if transcript_assistant_text.trim().is_empty() {
-        input.assistant_message_text().unwrap_or("").to_string()
+        input.assistant_message_text().unwrap_or_default()
     } else {
         transcript_assistant_text
     };
 
-    let backend_handle = if !state.recalled_hints.is_empty() && !assistant_text.trim().is_empty() {
-        open_memory_backend(&memory).ok()
+    // Match recalled hints BEFORE opening the memory backend so non-matching turns stay zero-RPC.
+    let matched_hints = if !state.recalled_hints.is_empty() && !assistant_text.trim().is_empty() {
+        hook_filters::match_recalled_hints(&state.recalled_hints, &assistant_text)
     } else {
-        None
+        Vec::new()
     };
-    let marked_count =
-        passive_mark_used_from_turn(backend_handle.as_ref(), &mut state, &assistant_text).await;
+    let mark_outcome = if matched_hints.is_empty() {
+        PassiveMarkUsedOutcome::Skipped
+    } else {
+        let backend_handle = open_memory_backend(&memory).ok();
+        passive_mark_used_from_matched(backend_handle.as_ref(), &mut state, &matched_hints).await
+    };
+    let marked_count = match mark_outcome {
+        PassiveMarkUsedOutcome::Marked(count) => count,
+        _ => 0,
+    };
     if marked_count > 0 {
         state_dirty = true;
         record_mark_used_telemetry(
@@ -7752,12 +7866,21 @@ async fn run_smart_stop(
     } else {
         0
     };
-    record_hook_telemetry_with_tokens(
+    let kind = if acted {
+        headgate::TelemetryEventKind::Hook
+    } else {
+        match mark_outcome {
+            PassiveMarkUsedOutcome::TimedOut => headgate::TelemetryEventKind::HookTimeout,
+            PassiveMarkUsedOutcome::Errored => headgate::TelemetryEventKind::HookError,
+            _ => headgate::TelemetryEventKind::HookSkipped,
+        }
+    };
+    headgate::record_hook_outcome(
         harness_name,
         "stop",
         Some(&project),
+        kind,
         acted,
-        !acted,
         hook_elapsed_ms(started),
         nudge_tokens,
     );
@@ -10496,9 +10619,11 @@ fn format_telemetry_v2_report(
     );
     let _ = writeln!(
         out,
-        "  hooks: invocations={} skipped={} latency_p50={} latency_p95={}",
+        "  hooks: invocations={} skipped={} errors={} timeouts={} latency_p50={} latency_p95={}",
         rollup.hook_invocations,
         rollup.hook_skipped,
+        rollup.hook_errors,
+        rollup.hook_timeouts,
         format_optional_ms(rollup.hook_latency_ms_p50),
         format_optional_ms(rollup.hook_latency_ms_p95)
     );
@@ -11102,7 +11227,39 @@ mod tests {
         let codex_val: Value =
             serde_json::from_str(&fs::read_to_string(&codex_hooks).unwrap()).unwrap();
         assert_eq!(count_hook_command(&codex_val, "PreToolUse", "guard"), 1);
-        assert_eq!(codex_val["hooks"]["SessionStart"][0]["matcher"], "compact");
+        assert_eq!(
+            codex_val["hooks"]["SessionStart"][0]["matcher"],
+            "startup|compact|clear"
+        );
+        // P0-3: structured assistantMessage arrays/objects parse cleanly.
+        let structured: HookInput = serde_json::from_value(json!({
+            "assistantMessage": [
+                { "type": "text", "text": "Used node:abc123 for the fix." },
+                { "content": [{ "text": "Verified." }] }
+            ]
+        }))
+        .unwrap();
+        let extracted = structured
+            .assistant_message_text()
+            .expect("structured assistant text");
+        assert!(extracted.contains("node:abc123"), "{extracted}");
+        assert!(extracted.contains("Verified."), "{extracted}");
+
+        // P1-2: warn when qdrant_api_key_env lacks qdrant_api_key_file or points to shell rc.
+        let mut qcfg = artesian_core::ArtesianConfig::from_toml(
+            "mode = \"memory\"\nagents = []\n[memory]\nbackend = \"qdrant\"\nroot = \".artesian\"\ncollection = \"demo\"\nqdrant_api_key_env = \"QDRANT_API_KEY\"\n",
+        )
+        .unwrap()
+        .memory;
+        let env_only_warnings = qdrant_api_key_config_warnings(&qcfg);
+        assert_eq!(env_only_warnings.len(), 1);
+        assert!(env_only_warnings[0].contains("chmod 0600"));
+        qcfg.qdrant_api_key_file = Some("/Users/demo/.zshrc".to_string());
+        let rc_warnings = qdrant_api_key_config_warnings(&qcfg);
+        assert_eq!(rc_warnings.len(), 1);
+        assert!(rc_warnings[0].contains("shell rc file"));
+        qcfg.qdrant_api_key_file = Some("/Users/demo/.config/artesian/qdrant.env".to_string());
+        assert!(qdrant_api_key_config_warnings(&qcfg).is_empty());
         assert_eq!(
             count_hook_command(
                 &codex_val,
@@ -11650,14 +11807,17 @@ agent = "claude-code"
         assert_eq!(structured.session_id.as_deref(), Some("s1"));
         assert_eq!(structured.root_session_id.as_deref(), Some("r1"));
         assert_eq!(structured.cwd.as_deref(), Some("/work"));
-        assert_eq!(structured.assistant_message_text(), None);
+        assert_eq!(
+            structured.assistant_message_text().as_deref(),
+            Some("ignored")
+        );
 
         let dup: HookInput = serde_json::from_str(
             r#"{"session_id":"s2","assistantMessage":"inline text","response":"fallback text"}"#,
         )
         .expect("duplicate assistant aliases must not drop HookInput");
         assert_eq!(dup.session_id.as_deref(), Some("s2"));
-        assert_eq!(dup.assistant_message_text(), Some("inline text"));
+        assert_eq!(dup.assistant_message_text().as_deref(), Some("inline text"));
     }
 
     #[test]

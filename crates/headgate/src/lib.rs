@@ -76,7 +76,7 @@ pub use savings::{
     TelemetryEventKind, TelemetryV2Entry, TelemetryV2Rollup, TokenSavingsEntry,
     TokenSavingsMetadata, TokenSavingsRollup, XDG_STATE_HOME_ENV, compute_recall_to_use_ratio,
     detect_harness, hash_session_id, load_savings_rollup, load_savings_rollup_for_collection,
-    load_telemetry_v2_rollup, normalize_harness_name, record_hook_telemetry,
+    load_telemetry_v2_rollup, normalize_harness_name, record_hook_outcome, record_hook_telemetry,
     record_hook_telemetry_with_tokens, record_mark_used_telemetry, record_savings,
     record_savings_with_metadata, record_telemetry_v2, stats_dir,
 };

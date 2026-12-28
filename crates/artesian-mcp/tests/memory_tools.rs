@@ -416,6 +416,14 @@ async fn memory_tools_store_and_find_with_files_backend() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("store should succeed")
@@ -447,6 +455,9 @@ async fn memory_tools_store_and_find_with_files_backend() {
             task_id: None,
             user_id: None,
             project: None,
+
+            latest_only: None,
+            include_history: None,
         }))
         .await
         .expect("find should succeed")
@@ -509,6 +520,14 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
                 infer_mode: None,
                 auto_enrich: None,
                 used_ids: None,
+
+                state_key: None,
+                memory_class: None,
+                expires_at: None,
+                event_start: None,
+                event_end: None,
+                event_precision: None,
+                entity_refs: None,
             }))
             .await
             .expect("store should succeed");
@@ -540,6 +559,9 @@ async fn memory_find_reports_project_scope_and_projects_tool_lists_values() {
             task_id: None,
             user_id: None,
             project: Some("A".to_string()),
+
+            latest_only: None,
+            include_history: None,
         }))
         .await
         .expect("find should succeed")
@@ -601,6 +623,14 @@ async fn memory_find_expand_includes_relation_neighbor() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("store anchor should succeed");
@@ -633,6 +663,14 @@ async fn memory_find_expand_includes_relation_neighbor() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("store neighbor should succeed");
@@ -663,6 +701,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             task_id: None,
             user_id: None,
             project: None,
+
+            latest_only: None,
+            include_history: None,
         }))
         .await
         .expect("default find should succeed")
@@ -696,6 +737,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             task_id: None,
             user_id: None,
             project: None,
+
+            latest_only: None,
+            include_history: None,
         }))
         .await
         .expect("capped expanded find should succeed")
@@ -729,6 +773,9 @@ async fn memory_find_expand_includes_relation_neighbor() {
             task_id: None,
             user_id: None,
             project: None,
+
+            latest_only: None,
+            include_history: None,
         }))
         .await
         .expect("expanded find should succeed")
@@ -776,6 +823,14 @@ async fn memory_commit_runs_acc_cycle_with_files_backend() {
                 infer_mode: None,
                 auto_enrich: None,
                 used_ids: None,
+
+                state_key: None,
+                memory_class: None,
+                expires_at: None,
+                event_start: None,
+                event_end: None,
+                event_precision: None,
+                entity_refs: None,
             }))
             .await
             .expect("store should succeed");
@@ -833,6 +888,14 @@ async fn memory_qualify_returns_audited_admit_and_reject_decisions() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("store should succeed");
@@ -927,6 +990,14 @@ async fn memory_session_checkpoint_and_resume_are_cross_agent() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("session memory should store");
@@ -2302,6 +2373,14 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("store should succeed");
@@ -2332,6 +2411,9 @@ async fn memory_tools_store_and_find_with_sqlite_vec_backend() {
             task_id: None,
             user_id: None,
             project: None,
+
+            latest_only: None,
+            include_history: None,
         }))
         .await
         .expect("find should succeed")
@@ -2812,6 +2894,14 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("session-scoped memory should store");
@@ -2841,6 +2931,14 @@ async fn ocf_cross_agent_session_continuity_end_to_end() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("invariant memory should store");
@@ -3117,6 +3215,9 @@ async fn memory_learn_and_skills_list() {
             task_id: None,
             user_id: None,
             project: None,
+
+            latest_only: None,
+            include_history: None,
         }))
         .await
         .expect("find should succeed")
@@ -3592,6 +3693,14 @@ async fn memory_find_excludes_session_checkpoints_by_default() {
             infer_mode: None,
             auto_enrich: None,
             used_ids: None,
+
+            state_key: None,
+            memory_class: None,
+            expires_at: None,
+            event_start: None,
+            event_end: None,
+            event_precision: None,
+            entity_refs: None,
         }))
         .await
         .expect("durable fact should store");
@@ -3883,7 +3992,10 @@ async fn v06_lifecycle_link_guards_timeline_and_provenance_work() {
     let cfg = artesian_core::ArtesianConfig::from_toml(&toml)
         .expect("parse cfg")
         .memory;
-    let forget_server = MemoryServer::from_config(&cfg).expect("forget server");
+    let forget_server = MemoryServer::with_backend(Arc::new(
+        FilesBackend::new(&dir).with_eviction_log_path(dir.join("eviction.jsonl")),
+    ))
+    .with_guards(cfg.guards);
     assert!(
         forget_server
             .memory_forget(Parameters(

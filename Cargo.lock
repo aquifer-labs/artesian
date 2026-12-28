@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "aquifer"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "artesian-test-support",
  "block2",
@@ -228,7 +228,7 @@ version = "0.0.0"
 
 [[package]]
 name = "artesian-bench"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "aquifer",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-cli"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "aquifer",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-core"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "chrono",
  "futures-core",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-mcp"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "aquifer",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-process-agent"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "artesian-core",
  "artesian-test-support",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "artesian-test-support"
-version = "0.8.7"
+version = "0.8.8"
 
 [[package]]
 name = "async-trait"
@@ -462,7 +462,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "basin"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "aquifer",
  "artesian-core",
@@ -1534,7 +1534,7 @@ checksum = "37007738a80ea34f969af54a3390dd72cacdef654974cfd449c9f6f72dbaac10"
 
 [[package]]
 name = "flume"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "aquifer",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "gauge"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "aquifer",
  "futures-util",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "headgate"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "aquifer",
  "artesian-core",
@@ -1971,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "headrace"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "aquifer",
  "artesian-core",
@@ -4299,7 +4299,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "artesian-test-support",
  "futures-util",

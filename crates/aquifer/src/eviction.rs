@@ -343,14 +343,25 @@ fn parsed_expires_at(record: &MemoryRecord) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Append eviction log entries to the default audit log path
-/// (`~/.artesian/eviction.jsonl`), creating the directory if needed.
+/// Resolve the default eviction audit log path.
 ///
-/// On failure, the function returns the error rather than silently swallowing it,
-/// so the caller can decide whether to treat it as fatal.
-pub fn append_eviction_log(entries: &[EvictionLogEntry]) -> std::io::Result<()> {
-    if entries.is_empty() {
-        return Ok(());
+/// Precedence:
+/// 1. `ARTESIAN_EVICTION_LOG` (when set to an absolute file path)
+/// 2. `ARTESIAN_STATE_DIR` (when set to an absolute directory; appends `eviction.jsonl`)
+/// 3. `XDG_STATE_HOME` (when set to an absolute directory; appends `artesian/eviction.jsonl`)
+/// 4. `~/.artesian/eviction.jsonl`
+pub fn resolve_eviction_log_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("ARTESIAN_EVICTION_LOG")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    if let Some(dir) = std::env::var_os("ARTESIAN_STATE_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|root| root.is_absolute())
+    {
+        return dir.join("eviction.jsonl");
     }
     let dir = std::env::var_os("XDG_STATE_HOME")
         .map(std::path::PathBuf::from)
@@ -361,19 +372,59 @@ pub fn append_eviction_log(entries: &[EvictionLogEntry]) -> std::io::Result<()> 
                 .unwrap_or_else(|| ".".into())
                 .join(".artesian")
         });
-    std::fs::create_dir_all(&dir)?;
-    let log_path = dir.join("eviction.jsonl");
+    dir.join("eviction.jsonl")
+}
+
+/// Append eviction log entries to an explicit file path, creating parent directories if needed.
+pub fn append_eviction_log_to(
+    log_path: &std::path::Path,
+    entries: &[EvictionLogEntry],
+) -> std::io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = log_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&log_path)?;
+        .open(log_path)?;
     for entry in entries {
         let line =
             serde_json::to_string(entry).map_err(|e| std::io::Error::other(e.to_string()))?;
         writeln!(file, "{line}")?;
     }
     Ok(())
+}
+
+pub(crate) fn append_eviction_log_for(
+    explicit_path: Option<&std::path::Path>,
+    entries: &[EvictionLogEntry],
+) -> std::io::Result<()> {
+    match explicit_path {
+        Some(path) => append_eviction_log_to(path, entries),
+        None => append_eviction_log(entries),
+    }
+}
+
+/// Append eviction log entries to the resolved audit log path
+/// (`ARTESIAN_EVICTION_LOG`, `$ARTESIAN_STATE_DIR/eviction.jsonl`,
+/// `$XDG_STATE_HOME/artesian/eviction.jsonl`, or `~/.artesian/eviction.jsonl`),
+/// creating parent directories if needed.
+///
+/// On failure, the function returns the error rather than silently swallowing it,
+/// so the caller can decide whether to treat it as fatal.
+pub fn append_eviction_log(entries: &[EvictionLogEntry]) -> std::io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let log_path = resolve_eviction_log_path();
+    append_eviction_log_to(&log_path, entries)
 }
 
 #[cfg(test)]
@@ -630,5 +681,36 @@ mod tests {
         assert_eq!(report.log_entries.len(), 1);
         assert_eq!(report.log_entries[0].record_id, "ordinary-archived");
         assert_eq!(report.log_entries[0].action, EvictionAction::Delete);
+    }
+
+    #[test]
+    fn append_eviction_log_to_isolates_from_home_log() {
+        let home_log = std::env::home_dir().map(|home| home.join(".artesian/eviction.jsonl"));
+        let before_len = home_log
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len());
+
+        let dir = artesian_test_support::TempDir::new("eviction-log-isolation");
+        let isolated = dir.path().join("nested/eviction.jsonl");
+        let entry = EvictionLogEntry::delete_now(
+            "isolated-rec".to_string(),
+            "node:isolated".to_string(),
+            "unit test isolation".to_string(),
+        );
+        append_eviction_log_to(&isolated, &[entry]).expect("write isolated eviction log");
+
+        let written = std::fs::read_to_string(&isolated).expect("read isolated eviction log");
+        assert!(written.contains("isolated-rec"));
+        assert!(written.contains("unit test isolation"));
+
+        let after_len = home_log
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len());
+        assert_eq!(
+            after_len, before_len,
+            "isolated eviction log write must never touch ~/.artesian/eviction.jsonl"
+        );
     }
 }

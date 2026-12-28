@@ -247,6 +247,8 @@ pub enum TelemetryEventKind {
     MarkUsed,
     Hook,
     HookSkipped,
+    HookError,
+    HookTimeout,
 }
 
 fn classify_op(op: &str) -> TelemetryEventKind {
@@ -258,6 +260,8 @@ fn classify_op(op: &str) -> TelemetryEventKind {
         "qualify.reject" => TelemetryEventKind::WriteRejectedQualify,
         "memory.mark_used" => TelemetryEventKind::MarkUsed,
         "hook.skipped" => TelemetryEventKind::HookSkipped,
+        "hook.error" => TelemetryEventKind::HookError,
+        "hook.timeout" => TelemetryEventKind::HookTimeout,
         other if other.starts_with("hook.") => TelemetryEventKind::Hook,
         _ => TelemetryEventKind::Read,
     }
@@ -477,6 +481,10 @@ pub struct HarnessTelemetry {
     pub mark_used_calls: u64,
     pub hook_invocations: u64,
     pub hook_skipped: u64,
+    #[serde(default)]
+    pub hook_errors: u64,
+    #[serde(default)]
+    pub hook_timeouts: u64,
     pub tokens_returned: u64,
     pub tokens_corpus_baseline: u64,
     pub tokens_saved_vs_baseline: u64,
@@ -494,6 +502,10 @@ pub struct SessionTelemetry {
     pub mark_used_calls: u64,
     pub hook_invocations: u64,
     pub hook_skipped: u64,
+    #[serde(default)]
+    pub hook_errors: u64,
+    #[serde(default)]
+    pub hook_timeouts: u64,
     pub tokens_returned: u64,
     pub tokens_corpus_baseline: u64,
     pub tokens_saved_vs_baseline: u64,
@@ -511,6 +523,10 @@ pub struct TelemetryV2Rollup {
     pub mark_used_calls: u64,
     pub hook_invocations: u64,
     pub hook_skipped: u64,
+    #[serde(default)]
+    pub hook_errors: u64,
+    #[serde(default)]
+    pub hook_timeouts: u64,
     pub hook_latency_ms_p50: Option<f64>,
     pub hook_latency_ms_p95: Option<f64>,
     pub tokens_returned: u64,
@@ -542,6 +558,8 @@ impl Default for TelemetryV2Rollup {
             mark_used_calls: 0,
             hook_invocations: 0,
             hook_skipped: 0,
+            hook_errors: 0,
+            hook_timeouts: 0,
             hook_latency_ms_p50: None,
             hook_latency_ms_p95: None,
             tokens_returned: 0,
@@ -789,6 +807,14 @@ fn apply_v2_entry_to_rollup(rollup: &mut TelemetryV2Rollup, entry: &TelemetryV2E
             rollup.hook_invocations += 1;
             rollup.hook_skipped += 1;
         }
+        TelemetryEventKind::HookError => {
+            rollup.hook_invocations += 1;
+            rollup.hook_errors += 1;
+        }
+        TelemetryEventKind::HookTimeout => {
+            rollup.hook_invocations += 1;
+            rollup.hook_timeouts += 1;
+        }
     }
     rollup.tokens_returned += entry.returned_tokens;
     rollup.tokens_corpus_baseline += entry.corpus_baseline_tokens;
@@ -811,6 +837,14 @@ fn apply_v2_entry_to_rollup(rollup: &mut TelemetryV2Rollup, entry: &TelemetryV2E
         TelemetryEventKind::HookSkipped => {
             h.hook_invocations += 1;
             h.hook_skipped += 1;
+        }
+        TelemetryEventKind::HookError => {
+            h.hook_invocations += 1;
+            h.hook_errors += 1;
+        }
+        TelemetryEventKind::HookTimeout => {
+            h.hook_invocations += 1;
+            h.hook_timeouts += 1;
         }
     }
     h.tokens_returned += entry.returned_tokens;
@@ -835,6 +869,14 @@ fn apply_v2_entry_to_rollup(rollup: &mut TelemetryV2Rollup, entry: &TelemetryV2E
             TelemetryEventKind::HookSkipped => {
                 s.hook_invocations += 1;
                 s.hook_skipped += 1;
+            }
+            TelemetryEventKind::HookError => {
+                s.hook_invocations += 1;
+                s.hook_errors += 1;
+            }
+            TelemetryEventKind::HookTimeout => {
+                s.hook_invocations += 1;
+                s.hook_timeouts += 1;
             }
         }
         s.tokens_returned += entry.returned_tokens;
@@ -975,33 +1017,31 @@ pub fn record_telemetry_v2(
     let _ = try_write_telemetry_v2(&dir, &entry);
 }
 
+/// Record one hook outcome (`Hook`, `HookSkipped`, `HookError`, or `HookTimeout`) directly in
+/// `telemetry_v2.jsonl` and `telemetry_v2.json`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_hook_telemetry_with_tokens_to_dir(
+pub(crate) fn record_hook_outcome_to_dir(
     dir: &Path,
     harness: &str,
     event: &str,
     project: Option<&str>,
+    kind: TelemetryEventKind,
     injected: bool,
-    skipped: bool,
     latency_ms: u64,
     returned_tokens: usize,
 ) {
     let trimmed = event.trim();
     let op = if trimmed.is_empty() {
-        if skipped {
-            "hook.skipped".to_owned()
-        } else {
-            "hook.invoke".to_owned()
+        match kind {
+            TelemetryEventKind::HookSkipped => "hook.skipped".to_owned(),
+            TelemetryEventKind::HookError => "hook.error".to_owned(),
+            TelemetryEventKind::HookTimeout => "hook.timeout".to_owned(),
+            _ => "hook.invoke".to_owned(),
         }
     } else if trimmed.starts_with("hook.") {
         trimmed.to_owned()
     } else {
         format!("hook.{trimmed}")
-    };
-    let kind = if skipped {
-        TelemetryEventKind::HookSkipped
-    } else {
-        TelemetryEventKind::Hook
     };
     let mut metadata = TokenSavingsMetadata::default()
         .with_harness(harness)
@@ -1015,6 +1055,56 @@ pub(crate) fn record_hook_telemetry_with_tokens_to_dir(
     let entry =
         build_telemetry_v2_entry(dir, Utc::now(), &op, "hooks", returned_tokens, 0, &metadata);
     let _ = try_write_telemetry_v2(dir, &entry);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_hook_outcome(
+    harness: &str,
+    event: &str,
+    project: Option<&str>,
+    kind: TelemetryEventKind,
+    injected: bool,
+    latency_ms: u64,
+    returned_tokens: usize,
+) {
+    record_hook_outcome_to_dir(
+        &stats_dir(),
+        harness,
+        event,
+        project,
+        kind,
+        injected,
+        latency_ms,
+        returned_tokens,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_hook_telemetry_with_tokens_to_dir(
+    dir: &Path,
+    harness: &str,
+    event: &str,
+    project: Option<&str>,
+    injected: bool,
+    skipped: bool,
+    latency_ms: u64,
+    returned_tokens: usize,
+) {
+    let kind = if skipped {
+        TelemetryEventKind::HookSkipped
+    } else {
+        TelemetryEventKind::Hook
+    };
+    record_hook_outcome_to_dir(
+        dir,
+        harness,
+        event,
+        project,
+        kind,
+        injected,
+        latency_ms,
+        returned_tokens,
+    );
 }
 
 #[cfg(test)]

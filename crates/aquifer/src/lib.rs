@@ -152,7 +152,8 @@ pub use entity::{EntityIndex, extract_entities};
 pub use episode::EpisodeIndex;
 pub use event::{Event, assemble_events};
 pub use eviction::{
-    EvictionAction, EvictionLogEntry, EvictionPolicy, EvictionReport, append_eviction_log, evict,
+    EvictionAction, EvictionLogEntry, EvictionPolicy, EvictionReport, append_eviction_log,
+    append_eviction_log_to, evict, resolve_eviction_log_path,
 };
 pub use files::{
     FilesBackend, parse_record as files_parse_record, render_record as files_render_record,
