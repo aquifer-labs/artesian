@@ -18,7 +18,7 @@ Choose the topology before creating `artesian.toml` or registering an MCP client
 | **Remote Qdrant Server** | Shared team/LAN memory from multiple clients | Local `artesian mcp` or plugin connecting over gRPC `:6334` / REST `:6333` | Remote Qdrant Server authenticated via `qdrant_api_key_file` (`0600`) |
 | **Restricted SSH stdio** | Single Linux host keeping Qdrant on `127.0.0.1` | Client launches `ssh <SERVER_HOST> artesian mcp --config /path/to/artesian.toml` over stdio | Qdrant never exposed on the network; SSH (e.g. via `100.x.y.z`) carries stdio |
 
-On Windows, extract `artesian.exe` from `artesian-v0.8.6-x86_64-pc-windows-msvc.zip` (or let the
+On Windows, extract `artesian.exe` from `artesian-0.8.7-x86_64-pc-windows-msvc.zip` (or let the
 plugin Python launcher fetch and SHA-256-verify it into `%LOCALAPPDATA%\artesian\plugin`). Config
 defaults to `%APPDATA%\artesian\artesian.toml` or `%USERPROFILE%\.config\artesian\artesian.toml`.
 
