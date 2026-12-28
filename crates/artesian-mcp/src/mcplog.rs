@@ -139,8 +139,17 @@ pub fn is_pre_init_notification(error: &anyhow::Error) -> bool {
 }
 
 fn default_log_path() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = resolve_home_dir_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))?;
     default_log_path_under(&home)
+}
+
+fn resolve_home_dir_from(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    home.filter(|value| !value.is_empty())
+        .or_else(|| userprofile.filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
 }
 
 /// Split out from `default_log_path` so tests can supply a temp `home` instead of racing on the
@@ -309,5 +318,27 @@ mod tests {
             default_log_path_under(dir.path()),
             Some(artesian_home.join("logs").join("mcp.log"))
         );
+    }
+
+    #[test]
+    fn resolve_home_dir_falls_back_to_userprofile() {
+        use std::ffi::OsString;
+
+        let home = OsString::from("/tmp/home-a");
+        let profile = OsString::from("/tmp/profile-b");
+        assert_eq!(
+            resolve_home_dir_from(Some(home.clone()), Some(profile.clone())),
+            Some(PathBuf::from("/tmp/home-a"))
+        );
+        assert_eq!(
+            resolve_home_dir_from(None, Some(profile.clone())),
+            Some(PathBuf::from("/tmp/profile-b"))
+        );
+        assert_eq!(
+            resolve_home_dir_from(Some(OsString::new()), Some(profile)),
+            Some(PathBuf::from("/tmp/profile-b"))
+        );
+        assert_eq!(resolve_home_dir_from(None, Some(OsString::new())), None);
+        assert_eq!(resolve_home_dir_from(None, None), None);
     }
 }

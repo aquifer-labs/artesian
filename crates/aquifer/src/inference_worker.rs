@@ -1140,13 +1140,12 @@ mod tests {
 
     #[test]
     fn keepalive_cap_prevents_chatty_client_starvation() {
-        let temp = TempDir::new("ipc-fairness");
-        let dir = temp.path().join("sock");
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TempDir::new("if");
+        let dir = temp.path();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let socket_path = dir.join(SOCKET);
         let listener = UnixListener::bind(&socket_path).unwrap();

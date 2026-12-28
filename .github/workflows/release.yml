@@ -171,7 +171,7 @@ jobs:
               mcp_exe = tmp_path / "artesian-mcp.exe"
               shutil.copy2(exe, mcp_exe)
               mcp_ver = subprocess.check_output([str(mcp_exe), "--version"], timeout=15, text=True).strip()
-              if mcp_ver != f"artesian {version}":
+              if mcp_ver != f"artesian-mcp {version}":
                   raise RuntimeError(f"Unexpected artesian-mcp.exe version: {mcp_ver}")
           print(f"Windows smoke test passed for artesian {version}")
           '@ | python -
