@@ -61,7 +61,7 @@ claude plugin marketplace add aquifer-labs/artesian && claude plugin install art
 
 # Or install the CLI + built-in MCP server directly (macOS + Linux; Windows uses x86_64-pc-windows-msvc.zip):
 brew install aquifer-labs/tap/artesian       # installs `artesian` + `artesian-mcp`
-# Windows: download `artesian-0.8.8-x86_64-pc-windows-msvc.zip` from GitHub Releases -> `artesian.exe`
+# Windows: extract `artesian-0.8.8-x86_64-pc-windows-msvc.zip` keeping `artesian.exe` and `onnxruntime*.dll` together
 # Source: cargo install --git https://github.com/aquifer-labs/artesian artesian-cli  (use `artesian mcp`)
 ```
 

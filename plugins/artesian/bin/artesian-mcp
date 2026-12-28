@@ -245,8 +245,25 @@ def extract_release_binary(packed, target, binary):
             # Reject symlinks embedded in zip archives (Unix mode bits stored in upper 16 bits).
             if stat.S_ISLNK(member.external_attr >> 16):
                 raise ValueError("invalid release executable")
+            total_bytes = member.file_size
+            dll_members = []
+            for info in zf.infolist():
+                if not re.fullmatch(r"onnxruntime(?:_[a-z0-9_]+)?\.dll", info.filename):
+                    continue
+                if info.is_dir() or not 0 < info.file_size <= MAX_ARCHIVE:
+                    raise ValueError("invalid release library")
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError("invalid release library")
+                total_bytes += info.file_size
+                if total_bytes > MAX_ARCHIVE:
+                    raise ValueError("oversized release archive")
+                dll_members.append(info)
             with zf.open(member, "r") as src, binary.open("wb") as dest:
                 shutil.copyfileobj(src, dest)
+            for info in dll_members:
+                dll_dest = binary.parent / info.filename
+                with zf.open(info, "r") as src, dll_dest.open("wb") as dest:
+                    shutil.copyfileobj(src, dest)
         return
     with tarfile.open(packed, "r:gz") as tar:
         member = tar.getmember("artesian")

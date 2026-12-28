@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/artesian\" hooks claude session-start --root .artesian",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/run-launcher.mjs\" artesian hooks claude session-start --root .artesian",
             "timeout": 10
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/artesian\" hooks claude prompt-submit --root .artesian",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/run-launcher.mjs\" artesian hooks claude prompt-submit --root .artesian",
             "timeout": 5
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/artesian\" hooks claude pre-compact --root .artesian",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/run-launcher.mjs\" artesian hooks claude pre-compact --root .artesian",
             "timeout": 10
           }
         ]
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/artesian\" hooks claude stop --root .artesian",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/run-launcher.mjs\" artesian hooks claude stop --root .artesian",
             "timeout": 10
           }
         ]

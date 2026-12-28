@@ -11657,7 +11657,7 @@ agent = "claude-code"
                 .expect("command string");
             assert_eq!(
                 cmd,
-                format!("./bin/artesian hooks antigravity {expected_subcmd}")
+                format!("node bin/run-launcher.mjs artesian hooks antigravity {expected_subcmd}")
             );
             assert!(!cmd.contains("--root .artesian"));
         }

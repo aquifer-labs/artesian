@@ -2,7 +2,8 @@
   "name": "artesian",
   "mcpServers": {
     "artesian-memory": {
-      "command": "./bin/artesian-mcp",
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/bin/run-launcher.mjs", "artesian-mcp"],
       "env_vars": ["ARTESIAN_CONFIG", "ARTESIAN_PLUGIN_TOOLSET", "ARTESIAN_PLUGIN_AUTO_UPDATE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]
     }
   }
