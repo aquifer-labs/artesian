@@ -3,21 +3,21 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "./bin/artesian hooks antigravity session-start",
+        "command": "node bin/run-launcher.mjs artesian hooks antigravity session-start",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "./bin/artesian hooks antigravity prompt-submit",
+        "command": "node bin/run-launcher.mjs artesian hooks antigravity prompt-submit",
         "timeout": 5
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "./bin/artesian hooks antigravity stop",
+        "command": "node bin/run-launcher.mjs artesian hooks antigravity stop",
         "timeout": 10
       }
     ]

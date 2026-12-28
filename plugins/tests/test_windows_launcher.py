@@ -5,7 +5,9 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -223,6 +225,79 @@ class WindowsLauncherTests(unittest.TestCase):
                     sym_zip, "x86_64-pc-windows-msvc", dest
                 )
 
+    def test_install_zip_extracts_companion_onnxruntime_dlls(self):
+        version = self.launcher.VERSION
+        target = "x86_64-pc-windows-msvc"
+        payload = make_zip_bytes(
+            [
+                ("artesian.exe", b"MZ-fake-artesian-binary"),
+                ("onnxruntime.dll", b"MZ-ort-main"),
+                ("onnxruntime_providers_shared.dll", b"MZ-ort-shared"),
+                ("other.dll", b"MZ-unrelated"),
+                ("sub/onnxruntime.dll", b"MZ-nested"),
+            ]
+        )
+        digest = hashlib.sha256(payload).hexdigest()
+        release = {
+            "assets": [
+                {
+                    "name": f"artesian-{version}-{target}.zip",
+                    "size": len(payload),
+                    "digest": f"sha256:{digest}",
+                }
+            ]
+        }
+
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(
+                    self.launcher, "urlopen", return_value=FakeResponse(payload)
+                ),
+                mock.patch.object(
+                    self.launcher.subprocess,
+                    "check_output",
+                    return_value=f"artesian {version}\n".encode("utf-8"),
+                ),
+            ):
+                installed = self.launcher.install(root, release, version, target)
+
+            install_dir = root / version
+            self.assertEqual(installed, install_dir / "artesian.exe")
+            self.assertEqual((install_dir / "onnxruntime.dll").read_bytes(), b"MZ-ort-main")
+            self.assertEqual(
+                (install_dir / "onnxruntime_providers_shared.dll").read_bytes(),
+                b"MZ-ort-shared",
+            )
+            self.assertFalse((install_dir / "other.dll").exists())
+            self.assertFalse((install_dir / "sub").exists())
+
+    def test_extract_zip_rejects_symlink_onnxruntime_dll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "artesian.exe"
+            sym_dll = zipfile.ZipInfo("onnxruntime.dll")
+            sym_dll.external_attr = 0o120777 << 16
+            sym_zip = Path(tmp) / "symlink-dll.zip"
+            sym_zip.write_bytes(
+                make_zip_bytes(
+                    [
+                        ("artesian.exe", b"MZ-fake"),
+                        (sym_dll, sym_dll),
+                    ]
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "invalid release library"):
+                self.launcher.extract_release_binary(
+                    sym_zip, "x86_64-pc-windows-msvc", dest
+                )
+
     def test_windows_mcp_launch_uses_subprocess_call_with_mcp_subcommand(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "artesian.exe"
@@ -272,6 +347,68 @@ class WindowsLauncherTests(unittest.TestCase):
             with mock.patch.object(self.launcher, "is_windows", return_value=True):
                 found = self.launcher.cached_runtime(root, auto=True)
                 self.assertEqual(found, exe)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required")
+    def test_node_run_launcher_executes_mcp_prepare_and_cli_hooks(self):
+        run_launcher = ROOT / "plugins/artesian/bin/run-launcher.mjs"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            if os.name == "nt":
+                fake_artesian = fake_bin / "artesian.cmd"
+                fake_artesian.write_text(
+                    "@echo off\r\n"
+                    'if "%~1"=="--version" (echo artesian 0.6.99& exit /b 0)\r\n'
+                    "echo args:%*\r\n",
+                    encoding="utf-8",
+                )
+            else:
+                fake_artesian = fake_bin / "artesian"
+                fake_artesian.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "--version" ]; then echo "artesian 0.6.99"; exit 0; fi\n'
+                    'echo "args:$*"\n',
+                    encoding="utf-8",
+                )
+                fake_artesian.chmod(0o755)
+
+            env = {
+                **os.environ,
+                "ARTESIAN_BIN": str(fake_artesian),
+                "PATH": f"{ROOT / 'plugins/artesian/bin'}{os.pathsep}{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+            prep = subprocess.run(
+                ["node", str(run_launcher), "artesian-mcp", "--prepare"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            self.assertEqual(prep.stdout.strip(), "artesian plugin runtime ready: 0.6.99")
+
+            cli = subprocess.run(
+                ["node", str(run_launcher), "artesian", "hooks", "claude", "session-start"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(cli.stdout.strip(), "args:hooks claude session-start")
+
+            bad = subprocess.run(
+                ["node", str(run_launcher), "../evil"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":

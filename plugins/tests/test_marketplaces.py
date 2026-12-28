@@ -38,12 +38,17 @@ class MarketplaceTests(unittest.TestCase):
         claude_server = native["mcpServers"]["artesian-memory"]
         (name, antigravity_server), = read(PLUGIN / "mcp_config.json")["mcpServers"].items()
         self.assertEqual(name, "artesian-memory")
-        executable = (PLUGIN / codex_server["command"]).resolve()
-        self.assertEqual(executable, PLUGIN / "bin/artesian-mcp")
-        self.assertEqual((PLUGIN / codex_native["command"]).resolve(), executable)
-        self.assertEqual(claude_server["command"], "${CLAUDE_PLUGIN_ROOT}/bin/artesian-mcp")
-        self.assertEqual(antigravity_server["command"], "python3")
-        self.assertEqual(antigravity_server["args"], ["${PLUGIN_ROOT}/bin/artesian-mcp"])
+        launcher = PLUGIN / "bin/run-launcher.mjs"
+        self.assertTrue(launcher.is_file())
+        self.assertEqual(codex_server["command"], "node")
+        self.assertEqual(codex_server["args"], ["${PLUGIN_ROOT}/bin/run-launcher.mjs", "artesian-mcp"])
+        self.assertEqual(codex_native["command"], "node")
+        self.assertEqual(codex_native["args"], ["${PLUGIN_ROOT}/bin/run-launcher.mjs", "artesian-mcp"])
+        self.assertEqual(claude_server["command"], "node")
+        self.assertEqual(claude_server["args"], ["${CLAUDE_PLUGIN_ROOT}/bin/run-launcher.mjs", "artesian-mcp"])
+        self.assertEqual(antigravity_server["command"], "node")
+        self.assertEqual(antigravity_server["args"], ["${PLUGIN_ROOT}/bin/run-launcher.mjs", "artesian-mcp"])
+        executable = PLUGIN / "bin/artesian-mcp"
         self.assertTrue(os.access(executable, os.X_OK))
         cli_executable = PLUGIN / "bin/artesian"
         self.assertTrue(os.access(cli_executable, os.X_OK))
@@ -136,9 +141,11 @@ class MarketplaceTests(unittest.TestCase):
         transport = server["transport"]
         self.assertTrue(server["enabled"])
         self.assertEqual(transport["type"], "stdio")
-        command = Path(transport["command"])
-        self.assertEqual(command.resolve(), Path(install["installedPath"]).resolve() / "bin/artesian-mcp")
-        self.assertTrue(os.access(command, os.X_OK))
+        self.assertEqual(transport["command"], "node")
+        installed_root = Path(install["installedPath"]).resolve()
+        self.assertEqual(Path(transport["args"][0]).resolve(), installed_root / "bin/run-launcher.mjs")
+        self.assertEqual(transport["args"][1:], ["artesian-mcp"])
+        self.assertTrue(os.access(installed_root / "bin/artesian-mcp", os.X_OK))
         for name in ["ARTESIAN_CONFIG", "ARTESIAN_PLUGIN_TOOLSET", "ARTESIAN_PLUGIN_AUTO_UPDATE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]:
             self.assertIn(name, transport["env_vars"])
 

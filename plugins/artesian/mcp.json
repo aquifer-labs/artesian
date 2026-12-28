@@ -3,7 +3,8 @@
   "mcpServers": {
     "artesian-memory": {
       "type": "stdio",
-      "command": "./bin/artesian-mcp"
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/bin/run-launcher.mjs", "artesian-mcp"]
     }
   }
 }
