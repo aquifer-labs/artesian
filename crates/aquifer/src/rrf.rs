@@ -8,6 +8,7 @@ pub fn reciprocal_rank_fusion(channels: &[Vec<SearchHit>], options: RrfOptions) 
     fuse_channels(channels, options, false)
 }
 
+#[optimize(speed)]
 pub(crate) fn fuse_channels(
     channels: &[Vec<SearchHit>],
     options: RrfOptions,

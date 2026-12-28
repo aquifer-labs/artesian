@@ -169,6 +169,7 @@ pub fn deterministic_uuid_v5(namespace: &[u8; 16], name: &str) -> String {
 }
 
 /// Deterministic IDF-ready lexical sparse encoding matching Qdrant's `lexical_v1` schema.
+#[optimize(speed)]
 pub fn sparse_encode_lexical(text: &str) -> Vec<(u32, f32)> {
     let mut counts = BTreeMap::<u32, f32>::new();
     for token in text

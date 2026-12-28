@@ -246,6 +246,7 @@ pub enum TelemetryEventKind {
     WriteRejectedQualify,
     MarkUsed,
     Hook,
+    HookNoop,
     HookSkipped,
     HookError,
     HookTimeout,
@@ -259,6 +260,7 @@ fn classify_op(op: &str) -> TelemetryEventKind {
         }
         "qualify.reject" => TelemetryEventKind::WriteRejectedQualify,
         "memory.mark_used" => TelemetryEventKind::MarkUsed,
+        "hook.noop" => TelemetryEventKind::HookNoop,
         "hook.skipped" => TelemetryEventKind::HookSkipped,
         "hook.error" => TelemetryEventKind::HookError,
         "hook.timeout" => TelemetryEventKind::HookTimeout,
@@ -480,6 +482,8 @@ pub struct HarnessTelemetry {
     pub write_rejected_qualify: u64,
     pub mark_used_calls: u64,
     pub hook_invocations: u64,
+    #[serde(default)]
+    pub hook_noop: u64,
     pub hook_skipped: u64,
     #[serde(default)]
     pub hook_errors: u64,
@@ -501,6 +505,8 @@ pub struct SessionTelemetry {
     pub write_rejected_qualify: u64,
     pub mark_used_calls: u64,
     pub hook_invocations: u64,
+    #[serde(default)]
+    pub hook_noop: u64,
     pub hook_skipped: u64,
     #[serde(default)]
     pub hook_errors: u64,
@@ -522,6 +528,8 @@ pub struct TelemetryV2Rollup {
     pub write_rejected_qualify: u64,
     pub mark_used_calls: u64,
     pub hook_invocations: u64,
+    #[serde(default)]
+    pub hook_noop: u64,
     pub hook_skipped: u64,
     #[serde(default)]
     pub hook_errors: u64,
@@ -557,6 +565,7 @@ impl Default for TelemetryV2Rollup {
             write_rejected_qualify: 0,
             mark_used_calls: 0,
             hook_invocations: 0,
+            hook_noop: 0,
             hook_skipped: 0,
             hook_errors: 0,
             hook_timeouts: 0,
@@ -803,6 +812,10 @@ fn apply_v2_entry_to_rollup(rollup: &mut TelemetryV2Rollup, entry: &TelemetryV2E
         TelemetryEventKind::WriteRejectedQualify => rollup.write_rejected_qualify += 1,
         TelemetryEventKind::MarkUsed => rollup.mark_used_calls += 1,
         TelemetryEventKind::Hook => rollup.hook_invocations += 1,
+        TelemetryEventKind::HookNoop => {
+            rollup.hook_invocations += 1;
+            rollup.hook_noop += 1;
+        }
         TelemetryEventKind::HookSkipped => {
             rollup.hook_invocations += 1;
             rollup.hook_skipped += 1;
@@ -834,6 +847,10 @@ fn apply_v2_entry_to_rollup(rollup: &mut TelemetryV2Rollup, entry: &TelemetryV2E
         TelemetryEventKind::WriteRejectedQualify => h.write_rejected_qualify += 1,
         TelemetryEventKind::MarkUsed => h.mark_used_calls += 1,
         TelemetryEventKind::Hook => h.hook_invocations += 1,
+        TelemetryEventKind::HookNoop => {
+            h.hook_invocations += 1;
+            h.hook_noop += 1;
+        }
         TelemetryEventKind::HookSkipped => {
             h.hook_invocations += 1;
             h.hook_skipped += 1;
@@ -866,6 +883,10 @@ fn apply_v2_entry_to_rollup(rollup: &mut TelemetryV2Rollup, entry: &TelemetryV2E
             TelemetryEventKind::WriteRejectedQualify => s.write_rejected_qualify += 1,
             TelemetryEventKind::MarkUsed => s.mark_used_calls += 1,
             TelemetryEventKind::Hook => s.hook_invocations += 1,
+            TelemetryEventKind::HookNoop => {
+                s.hook_invocations += 1;
+                s.hook_noop += 1;
+            }
             TelemetryEventKind::HookSkipped => {
                 s.hook_invocations += 1;
                 s.hook_skipped += 1;
@@ -1017,7 +1038,7 @@ pub fn record_telemetry_v2(
     let _ = try_write_telemetry_v2(&dir, &entry);
 }
 
-/// Record one hook outcome (`Hook`, `HookSkipped`, `HookError`, or `HookTimeout`) directly in
+/// Record one hook outcome (`Hook`, `HookNoop`, `HookSkipped`, `HookError`, or `HookTimeout`) directly in
 /// `telemetry_v2.jsonl` and `telemetry_v2.json`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_hook_outcome_to_dir(
@@ -1033,6 +1054,7 @@ pub(crate) fn record_hook_outcome_to_dir(
     let trimmed = event.trim();
     let op = if trimmed.is_empty() {
         match kind {
+            TelemetryEventKind::HookNoop => "hook.noop".to_owned(),
             TelemetryEventKind::HookSkipped => "hook.skipped".to_owned(),
             TelemetryEventKind::HookError => "hook.error".to_owned(),
             TelemetryEventKind::HookTimeout => "hook.timeout".to_owned(),

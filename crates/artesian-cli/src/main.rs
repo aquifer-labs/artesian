@@ -200,8 +200,11 @@ enum Command {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Run one bounded, single-flight autonomous memory upkeep cycle (dream -> consolidate -> TTL prune).
+    /// Run one bounded, single-flight autonomous memory upkeep cycle (dream -> consolidate -> TTL prune),
+    /// or manage the OS-native scheduled upkeep job (`schedule install | status | uninstall`).
     Upkeep {
+        #[command(subcommand)]
+        command: Option<UpkeepSubcommand>,
         #[arg(long)]
         collection: Option<String>,
         #[arg(long)]
@@ -2214,6 +2217,7 @@ async fn async_main(raw_args: Vec<OsString>) -> Result<()> {
             .await
         }
         Command::Upkeep {
+            command,
             collection,
             project,
             dry_run,
@@ -2223,17 +2227,21 @@ async fn async_main(raw_args: Vec<OsString>) -> Result<()> {
             root,
             backend,
         } => {
-            upkeep_command(UpkeepCommandArgs {
-                collection,
-                project,
-                dry_run,
-                force,
-                as_json: json,
-                config_path: config,
-                root,
-                backend_override: backend,
-            })
-            .await
+            if let Some(sub) = command {
+                upkeep_subcommand(sub).await
+            } else {
+                upkeep_command(UpkeepCommandArgs {
+                    collection,
+                    project,
+                    dry_run,
+                    force,
+                    as_json: json,
+                    config_path: config,
+                    root,
+                    backend_override: backend,
+                })
+                .await
+            }
         }
         Command::Spawn {
             role,
@@ -5052,66 +5060,69 @@ fn ensure_hook_command_with_matcher(
         .as_array_mut()
         .with_context(|| format!("hooks.{event} must be a JSON array"))?;
 
-    let mut replaced = false;
-    let mut found_exact = false;
-    for group in event_groups.iter_mut() {
+    let mut changed = false;
+    let mut existing_groups_to_remove = Vec::new();
+    let mut has_exact_isolated_group = false;
+
+    for (idx, group) in event_groups.iter().enumerate() {
+        let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+            continue;
+        };
+        if handlers.is_empty() {
+            continue;
+        }
         let matcher_matches = group
             .as_object()
             .and_then(|object| object.get("matcher"))
             .and_then(Value::as_str)
             == matcher;
-        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-            for handler in handlers.iter_mut() {
-                let is_command = handler
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|hook_type| hook_type == "command");
-                if !is_command {
-                    continue;
-                }
-                let existing = handler
+        let is_artesian_cmd = |handler: &Value| {
+            handler
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|hook_type| hook_type == "command")
+                && handler
                     .get("command")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if existing == command && matcher_matches {
-                    found_exact = true;
-                } else if existing.starts_with(replace_prefix)
-                    && matcher_matches
-                    && let Some(obj) = handler.as_object_mut()
-                {
-                    obj.insert("command".to_string(), Value::String(command.to_string()));
-                    replaced = true;
-                }
-            }
+                    .is_some_and(|existing| {
+                        existing == command || existing.starts_with(replace_prefix)
+                    })
+        };
+        // Only touch groups owned exclusively by Artesian; never mutate third-party
+        // (e.g. Orca / piaduct-guard) hook groups.
+        let owned_by_artesian = handlers.iter().all(is_artesian_cmd);
+        if !owned_by_artesian {
+            continue;
+        }
+        if matcher_matches
+            && handlers.len() == 1
+            && handlers[0].get("command").and_then(Value::as_str) == Some(command)
+            && !has_exact_isolated_group
+        {
+            has_exact_isolated_group = true;
+        } else {
+            existing_groups_to_remove.push(idx);
         }
     }
-    if found_exact || replaced {
-        return Ok(replaced);
+
+    if !existing_groups_to_remove.is_empty() {
+        for idx in existing_groups_to_remove.into_iter().rev() {
+            event_groups.remove(idx);
+        }
+        changed = true;
     }
 
-    let handler = command_hook(command);
-    if let Some(group) = event_groups.iter_mut().find(|group| {
-        group
-            .as_object()
-            .and_then(|object| object.get("matcher"))
-            .and_then(Value::as_str)
-            == matcher
-    }) {
-        let object = group
-            .as_object_mut()
-            .with_context(|| format!("hooks.{event} entries must be JSON objects"))?;
-        let handlers = object
-            .entry("hooks".to_string())
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()
-            .with_context(|| format!("hooks.{event}[].hooks must be a JSON array"))?;
-        handlers.push(handler);
-    } else if let Some(matcher_value) = matcher {
-        event_groups.push(json!({ "matcher": matcher_value, "hooks": [handler] }));
-    } else {
-        event_groups.push(json!({ "hooks": [handler] }));
+    if !has_exact_isolated_group {
+        let handler = command_hook(command);
+        let group = if let Some(matcher_value) = matcher {
+            json!({ "matcher": matcher_value, "hooks": [handler] })
+        } else {
+            json!({ "hooks": [handler] })
+        };
+        event_groups.push(group);
+        changed = true;
     }
-    Ok(true)
+    Ok(changed)
 }
 
 fn write_claude_artesian_loop_skill(path: &Path) -> Result<bool> {
@@ -7357,7 +7368,42 @@ async fn harness_pre_compact(
     println!("{{}}");
 
     let env_override = env::var("ARTESIAN_DREAM_ON_COMPACT").ok();
-    if pre_compact_dream_enabled(&config, env_override.as_deref()) {
+    let storm_broken = {
+        let now_secs = chrono::Utc::now().timestamp();
+        let gov = aquifer::governor::HookGovernor::default();
+        let mut gov_state = aquifer::governor::HookGovernorState::default();
+        let state_path = hook_state_dir()
+            .zip(
+                input
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+            .map(|(dir, sid)| dir.join(format!("gov-{sid}.json")));
+        if let Some(ref p) = state_path
+            && let Ok(raw) = fs::read_to_string(p)
+            && let Ok(loaded) = serde_json::from_str(&raw)
+        {
+            gov_state = loaded;
+        }
+        let verdict = gov.record_compaction(&mut gov_state, now_secs);
+        gov.pin_working_set(
+            &mut gov_state,
+            std::slice::from_ref(&anchor.current_task),
+            8,
+        );
+        if let Some(ref p) = state_path {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&gov_state) {
+                let _ = fs::write(p, bytes);
+            }
+        }
+        matches!(verdict, aquifer::governor::GovernorVerdict::Break { .. })
+    };
+    if !storm_broken && pre_compact_dream_enabled(&config, env_override.as_deref()) {
         spawn_detached_dream(&config, &root);
     }
 
@@ -7872,7 +7918,7 @@ async fn run_smart_stop(
         match mark_outcome {
             PassiveMarkUsedOutcome::TimedOut => headgate::TelemetryEventKind::HookTimeout,
             PassiveMarkUsedOutcome::Errored => headgate::TelemetryEventKind::HookError,
-            _ => headgate::TelemetryEventKind::HookSkipped,
+            _ => headgate::TelemetryEventKind::HookNoop,
         }
     };
     headgate::record_hook_outcome(
@@ -9866,6 +9912,107 @@ struct UpkeepCommandArgs {
     backend_override: Option<BackendArg>,
 }
 
+#[derive(Debug, Subcommand)]
+enum UpkeepSubcommand {
+    /// Manage the OS-native scheduled upkeep job (launchd / systemd --user / Task Scheduler).
+    Schedule {
+        #[command(subcommand)]
+        action: UpkeepScheduleAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpkeepScheduleAction {
+    /// Install or refresh the daily OS-native upkeep job.
+    Install {
+        #[arg(long, default_value = artesian_pal::DEFAULT_SCHEDULE_TIME)]
+        time: String,
+        #[arg(long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show OS-native upkeep scheduler status.
+    Status {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Remove the OS-native scheduled upkeep job.
+    Uninstall {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+async fn upkeep_subcommand(sub: UpkeepSubcommand) -> Result<()> {
+    use artesian_pal::{NativePlatform, PlatformDefaults, PlatformScheduler, SchedulerSpec};
+
+    let pal = NativePlatform::new();
+    match sub {
+        UpkeepSubcommand::Schedule { action } => match action {
+            UpkeepScheduleAction::Install { time, config, json } => {
+                let program = env::current_exe().unwrap_or_else(|_| PathBuf::from("artesian"));
+                let log_dir = PlatformDefaults::log_dir().unwrap_or_else(env::temp_dir);
+                let spec = SchedulerSpec {
+                    program,
+                    args: vec![
+                        "upkeep".into(),
+                        "--config".into(),
+                        config.display().to_string(),
+                    ],
+                    schedule_time: time,
+                    label: PlatformDefaults::launch_agent_label().to_string(),
+                    log_dir,
+                    memory_high_mb: 1024,
+                };
+                let status = pal.install(&spec)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!(
+                        "upkeep schedule installed: platform={} active={} time={} unit={}",
+                        status.platform,
+                        status.active,
+                        status.schedule_time.as_deref().unwrap_or("-"),
+                        status
+                            .unit_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                }
+            }
+            UpkeepScheduleAction::Status { json } => {
+                let status = pal.status()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!(
+                        "upkeep schedule status: platform={} installed={} active={} time={}",
+                        status.platform,
+                        status.installed,
+                        status.active,
+                        status.schedule_time.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            UpkeepScheduleAction::Uninstall { json } => {
+                let status = pal.uninstall()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!(
+                        "upkeep schedule uninstalled: platform={} detail={}",
+                        status.platform,
+                        status.detail.as_deref().unwrap_or("ok")
+                    );
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
 async fn upkeep_command(args: UpkeepCommandArgs) -> Result<()> {
     let UpkeepCommandArgs {
         collection,
@@ -10619,8 +10766,9 @@ fn format_telemetry_v2_report(
     );
     let _ = writeln!(
         out,
-        "  hooks: invocations={} skipped={} errors={} timeouts={} latency_p50={} latency_p95={}",
+        "  hooks: invocations={} noop={} skipped={} errors={} timeouts={} latency_p50={} latency_p95={}",
         rollup.hook_invocations,
+        rollup.hook_noop,
         rollup.hook_skipped,
         rollup.hook_errors,
         rollup.hook_timeouts,
@@ -13341,5 +13489,79 @@ project = "demo"
             .expect("spawn cli parser test thread")
             .join()
             .expect("cli parser test thread panicked");
+    }
+
+    #[test]
+    fn codex_hooks_merge_isolates_artesian_from_third_party_and_upgrades_compact_matcher() {
+        let mut root = json!({
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "matcher": "startup|compact|clear",
+                        "hooks": [
+                            { "type": "command", "command": "orca hook session-start" },
+                            { "type": "command", "command": "piaduct-guard --check" }
+                        ]
+                    },
+                    {
+                        "matcher": "compact",
+                        "hooks": [
+                            { "type": "command", "command": "artesian hooks codex session-start --old" }
+                        ]
+                    },
+                    {
+                        "matcher": "compact",
+                        "hooks": [
+                            { "type": "command", "command": "artesian hooks codex session-start --dup" }
+                        ]
+                    }
+                ]
+            }
+        });
+
+        let changed = ensure_hook_command_with_matcher(
+            &mut root,
+            "SessionStart",
+            Some("startup|compact|clear"),
+            "artesian hooks codex session-start",
+            "artesian hooks codex session-start --config /etc/artesian.toml",
+        )
+        .expect("merge");
+        assert!(changed);
+
+        let groups = root["hooks"]["SessionStart"].as_array().expect("groups");
+        assert_eq!(
+            groups.len(),
+            2,
+            "must have 1 untouched third-party + 1 isolated Artesian group"
+        );
+
+        // Third-party group must remain completely unmodified.
+        let orca_group = &groups[0];
+        let orca_hooks = orca_group["hooks"].as_array().expect("orca hooks");
+        assert_eq!(orca_hooks.len(), 2);
+        assert_eq!(orca_hooks[0]["command"], "orca hook session-start");
+        assert_eq!(orca_hooks[1]["command"], "piaduct-guard --check");
+
+        // Artesian group must have upgraded matcher and no duplicates.
+        let art_group = &groups[1];
+        assert_eq!(art_group["matcher"], "startup|compact|clear");
+        let art_hooks = art_group["hooks"].as_array().expect("artesian hooks");
+        assert_eq!(art_hooks.len(), 1);
+        assert_eq!(
+            art_hooks[0]["command"],
+            "artesian hooks codex session-start --config /etc/artesian.toml"
+        );
+
+        // Second run must be idempotent.
+        let changed_again = ensure_hook_command_with_matcher(
+            &mut root,
+            "SessionStart",
+            Some("startup|compact|clear"),
+            "artesian hooks codex session-start",
+            "artesian hooks codex session-start --config /etc/artesian.toml",
+        )
+        .expect("second merge");
+        assert!(!changed_again);
     }
 }

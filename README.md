@@ -30,7 +30,7 @@
 
 Artesian governs what one agent loop holds in force: what enters the context (a qualify-gate), what it costs (a token budget), what survives compaction and disconnects (scoped anchors + committed state), and **why** — every admit/reject decision in an append-only audit log. Memory stays small, boundary-isolated, and survivable — the agent **acts on what it knows** instead of re-reading everything it has ever stored.
 
-> **Release line:** **`v0.8.8`**. Sibling ecosystem: **`arisoo v0.5.4`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
+> **Release line:** **`v0.9.0`**. Sibling ecosystem: **`arisoo v0.5.4`**, **`ocf v0.2.1`**, **`piaduct v0.0.7`**, **`artesian-langchain v0.2.0`**.  
 > **Upstream standard pins** ([`crates/aquifer/okf-upstream.lock.toml`](crates/aquifer/okf-upstream.lock.toml)): Open Knowledge Format `v0.3` @ `527e81aff55992be21507e97004286789126f88c` (`spec_sha256 = a1fcc51be23fce5c1e4e198f0a71af6046a5286503959caa4009311f74fac3f1`), Google Knowledge Compiler ref `v1.4.6` @ `a7b246202aee57cfbda1174646aff7ea5ee2b3ca`.
 
 ---
@@ -61,7 +61,7 @@ claude plugin marketplace add aquifer-labs/artesian && claude plugin install art
 
 # Or install the CLI + built-in MCP server directly (macOS + Linux; Windows uses x86_64-pc-windows-msvc.zip):
 brew install aquifer-labs/tap/artesian       # installs `artesian` + `artesian-mcp`
-# Windows: extract `artesian-0.8.8-x86_64-pc-windows-msvc.zip` keeping `artesian.exe` and `onnxruntime*.dll` together
+# Windows: extract `artesian-0.9.0-x86_64-pc-windows-msvc.zip` keeping `artesian.exe` and `onnxruntime*.dll` together
 # Source: cargo install --git https://github.com/aquifer-labs/artesian artesian-cli  (use `artesian mcp`)
 ```
 

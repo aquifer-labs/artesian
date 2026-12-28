@@ -11,6 +11,7 @@ mod compat;
 pub mod constants;
 pub mod control;
 pub mod decay;
+pub mod dream_provider;
 pub mod enrichment;
 pub mod entity;
 pub mod episode;
@@ -19,7 +20,10 @@ pub mod eviction;
 mod evidence;
 pub use evidence::evidence_is_current;
 mod files;
+#[cfg(any(feature = "sqlite-vec", feature = "files-index"))]
+pub mod files_index;
 mod goal;
+pub mod governor;
 pub mod graph;
 pub mod graphrag;
 mod harness_import;
@@ -258,7 +262,7 @@ pub use upgrade::{OkfExportReport, OkfVerifyReport, export_okf_bundle, verify_ok
 #[cfg(feature = "sqlite-vec")]
 pub use upgrade::{RechunkReport, rechunk_oversized_sqlite};
 pub use upkeep::{
-    UPKEEP_STATE_FILE, UpkeepEvictMode, UpkeepOutcome, UpkeepPolicy, UpkeepReport,
+    UPKEEP_STATE_FILE, UpkeepEvictMode, UpkeepOutcome, UpkeepPolicy, UpkeepReport, UpkeepRole,
     UpkeepRunOptions, UpkeepSkipReason, UpkeepState, default_upkeep_state_path, load_upkeep_state,
     run_upkeep, save_upkeep_state, upkeep_state_path_for,
 };

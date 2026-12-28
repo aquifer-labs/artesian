@@ -1096,6 +1096,7 @@ fn vector_match_sql_and_value(
     (sql, value)
 }
 
+#[optimize(speed)]
 fn bm25_to_score(rank: f64) -> f32 {
     (1.0 / (1.0 + rank.abs())) as f32
 }

@@ -610,7 +610,10 @@ pub(crate) fn run_wizard(config: &WizardConfig) -> Result<String> {
     if !config.splice_targets.is_empty()
         && matches!(
             config.branch,
-            OnboardBranch::New | OnboardBranch::Brownfield | OnboardBranch::Ci
+            OnboardBranch::New
+                | OnboardBranch::Brownfield
+                | OnboardBranch::Existing
+                | OnboardBranch::Ci
         )
     {
         let outcomes = splice_files(
@@ -685,6 +688,40 @@ mod tests {
         assert!(!dir.join("AGENTS.md.bak").exists());
         assert!(!dir.join("artesian.toml").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_branch_splice_dry_run_emits_diff_without_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-wizard-existing-splice-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let agents = dir.join("AGENTS.md");
+        fs::write(&agents, "# Existing Agents\n").unwrap();
+
+        let cfg = resolve_wizard_config(WizardInputs {
+            project: "demo-existing".to_string(),
+            directory: dir.clone(),
+            guided: false,
+            storage: Some(StorageChoice::Edge),
+            harness: Some("codex".to_string()),
+            branch: Some(OnboardBranch::Existing),
+            splice: Some("AGENTS.md".to_string()),
+            tracker: Some(TrackerChoice::Local),
+            autonomy: Some(AutonomyProfile::Advisory),
+            dry_run: true,
+        })
+        .unwrap();
+
+        let report = run_wizard(&cfg).unwrap();
+        assert!(report.contains("branch=existing"));
+        assert!(report.contains("splice "));
+        assert!(report.contains("changed=true"));
+        assert!(report.contains("--- a/"));
+        assert_eq!(fs::read_to_string(&agents).unwrap(), "# Existing Agents\n");
         let _ = fs::remove_dir_all(&dir);
     }
 

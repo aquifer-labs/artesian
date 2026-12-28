@@ -2457,6 +2457,7 @@ fn is_control_point(id: Option<&PointId>, payload: &JsonValue) -> bool {
         && id.is_some_and(|id| control_address(&point_id_to_string(id), payload).is_some())
 }
 
+#[optimize(speed)]
 pub(crate) fn json_from_payload(payload: HashMap<String, Value>) -> MemoryResult<JsonValue> {
     serde_json::to_value(Payload::from(payload))
         .map_err(|error| MemoryError::Backend(error.to_string()))

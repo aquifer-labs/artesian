@@ -28,6 +28,7 @@ pub enum ControlKind {
     MemoryRevision,
     SessionWorkingState,
     SessionWorkingRejection,
+    UpkeepLease,
 }
 
 /// Ownership is matched exactly. An omitted key is distinct from a populated key.

@@ -207,6 +207,7 @@ impl SemanticCache {
 }
 
 /// Cosine similarity of two equal-length vectors; `0.0` for empty, mismatched, or zero vectors.
+#[optimize(speed)]
 pub fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
     if left.is_empty() || left.len() != right.len() {
         return 0.0;

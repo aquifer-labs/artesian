@@ -8,6 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+artesian-pal = { path = "../artesian-pal" }
 cap-std = "4"
 chrono.workspace = true
 fastembed = { workspace = true, optional = true }
@@ -42,7 +43,8 @@ block2 = { version = "0.6.2", default-features = false, features = ["alloc"], op
 dispatch2 = { version = "0.3.1", default-features = false, features = ["block2", "std"], optional = true }
 
 [features]
-default = ["qdrant-edge"]
+default = ["qdrant-edge", "files-index"]
+files-index = ["dep:rusqlite"]
 pgvector = ["vector", "dep:pgvector", "dep:tokio-postgres"]
 qdrant = ["vector", "dep:qdrant-client", "dep:reqwest"]
 qdrant-edge = ["vector", "dep:qdrant-edge"]

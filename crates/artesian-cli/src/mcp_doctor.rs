@@ -2250,6 +2250,107 @@ fn check_installed_plugin_bundles(home: &Path, codex_dir: &Path, problems: &mut 
     {
         check_plugin_bundle_integrity("Codex", &codex_plugin_dir, problems);
     }
+    for warning in codex_config_warnings(codex_dir) {
+        println!("  warning: {warning}");
+        *problems += 1;
+    }
+}
+
+/// Inspect `~/.codex/config.toml` for missing/disabled Artesian `[hooks.state]` entries
+/// and missing/unapproved `[mcp_servers.artesian-memory]` configuration for headless `codex exec`.
+pub(crate) fn codex_config_warnings(codex_dir: &Path) -> Vec<String> {
+    use crate::MCP_SERVER_NAME;
+    let config_path = codex_dir.join("config.toml");
+    let Ok(text) = fs::read_to_string(&config_path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = text.parse::<toml::Value>() else {
+        return vec![format!(
+            "Codex config {} is invalid TOML; cannot verify [hooks.state] or [mcp_servers.artesian-memory]",
+            config_path.display()
+        )];
+    };
+    let mut warnings = Vec::new();
+
+    let hooks_state = doc
+        .get("hooks")
+        .and_then(|h| h.get("state"))
+        .and_then(toml::Value::as_table);
+    let artesian_hooks_enabled = hooks_state.is_some_and(|table| {
+        let mut saw_artesian = false;
+        let mut all_enabled = true;
+        for (key, val) in table {
+            let key_lower = key.to_ascii_lowercase();
+            let mentions_artesian = key_lower.contains("artesian")
+                || val
+                    .get("command")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|c| c.to_ascii_lowercase().contains("artesian"));
+            if mentions_artesian {
+                saw_artesian = true;
+                let enabled = val
+                    .get("enabled")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                if !enabled {
+                    warnings.push(format!(
+                        "Codex [hooks.state.{key}] is missing `enabled = true` in {}; run `artesian hooks codex install` and enable it in Codex",
+                        config_path.display()
+                    ));
+                    all_enabled = false;
+                }
+            }
+        }
+        saw_artesian && all_enabled
+    });
+    if hooks_state.is_none() || !artesian_hooks_enabled && warnings.is_empty() {
+        let has_hooks_json = codex_dir.join("hooks.json").exists();
+        if has_hooks_json {
+            warnings.push(format!(
+                "Codex {} has no enabled Artesian entry under [hooks.state]; add `enabled = true` for Artesian hooks so Codex invokes them",
+                config_path.display()
+            ));
+        }
+    }
+
+    match doc
+        .get("mcp_servers")
+        .and_then(|m| m.get(MCP_SERVER_NAME))
+        .and_then(toml::Value::as_table)
+    {
+        None => {
+            if !codex_plugin_enabled(codex_dir) {
+                warnings.push(format!(
+                    "Codex {} is missing [mcp_servers.{MCP_SERVER_NAME}] for headless `codex exec`; run `artesian init --register-mcp`",
+                    config_path.display()
+                ));
+            }
+        }
+        Some(server) => {
+            if server.get("enabled").and_then(toml::Value::as_bool) == Some(false) {
+                warnings.push(format!(
+                    "Codex [mcp_servers.{MCP_SERVER_NAME}] has `enabled = false` in {}",
+                    config_path.display()
+                ));
+            }
+            let approved = server
+                .get("approval_mode")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|m| {
+                    m.eq_ignore_ascii_case("approve") || m.eq_ignore_ascii_case("auto")
+                })
+                || server.get("auto_approve").and_then(toml::Value::as_bool) == Some(true)
+                || server.get("trusted").and_then(toml::Value::as_bool) == Some(true);
+            if !approved {
+                warnings.push(format!(
+                    "Codex [mcp_servers.{MCP_SERVER_NAME}] in {} lacks headless approval (`approval_mode = \"approve\"` or `trusted = true`) for `codex exec`",
+                    config_path.display()
+                ));
+            }
+        }
+    }
+
+    warnings
 }
 
 pub(crate) fn detect_native_plugins(home: &Path) -> NativePlugins {
@@ -2892,6 +2993,51 @@ mod tests {
         );
         assert_eq!(entries["local"].command, "artesian-mcp");
         assert_eq!(entries["command-with-url"].command, "artesian-mcp");
+    }
+
+    #[test]
+    fn codex_config_warnings_flag_missing_hook_state_and_mcp_approval() {
+        let dir = std::env::temp_dir().join(format!(
+            "artesian-codex-warn-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hooks.json"), "{}").unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            r#"
+[mcp_servers.artesian-memory]
+command = "artesian-mcp"
+"#,
+        )
+        .unwrap();
+        let warnings = codex_config_warnings(&dir);
+        assert!(
+            warnings.iter().any(|w| w.contains("[hooks.state]")),
+            "expected hooks.state warning, got {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("headless approval")),
+            "expected headless approval warning, got {warnings:?}"
+        );
+
+        // Clean passing config produces zero warnings.
+        fs::write(
+            dir.join("config.toml"),
+            r#"
+[hooks.state.artesian]
+enabled = true
+
+[mcp_servers.artesian-memory]
+command = "artesian-mcp"
+approval_mode = "approve"
+"#,
+        )
+        .unwrap();
+        assert!(codex_config_warnings(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

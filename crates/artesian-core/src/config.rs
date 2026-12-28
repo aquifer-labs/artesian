@@ -229,6 +229,25 @@ pub enum UpkeepEvictModeConfig {
     Quarantine,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UpkeepRoleConfig {
+    Leader,
+    #[default]
+    Auto,
+    Client,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UpkeepDreamModeConfig {
+    #[default]
+    Deterministic,
+    Local,
+    Cloud,
+    Hybrid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UpkeepConfig {
     #[serde(default)]
@@ -253,6 +272,18 @@ pub struct UpkeepConfig {
     pub evict_mode: UpkeepEvictModeConfig,
     #[serde(default = "default_upkeep_session_ttl_days")]
     pub session_ttl_days: u64,
+    #[serde(default)]
+    pub role: UpkeepRoleConfig,
+    #[serde(default)]
+    pub dream_mode: UpkeepDreamModeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_model: Option<String>,
+    #[serde(default = "default_upkeep_min_free_ram_mb")]
+    pub min_free_ram_mb: u64,
+    #[serde(default = "default_upkeep_schedule_time")]
+    pub schedule_time: String,
 }
 
 impl Default for UpkeepConfig {
@@ -269,6 +300,12 @@ impl Default for UpkeepConfig {
             run_evict: true,
             evict_mode: UpkeepEvictModeConfig::DryRun,
             session_ttl_days: default_upkeep_session_ttl_days(),
+            role: UpkeepRoleConfig::Auto,
+            dream_mode: UpkeepDreamModeConfig::Deterministic,
+            llm_endpoint: None,
+            llm_model: None,
+            min_free_ram_mb: default_upkeep_min_free_ram_mb(),
+            schedule_time: default_upkeep_schedule_time(),
         }
     }
 }
@@ -297,6 +334,14 @@ fn default_upkeep_idle_secs() -> u64 {
 
 fn default_upkeep_session_ttl_days() -> u64 {
     14
+}
+
+fn default_upkeep_min_free_ram_mb() -> u64 {
+    7_500
+}
+
+fn default_upkeep_schedule_time() -> String {
+    "03:30".to_string()
 }
 
 fn is_false(value: &bool) -> bool {

@@ -160,6 +160,7 @@ pub(crate) fn update(restart_stale: bool, report_only: bool, skip_brew: bool) ->
         .collect();
     if !report_only && restart_stale && catalog.active_homebrew.is_some() {
         print!("{}", render_termination_outcome(targets.into_iter()));
+        print!("{}", restart_stale_inference_workers());
         if let Some(home_dir) = home.as_deref() {
             let agent_lines = reconcile::restart_loaded_launch_agents(home_dir);
             if !agent_lines.is_empty() {
@@ -691,6 +692,62 @@ fn discover_update_mcp_processes() -> io::Result<Vec<RunningMcpProcess>> {
         &String::from_utf8_lossy(&output.stdout),
         false,
     ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn restart_stale_inference_workers() -> String {
+    use std::fmt::Write as _;
+
+    let current_exe = env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok());
+    let current_pid = std::process::id();
+    let Ok(workers) = discover_running_mcp_processes(true) else {
+        return String::new();
+    };
+    let mut output = String::new();
+    for worker in workers {
+        if worker.pid == current_pid || !worker.command.contains(aquifer::INFERENCE_WORKER_ARG) {
+            continue;
+        }
+        let Ok(image) = processes::observe(worker.pid, None) else {
+            continue;
+        };
+        let worker_exe = fs::canonicalize(&image.path).unwrap_or_else(|_| image.path.clone());
+        let is_stale = current_exe
+            .as_ref()
+            .is_some_and(|installed| &worker_exe != installed);
+        if !is_stale {
+            continue;
+        }
+        let outcome = terminate_worker_pid(worker.pid, RESTART_GRACE);
+        let _ = writeln!(
+            output,
+            "Inference worker restart: pid={} path={} -> {outcome}",
+            worker.pid,
+            worker_exe.display()
+        );
+    }
+    output
+}
+
+#[cfg(unix)]
+fn terminate_worker_pid(pid: u32, grace: Duration) -> &'static str {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return "invalid pid";
+    };
+    let target = nix::unistd::Pid::from_raw(raw_pid);
+    if nix::sys::signal::kill(target, nix::sys::signal::Signal::SIGTERM).is_err() {
+        return "SIGTERM failed";
+    }
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if nix::sys::signal::kill(target, None) == Err(nix::errno::Errno::ESRCH) {
+            return "exited after SIGTERM";
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    "SIGTERM sent; exit unconfirmed"
 }
 
 #[cfg(target_os = "linux")]

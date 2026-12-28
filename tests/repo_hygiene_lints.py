@@ -69,28 +69,30 @@ SPDX_SKIP_NAMES = {
     "NOTICE",
 }
 
-# Exact crate layer assignment for the 14 workspace crates (L3).
+# Exact crate layer assignment for the 15 workspace crates (L3).
 # Higher layers may depend on lower layers only; no cycles or unknown crates are permitted.
 CRATE_LAYERS = {
-    # Layer 0: standalone foundation crates and name-reservation placeholder.
-    "aquifer": 0,
-    "artesian": 0,
-    "artesian-core": 0,
-    "artesian-test-support": 0,
-    "sandbox": 0,
-    # Layer 1: domain control, task spine, and process-agent primitives.
-    "artesian-process-agent": 1,
-    "headgate": 1,
-    "headrace": 1,
-    # Layer 2: orchestration, isolated runtime, and retrieval evaluation.
-    "basin": 2,
-    "flume": 2,
-    "gauge": 2,
-    # Layer 3: transport server and benchmark harness.
-    "artesian-bench": 3,
-    "artesian-mcp": 3,
-    # Layer 4: top-level CLI / multi-call binary.
-    "artesian-cli": 4,
+    # Layer 0: OS Platform Abstraction Layer (zero internal workspace dependencies).
+    "artesian-pal": 0,
+    # Layer 1: standalone foundation crates and name-reservation placeholder.
+    "aquifer": 1,
+    "artesian": 1,
+    "artesian-core": 1,
+    "artesian-test-support": 1,
+    "sandbox": 1,
+    # Layer 2: domain control, task spine, and process-agent primitives.
+    "artesian-process-agent": 2,
+    "headgate": 2,
+    "headrace": 2,
+    # Layer 3: orchestration, isolated runtime, and retrieval evaluation.
+    "basin": 3,
+    "flume": 3,
+    "gauge": 3,
+    # Layer 4: transport server and benchmark harness.
+    "artesian-bench": 4,
+    "artesian-mcp": 4,
+    # Layer 5: top-level CLI / multi-call binary.
+    "artesian-cli": 5,
 }
 
 # Explicitly forbidden reverse/cross-layer normal dependency edges (defense in depth).
@@ -352,7 +354,7 @@ class RepoHygieneLintTests(unittest.TestCase):
                     violations.append(
                         f"{name} (L{layer}) -> {dep_name} (L{dep_layer})"
                     )
-                if layer == 0 and dep_name in FORBIDDEN_LOW_LAYER_DEPS:
+                if layer <= 1 and dep_name in FORBIDDEN_LOW_LAYER_DEPS:
                     violations.append(
                         f"forbidden foundation edge: {name} -> {dep_name}"
                     )

@@ -9489,6 +9489,29 @@ pub fn to_aquifer_upkeep_policy(cfg: &artesian_core::UpkeepConfig) -> aquifer::U
             }
         },
         session_ttl_days: cfg.session_ttl_days,
+        role: match cfg.role {
+            artesian_core::UpkeepRoleConfig::Leader => aquifer::UpkeepRole::Leader,
+            artesian_core::UpkeepRoleConfig::Auto => aquifer::UpkeepRole::Auto,
+            artesian_core::UpkeepRoleConfig::Client => aquifer::UpkeepRole::Client,
+        },
+        dream_mode: match cfg.dream_mode {
+            artesian_core::UpkeepDreamModeConfig::Deterministic => {
+                aquifer::dream_provider::DreamMode::Deterministic
+            }
+            artesian_core::UpkeepDreamModeConfig::Local => {
+                aquifer::dream_provider::DreamMode::Local
+            }
+            artesian_core::UpkeepDreamModeConfig::Cloud => {
+                aquifer::dream_provider::DreamMode::Cloud
+            }
+            artesian_core::UpkeepDreamModeConfig::Hybrid => {
+                aquifer::dream_provider::DreamMode::Hybrid
+            }
+        },
+        llm_endpoint: cfg.llm_endpoint.clone(),
+        llm_model: cfg.llm_model.clone(),
+        min_free_ram_mb: cfg.min_free_ram_mb,
+        schedule_time: cfg.schedule_time.clone(),
     }
 }
 

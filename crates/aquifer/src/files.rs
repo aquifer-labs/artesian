@@ -290,6 +290,45 @@ impl FilesBackend {
         &self.root
     }
 
+    /// Return the disposable SQLite FTS5 sidecar index co-located under this backend's root.
+    #[cfg(any(feature = "sqlite-vec", feature = "files-index"))]
+    pub fn sidecar_index(&self) -> crate::files_index::FilesSidecarIndex {
+        crate::files_index::FilesSidecarIndex::for_root(&self.root)
+    }
+
+    /// Incrementally sync Markdown records into `files_index.sqlite3` under `artesian_pal::PlatformLock`.
+    #[cfg(any(feature = "sqlite-vec", feature = "files-index"))]
+    pub async fn sync_sidecar_index(&self) -> MemoryResult<crate::files_index::SidecarSyncStats> {
+        let records = self.load_records_async().await?;
+        let sidecar = self.sidecar_index();
+        let mut owned = Vec::with_capacity(records.len());
+        for rec in &records {
+            let synth_path = self.root.join("records").join(format!("{}.md", rec.id));
+            let stamp = crate::files_index::SidecarStamp {
+                mtime_nanos: rec.created_at.timestamp_nanos_opt().unwrap_or(0),
+                len: rec.content.len() as u64,
+                ino: 0,
+                sha256: format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(rec.content.as_bytes())
+                ),
+            };
+            owned.push((synth_path, stamp, rec));
+        }
+        sidecar.sync_entries(&owned)
+    }
+
+    /// Fast `<10 ms` BM25 search via the rebuildable `files_index.sqlite3` FTS5 sidecar.
+    #[cfg(any(feature = "sqlite-vec", feature = "files-index"))]
+    pub fn search_sidecar_bm25(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        limit: usize,
+    ) -> MemoryResult<Vec<crate::files_index::SidecarSearchHit>> {
+        self.sidecar_index().search_bm25(query, project, limit)
+    }
+
     fn memory_dir(&self) -> PathBuf {
         self.root.join("memory")
     }

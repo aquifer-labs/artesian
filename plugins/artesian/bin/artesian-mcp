@@ -28,7 +28,7 @@ else:
     msvcrt = None
 
 
-VERSION = "0.8.8"
+VERSION = "0.9.0"
 MIN_VERSION = (0, 5, 12)  # First release with --plugin-memory.
 REPO = "aquifer-labs/artesian"
 API = f"https://api.github.com/repos/{REPO}/releases"

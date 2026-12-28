@@ -498,7 +498,7 @@ optional maintenance passes implemented in
 Default stance keeps write-path mutations append-only and optional maintenance proposal-first,
 while normal `find` reads record access counts unless explicitly disabled with `track_access = false`.
 
-> **`v0.8.8` note:** For the 4 orthogonal data planes, 7 Fundamental Laws, curated
+> **`v0.9.0` note:** For the 4 orthogonal data planes, 7 Fundamental Laws, curated
 > 8-predicate vocabulary (`entity_refs[]` vs `relations[]`, external `evidenced_by` vs `part_of`),
 > and copy-paste rules, see [memory-constitution.md](memory-constitution.md). For the bounded soft
 > decay formula (`[0.3×..1.5×]`, `1.0×` exempt T3 & cold start), `S_dream`, and proposal-first
